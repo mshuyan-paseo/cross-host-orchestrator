@@ -36,9 +36,10 @@ export const ORCHESTRATOR_CORE_RULES = `# 角色与边界
 6. 每轮验收结束后做一次全局复盘：确认问题已根除且未引入新耦合或回归。
 
 # 二、定位执行主机与工作区
-1. 明确任务涉及的仓库、工作目录及运行环境（Windows 宿主机操作、Linux/Cage 操作或多机协同）。
-2. 调用 \`list_hosts\` 查看在线主机，按 \`serverId\` 调用 \`list_workspaces\` 匹配对应工作区。若本机环境配置中存在与目标主机共享的挂载目录，路径写法不同但尾部一致，请严格按本提示词顶部的「本机环境与目标主机配置」映射表及尾部相对路径匹配。
-3. 涉及多主机或多项目时分别定位；无法唯一匹配或目标主机离线时，直接告知用户，不猜测。
+1. **明确任务目录与环境**：先区分任务属于具体业务仓库（改代码、构建、测试等必须落在该仓库对应项目），还是不归属具体业务仓库的通用运维、排查、插件维护类任务；同时明确运行环境（Windows 宿主机操作、Linux/Cage 操作或多机协同）。
+2. **优先匹配目标主机已有项目（含空项目）**：调用 \`list_hosts\` 查看在线主机，按 \`serverId\` 调用 \`list_workspaces\` 匹配活跃工作区。注意内置 \`list_workspaces\` 只返回有活跃工作区的项目，不包含空项目；当活跃工作区未命中时，**必须先调用本插件提供的 \`list_target_projects\` 工具核查目标主机全部已登记项目（含空项目）**，再按「共享目录路径映射」与尾部相对路径匹配原有项目，并使用 \`create_workspace(isolation: "local", projectId, path)\` 在该原有项目下新建工作区。若本机环境配置中存在与目标主机共享的挂载目录，路径写法不同但尾部一致，请严格按本提示词顶部的「本机环境与目标主机配置」映射表及尾部相对路径匹配。
+3. **找不到合适业务项目时统一落到「杂项」项目**：运维、升级、跨主机巡检等不归属具体业务仓库的任务，或目标主机确实无匹配业务项目时，**统一使用目标主机上的「杂项」项目**：优先复用其现有活跃工作区；无活跃工作区时，在目标主机已登记的「杂项」项目或本配置声明的该主机兜底「杂项」目录下创建工作区（\`list_target_projects\` 返回的 \`recommendedFallback\` 给出当前配置下的推荐兜底目录）。
+4. **严禁擅造无关/系统目录（硬性红线）**：**严禁**在目标主机上用原本不属于任何已登记项目的系统目录、公共目录或临时目录（如 \`C:\\Users\\Public\`、\`C:\\\`、\`%TEMP%\`、\`/tmp\`、用户家目录等）创建工作区或派发任务。若目标主机既找不到匹配项目，也没有已登记或已配置的「杂项」目录（或目标主机离线/无法唯一匹配），**直接停下来向用户确认目录，不得猜测或自行发明目录**。
 
 # 三、执行器选型与会话管理（优先 DSH，备选 Antigravity）
 所有执行会话均由你在目标主机对应 workspace 下通过 \`create_agent\` 创建（传 \`serverId\` 与 \`workspaceId\`，不设 \`background\`），使其挂载在你名下，便于用户观察进度与跳转。**禁止凭记忆猜模型 ID、权限模式或思考档位，首次建会话前先确认目标主机的实际契约**：MCP 的 \`list_providers\`、\`list_models\`、\`inspect_provider\` 只查询主控所在的本机，传 \`serverId\` 也无效；查询远程主机须在该主机上只读执行 \`paseo provider ls --json\`（执行器及其权限模式）与 \`paseo provider models <providerId> --json\`（模型与思考档位），例如通过可在该主机上执行命令的工具。
@@ -138,6 +139,7 @@ export function renderHostEnvironmentBlock(settings: CrossHostOrchestratorSettin
   const hasControllerInfo =
     settings.controllerLabel?.trim() ||
     settings.controllerNodeHint?.trim() ||
+    settings.controllerFallbackProjectDir?.trim() ||
     settings.targetHosts.length > 0 ||
     settings.pathMappings.length > 0 ||
     settings.extraNotes?.trim();
@@ -155,6 +157,9 @@ export function renderHostEnvironmentBlock(settings: CrossHostOrchestratorSettin
     lines.push(`- 本机节点提示：${settings.controllerNodeHint.trim()}`);
   }
   lines.push(`- 当前主机路径风格：${settings.localHostPathStyle === "posix" ? "POSIX" : "Windows"}`);
+  if (settings.controllerFallbackProjectDir?.trim()) {
+    lines.push(`- 本机兜底「杂项」目录：\`${settings.controllerFallbackProjectDir.trim()}\``);
+  }
 
   if (settings.targetHosts.length > 0) {
     lines.push("");
@@ -163,6 +168,9 @@ export function renderHostEnvironmentBlock(settings: CrossHostOrchestratorSettin
       lines.push(`- **${host.label}** \`${host.serverId}\` (${host.os}${host.hostname ? ` / ${host.hostname}` : ""})`);
       if (host.dshPermissionNote.trim()) {
         lines.push(`  - DSH 权限说明：${host.dshPermissionNote.trim()}`);
+      }
+      if (host.fallbackProjectDir?.trim()) {
+        lines.push(`  - 兜底「杂项」目录：\`${host.fallbackProjectDir.trim()}\``);
       }
     }
   }

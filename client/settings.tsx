@@ -40,7 +40,7 @@ function toMappingRows(mappings: readonly PathMapping[]): MappingRow[] {
 }
 
 function emptyHost(): HostRow {
-  return { label: "", serverId: "", os: "linux", hostname: "", dshPermissionNote: "", key: nextKey++ };
+  return { label: "", serverId: "", os: "linux", hostname: "", dshPermissionNote: "", fallbackProjectDir: "", key: nextKey++ };
 }
 
 function emptyMapping(): MappingRow {
@@ -53,6 +53,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const [controllerLabel, setControllerLabel] = useState("");
   const [controllerNodeHint, setControllerNodeHint] = useState("");
   const [localHostPathStyle, setLocalHostPathStyle] = useState<CrossHostOrchestratorSettingsValues["localHostPathStyle"]>("posix");
+  const [controllerFallbackProjectDir, setControllerFallbackProjectDir] = useState("");
   const [enforceLocalReportPaths, setEnforceLocalReportPaths] = useState(true);
   const [targetHosts, setTargetHosts] = useState<HostRow[]>([]);
   const [pathMappings, setPathMappings] = useState<MappingRow[]>([]);
@@ -69,6 +70,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       setControllerLabel(values.controllerLabel);
       setControllerNodeHint(values.controllerNodeHint);
       setLocalHostPathStyle(values.localHostPathStyle);
+      setControllerFallbackProjectDir(values.controllerFallbackProjectDir);
       setEnforceLocalReportPaths(values.enforceLocalReportPaths);
       setTargetHosts(toHostRows(values.targetHosts));
       setPathMappings(toMappingRows(values.pathMappings));
@@ -84,13 +86,15 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       controllerLabel,
       controllerNodeHint,
       localHostPathStyle,
+      controllerFallbackProjectDir,
       enforceLocalReportPaths,
-      targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote }) => ({
+      targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote, fallbackProjectDir }) => ({
         label,
         serverId,
         os,
         hostname,
         dshPermissionNote,
+        fallbackProjectDir,
       })),
       pathMappings: pathMappings.map(({ localPrefix, remoteHostLabel, remotePrefix }) => ({
         localPrefix,
@@ -108,6 +112,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     controllerLabel,
     controllerNodeHint,
     localHostPathStyle,
+    controllerFallbackProjectDir,
     enforceLocalReportPaths,
     targetHosts,
     pathMappings,
@@ -138,13 +143,15 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       controllerLabel,
       controllerNodeHint,
       localHostPathStyle,
+      controllerFallbackProjectDir,
       enforceLocalReportPaths,
-      targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote }) => ({
+      targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote, fallbackProjectDir }) => ({
         label,
         serverId,
         os,
         hostname,
         dshPermissionNote,
+        fallbackProjectDir,
       })),
       pathMappings: pathMappings.map(({ localPrefix, remoteHostLabel, remotePrefix }) => ({
         localPrefix,
@@ -231,6 +238,14 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           onValueChange={(value) => setLocalHostPathStyle(value as CrossHostOrchestratorSettingsValues["localHostPathStyle"])}
           disabled={settings.saving}
         />
+        <SettingsInput
+          key={`${revision ?? "init"}-controllerFallbackProjectDir`}
+          label="本机兜底「杂项」目录（可选）"
+          placeholder="例如：/e/ai-workspace/杂项"
+          initialValue={controllerFallbackProjectDir}
+          onChangeText={setControllerFallbackProjectDir}
+          disabled={settings.saving}
+        />
         <SettingsSwitch
           label="强制本机路径汇报规范"
           hint="向用户汇报或给出文件路径时使用本机路径写法。"
@@ -283,6 +298,13 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
               placeholder="例如：danger-full-access / never"
               initialValue={host.dshPermissionNote}
               onChangeText={(text) => updateHost(host.key, "dshPermissionNote", text)}
+              disabled={settings.saving}
+            />
+            <SettingsInput
+              label="兜底「杂项」目录（可选）"
+              placeholder="例如：E:\\ai-workspace\\杂项"
+              initialValue={host.fallbackProjectDir}
+              onChangeText={(text) => updateHost(host.key, "fallbackProjectDir", text)}
               disabled={settings.saving}
             />
             <SettingsAction

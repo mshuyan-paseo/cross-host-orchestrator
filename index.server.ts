@@ -1,9 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   crossHostOrchestratorSettings,
+  DEFAULT_CROSS_HOST_SETTINGS,
   type CrossHostOrchestratorSettingsValues,
 } from "./shared/settings.ts";
 import { buildCrossHostPrompt, shouldInjectCrossHostOrchestrator } from "./shared/prompt.ts";
+import { createListTargetProjectsTool } from "./server/target-projects-tool.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -36,6 +38,10 @@ export default function contribute(server: PluginServerContext) {
     },
   );
 
+  const listTargetProjectsTool = createListTargetProjectsTool({
+    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
+  });
+
   const removeHook = server.addHook("agent.open.before", async ({ request }) => {
     await readyPromise;
     if (disposed || state.status !== "ready") return;
@@ -43,6 +49,7 @@ export default function contribute(server: PluginServerContext) {
     return {
       ...request,
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildCrossHostPrompt(state.values)],
+      tools: [...(request.tools ?? []), listTargetProjectsTool],
     };
   });
 

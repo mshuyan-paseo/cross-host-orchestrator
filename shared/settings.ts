@@ -7,6 +7,7 @@ const targetHostSchema = z.object({
   os: z.enum(["windows", "linux", "macos"]),
   hostname: z.string().trim().max(120).default(""),
   dshPermissionNote: z.string().trim().max(600).default(""),
+  fallbackProjectDir: z.string().trim().max(260).default(""),
 });
 
 const pathMappingSchema = z.object({
@@ -20,6 +21,7 @@ export const crossHostOrchestratorSettingsSchema = z.object({
   controllerLabel: z.string().max(120).default(""),
   controllerNodeHint: z.string().max(200).default(""),
   localHostPathStyle: z.enum(["posix", "windows"]).default("posix"),
+  controllerFallbackProjectDir: z.string().trim().max(260).default(""),
   enforceLocalReportPaths: z.boolean().default(true),
   targetHosts: z.array(targetHostSchema).max(20).default([]),
   pathMappings: z.array(pathMappingSchema).max(20).default([]),
@@ -47,7 +49,13 @@ function isBlank(value: string | undefined | null): boolean {
 }
 
 function hasHostContent(host: Partial<z.input<typeof targetHostSchema>>): boolean {
-  return !isBlank(host.label) || !isBlank(host.serverId) || !isBlank(host.hostname) || !isBlank(host.dshPermissionNote);
+  return (
+    !isBlank(host.label) ||
+    !isBlank(host.serverId) ||
+    !isBlank(host.hostname) ||
+    !isBlank(host.dshPermissionNote) ||
+    !isBlank(host.fallbackProjectDir)
+  );
 }
 
 function hasMappingContent(mapping: Partial<z.input<typeof pathMappingSchema>>): boolean {
@@ -99,6 +107,7 @@ export function validateCrossHostSettingsDraft(
         os: host.os,
         hostname: (host.hostname ?? "").trim(),
         dshPermissionNote: (host.dshPermissionNote ?? "").trim(),
+        fallbackProjectDir: (host.fallbackProjectDir ?? "").trim(),
       });
     }
   }
@@ -135,6 +144,7 @@ export function validateCrossHostSettingsDraft(
 
   const parsed = crossHostOrchestratorSettingsSchema.parse({
     ...draft,
+    controllerFallbackProjectDir: (draft.controllerFallbackProjectDir ?? "").trim(),
     targetHosts,
     pathMappings,
   });
