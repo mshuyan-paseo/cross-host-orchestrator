@@ -1,0 +1,407 @@
+import { useEffect, useMemo, useState } from "react";
+import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import {
+  SettingsAction,
+  SettingsCard,
+  SettingsInput,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+  copyText,
+} from "@getpaseo/plugin/client/ui";
+import {
+  crossHostOrchestratorSettings,
+  type CrossHostOrchestratorSettingsValues,
+  type CrossHostSettingsDraftErrors,
+  validateCrossHostSettingsDraft,
+} from "../shared/settings.ts";
+import { buildCrossHostPrompt, renderHostEnvironmentBlock } from "../shared/prompt.ts";
+
+type TargetHost = CrossHostOrchestratorSettingsValues["targetHosts"][number];
+type PathMapping = CrossHostOrchestratorSettingsValues["pathMappings"][number];
+
+interface HostRow extends TargetHost {
+  key: number;
+}
+
+interface MappingRow extends PathMapping {
+  key: number;
+}
+
+let nextKey = 0;
+
+function toHostRows(hosts: readonly TargetHost[]): HostRow[] {
+  return hosts.map((host) => ({ ...host, key: nextKey++ }));
+}
+
+function toMappingRows(mappings: readonly PathMapping[]): MappingRow[] {
+  return mappings.map((mapping) => ({ ...mapping, key: nextKey++ }));
+}
+
+function emptyHost(): HostRow {
+  return { label: "", serverId: "", os: "linux", hostname: "", dshPermissionNote: "", key: nextKey++ };
+}
+
+function emptyMapping(): MappingRow {
+  return { localPrefix: "", remoteHostLabel: "", remotePrefix: "", key: nextKey++ };
+}
+
+export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
+  const settings = useSettings(crossHostOrchestratorSettings);
+  const [enabled, setEnabled] = useState(false);
+  const [controllerLabel, setControllerLabel] = useState("");
+  const [controllerNodeHint, setControllerNodeHint] = useState("");
+  const [localHostPathStyle, setLocalHostPathStyle] = useState<CrossHostOrchestratorSettingsValues["localHostPathStyle"]>("posix");
+  const [enforceLocalReportPaths, setEnforceLocalReportPaths] = useState(true);
+  const [targetHosts, setTargetHosts] = useState<HostRow[]>([]);
+  const [pathMappings, setPathMappings] = useState<MappingRow[]>([]);
+  const [extraNotes, setExtraNotes] = useState("");
+  const [errors, setErrors] = useState<CrossHostSettingsDraftErrors | null>(null);
+  const [notice, setNotice] = useState("");
+
+  const revision = settings.status === "ready" ? settings.revision : null;
+
+  useEffect(() => {
+    if (settings.status === "ready") {
+      const values = settings.values;
+      setEnabled(values.enabled);
+      setControllerLabel(values.controllerLabel);
+      setControllerNodeHint(values.controllerNodeHint);
+      setLocalHostPathStyle(values.localHostPathStyle);
+      setEnforceLocalReportPaths(values.enforceLocalReportPaths);
+      setTargetHosts(toHostRows(values.targetHosts));
+      setPathMappings(toMappingRows(values.pathMappings));
+      setExtraNotes(values.extraNotes);
+      setErrors(null);
+      setNotice("");
+    }
+  }, [revision]);
+
+  const preview = useMemo(() => {
+    const candidate: CrossHostOrchestratorSettingsValues = {
+      enabled,
+      controllerLabel,
+      controllerNodeHint,
+      localHostPathStyle,
+      enforceLocalReportPaths,
+      targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote }) => ({
+        label,
+        serverId,
+        os,
+        hostname,
+        dshPermissionNote,
+      })),
+      pathMappings: pathMappings.map(({ localPrefix, remoteHostLabel, remotePrefix }) => ({
+        localPrefix,
+        remoteHostLabel,
+        remotePrefix,
+      })),
+      extraNotes,
+    };
+    return {
+      environmentBlock: renderHostEnvironmentBlock(candidate),
+      fullPrompt: buildCrossHostPrompt(candidate),
+    };
+  }, [
+    enabled,
+    controllerLabel,
+    controllerNodeHint,
+    localHostPathStyle,
+    enforceLocalReportPaths,
+    targetHosts,
+    pathMappings,
+    extraNotes,
+  ]);
+
+  if (settings.status === "loading") {
+    return <SettingsRow label="正在读取跨主机主控设置…" />;
+  }
+
+  if (settings.status !== "ready") {
+    return (
+      <SettingsSection title="跨主机主控">
+        <SettingsCard>
+          <SettingsRow label="暂时无法读取设置" hint="读取失败期间，插件不会注入系统提示词。" />
+          <SettingsAction label="重新读取" actionLabel="重试" onPress={() => { void settings.reload(); }} />
+          {settings.status === "invalid" && (
+            <SettingsAction label="恢复默认设置" hint="清空所有设置并恢复默认值" actionLabel="恢复默认" onPress={() => { void settings.reset(); }} />
+          )}
+        </SettingsCard>
+      </SettingsSection>
+    );
+  }
+
+  const save = async () => {
+    const draft: Partial<CrossHostOrchestratorSettingsValues> = {
+      enabled,
+      controllerLabel,
+      controllerNodeHint,
+      localHostPathStyle,
+      enforceLocalReportPaths,
+      targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote }) => ({
+        label,
+        serverId,
+        os,
+        hostname,
+        dshPermissionNote,
+      })),
+      pathMappings: pathMappings.map(({ localPrefix, remoteHostLabel, remotePrefix }) => ({
+        localPrefix,
+        remoteHostLabel,
+        remotePrefix,
+      })),
+      extraNotes,
+    };
+    const result = validateCrossHostSettingsDraft(draft);
+    if (result.errors) {
+      setErrors(result.errors);
+      setNotice("有设置项需要修改，未保存。");
+      return;
+    }
+    setErrors(null);
+    const saved = await settings.save(result.values, settings.revision);
+    setNotice(saved ? "已保存，立即生效。" : "未保存：设置已在别处修改，请重新读取后再试。");
+  };
+
+  const reset = async () => {
+    setNotice("");
+    setErrors(null);
+    await settings.reset();
+  };
+
+  const updateHost = (key: number, field: keyof TargetHost, value: string) => {
+    setNotice("");
+    setTargetHosts((current) =>
+      current.map((row) => {
+        if (row.key !== key) return row;
+        if (field === "os") return { ...row, [field]: value as TargetHost["os"] };
+        return { ...row, [field]: value };
+      }),
+    );
+  };
+
+  const updateMapping = (key: number, field: keyof PathMapping, value: string) => {
+    setNotice("");
+    setPathMappings((current) => current.map((row) => (row.key === key ? { ...row, [field]: value } : row)));
+  };
+
+  const hostErrorAt = (index: number, field: keyof TargetHost) =>
+    errors?.targetHosts?.find((e) => e.index === index && e.field === field)?.message ?? null;
+
+  const mappingErrorAt = (index: number, field: keyof PathMapping) =>
+    errors?.pathMappings?.find((e) => e.index === index && e.field === field)?.message ?? null;
+
+  return (
+    <SettingsSection title="跨主机主控">
+      <SettingsCard>
+        <SettingsSwitch
+          label="启用注入"
+          hint="开启后，向当前主控主机上的交互根会话自动注入跨主机统筹规则。"
+          value={enabled}
+          onValueChange={setEnabled}
+          disabled={settings.saving}
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsInput
+          key={`${revision ?? "init"}-controllerLabel`}
+          label="本机主控标识"
+          placeholder="例如：main-controller"
+          initialValue={controllerLabel}
+          onChangeText={setControllerLabel}
+          disabled={settings.saving}
+        />
+        <SettingsInput
+          key={`${revision ?? "init"}-controllerNodeHint`}
+          label="本机节点提示"
+          placeholder="例如：node-01 / srv_xxx"
+          initialValue={controllerNodeHint}
+          onChangeText={setControllerNodeHint}
+          disabled={settings.saving}
+        />
+        <SettingsSelect
+          label="本机路径风格"
+          value={localHostPathStyle}
+          options={[
+            { label: "POSIX (/e/ai-workspace/...)", value: "posix" },
+            { label: "Windows (E:\\ai-workspace\\...)", value: "windows" },
+          ]}
+          onValueChange={(value) => setLocalHostPathStyle(value as CrossHostOrchestratorSettingsValues["localHostPathStyle"])}
+          disabled={settings.saving}
+        />
+        <SettingsSwitch
+          label="强制本机路径汇报规范"
+          hint="向用户汇报或给出文件路径时使用本机路径写法。"
+          value={enforceLocalReportPaths}
+          onValueChange={setEnforceLocalReportPaths}
+          disabled={settings.saving}
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsRow label="目标执行主机" hint="按 serverId 匹配在线主机，作为执行器派单目标。" />
+        {targetHosts.map((host, index) => (
+          <SettingsCard key={host.key}>
+            <SettingsInput
+              label="名称"
+              placeholder="例如：node-01 / srv_xxx"
+              initialValue={host.label}
+              error={hostErrorAt(index, "label")}
+              onChangeText={(text) => updateHost(host.key, "label", text)}
+              disabled={settings.saving}
+            />
+            <SettingsInput
+              label="serverId"
+              placeholder="例如：srv_xxx"
+              initialValue={host.serverId}
+              error={hostErrorAt(index, "serverId")}
+              onChangeText={(text) => updateHost(host.key, "serverId", text)}
+              disabled={settings.saving}
+            />
+            <SettingsSelect
+              label="操作系统"
+              value={host.os}
+              options={[
+                { label: "Windows", value: "windows" },
+                { label: "Linux", value: "linux" },
+                { label: "macOS", value: "macos" },
+              ]}
+              onValueChange={(value) => updateHost(host.key, "os", value)}
+              disabled={settings.saving}
+            />
+            <SettingsInput
+              label="主机名（可选）"
+              placeholder="例如：win-host"
+              initialValue={host.hostname}
+              onChangeText={(text) => updateHost(host.key, "hostname", text)}
+              disabled={settings.saving}
+            />
+            <SettingsInput
+              label="DSH 权限说明（可选）"
+              placeholder="例如：danger-full-access / never"
+              initialValue={host.dshPermissionNote}
+              onChangeText={(text) => updateHost(host.key, "dshPermissionNote", text)}
+              disabled={settings.saving}
+            />
+            <SettingsAction
+              label="删除这台主机"
+              actionLabel="删除"
+              onPress={() => {
+                setNotice("");
+                setTargetHosts((current) => current.filter((item) => item.key !== host.key));
+              }}
+              disabled={settings.saving}
+            />
+          </SettingsCard>
+        ))}
+        <SettingsAction
+          label="添加目标主机"
+          hint={targetHosts.length >= 20 ? "最多 20 台" : undefined}
+          actionLabel="添加"
+          onPress={() => setTargetHosts((current) => [...current, emptyHost()])}
+          disabled={settings.saving || targetHosts.length >= 20}
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsRow
+          label="共享目录路径映射"
+          hint="配置本机路径前缀与远端主机路径前缀的换算关系。"
+        />
+        <SettingsCard>
+          <SettingsRow
+            label=""
+            hint="修改共享目录映射时，请同步更新对应 Windows 宿主机上 ctrl-click-explorer 插件的 Linux 路径映射设置。"
+          />
+        </SettingsCard>
+        {pathMappings.map((mapping, index) => (
+          <SettingsCard key={mapping.key}>
+            <SettingsInput
+              label="本机前缀"
+              placeholder="例如：E:\\ai-workspace\\"
+              initialValue={mapping.localPrefix}
+              error={mappingErrorAt(index, "localPrefix")}
+              onChangeText={(text) => updateMapping(mapping.key, "localPrefix", text)}
+              disabled={settings.saving}
+            />
+            <SettingsInput
+              label="目标主机标签"
+              placeholder="例如：node-01 / srv_xxx"
+              initialValue={mapping.remoteHostLabel}
+              error={mappingErrorAt(index, "remoteHostLabel")}
+              onChangeText={(text) => updateMapping(mapping.key, "remoteHostLabel", text)}
+              disabled={settings.saving}
+            />
+            <SettingsInput
+              label="远端前缀"
+              placeholder="例如：/mnt/host-e/ai-workspace/"
+              initialValue={mapping.remotePrefix}
+              error={mappingErrorAt(index, "remotePrefix")}
+              onChangeText={(text) => updateMapping(mapping.key, "remotePrefix", text)}
+              disabled={settings.saving}
+            />
+            <SettingsAction
+              label="删除这条映射"
+              actionLabel="删除"
+              onPress={() => {
+                setNotice("");
+                setPathMappings((current) => current.filter((item) => item.key !== mapping.key));
+              }}
+              disabled={settings.saving}
+            />
+          </SettingsCard>
+        ))}
+        <SettingsAction
+          label="添加路径映射"
+          hint={pathMappings.length >= 20 ? "最多 20 条" : undefined}
+          actionLabel="添加"
+          onPress={() => setPathMappings((current) => [...current, emptyMapping()])}
+          disabled={settings.saving || pathMappings.length >= 20}
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsInput
+          key={`${revision ?? "init"}-extraNotes`}
+          label="补充环境约定"
+          placeholder="额外的主机环境或协作约定…"
+          initialValue={extraNotes}
+          onChangeText={setExtraNotes}
+          disabled={settings.saving}
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsAction
+          label="保存设置"
+          hint={notice || (settings.saveError ? "上次保存失败，请重新读取后再试。" : undefined)}
+          actionLabel={settings.saving ? "正在保存…" : "保存"}
+          onPress={() => { void save(); }}
+          disabled={settings.saving}
+        />
+        <SettingsAction
+          label="恢复默认设置"
+          hint="清空所有设置并恢复默认值"
+          actionLabel="恢复默认"
+          onPress={() => { void reset(); }}
+          disabled={settings.saving}
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsRow label="实时预览" hint={`总字符数：${preview.fullPrompt.length}`} />
+        <SettingsRow label="环境块摘要" hint={preview.environmentBlock || "（当前无本机环境信息）"} />
+        <SettingsAction
+          label="复制完整渲染 Prompt"
+          actionLabel="复制"
+          onPress={() => {
+            void copyText(preview.fullPrompt);
+          }}
+          disabled={settings.saving}
+        />
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
