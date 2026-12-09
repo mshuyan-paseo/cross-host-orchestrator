@@ -128,3 +128,59 @@ test("core rules still contain no hardcoded environment instance values", () => 
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /cordis\.patch\.yml/);
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /DESKTOP-/);
 });
+
+test("fallback executor is builtin antigravity, not antigravity-forms", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  assert.ok(section.includes("内置 `antigravity`"), "fallback must name builtin antigravity");
+  assert.ok(section.includes("antigravity/<modelId>"), "create_agent example must use antigravity/<modelId>");
+  assert.ok(section.includes("以目标主机 `paseo provider ls` 实际启用者为准"), "must defer to target host provider ls");
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /antigravity-forms/);
+});
+
+test("antigravity keeps full-access mode in selection and permission sections", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  assert.ok(section.includes('modeId: "full-access"'), "fallback contract must set full-access");
+  assert.ok(
+    section.includes('Antigravity（内置 `antigravity`）：`modeId: "full-access"`'),
+    "permission section must pair builtin antigravity with full-access",
+  );
+});
+
+test("remote-capable and local-only tool lists match the 0.20.3 hostTools contract", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  const remoteClause = section.split("支持 `serverId`")[0];
+  for (const tool of [
+    "create_agent",
+    "send_agent_prompt",
+    "get_agent_status",
+    "get_agent_activity",
+    "list_agents",
+    "list_workspaces",
+    "create_workspace",
+    "inspect_workspace",
+    "update_workspace",
+  ]) {
+    assert.ok(remoteClause.includes("`" + tool + "`"), "serverId clause must list " + tool);
+  }
+  const localClause = section.split("支持 `serverId`；")[1].split("只作用于主控所在的本机")[0];
+  for (const tool of [
+    "cancel_agent",
+    "kill_agent",
+    "archive_agent",
+    "respond_to_permission",
+    "list_pending_permissions",
+    "update_agent",
+    "set_agent_mode",
+  ]) {
+    assert.ok(localClause.includes("`" + tool + "`"), "local-only clause must list " + tool);
+  }
+});
+
+test("remote model-switch guidance reflects 0.20.3 CLI agent update options", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 四、")[1].split("# 五、")[0];
+  assert.ok(section.includes("`update_agent` 只作用于本机"), "update_agent must be local-only");
+  assert.ok(
+    section.includes("CLI `paseo agent update` 只能改 `--name`/`--thinking`/`--label`，不能换模型或模式"),
+    "CLI agent update options must be accurate for 0.20.3",
+  );
+});

@@ -151,7 +151,7 @@ async function main() {
   try {
     const result = await syncCollaborationPrompt(args);
     console.log(JSON.stringify(result, null, 2));
-    process.exit(result.changed ? 0 : 0);
+    process.exit(0);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);

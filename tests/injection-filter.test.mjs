@@ -50,8 +50,8 @@ test("claude injects in interactive root session", () => {
   assert.equal(shouldInjectCrossHostOrchestrator(request, enabledSettings), true);
 });
 
-test("antigravity-forms injects in interactive root session", () => {
-  const request = makeRequest({ provider: "antigravity-forms" });
+test("antigravity injects in interactive root session", () => {
+  const request = makeRequest({ provider: "antigravity" });
   assert.equal(shouldInjectCrossHostOrchestrator(request, enabledSettings), true);
 });
 
