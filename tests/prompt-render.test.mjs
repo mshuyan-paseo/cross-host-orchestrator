@@ -129,12 +129,12 @@ test("core rules still contain no hardcoded environment instance values", () => 
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /DESKTOP-/);
 });
 
-test("fallback executor is builtin antigravity, not antigravity-forms", () => {
+test("fallback executor is builtin antigravity, not a legacy forms variant", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
   assert.ok(section.includes("内置 `antigravity`"), "fallback must name builtin antigravity");
   assert.ok(section.includes("antigravity/<modelId>"), "create_agent example must use antigravity/<modelId>");
   assert.ok(section.includes("以目标主机 `paseo provider ls` 实际启用者为准"), "must defer to target host provider ls");
-  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /antigravity-forms/);
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /antigravity-/);
 });
 
 test("antigravity keeps full-access mode in selection and permission sections", () => {

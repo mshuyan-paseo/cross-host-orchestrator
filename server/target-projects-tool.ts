@@ -40,12 +40,38 @@ function normalizePath(value: string): string {
   return value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
+/** Picks the first non-blank string; `??` alone would keep an empty custom name/title/label. */
+function firstNonBlank(...values: (string | null | undefined)[]): string {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) return value;
+  }
+  return "";
+}
+
 function projectDisplayName(project: ProjectEntryLike): string {
-  return project.projectCustomName ?? project.projectDisplayName;
+  return firstNonBlank(project.projectCustomName, project.projectDisplayName, project.projectId);
 }
 
 function workspaceCwd(entry: WorkspaceEntryLike): string {
   return entry.workspaceDirectory ?? entry.project?.checkout?.cwd ?? entry.projectRootPath;
+}
+
+/**
+ * Follows the workspace list cursor until the host reports no more pages, so a host with
+ * more than one page of active workspaces is not truncated. The server defaults page.limit
+ * to 200; the defensive page cap (1000 pages) only guards against a misbehaving cursor.
+ */
+async function listAllActiveWorkspaces(api: PaseoApiLike): Promise<WorkspaceEntryLike[]> {
+  const entries: WorkspaceEntryLike[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 1000; page++) {
+    const result = await api.workspaces.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+    entries.push(...result.entries);
+    const next = result.pageInfo?.nextCursor;
+    if (!result.pageInfo?.hasMore || !next) break;
+    cursor = next;
+  }
+  return entries;
 }
 
 function computeRecommendedFallback(
@@ -134,7 +160,7 @@ export function createListTargetProjectsTool({ getSettings }: ListTargetProjects
 
       if (isSelf) {
         resolvedServerId = selfServerId;
-        hostLabel = directory.self.label;
+        hostLabel = firstNonBlank(directory.self.label, selfServerId);
         targetApi = context.paseo;
       } else {
         const host = directory.hosts.find((item) => item.serverId === requestedServerId);
@@ -147,11 +173,11 @@ export function createListTargetProjectsTool({ getSettings }: ListTargetProjects
         if (!host.enabled || host.status !== "online") {
           return {
             isError: true,
-            text: `目标主机 "${host.label ?? requestedServerId}" (${requestedServerId}) 当前不可用：enabled=${host.enabled}，status=${host.status}。请等待主机恢复在线或向用户确认，不要猜测目录。`,
+            text: `目标主机 "${firstNonBlank(host.label, requestedServerId)}" (${requestedServerId}) 当前不可用：enabled=${host.enabled}，status=${host.status}。请等待主机恢复在线或向用户确认，不要猜测目录。`,
           };
         }
         resolvedServerId = requestedServerId;
-        hostLabel = host.label ?? requestedServerId;
+        hostLabel = firstNonBlank(host.label, requestedServerId);
         try {
           remoteApi = await context.paseo.hosts.client(requestedServerId);
         } catch (err) {
@@ -164,21 +190,25 @@ export function createListTargetProjectsTool({ getSettings }: ListTargetProjects
       }
 
       try {
-        // projects.list() returns every registered project (empty projects included);
-        // workspaces.list() returns active (non-archived) workspaces by default. The wire
-        // filter has no includeArchived flag in @getpaseo/client 0.19.x, so none is passed.
-        const [projectsResult, workspacesResult] = await Promise.all([
+        // projects.list() returns every registered project in one response (the wire
+        // ProjectListRequest has no page/cursor, so there is nothing to paginate).
+        // workspaces.list() IS paginated (page.limit defaults to 200 server-side and the
+        // response carries pageInfo.nextCursor/hasMore), so follow the cursor to collect
+        // every active workspace instead of silently dropping the tail. The fetch filter
+        // has no includeArchived flag in @getpaseo/client 0.20.3; archived workspaces are
+        // already excluded server-side, and archiving ones are skipped below.
+        const [projectsResult, workspaceEntries] = await Promise.all([
           targetApi.projects.list(),
-          targetApi.workspaces.list(),
+          listAllActiveWorkspaces(targetApi),
         ]);
 
         const activeByProject = new Map<string, ActiveWorkspaceSummary[]>();
-        for (const entry of workspacesResult.entries) {
+        for (const entry of workspaceEntries) {
           if (entry.internal === true || entry.archivingAt) continue;
           const list = activeByProject.get(entry.projectId) ?? [];
           list.push({
             workspaceId: entry.id,
-            title: entry.title ?? entry.name,
+            title: firstNonBlank(entry.title, entry.name, entry.id),
             cwd: workspaceCwd(entry),
           });
           activeByProject.set(entry.projectId, list);

@@ -80,34 +80,30 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     }
   }, [revision]);
 
-  const preview = useMemo(() => {
-    const candidate: CrossHostOrchestratorSettingsValues = {
-      enabled,
-      controllerLabel,
-      controllerNodeHint,
-      localHostPathStyle,
-      controllerFallbackProjectDir,
-      enforceLocalReportPaths,
-      targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote, fallbackProjectDir }) => ({
-        label,
-        serverId,
-        os,
-        hostname,
-        dshPermissionNote,
-        fallbackProjectDir,
-      })),
-      pathMappings: pathMappings.map(({ localPrefix, remoteHostLabel, remotePrefix }) => ({
-        localPrefix,
-        remoteHostLabel,
-        remotePrefix,
-      })),
-      extraNotes,
-    };
-    return {
-      environmentBlock: renderHostEnvironmentBlock(candidate),
-      fullPrompt: buildCrossHostPrompt(candidate),
-    };
-  }, [
+  // Single source for the settings draft, shared by the live preview and save so the
+  // row-stripping logic is not duplicated.
+  const draft = useMemo<CrossHostOrchestratorSettingsValues>(() => ({
+    enabled,
+    controllerLabel,
+    controllerNodeHint,
+    localHostPathStyle,
+    controllerFallbackProjectDir,
+    enforceLocalReportPaths,
+    targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote, fallbackProjectDir }) => ({
+      label,
+      serverId,
+      os,
+      hostname,
+      dshPermissionNote,
+      fallbackProjectDir,
+    })),
+    pathMappings: pathMappings.map(({ localPrefix, remoteHostLabel, remotePrefix }) => ({
+      localPrefix,
+      remoteHostLabel,
+      remotePrefix,
+    })),
+    extraNotes,
+  }), [
     enabled,
     controllerLabel,
     controllerNodeHint,
@@ -118,6 +114,11 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     pathMappings,
     extraNotes,
   ]);
+
+  const preview = useMemo(() => ({
+    environmentBlock: renderHostEnvironmentBlock(draft),
+    fullPrompt: buildCrossHostPrompt(draft),
+  }), [draft]);
 
   if (settings.status === "loading") {
     return <SettingsRow label="正在读取跨主机主控设置…" />;
@@ -138,28 +139,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   }
 
   const save = async () => {
-    const draft: Partial<CrossHostOrchestratorSettingsValues> = {
-      enabled,
-      controllerLabel,
-      controllerNodeHint,
-      localHostPathStyle,
-      controllerFallbackProjectDir,
-      enforceLocalReportPaths,
-      targetHosts: targetHosts.map(({ label, serverId, os, hostname, dshPermissionNote, fallbackProjectDir }) => ({
-        label,
-        serverId,
-        os,
-        hostname,
-        dshPermissionNote,
-        fallbackProjectDir,
-      })),
-      pathMappings: pathMappings.map(({ localPrefix, remoteHostLabel, remotePrefix }) => ({
-        localPrefix,
-        remoteHostLabel,
-        remotePrefix,
-      })),
-      extraNotes,
-    };
     const result = validateCrossHostSettingsDraft(draft);
     if (result.errors) {
       setErrors(result.errors);
@@ -198,6 +177,8 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
 
   const mappingErrorAt = (index: number, field: keyof PathMapping) =>
     errors?.pathMappings?.find((e) => e.index === index && e.field === field)?.message ?? null;
+
+  const generalErrorText = errors?.general?.length ? errors.general.map((e) => e.message).join(`；`) : null;
 
   return (
     <SettingsSection title="跨主机主控">
@@ -398,7 +379,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       <SettingsCard>
         <SettingsAction
           label="保存设置"
-          hint={notice || (settings.saveError ? "上次保存失败，请重新读取后再试。" : undefined)}
+          hint={generalErrorText || notice || (settings.saveError ? "上次保存失败，请重新读取后再试。" : undefined)}
           actionLabel={settings.saving ? "正在保存…" : "保存"}
           onPress={() => { void save(); }}
           disabled={settings.saving}

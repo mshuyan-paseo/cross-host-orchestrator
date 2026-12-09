@@ -42,6 +42,8 @@ export const DEFAULT_CROSS_HOST_SETTINGS = crossHostOrchestratorSettingsSchema.p
 export interface CrossHostSettingsDraftErrors {
   targetHosts?: { index: number; field: keyof z.input<typeof targetHostSchema>; message: string }[];
   pathMappings?: { index: number; field: keyof z.input<typeof pathMappingSchema>; message: string }[];
+  /** Scalar/array-level problems (overlong text, too many rows) that do not belong to one row. */
+  general?: { field: string; message: string }[];
 }
 
 function isBlank(value: string | undefined | null): boolean {
@@ -62,11 +64,57 @@ function hasMappingContent(mapping: Partial<z.input<typeof pathMappingSchema>>):
   return !isBlank(mapping.localPrefix) || !isBlank(mapping.remoteHostLabel) || !isBlank(mapping.remotePrefix);
 }
 
+/** Chinese display names for every settings field, used to translate schema issues. */
+const FIELD_LABELS: Record<string, string> = {
+  controllerLabel: "本机主控标识",
+  controllerNodeHint: "本机节点提示",
+  controllerFallbackProjectDir: "本机兜底「杂项」目录",
+  localHostPathStyle: "本机路径风格",
+  extraNotes: "补充环境约定",
+  targetHosts: "目标执行主机",
+  pathMappings: "共享目录路径映射",
+  label: "目标主机名称",
+  serverId: "serverId",
+  os: "操作系统类型",
+  hostname: "主机名",
+  dshPermissionNote: "DSH 权限说明",
+  fallbackProjectDir: "兜底「杂项」目录",
+  localPrefix: "本机前缀",
+  remoteHostLabel: "目标主机标签",
+  remotePrefix: "远端前缀",
+};
+
+interface DraftIssue {
+  code: string;
+  path: PropertyKey[];
+  maximum?: unknown;
+}
+
+/**
+ * Translates a schema issue into a precise Chinese message. The schema is the single
+ * authority for required/length/enum rules, so there is no parallel hand-written check.
+ */
+function describeIssue(issue: DraftIssue): string {
+  const key = String(issue.path[issue.path.length - 1] ?? "");
+  const label = FIELD_LABELS[key] ?? key;
+  switch (issue.code) {
+    case "too_small":
+      return `${label}不能为空`;
+    case "too_big":
+      return `${label}长度不能超过 ${String(issue.maximum)} 个字符`;
+    case "invalid_value":
+      return `${label}取值无效`;
+    default:
+      return `${label}格式不正确`;
+  }
+}
+
 /**
  * Validate a settings draft.
  * - Fully blank new rows are ignored.
- * - Partially filled rows return precise Chinese error messages.
- * - Duplicate serverIds are rejected.
+ * - Every field-level rule (required, length, enum) is enforced once by the schema via
+ *   safeParse and translated into precise Chinese messages; overlong scalars no longer throw.
+ * - Duplicate serverIds are rejected (a cross-row rule the schema cannot express).
  */
 export function validateCrossHostSettingsDraft(
   draft: Partial<CrossHostOrchestratorSettingsValues>,
@@ -75,84 +123,85 @@ export function validateCrossHostSettingsDraft(
   const rawPathMappings = draft.pathMappings ?? [];
 
   const targetHostsErrors: NonNullable<CrossHostSettingsDraftErrors["targetHosts"]> = [];
-  const seenServerIds = new Set<string>();
-  const targetHosts: z.input<typeof targetHostSchema>[] = [];
-
-  for (let index = 0; index < rawTargetHosts.length; index++) {
-    const host = rawTargetHosts[index] ?? ({} as z.input<typeof targetHostSchema>);
-    if (!hasHostContent(host)) continue;
-
-    const labelBlank = isBlank(host.label);
-    const serverIdBlank = isBlank(host.serverId);
-    const osBlank = isBlank(host.os);
-
-    if (labelBlank) {
-      targetHostsErrors.push({ index, field: "label", message: "目标主机名称不能为空" });
-    }
-    if (serverIdBlank) {
-      targetHostsErrors.push({ index, field: "serverId", message: "serverId 不能为空" });
-    } else if (seenServerIds.has(host.serverId.trim())) {
-      targetHostsErrors.push({ index, field: "serverId", message: `serverId "${host.serverId.trim()}" 重复` });
-    } else if (!labelBlank) {
-      seenServerIds.add(host.serverId.trim());
-    }
-    if (osBlank) {
-      targetHostsErrors.push({ index, field: "os", message: "操作系统类型不能为空" });
-    }
-
-    if (!labelBlank && !serverIdBlank && !osBlank) {
-      targetHosts.push({
-        label: (host.label ?? "").trim(),
-        serverId: (host.serverId ?? "").trim(),
-        os: host.os,
-        hostname: (host.hostname ?? "").trim(),
-        dshPermissionNote: (host.dshPermissionNote ?? "").trim(),
-        fallbackProjectDir: (host.fallbackProjectDir ?? "").trim(),
-      });
-    }
-  }
-
   const pathMappingsErrors: NonNullable<CrossHostSettingsDraftErrors["pathMappings"]> = [];
-  const pathMappings: z.input<typeof pathMappingSchema>[] = [];
+  const generalErrors: NonNullable<CrossHostSettingsDraftErrors["general"]> = [];
 
-  for (let index = 0; index < rawPathMappings.length; index++) {
-    const mapping = rawPathMappings[index] ?? ({} as z.input<typeof pathMappingSchema>);
-    if (!hasMappingContent(mapping)) continue;
-
-    const localPrefixBlank = isBlank(mapping.localPrefix);
-    const remoteHostLabelBlank = isBlank(mapping.remoteHostLabel);
-    const remotePrefixBlank = isBlank(mapping.remotePrefix);
-
-    if (localPrefixBlank) {
-      pathMappingsErrors.push({ index, field: "localPrefix", message: "本机前缀不能为空" });
-    }
-    if (remoteHostLabelBlank) {
-      pathMappingsErrors.push({ index, field: "remoteHostLabel", message: "目标主机标签不能为空" });
-    }
-    if (remotePrefixBlank) {
-      pathMappingsErrors.push({ index, field: "remotePrefix", message: "远端前缀不能为空" });
-    }
-
-    if (!localPrefixBlank && !remoteHostLabelBlank && !remotePrefixBlank) {
-      pathMappings.push({
-        localPrefix: (mapping.localPrefix ?? "").trim(),
-        remoteHostLabel: (mapping.remoteHostLabel ?? "").trim(),
-        remotePrefix: (mapping.remotePrefix ?? "").trim(),
-      });
+  // Keep only rows with any content, remembering each kept row's original UI index so a
+  // schema issue maps back to the right row even after blank rows are dropped.
+  const targetHosts: Partial<z.input<typeof targetHostSchema>>[] = [];
+  const hostOriginalIndex: number[] = [];
+  const seenServerIds = new Set<string>();
+  for (let index = 0; index < rawTargetHosts.length; index++) {
+    const host = (rawTargetHosts[index] ?? {}) as Partial<z.input<typeof targetHostSchema>>;
+    if (!hasHostContent(host)) continue;
+    hostOriginalIndex.push(index);
+    targetHosts.push(host);
+    const serverId = typeof host.serverId === "string" ? host.serverId.trim() : "";
+    if (serverId) {
+      if (seenServerIds.has(serverId)) {
+        targetHostsErrors.push({ index, field: "serverId", message: `serverId "${serverId}" 重复` });
+      } else {
+        seenServerIds.add(serverId);
+      }
     }
   }
 
-  const parsed = crossHostOrchestratorSettingsSchema.parse({
+  const pathMappings: Partial<z.input<typeof pathMappingSchema>>[] = [];
+  const mappingOriginalIndex: number[] = [];
+  for (let index = 0; index < rawPathMappings.length; index++) {
+    const mapping = (rawPathMappings[index] ?? {}) as Partial<z.input<typeof pathMappingSchema>>;
+    if (!hasMappingContent(mapping)) continue;
+    mappingOriginalIndex.push(index);
+    pathMappings.push(mapping);
+  }
+
+  const parsed = crossHostOrchestratorSettingsSchema.safeParse({
     ...draft,
-    controllerFallbackProjectDir: (draft.controllerFallbackProjectDir ?? "").trim(),
     targetHosts,
     pathMappings,
   });
 
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      const path = issue.path;
+      const message = describeIssue(issue);
+      if (path[0] === "targetHosts" && typeof path[1] === "number" && path.length >= 3) {
+        const original = hostOriginalIndex[path[1]];
+        if (original !== undefined) {
+          targetHostsErrors.push({
+            index: original,
+            field: String(path[2]) as keyof z.input<typeof targetHostSchema>,
+            message,
+          });
+        }
+      } else if (path[0] === "pathMappings" && typeof path[1] === "number" && path.length >= 3) {
+        const original = mappingOriginalIndex[path[1]];
+        if (original !== undefined) {
+          pathMappingsErrors.push({
+            index: original,
+            field: String(path[2]) as keyof z.input<typeof pathMappingSchema>,
+            message,
+          });
+        }
+      } else if (path[0] === "targetHosts" && path.length === 1) {
+        generalErrors.push({ field: "targetHosts", message: "目标执行主机最多 20 台" });
+      } else if (path[0] === "pathMappings" && path.length === 1) {
+        generalErrors.push({ field: "pathMappings", message: "共享目录路径映射最多 20 条" });
+      } else {
+        generalErrors.push({ field: String(path[0] ?? ""), message });
+      }
+    }
+  }
+
+  const values = parsed.success ? parsed.data : DEFAULT_CROSS_HOST_SETTINGS;
   const errors: CrossHostSettingsDraftErrors | null =
-    targetHostsErrors.length > 0 || pathMappingsErrors.length > 0
-      ? { targetHosts: targetHostsErrors.length > 0 ? targetHostsErrors : undefined, pathMappings: pathMappingsErrors.length > 0 ? pathMappingsErrors : undefined }
+    targetHostsErrors.length > 0 || pathMappingsErrors.length > 0 || generalErrors.length > 0
+      ? {
+          targetHosts: targetHostsErrors.length > 0 ? targetHostsErrors : undefined,
+          pathMappings: pathMappingsErrors.length > 0 ? pathMappingsErrors : undefined,
+          general: generalErrors.length > 0 ? generalErrors : undefined,
+        }
       : null;
 
-  return { values: parsed, errors };
+  return { values, errors };
 }
