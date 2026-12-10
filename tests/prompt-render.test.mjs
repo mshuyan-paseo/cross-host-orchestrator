@@ -184,3 +184,53 @@ test("remote model-switch guidance reflects 0.20.3 CLI agent update options", ()
     "CLI agent update options must be accurate for 0.20.3",
   );
 });
+
+test("archive_workspace is local-only and remote workspace archive goes through the paseo CLI", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  const remoteClause = section.split("支持 `serverId`")[0];
+  const localClause = section.split("支持 `serverId`；")[1].split("只作用于主控所在的本机")[0];
+  assert.ok(localClause.includes("`archive_workspace`"), "local-only clause must list archive_workspace");
+  assert.ok(!remoteClause.includes("`archive_workspace`"), "archive_workspace must not be advertised as remote-capable");
+  const cliClause = section.split("只作用于主控所在的本机")[1];
+  assert.ok(cliClause.includes("`paseo archive <agentId>`"), "remote disposal must keep paseo archive for agents");
+  assert.ok(cliClause.includes("`paseo workspace archive <workspaceId>`"), "remote disposal must add paseo workspace archive for workspaces");
+});
+
+test("section three item 5 recycles self-created workspaces but never reused ones", () => {
+  const item = ORCHESTRATOR_CORE_RULES.split("5. **用完即归档回收")[1].split("# 四、")[0];
+  assert.ok(item.includes("本任务派出的会话，以及**本任务通过 `create_workspace` 新建的专属工作区"), "when-to-archive must cover self-created workspaces");
+  assert.ok(item.includes("含原本空项目下新建的工作区"), "when-to-archive must cover workspaces created under empty projects");
+  assert.ok(item.includes("被替换的会话"), "replaced-session clause must be preserved");
+  assert.ok(item.includes("确认新会话已读到交接说明并开始续做后，立即归档旧会话"), "replaced-session clause must keep its original contract");
+  assert.ok(item.includes("同时保留原会话及对应的新建工作区"), "pause clause must keep both session and its new workspace");
+  assert.ok(item.includes("「**本任务新建**」还是「**复用已有**」"), "registry must label workspaces as self-created or reused");
+  assert.ok(item.includes("**复用已有**的工作区（如原有业务工作区或已有常驻「杂项」工作区）**严禁归档**"), "reused workspaces must never be archived");
+  assert.ok(item.includes("**本任务新建**的专属工作区（含空项目下新建的工作区）"), "self-created workspaces under empty projects must be recycled too");
+  assert.ok(item.includes("在本任务派出的会话全部归档完毕后，由主控主动软归档"), "workspace archive must wait until its sessions are archived");
+  assert.ok(item.includes("`list_agents(workspaceId, serverId)`"), "workspace archive must require a live list_agents check");
+  assert.ok(item.includes("活跃会话数为 `0`"), "workspace archive must require zero active sessions");
+  assert.ok(item.includes("对 `local` 隔离工作区，归档只移出活跃列表、不删本地磁盘目录"), "local isolation must not delete the on-disk directory");
+  assert.ok(item.includes("对 `worktree` 隔离工作区，默认**不加 `--force`**"), "worktree isolation must not force by default");
+  assert.ok(item.includes("不得强删"), "rejected worktree archive must keep the scene instead of forcing");
+  assert.ok(item.includes("工作区本机用 `archive_workspace`、远程在目标主机执行 `paseo workspace archive <workspaceId>`（默认不加 `--force`）"), "how-to-archive must name both local tool and remote CLI for workspaces");
+  assert.ok(item.includes("不用硬删除 `kill_agent` / `paseo agent delete`"), "hard deletion must stay forbidden");
+  assert.ok(item.includes("新建工作区归档后用 `list_workspaces`（远程传 `serverId`）回读"), "workspace archive must be confirmed via list_workspaces readback");
+  assert.ok(!item.includes("只归档会话本身，不用 `archive_workspace`"), "the old session-only rule must be removed");
+});
+
+test("sections five, six and nine sync workspace recycling and workspace source labeling", () => {
+  const sectionFive = ORCHESTRATOR_CORE_RULES.split("# 五、")[1].split("# 六、")[0];
+  assert.ok(sectionFive.includes("归档自己派出的子 agent 与本层新建且已清空的专属工作区"), "section five must extend who-spawns-who-recycles to workspaces");
+  assert.ok(sectionFive.includes("已回收与待回收的子会话及新建工作区"), "section five delivery report must list recycled workspaces");
+  const sectionSix = ORCHESTRATOR_CORE_RULES.split("# 六、")[1].split("# 七、")[0];
+  assert.ok(sectionSix.includes("`workspaceId` 及来源标注（`本任务新建` / `复用已有`）"), "session registry must record workspaceId and its source label");
+  const sectionNine = ORCHESTRATOR_CORE_RULES.split("# 九、")[1].split("# 十、")[0];
+  assert.ok(sectionNine.includes("归档本任务派出的全部执行会话与本任务新建且已清空的专属工作区"), "section nine wrap-up must recycle self-created workspaces");
+});
+
+test("workspace recycling rules keep core rules free of hardcoded instance values", () => {
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /srv_[A-Za-z0-9_]+/);
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /cordis\.patch\.yml/);
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /DESKTOP-/);
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /agt-[A-Za-z0-9]+/);
+});
