@@ -56,22 +56,38 @@ function workspaceCwd(entry: WorkspaceEntryLike): string {
   return entry.workspaceDirectory ?? entry.project?.checkout?.cwd ?? entry.projectRootPath;
 }
 
+/** Workspaces per page; the server defaults page.limit to 200. */
+const workspacePageLimit = 200;
+/** Defensive bound for a misbehaving cursor; reaching it means the listing is incomplete. */
+const workspacePageCap = 1000;
+
+interface WorkspacePageList {
+  entries: WorkspaceEntryLike[];
+  /** Set when paging stopped early, so the caller can report that the list may be incomplete. */
+  warning?: string;
+}
+
 /**
  * Follows the workspace list cursor until the host reports no more pages, so a host with
- * more than one page of active workspaces is not truncated. The server defaults page.limit
- * to 200; the defensive page cap (1000 pages) only guards against a misbehaving cursor.
+ * more than one page of active workspaces is not truncated. A host that repeats a cursor it
+ * already served is stopped at the first repeat instead of being asked for the same page again.
  */
-async function listAllActiveWorkspaces(api: PaseoApiLike): Promise<WorkspaceEntryLike[]> {
+async function listAllActiveWorkspaces(api: PaseoApiLike): Promise<WorkspacePageList> {
   const entries: WorkspaceEntryLike[] = [];
+  const requested = new Set<string>();
   let cursor: string | undefined;
-  for (let page = 0; page < 1000; page++) {
-    const result = await api.workspaces.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+  for (let page = 0; page < workspacePageCap; page++) {
+    const result = await api.workspaces.list({ page: { limit: workspacePageLimit, ...(cursor ? { cursor } : {}) } });
     entries.push(...result.entries);
     const next = result.pageInfo?.nextCursor;
-    if (!result.pageInfo?.hasMore || !next) break;
+    if (!result.pageInfo?.hasMore || !next) return { entries };
+    if (requested.has(next)) {
+      return { entries, warning: `工作区列表在第 ${page + 1} 页后返回了重复的分页游标，已停止翻页，列表可能不完整。` };
+    }
+    requested.add(next);
     cursor = next;
   }
-  return entries;
+  return { entries, warning: `工作区列表超过 ${workspacePageCap} 页仍未结束，已停止翻页，列表可能不完整。` };
 }
 
 function computeRecommendedFallback(
@@ -197,10 +213,11 @@ export function createListTargetProjectsTool({ getSettings }: ListTargetProjects
         // every active workspace instead of silently dropping the tail. The fetch filter
         // has no includeArchived flag in @getpaseo/client 0.20.3; archived workspaces are
         // already excluded server-side, and archiving ones are skipped below.
-        const [projectsResult, workspaceEntries] = await Promise.all([
+        const [projectsResult, workspacePageList] = await Promise.all([
           targetApi.projects.list(),
           listAllActiveWorkspaces(targetApi),
         ]);
+        const workspaceEntries = workspacePageList.entries;
 
         const activeByProject = new Map<string, ActiveWorkspaceSummary[]>();
         for (const entry of workspaceEntries) {
@@ -232,6 +249,7 @@ export function createListTargetProjectsTool({ getSettings }: ListTargetProjects
           isSelf: resolvedServerId === selfServerId,
           projects,
           recommendedFallback: computeRecommendedFallback(projectsResult.projects, configuredFallbackDir),
+          ...(workspacePageList.warning ? { warnings: [workspacePageList.warning] } : {}),
         };
         return { text: JSON.stringify(payload, null, 2), structuredContent: payload };
       } catch (err) {

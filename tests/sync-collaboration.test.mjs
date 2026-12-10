@@ -81,6 +81,63 @@ test("empty source is rejected", async () => {
   );
 });
 
+test("a config.json whose root is not a JSON object is rejected without writing anything", async () => {
+  await writeFile(sourcePath, "# 协作原则\n", "utf8");
+  const configPath = path.join(paseoHome, "config.json");
+  for (const [root, shape] of [['[{"daemon":{}}]', "数组"], ["null", "null"], ['"text"', "string"], ["42", "number"], ["true", "boolean"]]) {
+    await writeFile(configPath, root, "utf8");
+    for (const dryRun of [false, true]) {
+      await assert.rejects(
+        () => syncCollaborationPrompt({ source: sourcePath, paseoHome, noReload: true, dryRun }),
+        (error) => {
+          assert.match(error.message, /根必须是 JSON 对象/);
+          assert.ok(error.message.includes(shape), error.message);
+          assert.ok(error.message.includes(configPath), error.message);
+          return true;
+        },
+      );
+      // Neither the damaged file nor the directory may change: no rewrite, no backup, no temp file.
+      assert.equal(await readFile(configPath, "utf8"), root);
+      assert.deepEqual((await readdir(paseoHome)).sort(), ["config.json"]);
+    }
+  }
+});
+
+test("CLI exits 1 with a clear message for a non-object config root and leaves the file as is", async () => {
+  await writeFile(sourcePath, "# CLI 测试\n", "utf8");
+  const scriptPath = fileURLToPath(new URL("../scripts/sync-collaboration-prompt.mjs", import.meta.url));
+  const configPath = path.join(paseoHome, "config.json");
+  const damaged = '[{"daemon":{"appendSystemPrompt":"old"}}]';
+  await writeFile(configPath, damaged, "utf8");
+  const child = spawn(process.execPath, [scriptPath, "--source", sourcePath, "--paseo-home", paseoHome, "--no-reload"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (data) => { stdout += data; });
+  child.stderr.on("data", (data) => { stderr += data; });
+  const exitCode = await new Promise((resolve) => { child.on("close", resolve); });
+  assert.equal(exitCode, 1, `stdout: ${stdout}`);
+  assert.equal(stdout, "");
+  assert.match(stderr, /根必须是 JSON 对象，实际是数组/);
+  assert.ok(stderr.includes(configPath));
+  assert.equal(await readFile(configPath, "utf8"), damaged);
+  assert.deepEqual((await readdir(paseoHome)).sort(), ["config.json"]);
+});
+
+test("an array-valued daemon section is rebuilt so the prompt is really persisted", async () => {
+  await writeFile(sourcePath, "# 协作原则\n", "utf8");
+  const configPath = path.join(paseoHome, "config.json");
+  await writeFile(configPath, JSON.stringify({ keep: 1, daemon: ["damaged"] }), "utf8");
+
+  const result = await syncCollaborationPrompt({ source: sourcePath, paseoHome, noReload: true });
+
+  assert.equal(result.changed, true);
+  const updated = JSON.parse(await readFile(configPath, "utf8"));
+  assert.equal(updated.keep, 1);
+  assert.deepEqual(updated.daemon, { appendSystemPrompt: "# 协作原则" });
+});
+
 test("CLI entry runs via subprocess", async () => {
   await writeFile(sourcePath, "# CLI 测试\n", "utf8");
   const scriptPath = fileURLToPath(new URL("../scripts/sync-collaboration-prompt.mjs", import.meta.url));

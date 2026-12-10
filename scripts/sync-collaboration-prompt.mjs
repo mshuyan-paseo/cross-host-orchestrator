@@ -52,6 +52,17 @@ async function sha256File(filePath) {
   });
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Describes a JSON value's shape for the "not an object" error; never echoes the file content. */
+function describeJsonShape(value) {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "数组";
+  return typeof value === "object" ? "对象" : `${typeof value} 类型的值`;
+}
+
 export async function syncCollaborationPrompt(options, deps = {}) {
   const sourcePath = (options.source ?? path.join(os.homedir(), ".agent-evolver", "pack", "COLLABORATION.md"));
   const paseoHome = (options.paseoHome ?? process.env.PASEO_HOME) || path.join(os.homedir(), ".paseo");
@@ -71,8 +82,15 @@ export async function syncCollaborationPrompt(options, deps = {}) {
   let cfg = {};
   if (await fileExists(configPath)) {
     cfg = JSON.parse(await readFile(configPath, "utf8"));
+    // A damaged file must be repaired by hand; spreading an array would turn it into a
+    // different kind of damaged config, and a non-object root cannot hold daemon at all.
+    if (!isPlainObject(cfg)) {
+      throw new Error(
+        `${configPath} 的根必须是 JSON 对象，实际是${describeJsonShape(cfg)}；为避免改坏已有配置，已停止且未写入任何文件，请先手工检查或用 .bak 备份恢复。`,
+      );
+    }
   }
-  if (!cfg.daemon || typeof cfg.daemon !== "object") {
+  if (!isPlainObject(cfg.daemon)) {
     cfg = { ...cfg, daemon: {} };
   }
 

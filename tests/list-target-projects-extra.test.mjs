@@ -62,6 +62,74 @@ test("workspace list follows the cursor across pages so no active workspace is d
   assert.deepEqual(calls, [null, "c1", "c2"]);
   const active = result.structuredContent.projects[0].activeWorkspaces;
   assert.deepEqual(active.map((w) => w.workspaceId), ["ws-a", "ws-b", "ws-c"]);
+  assert.equal("warnings" in result.structuredContent, false);
+});
+
+/** Serves scripted pages by request cursor and records every cursor that was asked for. */
+function pagedWorkspaces(calls, pageFor) {
+  return {
+    list: async (options) => {
+      const cursor = options?.page?.cursor ?? null;
+      calls.push(cursor);
+      const page = pageFor(cursor);
+      return { requestId: "r", entries: page.entries, pageInfo: { nextCursor: page.nextCursor, prevCursor: null, hasMore: page.hasMore } };
+    },
+  };
+}
+
+test("a cursor the host already served stops paging without duplicating workspaces and is reported", async () => {
+  const calls = [];
+  const pages = {
+    null: { entries: [workspace({ id: "ws-a" })], nextCursor: "c1", hasMore: true },
+    c1: { entries: [workspace({ id: "ws-b" })], nextCursor: "c1", hasMore: true },
+  };
+  const paseo = {
+    hosts: selfHosts(),
+    projects: { list: async () => ({ requestId: "r", projects: [project()] }) },
+    workspaces: pagedWorkspaces(calls, (cursor) => pages[cursor]),
+  };
+  const result = await makeTool().execute({}, makeContext(paseo));
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(calls, [null, "c1"]);
+  const payload = result.structuredContent;
+  assert.deepEqual(payload.projects[0].activeWorkspaces.map((w) => w.workspaceId), ["ws-a", "ws-b"]);
+  assert.equal(payload.warnings.length, 1);
+  assert.match(payload.warnings[0], /第 2 页后返回了重复的分页游标/);
+  assert.match(JSON.parse(result.text).warnings[0], /列表可能不完整/);
+});
+
+test("a cursor cycle is stopped at the first repeated cursor", async () => {
+  const calls = [];
+  const pages = [
+    { entries: [workspace({ id: "ws-a" })], nextCursor: "c1", hasMore: true },
+    { entries: [workspace({ id: "ws-b" })], nextCursor: "c2", hasMore: true },
+    { entries: [workspace({ id: "ws-c" })], nextCursor: "c1", hasMore: true },
+  ];
+  const paseo = {
+    hosts: selfHosts(),
+    projects: { list: async () => ({ requestId: "r", projects: [project()] }) },
+    workspaces: pagedWorkspaces(calls, (cursor) => pages[cursor === null ? 0 : Number(cursor.slice(1))]),
+  };
+  const result = await makeTool().execute({}, makeContext(paseo));
+  assert.deepEqual(calls, [null, "c1", "c2"]);
+  const payload = result.structuredContent;
+  assert.deepEqual(payload.projects[0].activeWorkspaces.map((w) => w.workspaceId), ["ws-a", "ws-b", "ws-c"]);
+  assert.equal(payload.warnings.length, 1);
+});
+
+test("the page cap ends paging with a warning instead of trusting an endless cursor", async () => {
+  let calls = 0;
+  const paseo = {
+    hosts: selfHosts(),
+    projects: { list: async () => ({ requestId: "r", projects: [project()] }) },
+    workspaces: pagedWorkspaces([], () => {
+      calls += 1;
+      return { entries: [], nextCursor: "cursor-" + calls, hasMore: true };
+    }),
+  };
+  const result = await makeTool().execute({}, makeContext(paseo));
+  assert.equal(calls, 1000);
+  assert.match(result.structuredContent.warnings[0], /超过 1000 页/);
 });
 
 test("projects.list is called once because the wire request has no pagination", async () => {
