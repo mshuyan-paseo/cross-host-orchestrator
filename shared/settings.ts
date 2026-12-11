@@ -124,18 +124,44 @@ function describeIssue(issue: DraftIssue): string {
   }
 }
 
+export interface CrossHostSettingsValidateOptions {
+  /**
+   * CH-L3: the last valid persisted force-wait seconds. When delivery is disabled and the draft's
+   * wait input is blank/invalid, this value is saved instead so turning delivery off never blocks
+   * on the disabled input and never loses the user's previous valid configuration.
+   */
+  fallbackForceWaitSeconds?: number;
+}
+
 /**
  * Validate a settings draft.
  * - Fully blank new rows are ignored.
  * - Every field-level rule (required, length, enum) is enforced once by the schema via
  *   safeParse and translated into precise Chinese messages; overlong scalars no longer throw.
  * - Duplicate serverIds are rejected (a cross-row rule the schema cannot express).
+ * - CH-L3: with notificationDeliveryEnabled === false, an invalid force-wait input is replaced by
+ *   the last valid persisted value (or the schema default 120s) instead of blocking the save;
+ *   with delivery enabled the strict 10–3600 integer-second rule still applies.
  */
 export function validateCrossHostSettingsDraft(
   draft: Partial<CrossHostOrchestratorSettingsValues>,
+  options: CrossHostSettingsValidateOptions = {},
 ): { values: CrossHostOrchestratorSettingsValues; errors: CrossHostSettingsDraftErrors | null } {
   const rawTargetHosts = draft.targetHosts ?? [];
   const rawPathMappings = draft.pathMappings ?? [];
+
+  let effectiveDraft = draft;
+  if (draft.notificationDeliveryEnabled === false) {
+    // The schema stays the single authority for the range/default; only the draft value is repaired.
+    const waitSchema = crossHostOrchestratorSettingsSchema.shape.notificationForceWaitSeconds;
+    if (!waitSchema.safeParse(draft.notificationForceWaitSeconds).success) {
+      const fallback = waitSchema.safeParse(options.fallbackForceWaitSeconds);
+      effectiveDraft = {
+        ...draft,
+        notificationForceWaitSeconds: fallback.success ? fallback.data : waitSchema.parse(undefined),
+      };
+    }
+  }
 
   const targetHostsErrors: NonNullable<CrossHostSettingsDraftErrors["targetHosts"]> = [];
   const pathMappingsErrors: NonNullable<CrossHostSettingsDraftErrors["pathMappings"]> = [];
@@ -171,7 +197,7 @@ export function validateCrossHostSettingsDraft(
   }
 
   const parsed = crossHostOrchestratorSettingsSchema.safeParse({
-    ...draft,
+    ...effectiveDraft,
     targetHosts,
     pathMappings,
   });

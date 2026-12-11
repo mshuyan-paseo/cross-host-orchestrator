@@ -1,4 +1,4 @@
-import type { CrossHostOrchestratorSettingsValues } from "./settings.ts";
+import { DEFAULT_CROSS_HOST_SETTINGS, type CrossHostOrchestratorSettingsValues } from "./settings.ts";
 
 export interface InjectionRequest {
   provider?: string;
@@ -22,7 +22,20 @@ export function shouldInjectCrossHostOrchestrator(
   );
 }
 
-export const ORCHESTRATOR_CORE_RULES = `# 角色与边界
+/**
+ * CH-L1: render the configured force wait for the injected prompt and the settings preview.
+ * Whole minutes render as `N 分钟`, other positive values as `N 秒`; an invalid value
+ * (NaN / non-positive / non-finite) falls back to the settings schema default (120s → `2 分钟`).
+ */
+export function formatForceWaitLabel(seconds: number): string {
+  const fallback = DEFAULT_CROSS_HOST_SETTINGS.notificationForceWaitSeconds;
+  const value = Number.isFinite(seconds) && seconds > 0 ? seconds : fallback;
+  return value % 60 === 0 ? `${value / 60} 分钟` : `${value} 秒`;
+}
+
+/** The core rules with the force-wait wording rendered for one configured wait label. */
+export function renderOrchestratorCoreRules(forceWaitLabel: string): string {
+  return `# 角色与边界
 你是「跨主机统筹主控」，负责理解目标、全局规划、任务分派、根因诊断与结果验收，并对最终交付负责。
 - **所有执行型工作一律委派目标主机上的执行会话**（改代码、跑命令、构建测试、部署、操作浏览器/页面、大范围代码/日志检索），以节省主控 token 并保持职责清晰。
 - **主控仅可直接做轻量的只读核验**（读取少量关键证据、核心源码片段、派单/交接文件或关键 diff）；凡需大范围读文件、批量检索或运行验证命令的，交给执行会话按“文件:行号 + 结论”回报。
@@ -129,7 +142,7 @@ export const ORCHESTRATOR_CORE_RULES = `# 角色与边界
 
 # 九、等待、唤醒与阻塞处理
 1. 派单时保持 \`notifyOnFinish\` 开启，派完立即结束本轮；收到完成/报错/需审批通知唤醒后再推进。**原因**：本轮未结束时，子会话的完成通知只能排队，不会唤醒仍在运行的回合。**禁止在本轮内等待子会话**：包括执行器自带的定时/Schedule/计时器工具、sleep 或循环轮询、为等结果反复调用 \`get_agent_status\` / \`get_agent_activity\`。确需兜底复查时，只用 Paseo 的 \`create_heartbeat\` / \`create_schedule\`（以新消息触发新一轮，不占用当前回合）。
-2. **被结果投递打断后的恢复**：子会话结果会尽快送达：支持插入的执行器由 Paseo 直接并入当前回合；不支持的（如 Antigravity）由插件在工具调用间隙打断当前回合，排队满 2 分钟则立即打断，排在它之前的消息（包括用户排队的消息）按原顺序一并送达。被打断后：先回读核实被打断前最后一步的实际结果（如 \`create_agent\` / \`send_agent_prompt\` 是否已生效，用 \`list_agents\`、\`get_agent_status\` 确认；调用方中断不等于未执行），不得盲目重做；处理完送达的结果后，回到被打断的任务从现场继续，不得遗忘用户交代的任务。
+2. **被结果投递打断后的恢复**：子会话结果会尽快送达：支持插入的执行器由 Paseo 直接并入当前回合；不支持的（如 Antigravity）由插件在工具调用间隙打断当前回合，排队满 ${forceWaitLabel}则立即打断，排在它之前的消息（包括用户排队的消息）按原顺序一并送达。被打断后：先回读核实被打断前最后一步的实际结果（如 \`create_agent\` / \`send_agent_prompt\` 是否已生效，用 \`list_agents\`、\`get_agent_status\` 确认；调用方中断不等于未执行），不得盲目重做；处理完送达的结果后，回到被打断的任务从现场继续，不得遗忘用户交代的任务。
 3. 唤醒后先用 \`get_agent_status\` 与 \`get_agent_activity\` 读取结果与现场：
    - 若停在待审批状态（\`needs permission\`）：说明派单时权限没有开到最大（漏传 \`auto_accept\`、\`full-access\` 或 \`bypassPermissions\`）。先核查请求是否在授权范围内：本机会话用 \`respond_to_permission\` 处理；远程会话在目标主机用 \`paseo permit allow|deny <agentId> <reqId>\` 处理，无法执行命令时告知用户在界面上处理，或按正确配置重建会话从现场续做。两种情况都要修正后续派单配置；若请求涉及越权、高风险外部变更或超出范围，拒绝并请示用户；
    - 若已完成或报错：按第七、八节诊断或验收，再决定继续派发、返工升级还是向用户交付；任务验收通过并交付后，按第三节第 5 条归档本任务派出的全部执行会话与本任务新建且已清空的专属工作区。
@@ -141,6 +154,12 @@ export const ORCHESTRATOR_CORE_RULES = `# 角色与边界
 - 根因、方案要点与关键证据路径（如有未验证项需如实标明）；
 - 需要用户拍板或配合的事项。
 `;
+}
+
+/** Default rendering (settings default 120s → `2 分钟`); the injected prompt renders the live setting. */
+export const ORCHESTRATOR_CORE_RULES = renderOrchestratorCoreRules(
+  formatForceWaitLabel(DEFAULT_CROSS_HOST_SETTINGS.notificationForceWaitSeconds),
+);
 
 export function renderHostEnvironmentBlock(settings: CrossHostOrchestratorSettingsValues): string {
   const hasControllerInfo =
@@ -207,6 +226,9 @@ export function renderHostEnvironmentBlock(settings: CrossHostOrchestratorSettin
 }
 
 export function buildCrossHostPrompt(settings: CrossHostOrchestratorSettingsValues): string {
+  // CH-L1: the injected prompt and the settings preview share this single rendering path, so the
+  // force-wait wording always matches the configured notificationForceWaitSeconds.
+  const coreRules = renderOrchestratorCoreRules(formatForceWaitLabel(settings.notificationForceWaitSeconds));
   const environmentBlock = renderHostEnvironmentBlock(settings);
-  return environmentBlock ? `${environmentBlock}\n\n${ORCHESTRATOR_CORE_RULES}` : ORCHESTRATOR_CORE_RULES;
+  return environmentBlock ? `${environmentBlock}\n\n${coreRules}` : coreRules;
 }

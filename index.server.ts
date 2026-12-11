@@ -21,9 +21,21 @@ export default function contribute(server: PluginServerContext) {
     state = next;
   };
 
+  const listTargetProjectsTool = createListTargetProjectsTool({
+    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
+  });
+
+  const notificationDelivery = createNotificationDelivery({
+    addHook: (name, handler) => server.addHook(name, handler),
+    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
+  });
+
   const unsubscribe = settings.subscribe((next) => {
     seenSubscribeUpdate = true;
     updateState(next);
+    // CH-L2 (C6): saved settings apply immediately — recompute pending force deadlines / flush
+    // already-due deliveries instead of waiting for the next queue/timeline event.
+    if (next.status === "ready") notificationDelivery.settingsChanged();
   });
 
   const readyPromise = settings.read().then(
@@ -39,20 +51,14 @@ export default function contribute(server: PluginServerContext) {
     },
   );
 
-  const listTargetProjectsTool = createListTargetProjectsTool({
-    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
-  });
-
-  const notificationDelivery = createNotificationDelivery({
-    addHook: (name, handler) => server.addHook(name, handler),
-    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
-  });
-
   const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     await readyPromise;
     if (disposed || state.status !== "ready") return;
     if (!shouldInjectCrossHostOrchestrator(request, state.values)) return;
-    notificationDelivery.trackController(request.agentId, paseo);
+    // CH-D1: only a refresh replay of an already-registered session attaches immediately (covers
+    // the running turn after a plugin reload). A first open stays register-only until turn.before,
+    // exactly as REWORK-4 requires — subscribing at first open fails with "Unknown agent".
+    notificationDelivery.trackController(request.agentId, paseo, { immediateAttach: request.reason === "refresh" });
     return {
       ...request,
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildCrossHostPrompt(state.values)],

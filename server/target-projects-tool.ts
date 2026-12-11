@@ -43,9 +43,18 @@ type RecommendedFallback =
   | { source: "registered_misc"; path: string; projectId: string; displayName: string }
   | { source: "none"; path: null; projectId: null; displayName: null; guidance: string };
 
-/** Unifies slashes, drops trailing slashes, and compares case-insensitively (drive letters included). */
+/**
+ * Unifies slashes and drops trailing slashes. CH-L4 (rework): case folding follows the path's OWN
+ * shape, never the daemon's platform — the compared paths live on the TARGET host, which may differ
+ * from the daemon host (a Linux controller can query a Windows host and vice versa). Windows-shaped
+ * paths (drive letter `X:` or UNC `//server/share`) compare case-insensitively; POSIX paths keep
+ * their case because `/home/A` and `/home/a` are different directories there. A Windows-shaped and
+ * a POSIX-shaped path never compare equal (their prefixes differ after unification).
+ */
 function normalizePath(value: string): string {
-  return value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const unified = value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const windowsShaped = /^[A-Za-z]:(\/|$)/.test(unified) || unified.startsWith("//");
+  return windowsShaped ? unified.toLowerCase() : unified;
 }
 
 /** Picks the first non-blank string; `??` alone would keep an empty custom name/title/label. */

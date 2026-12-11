@@ -213,16 +213,17 @@ test("workspace title and cwd fall back sensibly", async () => {
 test("configured controller fallback wins and matches registered project with normalized path", async () => {
   const local = makeApi({
     projects: [
-      project({ projectId: "p-misc", projectDisplayName: "杂项", projectRootPath: "/e/ai-workspace/杂项" }),
+      project({ projectId: "p-misc", projectDisplayName: "杂项", projectRootPath: "E:\\ai-workspace\\杂项" }),
       project(),
     ],
   });
   const { context } = makeContext({ local });
-  const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "/E/AI-WORKSPACE/杂项/" }));
+  // Case-insensitive matching follows the path's own Windows shape (CH-L4 rework), not the daemon platform.
+  const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "e:/AI-WORKSPACE/杂项/" }));
   const result = await tool.execute({}, context);
   assert.deepEqual(result.structuredContent.recommendedFallback, {
     source: "configured",
-    path: "/e/ai-workspace/杂项",
+    path: "E:\\ai-workspace\\杂项",
     projectId: "p-misc",
     displayName: "杂项",
   });
@@ -375,4 +376,149 @@ test("tool reads settings dynamically on every call", async () => {
   settings = makeSettings({ controllerFallbackProjectDir: "/e/ai-workspace/杂项" });
   const after = await tool.execute({}, context);
   assert.equal(after.structuredContent.recommendedFallback.source, "configured");
+});
+
+// ---- CH-L4 (rework): case folding follows the path's OWN shape, never the daemon platform ----
+// The compared paths (configuredFallbackDir / projectRootPath) live on the TARGET host, which may
+// differ from the daemon host. Windows-shaped paths (drive letter or UNC) fold case; POSIX paths
+// keep it; a Windows-shaped and a POSIX-shaped path are never equal. process.platform is stubbed
+// per test to prove the daemon platform cannot influence the outcome.
+
+async function withDaemonPlatform(platform, fn) {
+  const original = process.platform;
+  Object.defineProperty(process, "platform", { value: platform, configurable: true });
+  try {
+    return await fn();
+  } finally {
+    Object.defineProperty(process, "platform", { value: original, configurable: true });
+  }
+}
+
+function posixCasePairApi() {
+  return makeApi({
+    projects: [
+      project({ projectId: "p-upper", projectDisplayName: "A", projectRootPath: "/home/A/proj" }),
+      project({ projectId: "p-lower", projectDisplayName: "a", projectRootPath: "/home/a/proj" }),
+    ],
+  });
+}
+
+function windowsCasePairApi() {
+  return makeApi({
+    projects: [
+      project({ projectId: "p-upper", projectDisplayName: "A", projectRootPath: "E:\\home\\A\\proj" }),
+      project({ projectId: "p-lower", projectDisplayName: "a", projectRootPath: "e:\\home\\a\\proj" }),
+    ],
+  });
+}
+
+test("CH-L4: POSIX target paths match only the exact-case project even on a win32 daemon", async () => {
+  await withDaemonPlatform("win32", async () => {
+    const { context } = makeContext({ local: posixCasePairApi() });
+    const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "/home/a/proj" }));
+    const result = await tool.execute({}, context);
+    assert.equal(result.structuredContent.recommendedFallback.source, "configured");
+    assert.equal(result.structuredContent.recommendedFallback.projectId, "p-lower",
+      "/home/a/proj must not match /home/A/proj: POSIX paths keep their case on any daemon");
+  });
+});
+
+test("CH-L4: a differently-cased POSIX configured dir stays unregistered even on a win32 daemon", async () => {
+  await withDaemonPlatform("win32", async () => {
+    const { context } = makeContext({ local: posixCasePairApi() });
+    const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "/HOME/A/PROJ" }));
+    const result = await tool.execute({}, context);
+    const fallback = result.structuredContent.recommendedFallback;
+    assert.equal(fallback.source, "configured");
+    assert.equal(fallback.projectId, null, "POSIX matching must be case-sensitive");
+    assert.match(fallback.note, /尚未登记/);
+  });
+});
+
+test("CH-L4: Windows-shaped target paths match case-insensitively even on a linux daemon", async () => {
+  await withDaemonPlatform("linux", async () => {
+    const { context } = makeContext({ local: windowsCasePairApi() });
+    const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "E:/HOME/A/PROJ" }));
+    const result = await tool.execute({}, context);
+    assert.equal(result.structuredContent.recommendedFallback.source, "configured");
+    assert.equal(result.structuredContent.recommendedFallback.projectId, "p-upper",
+      "a Linux controller querying a Windows host must still fold Windows-path case (first match)");
+  });
+});
+
+test("CH-L4: Windows-shaped misc fallback matches case-insensitively on a linux daemon", async () => {
+  await withDaemonPlatform("linux", async () => {
+    const local = makeApi({
+      projects: [project({ projectId: "p-misc", projectDisplayName: "杂项", projectRootPath: "E:\\ai-workspace\\杂项" })],
+    });
+    const { context } = makeContext({ local });
+    const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "e:/ai-workspace/杂项/" }));
+    const result = await tool.execute({}, context);
+    assert.equal(result.structuredContent.recommendedFallback.projectId, "p-misc");
+  });
+});
+
+test("CH-L4: UNC paths compare case-insensitively regardless of the daemon platform", async () => {
+  await withDaemonPlatform("linux", async () => {
+    const local = makeApi({
+      projects: [project({ projectId: "p-unc", projectDisplayName: "share", projectRootPath: "\\\\server\\share\\杂项" })],
+    });
+    const { context } = makeContext({ local });
+    const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "//SERVER/share/杂项/" }));
+    const result = await tool.execute({}, context);
+    assert.equal(result.structuredContent.recommendedFallback.source, "configured");
+    assert.equal(result.structuredContent.recommendedFallback.projectId, "p-unc");
+  });
+});
+
+test("CH-L4: a Windows-shaped configured dir never matches a POSIX-shaped project path", async () => {
+  await withDaemonPlatform("win32", async () => {
+    const local = makeApi({
+      projects: [project({ projectId: "p-posix", projectDisplayName: "杂项", projectRootPath: "/e/ai-workspace/杂项" })],
+    });
+    const { context } = makeContext({ local });
+    const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "E:\\ai-workspace\\杂项" }));
+    const result = await tool.execute({}, context);
+    const fallback = result.structuredContent.recommendedFallback;
+    assert.equal(fallback.source, "configured");
+    assert.equal(fallback.projectId, null, "different path shapes must never compare equal");
+    assert.match(fallback.note, /尚未登记/);
+  });
+});
+
+test("CH-L4: a POSIX-shaped configured dir never matches a Windows-shaped project path", async () => {
+  await withDaemonPlatform("linux", async () => {
+    const local = makeApi({
+      projects: [project({ projectId: "p-win", projectDisplayName: "杂项", projectRootPath: "E:\\ai-workspace\\杂项" })],
+    });
+    const { context } = makeContext({ local });
+    const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "/e/ai-workspace/杂项" }));
+    const result = await tool.execute({}, context);
+    assert.equal(result.structuredContent.recommendedFallback.projectId, null);
+  });
+});
+
+test("CH-L4: POSIX slash and trailing-slash normalization still applies on any daemon", async () => {
+  await withDaemonPlatform("win32", async () => {
+    const local = makeApi({
+      projects: [project({ projectId: "p-misc", projectDisplayName: "杂项", projectRootPath: "/e/ai-workspace/杂项" })],
+    });
+    const { context } = makeContext({ local });
+    const tool = makeTool(makeSettings({ controllerFallbackProjectDir: "/e/ai-workspace/杂项/" }));
+    const result = await tool.execute({}, context);
+    assert.equal(result.structuredContent.recommendedFallback.projectId, "p-misc");
+  });
+});
+
+test("CH-L4: registered misc fallback by path tail uses the same shape normalization", async () => {
+  await withDaemonPlatform("linux", async () => {
+    const local = makeApi({
+      projects: [project({ projectId: "p-tail", projectDisplayName: "whatever", projectRootPath: "E:\\ai-workspace\\杂项" })],
+    });
+    const { context } = makeContext({ local });
+    const tool = makeTool(makeSettings());
+    const result = await tool.execute({}, context);
+    assert.equal(result.structuredContent.recommendedFallback.source, "registered_misc");
+    assert.equal(result.structuredContent.recommendedFallback.projectId, "p-tail");
+  });
 });

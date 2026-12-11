@@ -147,7 +147,11 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   }
 
   const save = async () => {
-    const result = validateCrossHostSettingsDraft(draft);
+    // CH-L3: when delivery is disabled, an empty/invalid wait input must not block saving "off";
+    // the last valid persisted value (or the 120s default) is kept instead.
+    const result = validateCrossHostSettingsDraft(draft, {
+      fallbackForceWaitSeconds: settings.values.notificationForceWaitSeconds,
+    });
     if (result.errors) {
       setErrors(result.errors);
       setNotice("有设置项需要修改，未保存。");

@@ -73,8 +73,20 @@ export interface NotificationDeliveryDeps {
 }
 
 export interface NotificationDelivery {
-  /** Register a controller session at open (no subscription yet); attach happens at turn.before. */
-  trackController(agentId: string, paseo: PaseoApi): void;
+  /**
+   * Register a controller session at open (no subscription yet); attach happens at turn.before.
+   * CH-D1: `immediateAttach` is ONLY for a refresh replay of an already-registered session
+   * (`agent.open.before` with `request.reason === "refresh"`, see PluginSessionOpenRequest in
+   * `@getpaseo/plugin/dist/server/lifecycle.d.ts:120-143`); it covers the turn that is already
+   * running when the plugin reloads. A first open must never attach early (Unknown agent, REWORK-4).
+   */
+  trackController(agentId: string, paseo: PaseoApi, options?: { immediateAttach?: boolean }): void;
+  /**
+   * CH-L2 (C6): settings were saved — recompute pending delivery immediately. Disabled/not-running
+   * controllers drop their force/retry timers; enabled running attached controllers re-arm the
+   * force deadline against the latest forceWaitMs (already past due → immediate interrupt).
+   */
+  settingsChanged(): void;
   dispose(): void;
 }
 
@@ -347,7 +359,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     teardownSubscriptions(state);
   }
 
-  function trackController(agentId: string, paseo: PaseoApi): void {
+  function trackController(agentId: string, paseo: PaseoApi, options?: { immediateAttach?: boolean }): void {
     if (disposed || controllers.has(agentId)) return;
     // Guard for contexts without a live SDK (e.g. unit tests of the injection hook).
     if (typeof paseo?.agents?.ref !== "function") return;
@@ -369,6 +381,27 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       disposed: false,
     };
     controllers.set(agentId, state);
+    // CH-D1: a refresh replay targets an already-registered session, so attaching now is safe and
+    // covers the current turn. Any failure still falls into the fixed-backoff re-attach recovery.
+    if (options?.immediateAttach) attach(state);
+  }
+
+  function settingsChanged(): void {
+    if (disposed) return;
+    for (const state of controllers.values()) {
+      if (state.disposed) continue;
+      if (!enabled() || !state.running) {
+        // Delivery off / controller not running: drop pending delivery timers (safe after stop).
+        clearForceTimer(state);
+        clearRetryTimer(state);
+        continue;
+      }
+      if (!state.attached) continue; // subscriptions attach at turn.before / refresh; nothing to recompute yet
+      // Re-arm the force deadline against the latest forceWaitMs. armForceTimer clamps the delay
+      // to 0, so a deadline that is already reached interrupts immediately.
+      clearForceTimer(state);
+      evaluate(state);
+    }
   }
 
   hookRemovers.push(
@@ -396,6 +429,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
 
   return {
     trackController,
+    settingsChanged,
     dispose() {
       if (disposed) return;
       disposed = true;

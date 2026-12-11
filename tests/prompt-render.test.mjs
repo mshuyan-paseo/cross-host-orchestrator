@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildCrossHostPrompt, renderHostEnvironmentBlock, ORCHESTRATOR_CORE_RULES } from "../shared/prompt.ts";
+import { buildCrossHostPrompt, renderHostEnvironmentBlock, formatForceWaitLabel, ORCHESTRATOR_CORE_RULES } from "../shared/prompt.ts";
 import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
 
 const baseValues = crossHostOrchestratorSettingsSchema.parse({
@@ -290,4 +290,66 @@ test("section nine renumbers the old items 2 and 3 to 3 and 4", () => {
   assert.ok(item3.includes("needs permission"), "item 3 keeps the permission branch");
   assert.ok(item4.includes("只处理自己派出的会话"), "old item 3 becomes item 4");
   assert.ok(!section.includes("\n5. "), "section nine has exactly four items");
+});
+
+// ---- CH-L1: the injected prompt renders the configured force wait dynamically ----
+
+function item2Of(prompt) {
+  const section = prompt.split("# 九、")[1].split("# 十、")[0];
+  return section.split("\n2. ")[1].split("\n3. ")[0];
+}
+
+test("CH-L1: buildCrossHostPrompt renders 30 seconds for a 30s force wait", () => {
+  const values = { ...baseValues, notificationForceWaitSeconds: 30 };
+  const item2 = item2Of(buildCrossHostPrompt(values));
+  assert.ok(item2.includes("排队满 30 秒则立即打断"), "item 2 must state the configured 30s deadline");
+  assert.ok(!item2.includes("排队满 2 分钟"), "the hardcoded 2-minute wording must be gone");
+});
+
+test("CH-L1: buildCrossHostPrompt renders 2 minutes for the default 120s force wait", () => {
+  const values = { ...baseValues, notificationForceWaitSeconds: 120 };
+  const item2 = item2Of(buildCrossHostPrompt(values));
+  assert.ok(item2.includes("排队满 2 分钟则立即打断"), "120s must render as whole minutes");
+});
+
+test("CH-L1: buildCrossHostPrompt renders 10 minutes for a 600s force wait", () => {
+  const values = { ...baseValues, notificationForceWaitSeconds: 600 };
+  const item2 = item2Of(buildCrossHostPrompt(values));
+  assert.ok(item2.includes("排队满 10 分钟则立即打断"), "600s must render as 10 minutes");
+  assert.ok(!item2.includes("600 秒"), "whole minutes must not render as seconds");
+});
+
+test("CH-L1: non-whole-minute waits render as seconds (90s)", () => {
+  const values = { ...baseValues, notificationForceWaitSeconds: 90 };
+  const item2 = item2Of(buildCrossHostPrompt(values));
+  assert.ok(item2.includes("排队满 90 秒则立即打断"), "90s is not a whole minute and must render as seconds");
+});
+
+test("CH-L1: an invalid force wait falls back to the 120s default wording", () => {
+  for (const invalid of [Number.NaN, undefined, null, 0, -5]) {
+    const values = { ...baseValues, notificationForceWaitSeconds: invalid };
+    const item2 = item2Of(buildCrossHostPrompt(values));
+    assert.ok(item2.includes("排队满 2 分钟则立即打断"), `invalid value ${String(invalid)} must fall back to 2 分钟`);
+  }
+});
+
+test("CH-L1: formatForceWaitLabel renders whole minutes, seconds and the invalid fallback", () => {
+  assert.equal(formatForceWaitLabel(30), "30 秒");
+  assert.equal(formatForceWaitLabel(60), "1 分钟");
+  assert.equal(formatForceWaitLabel(90), "90 秒");
+  assert.equal(formatForceWaitLabel(120), "2 分钟");
+  assert.equal(formatForceWaitLabel(600), "10 分钟");
+  assert.equal(formatForceWaitLabel(3600), "60 分钟");
+  for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, 0, -5, undefined, null]) {
+    assert.equal(formatForceWaitLabel(invalid), "2 分钟", `invalid ${String(invalid)} falls back to the 120s default`);
+  }
+});
+
+test("CH-L1: the settings preview path (buildCrossHostPrompt) and the injected prompt share the rendering", () => {
+  // The client preview calls buildCrossHostPrompt(draft); the server injects buildCrossHostPrompt(values).
+  // Both must produce the identical item 2 for the same configured wait.
+  const values = { ...baseValues, notificationForceWaitSeconds: 600 };
+  const injected = item2Of(buildCrossHostPrompt(values));
+  const preview = item2Of(buildCrossHostPrompt({ ...values }));
+  assert.equal(injected, preview);
 });

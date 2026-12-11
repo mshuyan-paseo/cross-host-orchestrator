@@ -95,3 +95,58 @@ test("a valid custom force wait is accepted", () => {
   assert.equal(result.values.notificationForceWaitSeconds, 60);
   assert.equal(result.values.notificationDeliveryEnabled, false);
 });
+
+// ---- CH-L3: disabling delivery must not be blocked by an invalid wait input ----
+
+test("CH-L3: disabled delivery with an empty (NaN) wait saves safely with the 120s default", () => {
+  const result = validateCrossHostSettingsDraft({ notificationDeliveryEnabled: false, notificationForceWaitSeconds: Number.NaN });
+  assert.equal(result.errors, null, "turning delivery off must not be blocked by the disabled wait input");
+  assert.equal(result.values.notificationDeliveryEnabled, false);
+  assert.equal(result.values.notificationForceWaitSeconds, 120);
+});
+
+test("CH-L3: disabled delivery with an out-of-range wait saves safely with the default", () => {
+  for (const invalid of [5, 4000, 120.5, -1]) {
+    const result = validateCrossHostSettingsDraft({ notificationDeliveryEnabled: false, notificationForceWaitSeconds: invalid });
+    assert.equal(result.errors, null, `disabled delivery must save with invalid wait ${invalid}`);
+    assert.equal(result.values.notificationForceWaitSeconds, 120);
+  }
+});
+
+test("CH-L3: disabled delivery keeps the last valid persisted wait when the input is invalid", () => {
+  const result = validateCrossHostSettingsDraft(
+    { notificationDeliveryEnabled: false, notificationForceWaitSeconds: Number.NaN },
+    { fallbackForceWaitSeconds: 600 },
+  );
+  assert.equal(result.errors, null);
+  assert.equal(result.values.notificationForceWaitSeconds, 600, "the user's previously saved 600s must not be lost");
+});
+
+test("CH-L3: an invalid persisted fallback itself degrades to the 120s default", () => {
+  const result = validateCrossHostSettingsDraft(
+    { notificationDeliveryEnabled: false, notificationForceWaitSeconds: Number.NaN },
+    { fallbackForceWaitSeconds: 99999 },
+  );
+  assert.equal(result.errors, null);
+  assert.equal(result.values.notificationForceWaitSeconds, 120);
+});
+
+test("CH-L3: disabled delivery still keeps a valid custom wait", () => {
+  const result = validateCrossHostSettingsDraft(
+    { notificationDeliveryEnabled: false, notificationForceWaitSeconds: 30 },
+    { fallbackForceWaitSeconds: 600 },
+  );
+  assert.equal(result.errors, null);
+  assert.equal(result.values.notificationForceWaitSeconds, 30, "a valid draft value wins over the persisted fallback");
+});
+
+test("CH-L3: enabled delivery still strictly validates the wait (contrast)", () => {
+  for (const invalid of [Number.NaN, 5, 4000, 120.5]) {
+    const result = validateCrossHostSettingsDraft(
+      { notificationDeliveryEnabled: true, notificationForceWaitSeconds: invalid },
+      { fallbackForceWaitSeconds: 600 },
+    );
+    assert.ok(result.errors?.general?.some((e) => e.field === "notificationForceWaitSeconds"),
+      `enabled delivery must reject invalid wait ${String(invalid)}`);
+  }
+});

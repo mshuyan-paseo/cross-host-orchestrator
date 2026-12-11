@@ -260,3 +260,79 @@ test("injected tool reads the latest settings after a settings change", async ()
   assert.equal(after.structuredContent.recommendedFallback.source, "configured");
   assert.equal(after.structuredContent.recommendedFallback.projectId, "p-misc");
 });
+
+// ---- CH-D1: open.before wiring — refresh attaches immediately, first open stays deferred ----
+
+function makeDeliveryPaseo() {
+  const counters = { queueSubscribe: 0, timelineSubscribe: 0, refresh: 0 };
+  const handle = {
+    get status() { return "running"; },
+    refresh: async () => { counters.refresh++; return { agent: { id: "agent-1", status: "running" } }; },
+    queue: {
+      subscribe: () => { counters.queueSubscribe++; return () => {}; },
+      list: async () => ({ held: false, items: [] }),
+      promote: async () => ({ promoted: true }),
+    },
+    timeline: {
+      subscribe: () => {
+        counters.timelineSubscribe++;
+        const unsubscribe = () => {};
+        unsubscribe.ready = Promise.resolve();
+        return unsubscribe;
+      },
+    },
+    subscribe: () => () => {},
+  };
+  return { counters, paseo: { agents: { ref: () => handle } } };
+}
+
+test("CH-D1: a refresh open attaches the delivery subscriptions immediately", async () => {
+  const mock = createMockServer();
+  contribute(mock.server);
+  const hook = mock.hooks.find((h) => h.name === "agent.open.before");
+  const { counters, paseo } = makeDeliveryPaseo();
+  const request = {
+    agentId: "agent-1", provider: "antigravity", background: false, purpose: "interactive",
+    labels: {}, reason: "refresh",
+  };
+  const result = await hook.handler({ request }, { paseo });
+  assert.ok(result, "refresh of a controller session still injects the rules");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(counters.queueSubscribe, 1, "reason=refresh must attach at open to cover the current turn");
+  assert.equal(counters.timelineSubscribe, 1);
+});
+
+test("CH-D1: a first open (reason=create) never attaches before turn.before", async () => {
+  const mock = createMockServer();
+  contribute(mock.server);
+  const hook = mock.hooks.find((h) => h.name === "agent.open.before");
+  const { counters, paseo } = makeDeliveryPaseo();
+  const request = {
+    agentId: "agent-1", provider: "antigravity", background: false, purpose: "interactive",
+    labels: {}, reason: "create",
+  };
+  const result = await hook.handler({ request }, { paseo });
+  assert.ok(result);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(counters.queueSubscribe, 0, "first open must stay register-only (no Unknown agent regression)");
+  assert.equal(counters.timelineSubscribe, 0);
+  assert.equal(counters.refresh, 0);
+  const turnHook = mock.hooks.find((h) => h.name === "agent.turn.before");
+  assert.ok(turnHook, "turn.before hook is registered");
+  await turnHook.handler({ agent: { id: "agent-1" }, turnId: "t" }, { paseo });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(counters.queueSubscribe, 1, "turn.before attaches as before");
+});
+
+test("CH-D1: an open without a reason field stays deferred (strictly opt-in refresh)", async () => {
+  const mock = createMockServer();
+  contribute(mock.server);
+  const hook = mock.hooks.find((h) => h.name === "agent.open.before");
+  const { counters, paseo } = makeDeliveryPaseo();
+  const request = {
+    agentId: "agent-1", provider: "antigravity", background: false, purpose: "interactive", labels: {},
+  };
+  await hook.handler({ request }, { paseo });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(counters.queueSubscribe, 0);
+});

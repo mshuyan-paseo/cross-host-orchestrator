@@ -705,3 +705,207 @@ test("dispose clears all timers, subscriptions and hooks", async () => {
   assert.equal(counts.queue + counts.timeline + counts.update, 0);
   assert.equal(harness.hooks.length, 0);
 });
+
+// ---- CH-L2: settings changes recompute pending delivery immediately (C6) ----
+
+test("settingsChanged: disabling delivery clears the pending force timer at once", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  await flush();
+  assert.ok(harness.clock.pending() > 0, "a force timer is armed before the settings change");
+  harness.values.notificationDeliveryEnabled = false;
+  harness.delivery.settingsChanged();
+  await flush();
+  assert.equal(harness.clock.pending(), 0, "disabling must clear the pending force timer");
+  harness.clock.advance(200000);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "a disabled delivery never promotes");
+  harness.delivery.dispose();
+});
+
+test("settingsChanged: off→on recomputes the deadline and forces delivery when already past due", async () => {
+  const harness = createHarness({ settings: { notificationDeliveryEnabled: false } });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  harness.clock.advance(150000); // past the 120s deadline while delivery was disabled
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0);
+  assert.equal(harness.clock.pending(), 0, "no timer while disabled");
+  harness.values.notificationDeliveryEnabled = true;
+  harness.delivery.settingsChanged();
+  await flush();
+  harness.clock.advance(0); // the recomputed deadline is already reached: immediate interrupt
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  harness.delivery.dispose();
+});
+
+test("settingsChanged: off→on arms the remaining wait when the deadline is still ahead", async () => {
+  const harness = createHarness({ settings: { notificationDeliveryEnabled: false, notificationForceWaitSeconds: 120 } });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  harness.clock.advance(30000);
+  harness.values.notificationDeliveryEnabled = true;
+  harness.delivery.settingsChanged();
+  await flush();
+  harness.clock.advance(89999);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "not due yet under the recomputed deadline");
+  harness.clock.advance(1);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  assert.equal(harness.promoteCalls[0].at, 120000);
+  harness.delivery.dispose();
+});
+
+test("settingsChanged: shrinking 600s→30s applies immediately when the new deadline is already reached", async () => {
+  const harness = createHarness({ settings: { notificationForceWaitSeconds: 600 } });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  harness.clock.advance(30000); // past the new 30s deadline, far before the old 600s one
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "old 600s timer has not fired");
+  harness.values.notificationForceWaitSeconds = 30;
+  harness.delivery.settingsChanged();
+  await flush();
+  harness.clock.advance(0);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  assert.equal(harness.promoteCalls[0].at, 30000, "the interrupt happens at the moment the setting shrinks, not at 600s");
+  harness.delivery.dispose();
+});
+
+test("settingsChanged: shrinking the wait re-arms the remaining time when not yet due", async () => {
+  const harness = createHarness({ settings: { notificationForceWaitSeconds: 600 } });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  harness.clock.advance(10000);
+  harness.values.notificationForceWaitSeconds = 120;
+  harness.delivery.settingsChanged();
+  await flush();
+  harness.clock.advance(109999);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0);
+  harness.clock.advance(1);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  assert.equal(harness.promoteCalls[0].at, 120000);
+  harness.delivery.dispose();
+});
+
+test("settingsChanged: a promote backoff timer is also cleared when delivery is disabled", async () => {
+  const harness = createHarness({
+    promote: async (agentId, messageId, behavior) => {
+      harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
+      throw new Error("daemon timeout");
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1);
+  assert.ok(harness.clock.pending() > 0, "a retry backoff timer is pending");
+  harness.values.notificationDeliveryEnabled = false;
+  harness.delivery.settingsChanged();
+  await flush();
+  assert.equal(harness.clock.pending(), 0, "disabling clears the retry backoff timer too");
+  harness.clock.advance(BACKOFF * 2);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1, "no retry after delivery was disabled");
+  harness.delivery.dispose();
+});
+
+test("settingsChanged: an idle controller keeps no delivery timers", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "idle" } });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.delivery.settingsChanged();
+  await flush();
+  assert.equal(harness.clock.pending(), 0);
+  harness.clock.advance(200000);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0);
+  harness.delivery.dispose();
+});
+
+// ---- CH-D1: refresh opens attach immediately; normal opens still wait for turn.before ----
+
+test("a refresh open (immediateAttach) subscribes at once and delivers within the current turn", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = true; // a refresh replays an already-registered session
+  harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "refresh attaches without waiting for turn.before");
+  assert.equal(controller.listeners().queue, 1);
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  harness.delivery.dispose();
+});
+
+test("a normal open never attaches early even when the agent happens to be registered", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = true;
+  harness.delivery.trackController("agent-1", harness.paseo);
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 0, "first open must stay register-only (no v0.4.2 regression)");
+  assert.deepEqual(harness.refCalls, []);
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "turn.before attaches as before");
+  harness.delivery.dispose();
+});
+
+test("immediateAttach is idempotent with a following turn.before", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = true;
+  harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true });
+  await flush();
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1);
+  harness.delivery.dispose();
+});
+
+test("a failed refresh attach recovers through the fixed backoff (no tight loop, no permanent blindness)", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = false; // pathological: refresh replay before registration
+  harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true });
+  await flush();
+  assert.equal(controller.listeners().queue, 0, "failed attach is torn down");
+  assert.ok(harness.clock.pending() > 0, "an attach backoff timer is armed");
+  controller.reg.registered = true;
+  harness.clock.advance(ATTACH_BACKOFF - 1);
+  await flush();
+  assert.equal(controller.listeners().queue, 0);
+  harness.clock.advance(1);
+  await flush();
+  assert.equal(controller.listeners().queue, 1, "re-attached after the backoff");
+  harness.delivery.dispose();
+});
