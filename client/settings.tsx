@@ -129,7 +129,15 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   }), [draft]);
 
   if (settings.status === "loading") {
-    return <SettingsRow label="正在读取跨主机主控设置…" />;
+    // P5 (canonical-v3 runtime U2): a host row must sit in a card slot / section, never bare at
+    // the surface root — same chrome as the invalid branch below.
+    return (
+      <SettingsSection title="跨主机主控">
+        <SettingsCard>
+          <SettingsRow label="正在读取跨主机主控设置…" />
+        </SettingsCard>
+      </SettingsSection>
+    );
   }
 
   if (settings.status !== "ready") {
