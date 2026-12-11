@@ -4,8 +4,11 @@ import { writeFile, readFile, mkdir, rm, readdir } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
-import { syncCollaborationPrompt } from "../scripts/sync-collaboration-prompt.mjs";
+import * as syncModule from "../scripts/sync-collaboration-prompt.mjs";
+
+const { syncCollaborationPrompt } = syncModule;
 
 let tempDir;
 let sourcePath;
@@ -153,4 +156,89 @@ test("CLI entry runs via subprocess", async () => {
   const result = JSON.parse(stdout);
   assert.equal(result.changed, true);
   assert.equal(result.dryRun, true);
+});
+
+/** Stands in for `paseo`: records how it was spawned, then exits with the given code. */
+function fakeSpawn(calls, code = 0) {
+  return (command, args, options) => {
+    calls.push({ command, args, options });
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit("close", code));
+    return child;
+  };
+}
+
+test("on Windows a --home path with spaces reaches the reload shell as one quoted argument", async () => {
+  await writeFile(sourcePath, "# 协作原则\n", "utf8");
+  paseoHome = path.join(tempDir, "John Doe", ".paseo");
+  const calls = [];
+  const result = await syncCollaborationPrompt(
+    { source: sourcePath, paseoHome },
+    { spawnFn: fakeSpawn(calls), platform: "win32" },
+  );
+
+  assert.equal(result.changed, true, "the config is written whatever the reload does");
+  assert.equal(result.reloaded, true);
+  assert.equal(JSON.parse(await readFile(path.join(paseoHome, "config.json"), "utf8")).daemon.appendSystemPrompt, "# 协作原则");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, "paseo");
+  assert.deepEqual(calls[0].args, ["--home", `"${paseoHome}"`, "reload"], "the path is passed as one argument");
+  assert.equal(calls[0].options.shell, true);
+});
+
+test("the Windows reload argument quoting follows the cmd.exe and Windows argv rules on every host", async () => {
+  // The platform is injected, so these cases run on Linux and macOS too.
+  const cases = [
+    // Nothing for cmd.exe or the argv parser to trip over: left as it is.
+    ["C:\\Users\\micah44\\.paseo", "C:\\Users\\micah44\\.paseo"],
+    // A space would end the argument.
+    ["C:\\Users\\John Doe\\.paseo", "\"C:\\Users\\John Doe\\.paseo\""],
+    // A backslash right before the closing quote would escape that quote.
+    ["C:\\Users\\John Doe\\.paseo\\", "\"C:\\Users\\John Doe\\.paseo\\\\\""],
+    // A quote inside the value is escaped, and the backslashes before it doubled.
+    ["C:\\Users\\John \"JD\" Doe\\.paseo", "\"C:\\Users\\John \\\"JD\\\" Doe\\.paseo\""],
+    // A trailing backslash is only special once the value is quoted; on its own it is passed as it is.
+    ["C:\\Users\\JD\\.paseo\\", "C:\\Users\\JD\\.paseo\\"],
+    // cmd.exe metacharacters are literal inside the quotes.
+    ["C:\\Users\\a&b\\.paseo", "\"C:\\Users\\a&b\\.paseo\""],
+    // A directory whose name is a space still occupies one argument.
+    [" ", "\" \""],
+  ];
+  for (const [paseoHome, expected] of cases) {
+    const calls = [];
+    const reloaded = await syncModule.defaultReloadFn(paseoHome, { spawnFn: fakeSpawn(calls), platform: "win32" });
+    assert.equal(reloaded, true, paseoHome);
+    assert.deepEqual(calls[0].args, ["--home", expected, "reload"]);
+    assert.equal(calls[0].options.shell, true);
+  }
+});
+
+test("outside Windows the reload is spawned directly and the path is not quoted", async () => {
+  const calls = [];
+  const reloaded = await syncModule.defaultReloadFn("/home/john doe/.paseo", { spawnFn: fakeSpawn(calls), platform: "linux" });
+  assert.equal(reloaded, true);
+  assert.deepEqual(calls[0].args, ["--home", "/home/john doe/.paseo", "reload"], "no shell means no quoting");
+  assert.equal(calls[0].options.shell, false);
+  // No home given means the CLI uses its own default: no --home argument at all.
+  await syncModule.defaultReloadFn("", { spawnFn: fakeSpawn(calls), platform: "linux" });
+  assert.deepEqual(calls[1].args, ["reload"]);
+});
+
+test("a reload that cannot start or exits non-zero is still reported as not reloaded", async () => {
+  const failing = (command, args) => {
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit("error", new Error("spawn paseo ENOENT")));
+    return child;
+  };
+  assert.equal(await syncModule.defaultReloadFn("C:\\John Doe\\.paseo", { spawnFn: failing, platform: "win32" }), false);
+  const calls = [];
+  assert.equal(await syncModule.defaultReloadFn("C:\\John Doe\\.paseo", { spawnFn: fakeSpawn(calls, 1), platform: "win32" }), false);
+
+  await writeFile(sourcePath, "# 协作原则\n", "utf8");
+  const result = await syncCollaborationPrompt(
+    { source: sourcePath, paseoHome },
+    { spawnFn: fakeSpawn(calls, 1), platform: "win32" },
+  );
+  assert.equal(result.changed, true, "the written config is reported as changed");
+  assert.equal(result.reloaded, false);
 });

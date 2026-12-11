@@ -63,13 +63,17 @@ function describeJsonShape(value) {
   return typeof value === "object" ? "对象" : `${typeof value} 类型的值`;
 }
 
+/**
+ * Writes the collaboration prompt into the daemon config and reloads that daemon.
+ * `deps` carries what the tests inject: `spawnFn` and `platform` for the default reload.
+ */
 export async function syncCollaborationPrompt(options, deps = {}) {
   const sourcePath = (options.source ?? path.join(os.homedir(), ".agent-evolver", "pack", "COLLABORATION.md"));
   const paseoHome = (options.paseoHome ?? process.env.PASEO_HOME) || path.join(os.homedir(), ".paseo");
   const configPath = path.join(paseoHome, "config.json");
   const dryRun = options.dryRun ?? false;
   const noReload = options.noReload ?? false;
-  const reloadFn = options.reloadFn ?? defaultReloadFn;
+  const reloadFn = options.reloadFn ?? ((home) => defaultReloadFn(home, deps));
 
   if (!(await fileExists(sourcePath))) {
     throw new Error(`source 文件不存在：${sourcePath}`);
@@ -152,13 +156,32 @@ export async function syncCollaborationPrompt(options, deps = {}) {
   };
 }
 
-async function defaultReloadFn(paseoHome) {
+/**
+ * Quotes one argument for the Windows shell. With `shell: true` Node only joins the arguments
+ * with spaces, so a value such as `C:\Users\John Doe\.paseo` would arrive cut in two. Inside
+ * double quotes cmd.exe treats its metacharacters as literals; the command line is then parsed
+ * by the Windows argv rules, which read a backslash before a quote, or at the end of a quoted
+ * value, as an escape, so those backslashes are doubled. A `%name%` in the value is still
+ * expanded by cmd.exe; a Paseo home directory is not expected to contain one.
+ */
+export function quoteWindowsCmdArg(value) {
+  if (value !== "" && !/[\s"&|<>^()]/.test(value)) return value;
+  const escaped = value
+    .replace(/(\\*)"/g, (_match, slashes) => `${slashes}${slashes}\\"`)
+    .replace(/\\+$/, (slashes) => slashes + slashes);
+  return `"${escaped}"`;
+}
+
+/**
+ * Reloads the daemon that owns `paseoHome`. `spawnFn` and `platform` are injected by tests;
+ * outside Windows `paseo` is started directly, so no quoting applies. Resolves to false when
+ * `paseo` cannot be started or exits non-zero; it never rejects.
+ */
+export async function defaultReloadFn(paseoHome, { spawnFn = spawn, platform = process.platform } = {}) {
+  const shell = platform === "win32";
+  const args = paseoHome ? ["--home", shell ? quoteWindowsCmdArg(paseoHome) : paseoHome, "reload"] : ["reload"];
   return new Promise((resolve) => {
-    const child = spawn(
-      "paseo",
-      paseoHome ? ["--home", paseoHome, "reload"] : ["reload"],
-      { stdio: "ignore", shell: process.platform === "win32" },
-    );
+    const child = spawnFn("paseo", args, { stdio: "ignore", shell });
     child.on("error", () => resolve(false));
     child.on("close", (code) => resolve(code === 0));
   });
