@@ -10,40 +10,39 @@ import type { PluginLifecycleRegistration } from "@getpaseo/plugin/server";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
 
 /**
- * Timely delivery of queued sub-session results to the cross-host controller.
+ * Timely delivery of queued sub-session results to the cross-host controller (interrupt only).
  *
- * While a controller turn is running, Paseo can only queue messages from executors that did not
- * negotiate `prompt.steer` (e.g. the builtin antigravity provider). This module promotes those
- * queued agent results so the controller sees them promptly instead of waiting for the turn to end.
+ * Paseo already steers finish notifications into a running turn when the executor supports it:
+ * a finish report is enqueued with `activeTurnBehavior: "steer"`
+ * (`@getpaseo/server .../agent/finish-subscriptions/index.js:237-238`), and when the recipient is
+ * running but cannot steer, that steer is downgraded to a plain queue with `urgency=null`
+ * (`.../agent/agent-messages/delivery.js:896-898`). So an agent-sourced item that is STILL queued
+ * while the controller runs is exactly one the executor cannot insert; steerable executors need no
+ * plugin action at all. There is therefore no steer probe and no steer delivery path here.
  *
- * Everything here is built on public SDK surface only:
- * - Queue handle `list / subscribe / promote` and the `QueuedAgentMessagePayload` shape
- *   (`@getpaseo/client/dist/index.d.ts:355-369`, `@getpaseo/protocol/dist/messages.d.ts:3313-3485`).
- * - `promote` returns `{promoted:true}` or `{promoted:false, reason:"not_found"|"already_dispatching"}`
- *   (`@getpaseo/client/dist/daemon-client-core.js:2953-2972`).
- * - Timeline subscription delivering `tool_call` items with `running/completed/failed/canceled`
- *   status (`@getpaseo/client/dist/index.d.ts:296-319`,
- *   `@getpaseo/protocol/dist/agent-types.d.ts:309-325`). A terminal tool call is flushed to
- *   subscribers immediately (`@getpaseo/server .../agent-stream-coalescer.js:12-14,42-44`), which is
- *   the public "between tool calls" signal.
- * - Agent snapshot `status` / `provider` via the agent_update subscription
- *   (`@getpaseo/client/dist/index.js:561-569`).
+ * The plugin only interrupts, and only for items stuck past a grace window (to avoid racing Paseo's
+ * automatic steer). Delivery uses the public queue handle `promote(target, "interrupt")`
+ * (`@getpaseo/client/dist/index.d.ts:355-369`,
+ * `@getpaseo/client/dist/daemon-client-core.js:2953-2972`). An explicit promote is Paseo's "send now":
+ * it marks every queued item with `seq <= target` urgent, un-holds them and sets `promoted=true`
+ * (`.../agent-messages/internal/sqlite-store.js:281-289`, `delivery.js:1067-1074`), which makes
+ * `sweepsHumanQueued`/`replaceActiveTurn` true and releases the whole prefix in order — including
+ * user-queued messages (`delivery.js:15,534-541,546-547`). The controller has accepted that inherent
+ * "send now" semantics. To respect a user Stop, the target never crosses a held item: held items are
+ * only produced by Stop (`delivery.js:777-787`) and cleared by a later prompt (`reopenHeld`,
+ * `delivery.js:789`), so we pick the largest-seq candidate with no held item at or before it, and
+ * deliver nothing when a held item precedes the earliest candidate.
  *
- * Steer capability has no public flag (`AgentCapabilityFlags` carries no steer bit,
- * `@getpaseo/protocol/dist/agent-types.d.ts:156-168`; the daemon's `canSteer` reads the private
- * `session.steerActiveTurn`, `agent-manager.js:825-826`, offered only when `prompt.steer` was
- * negotiated, `plugin-provider.js:1280-1285`). Following the dispatch, we therefore probe: promote
- * the earliest candidate with `steer` and watch the public queue state. A non-steering provider
- * keeps the item queued (the daemon clears the urgency and returns false,
- * `agent-messages/delivery.js:546-551,896-898`); a steering provider moves it to `dispatching` and
- * then removes it. Concluding "steer" requires positive evidence (the item left the queue);
- * concluding "interrupt" is the conservative default after a bounded settle wait. Misclassifying a
- * steerable executor as non-steer only switches delivery to interrupt, which is still correct and
- * timely, so the probe is safe.
+ * Tool-call gaps come from the public timeline subscription: a terminal `tool_call`
+ * (`completed/failed/canceled`) is flushed to subscribers immediately
+ * (`.../agent/agent-stream-coalescer.js:12-14,42-44`; item shape
+ * `@getpaseo/protocol/dist/agent-types.d.ts:309-325`).
  */
 
-/** Bounded wait before a steer probe that never left the queue is treated as downgraded. */
-const STEER_PROBE_SETTLE_MS = 2000;
+/** Grace before a still-queued item is treated as stuck (lets Paseo's automatic steer win first). */
+const STUCK_GRACE_MS = 3000;
+/** Fixed backoff before retrying a promote that threw (result unknown). Never a tight loop. */
+const RETRY_BACKOFF_MS = 5000;
 
 type TimerHandle = unknown;
 
@@ -62,21 +61,17 @@ export interface NotificationDelivery {
   dispose(): void;
 }
 
-type DeliveryMode = "unknown" | "steer" | "interrupt";
-
 interface ControllerState {
   agentId: string;
   handle: PaseoAgentHandle;
-  mode: DeliveryMode;
   running: boolean;
-  provider: string | null;
   items: PaseoAgentQueueItem[];
-  inFlight: { messageId: string; behavior: "steer" | "interrupt" } | null;
-  steerWatch: { messageId: string; timer: TimerHandle | null } | null;
+  inFlight: { messageId: string } | null;
   attemptedInterrupt: Set<string>;
   /** Items the daemon reported gone/dispatching; skipped until the next fresh queue snapshot. */
   staleSkip: Set<string>;
   forceTimer: TimerHandle | null;
+  retryTimer: TimerHandle | null;
   cleanups: Array<() => void>;
   disposed: boolean;
 }
@@ -95,14 +90,21 @@ function candidates(state: ControllerState): PaseoAgentQueueItem[] {
     .sort((a, b) => a.seq - b.seq);
 }
 
-function earliestInterruptCandidate(state: ControllerState): PaseoAgentQueueItem | undefined {
-  return candidates(state).find((item) => !state.attemptedInterrupt.has(item.id));
+function isStuck(state: ControllerState, item: PaseoAgentQueueItem, now: number): boolean {
+  return now - Date.parse(item.enqueuedAt) >= STUCK_GRACE_MS;
 }
 
-/** The probed item is delivered once it is dispatching or has left the queue entirely. */
-function leftQueue(state: ControllerState, messageId: string): boolean {
-  const item = state.items.find((entry) => entry.id === messageId);
-  return !item || item.state !== "queued";
+/**
+ * The interrupt target: the largest-seq candidate that no held item precedes (seq <= target), and
+ * that has not already been attempted. Promoting it sweeps every earlier queued item in order.
+ * Undefined when a held item precedes the earliest candidate (respect the user's Stop).
+ */
+function targetCandidate(state: ControllerState): PaseoAgentQueueItem | undefined {
+  const heldSeqs = state.items.filter((item) => item.held === true).map((item) => item.seq);
+  const eligible = candidates(state).filter(
+    (item) => !state.attemptedInterrupt.has(item.id) && !heldSeqs.some((seq) => seq <= item.seq),
+  );
+  return eligible[eligible.length - 1];
 }
 
 export function createNotificationDelivery(deps: NotificationDeliveryDeps): NotificationDelivery {
@@ -116,7 +118,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
 
   const enabled = () => deps.getSettings().notificationDeliveryEnabled === true;
   const forceWaitMs = () => deps.getSettings().notificationForceWaitSeconds * 1000;
-  const busy = (state: ControllerState) => state.inFlight !== null || state.steerWatch !== null;
+  const busy = (state: ControllerState) => state.inFlight !== null || state.retryTimer !== null;
 
   function clearForceTimer(state: ControllerState): void {
     if (state.forceTimer !== null) {
@@ -125,87 +127,21 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     }
   }
 
-  function cancelSteerWatch(state: ControllerState): void {
-    if (state.steerWatch) {
-      if (state.steerWatch.timer !== null) clearTimer(state.steerWatch.timer);
-      state.steerWatch = null;
+  function clearRetryTimer(state: ControllerState): void {
+    if (state.retryTimer !== null) {
+      clearTimer(state.retryTimer);
+      state.retryTimer = null;
     }
-  }
-
-  function concludeSteer(state: ControllerState): void {
-    cancelSteerWatch(state);
-    state.mode = "steer";
-    evaluate(state);
-  }
-
-  function concludeInterrupt(state: ControllerState): void {
-    cancelSteerWatch(state);
-    state.mode = "interrupt";
-    evaluate(state);
-  }
-
-  function armSteerWatch(state: ControllerState, messageId: string): void {
-    state.steerWatch = { messageId, timer: null };
-    // The removal may already be reflected in the latest snapshot; settle immediately if so.
-    if (leftQueue(state, messageId)) {
-      concludeSteer(state);
-      return;
-    }
-    state.steerWatch.timer = setTimer(() => {
-      if (!state.steerWatch || state.steerWatch.messageId !== messageId) return;
-      if (leftQueue(state, messageId)) concludeSteer(state);
-      else concludeInterrupt(state);
-    }, STEER_PROBE_SETTLE_MS);
-  }
-
-  async function doPromote(state: ControllerState, messageId: string, behavior: "steer" | "interrupt"): Promise<void> {
-    try {
-      const result = await state.handle.queue.promote(messageId, behavior);
-      state.inFlight = null;
-      if (state.disposed) return;
-      if (!result.promoted) {
-        // not_found / already_dispatching: already handled elsewhere; never an error. Skip the item
-        // until the next fresh queue snapshot so a stale local view cannot cause a retry loop.
-        state.staleSkip.add(messageId);
-        evaluate(state);
-        return;
-      }
-      if (behavior === "steer") {
-        armSteerWatch(state, messageId);
-      } else {
-        evaluate(state);
-      }
-    } catch {
-      state.inFlight = null;
-      if (!state.disposed) evaluate(state);
-    }
-  }
-
-  function trySteer(state: ControllerState): void {
-    if (state.disposed || !enabled() || !state.running || busy(state)) return;
-    const target = candidates(state)[0];
-    if (!target) return;
-    state.inFlight = { messageId: target.id, behavior: "steer" };
-    void doPromote(state, target.id, "steer");
-  }
-
-  function tryInterrupt(state: ControllerState): void {
-    if (state.disposed || !enabled() || !state.running || busy(state)) return;
-    if (state.mode !== "interrupt") return;
-    const target = earliestInterruptCandidate(state);
-    if (!target) return;
-    // Mark before the call so the same item is never interrupted twice, even across re-evaluation.
-    state.attemptedInterrupt.add(target.id);
-    state.inFlight = { messageId: target.id, behavior: "interrupt" };
-    void doPromote(state, target.id, "interrupt");
   }
 
   function armForceTimer(state: ControllerState): void {
     clearForceTimer(state);
-    if (state.disposed || !enabled() || !state.running || state.mode !== "interrupt") return;
-    const target = earliestInterruptCandidate(state);
-    if (!target) return;
-    const deadline = Date.parse(target.enqueuedAt) + forceWaitMs();
+    if (state.disposed || !enabled() || !state.running) return;
+    const target = targetCandidate(state);
+    const earliest = candidates(state)[0];
+    if (!target || !earliest) return;
+    // The longest-waiting (earliest) candidate decides when to force; by then it is well past grace.
+    const deadline = Date.parse(earliest.enqueuedAt) + forceWaitMs();
     const delay = Math.max(0, deadline - now());
     state.forceTimer = setTimer(() => {
       state.forceTimer = null;
@@ -220,15 +156,47 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       clearForceTimer(state);
       return;
     }
-    if (candidates(state).length === 0) {
-      clearForceTimer(state);
-      return;
-    }
-    if (state.mode === "interrupt") {
-      // Wait for the next tool gap or the force deadline; do not interrupt on mere appearance.
-      armForceTimer(state);
-    } else {
-      trySteer(state);
+    armForceTimer(state);
+  }
+
+  function tryInterrupt(state: ControllerState): boolean {
+    if (state.disposed || !enabled() || !state.running || busy(state)) return false;
+    const cands = candidates(state);
+    const stuckExists = cands.some((item) => !state.attemptedInterrupt.has(item.id) && isStuck(state, item, now()));
+    if (!stuckExists) return false;
+    const target = targetCandidate(state);
+    if (!target) return false;
+    // Mark before the call so the same item is not re-picked while in flight; removed again on throw.
+    state.attemptedInterrupt.add(target.id);
+    state.inFlight = { messageId: target.id };
+    void doPromote(state, target.id);
+    return true;
+  }
+
+  async function doPromote(state: ControllerState, messageId: string): Promise<void> {
+    try {
+      const result = await state.handle.queue.promote(messageId, "interrupt");
+      state.inFlight = null;
+      if (state.disposed) return;
+      if (!result.promoted) {
+        // not_found / already_dispatching: already handled elsewhere; never an error. Skip the item
+        // until the next fresh queue snapshot so a stale local view cannot cause a retry loop.
+        state.staleSkip.add(messageId);
+        evaluate(state);
+        return;
+      }
+      evaluate(state);
+    } catch {
+      // Result unknown (e.g. daemon timeout/disconnect): do not permanently give up the item.
+      state.inFlight = null;
+      state.attemptedInterrupt.delete(messageId);
+      if (state.disposed) return;
+      clearRetryTimer(state);
+      // Fixed backoff; busy() blocks any other promote until this fires, so no tight retry loop.
+      state.retryTimer = setTimer(() => {
+        state.retryTimer = null;
+        tryInterrupt(state);
+      }, RETRY_BACKOFF_MS);
     }
   }
 
@@ -236,10 +204,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     if (state.disposed) return;
     state.items = queueState.items;
     state.staleSkip.clear();
-    if (state.steerWatch && leftQueue(state, state.steerWatch.messageId)) {
-      concludeSteer(state);
-      return;
-    }
     evaluate(state);
   }
 
@@ -253,31 +217,15 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     tryInterrupt(state);
   }
 
-  function resetForProviderChange(state: ControllerState): void {
-    state.mode = "unknown";
-    state.attemptedInterrupt.clear();
-    state.staleSkip.clear();
-    clearForceTimer(state);
-    cancelSteerWatch(state);
-  }
-
   function onAgentUpdate(state: ControllerState, update: PaseoAgentUpdate): void {
     if (state.disposed) return;
     if (update.kind === "remove") {
       untrack(state.agentId);
       return;
     }
-    const agent = update.agent;
-    if (agent.provider !== state.provider) {
-      state.provider = agent.provider;
-      resetForProviderChange(state);
-    }
-    state.running = agent.status === "running";
+    state.running = update.agent.status === "running";
     if (!state.running) {
-      clearForceTimer(state);
-      cancelSteerWatch(state);
-      state.attemptedInterrupt.clear();
-      state.inFlight = null;
+      perTurnCleanup(state);
     } else {
       evaluate(state);
     }
@@ -285,7 +233,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
 
   function perTurnCleanup(state: ControllerState): void {
     clearForceTimer(state);
-    cancelSteerWatch(state);
+    clearRetryTimer(state);
     state.attemptedInterrupt.clear();
     state.inFlight = null;
   }
@@ -296,7 +244,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     controllers.delete(agentId);
     state.disposed = true;
     clearForceTimer(state);
-    cancelSteerWatch(state);
+    clearRetryTimer(state);
     for (const cleanup of state.cleanups) {
       try {
         cleanup();
@@ -315,15 +263,13 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     const state: ControllerState = {
       agentId,
       handle,
-      mode: "unknown",
       running: false,
-      provider: null,
       items: [],
       inFlight: null,
-      steerWatch: null,
       attemptedInterrupt: new Set(),
       staleSkip: new Set(),
       forceTimer: null,
+      retryTimer: null,
       cleanups: [],
       disposed: false,
     };
@@ -339,7 +285,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       .then(() => {
         if (state.disposed) return;
         state.running = handle.status === "running";
-        state.provider = handle.current()?.provider ?? null;
         evaluate(state);
       })
       .catch(() => {

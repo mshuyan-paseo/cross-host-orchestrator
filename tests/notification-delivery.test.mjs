@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { createNotificationDelivery } from "../server/notification-delivery.ts";
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+const GRACE = 3000;
+const BACKOFF = 5000;
 
 function createClock() {
   let current = 0;
@@ -59,7 +61,7 @@ function makeHandle(agentId, promote) {
   const queueListeners = new Set();
   const timelineListeners = new Set();
   const updateListeners = new Set();
-  let snapshot = { id: agentId, provider: "claude", status: "idle" };
+  let snapshot = { id: agentId, provider: "antigravity", status: "idle" };
   const handle = {
     id: agentId,
     get status() {
@@ -112,7 +114,7 @@ function createHarness(opts = {}) {
   const promoteFn =
     opts.promote ??
     (async (agentId, messageId, behavior) => {
-      promoteCalls.push({ agentId, messageId, behavior });
+      promoteCalls.push({ agentId, messageId, behavior, at: clock.now() });
       return { promoted: true };
     });
   const paseo = {
@@ -156,112 +158,173 @@ function createHarness(opts = {}) {
   };
 }
 
-async function runningController(harness, agentId, provider = "claude") {
+async function runningController(harness, agentId) {
   harness.track(agentId);
   await flush();
   const controller = harness.controller(agentId);
-  controller.emitUpdate({ kind: "upsert", agent: { id: agentId, provider, status: "running" } });
+  controller.emitUpdate({ kind: "upsert", agent: { id: agentId, provider: "antigravity", status: "running" } });
   await flush();
   return controller;
 }
 
 function toolGap(callId = "call-1") {
-  return { agentId: "agent-1", event: { type: "timeline", item: { type: "tool_call", callId, name: "pwsh", status: "completed", detail: { type: "shell", command: "x" }, error: null }, provider: "claude" } };
+  return { agentId: "agent-1", event: { type: "timeline", item: { type: "tool_call", callId, name: "pwsh", status: "completed", detail: { type: "shell", command: "x" }, error: null }, provider: "antigravity" } };
 }
 
-test("steer-capable controller steers each candidate as it appears", async () => {
+const interrupts = (harness) => harness.promoteCalls.filter((c) => c.behavior === "interrupt");
+
+test("candidates within the grace window are not acted on", async () => {
   const harness = createHarness();
   const controller = await runningController(harness, "agent-1");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
-  assert.deepEqual(harness.promoteCalls.map((c) => [c.messageId, c.behavior]), [["a", "steer"]]);
-  // Deliver `a` into the turn: it leaves the queue, confirming steer capability.
-  controller.emitQueue({ held: false, items: [] });
+  controller.emitTimeline(toolGap()); // gap inside grace
+  harness.clock.advance(GRACE - 1);
+  controller.emitTimeline(toolGap("call-2"));
   await flush();
-  controller.emitQueue({ held: false, items: [qItem("b", { seq: 2 })] });
-  await flush();
-  assert.deepEqual(harness.promoteCalls.map((c) => [c.messageId, c.behavior]), [["a", "steer"], ["b", "steer"]]);
+  assert.equal(harness.promoteCalls.length, 0);
   harness.delivery.dispose();
 });
 
-test("only one in-flight promote: a second candidate waits until the first settles", async () => {
+test("a steerable item that leaves within grace triggers no action", async () => {
   const harness = createHarness();
   const controller = await runningController(harness, "agent-1");
-  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 }), qItem("b", { seq: 2 })] });
-  await flush();
-  assert.deepEqual(harness.promoteCalls.map((c) => c.messageId), ["a"]);
-  controller.emitQueue({ held: false, items: [qItem("b", { seq: 2 })] });
-  await flush();
-  assert.deepEqual(harness.promoteCalls.map((c) => c.messageId), ["a", "b"]);
-  harness.delivery.dispose();
-});
-
-test("non-steer controller interrupts at the next tool gap", async () => {
-  const harness = createHarness();
-  const controller = await runningController(harness, "agent-1", "antigravity");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
-  // Probe steer stays queued; after the settle window it is downgraded to interrupt mode.
-  harness.clock.advance(2000);
-  await flush();
-  assert.equal(harness.promoteCalls.filter((c) => c.behavior === "interrupt").length, 0);
+  harness.clock.advance(1000);
+  controller.emitQueue({ held: false, items: [] }); // Paseo auto-steered it away
+  harness.clock.advance(200000);
   controller.emitTimeline(toolGap());
   await flush();
-  assert.deepEqual(harness.promoteCalls.filter((c) => c.behavior === "interrupt").map((c) => c.messageId), ["a"]);
+  assert.equal(harness.promoteCalls.length, 0);
   harness.delivery.dispose();
 });
 
-test("non-steer controller force-interrupts after the configured wait when no gap occurs", async () => {
+test("after grace, delivery waits for a tool gap", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  await flush();
+  assert.equal(interrupts(harness).length, 0, "no interrupt before a gap");
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  harness.delivery.dispose();
+});
+
+test("with no gap, force delivery fires at enqueuedAt + wait seconds", async () => {
   const harness = createHarness({ settings: { notificationForceWaitSeconds: 120 } });
-  const controller = await runningController(harness, "agent-1", "antigravity");
+  const controller = await runningController(harness, "agent-1");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
   await flush();
-  harness.clock.advance(2000); // probe settles to interrupt
+  harness.clock.advance(GRACE);
   await flush();
-  assert.equal(harness.promoteCalls.filter((c) => c.behavior === "interrupt").length, 0);
-  harness.clock.advance(118000); // reach enqueuedAt + 120s
+  assert.equal(interrupts(harness).length, 0);
+  harness.clock.advance(120000 - GRACE);
   await flush();
-  assert.deepEqual(harness.promoteCalls.filter((c) => c.behavior === "interrupt").map((c) => c.messageId), ["a"]);
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
   harness.delivery.dispose();
 });
 
-test("force wait is measured from enqueuedAt and respects a custom setting", async () => {
+test("force wait respects a custom setting and is measured from enqueuedAt", async () => {
   const harness = createHarness({ settings: { notificationForceWaitSeconds: 30 } });
-  const controller = await runningController(harness, "agent-1", "antigravity");
-  // Enqueued 10s before the clock origin so only 20s of waiting remain.
+  const controller = await runningController(harness, "agent-1");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(-10000).toISOString() })] });
   await flush();
-  harness.clock.advance(2000);
+  harness.clock.advance(19999); // enqueuedAt(-10000) + 30000 = 20000
   await flush();
-  harness.clock.advance(17999);
-  await flush();
-  assert.equal(harness.promoteCalls.filter((c) => c.behavior === "interrupt").length, 0);
+  assert.equal(interrupts(harness).length, 0);
   harness.clock.advance(1);
   await flush();
-  assert.deepEqual(harness.promoteCalls.filter((c) => c.behavior === "interrupt").map((c) => c.messageId), ["a"]);
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
   harness.delivery.dispose();
 });
 
-test("only agent-sourced queued items are promoted; user/held/dispatching are untouched", async () => {
+test("multiple candidates produce one interrupt targeting the largest seq", async () => {
   const harness = createHarness();
-  const controller = await runningController(harness, "agent-1", "antigravity");
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 }), qItem("b", { seq: 2 }), qItem("c", { seq: 3 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  const list = interrupts(harness);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].messageId, "c");
+  assert.equal(list[0].behavior, "interrupt");
+  harness.delivery.dispose();
+});
+
+test("a user item interspersed among candidates still yields one interrupt at the largest candidate seq", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({
+    held: false,
+    items: [qItem("a", { seq: 1 }), qItem("u", { seq: 2, kind: "user" }), qItem("b", { seq: 3, kind: "agent_message" })],
+  });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  const list = interrupts(harness);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].messageId, "b");
+  assert.ok(!harness.promoteCalls.some((c) => c.messageId === "u"), "the user item is never the promote target");
+  harness.delivery.dispose();
+});
+
+test("a held item before some candidates caps the target to the largest candidate before it", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({
+    held: false,
+    items: [qItem("a", { seq: 1 }), qItem("h", { seq: 2, held: true }), qItem("b", { seq: 3 })],
+  });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  const list = interrupts(harness);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].messageId, "a", "must not cross the held item at seq 2");
+  harness.delivery.dispose();
+});
+
+test("a held item before the earliest candidate blocks delivery entirely", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("h", { seq: 1, held: true }), qItem("a", { seq: 2 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  harness.clock.advance(200000); // force deadline too
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0);
+  harness.delivery.dispose();
+});
+
+test("only agent-sourced queued items are targets; user/held/dispatching/change_request are never promoted", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
   controller.emitQueue({
     held: false,
     items: [
       qItem("user-1", { seq: 1, kind: "user" }),
-      qItem("held-1", { seq: 2, held: true }),
-      qItem("dispatching-1", { seq: 3, state: "dispatching" }),
-      qItem("cr-1", { seq: 4, kind: "change_request_update" }),
-      qItem("ok-1", { seq: 5, kind: "agent_message" }),
+      qItem("ok-1", { seq: 2, kind: "agent_message" }),
+      qItem("held-1", { seq: 3, held: true }),
+      qItem("dispatching-1", { seq: 4, state: "dispatching" }),
+      qItem("cr-1", { seq: 5, kind: "change_request_update" }),
     ],
   });
   await flush();
-  harness.clock.advance(2000);
-  await flush();
+  harness.clock.advance(GRACE);
   controller.emitTimeline(toolGap());
   await flush();
-  const interrupted = harness.promoteCalls.filter((c) => c.behavior === "interrupt");
-  assert.deepEqual(interrupted.map((c) => c.messageId), ["ok-1"]);
+  const list = interrupts(harness);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].messageId, "ok-1");
   assert.ok(!harness.promoteCalls.some((c) => ["user-1", "held-1", "dispatching-1", "cr-1"].includes(c.messageId)));
   harness.delivery.dispose();
 });
@@ -270,55 +333,41 @@ test("not_found and already_dispatching are treated as handled without error", a
   for (const reason of ["not_found", "already_dispatching"]) {
     const harness = createHarness({
       promote: async (agentId, messageId, behavior) => {
-        harness.promoteCalls.push({ agentId, messageId, behavior });
+        harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
         return { promoted: false, reason };
       },
     });
     const controller = await runningController(harness, "agent-1");
     controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
     await flush();
+    harness.clock.advance(GRACE);
+    controller.emitTimeline(toolGap());
+    await flush();
     assert.equal(harness.promoteCalls.length, 1);
-    // The item is gone/dispatching elsewhere; a follow-up empty queue must not throw or loop.
     controller.emitQueue({ held: false, items: [] });
+    harness.clock.advance(200000);
     await flush();
     assert.equal(harness.promoteCalls.length, 1);
     harness.delivery.dispose();
   }
 });
 
-test("multiple candidates produce a single interrupt targeting the earliest", async () => {
+test("the same item is not interrupted twice while it stays queued", async () => {
   const harness = createHarness();
-  const controller = await runningController(harness, "agent-1", "antigravity");
-  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 }), qItem("b", { seq: 2 }), qItem("c", { seq: 3 })] });
-  await flush();
-  harness.clock.advance(2000);
-  await flush();
-  controller.emitTimeline(toolGap());
-  await flush();
-  const interrupted = harness.promoteCalls.filter((c) => c.behavior === "interrupt");
-  assert.equal(interrupted.length, 1);
-  assert.equal(interrupted[0].messageId, "a");
-  harness.delivery.dispose();
-});
-
-test("the same item is never interrupted twice", async () => {
-  const harness = createHarness();
-  const controller = await runningController(harness, "agent-1", "antigravity");
+  const controller = await runningController(harness, "agent-1");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
-  harness.clock.advance(2000);
-  await flush();
+  harness.clock.advance(GRACE);
   controller.emitTimeline(toolGap());
   await flush();
-  // Item stays queued (e.g. handed back); further gaps must not re-interrupt it.
   controller.emitTimeline(toolGap("call-2"));
   controller.emitTimeline(toolGap("call-3"));
   await flush();
-  assert.equal(harness.promoteCalls.filter((c) => c.behavior === "interrupt").length, 1);
+  assert.equal(interrupts(harness).length, 1);
   harness.delivery.dispose();
 });
 
-test("idle controller is not intervened; Paseo delivers on its own", async () => {
+test("idle controller is not intervened", async () => {
   const harness = createHarness();
   harness.track("agent-1");
   await flush();
@@ -333,13 +382,139 @@ test("idle controller is not intervened; Paseo delivers on its own", async () =>
   harness.delivery.dispose();
 });
 
+test("disabling the setting stops all intervention", async () => {
+  const harness = createHarness({ settings: { notificationDeliveryEnabled: false } });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(200000);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0);
+  assert.equal(harness.clock.pending(), 0);
+  harness.delivery.dispose();
+});
+
+test("untracked (non-controller) sessions are never affected", async () => {
+  const harness = createHarness();
+  await runningController(harness, "agent-1");
+  await harness.fireHook("agent.turn.after", { agent: { id: "other" }, turnId: "t", outcome: { kind: "completed" } });
+  await harness.fireHook("agent.close.after", { agent: { id: "other" } });
+  assert.equal(harness.controller("other"), undefined);
+  assert.equal(harness.promoteCalls.length, 0);
+  harness.delivery.dispose();
+});
+
+test("a promote exception retries after the fixed backoff and then succeeds", async () => {
+  let calls = 0;
+  const harness = createHarness({
+    promote: async (agentId, messageId, behavior) => {
+      harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
+      calls++;
+      if (calls === 1) throw new Error("daemon timeout");
+      return { promoted: true };
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1);
+  harness.clock.advance(BACKOFF - 1);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1, "no retry before the backoff elapses");
+  harness.clock.advance(1);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 2);
+  assert.ok(harness.promoteCalls[1].at - harness.promoteCalls[0].at >= BACKOFF);
+  harness.delivery.dispose();
+});
+
+test("consecutive exceptions retry no faster than the backoff (no tight loop)", async () => {
+  const harness = createHarness({
+    promote: async (agentId, messageId, behavior) => {
+      harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
+      throw new Error("daemon unavailable");
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  for (let i = 0; i < 3; i++) {
+    harness.clock.advance(BACKOFF - 1);
+    await flush();
+    const before = harness.promoteCalls.length;
+    harness.clock.advance(1);
+    await flush();
+    assert.equal(harness.promoteCalls.length, before + 1, "exactly one retry per backoff window");
+  }
+  for (let i = 1; i < harness.promoteCalls.length; i++) {
+    assert.ok(harness.promoteCalls[i].at - harness.promoteCalls[i - 1].at >= BACKOFF);
+  }
+  harness.delivery.dispose();
+});
+
+test("an exception followed by not_found on retry settles without error", async () => {
+  let calls = 0;
+  const harness = createHarness({
+    promote: async (agentId, messageId, behavior) => {
+      harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
+      calls++;
+      if (calls === 1) throw new Error("daemon timeout");
+      return { promoted: false, reason: "not_found" };
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  harness.clock.advance(BACKOFF);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 2);
+  harness.clock.advance(200000);
+  controller.emitTimeline(toolGap("call-2"));
+  await flush();
+  assert.equal(harness.promoteCalls.length, 2, "not_found closes the item; no further retries");
+  harness.delivery.dispose();
+});
+
+test("a turn ending during backoff clears the retry timer", async () => {
+  const harness = createHarness({
+    promote: async (agentId, messageId, behavior) => {
+      harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
+      throw new Error("daemon timeout");
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.ok(harness.clock.pending() > 0, "a retry timer is armed");
+  await harness.fireHook("agent.turn.after", { agent: { id: "agent-1" }, turnId: "t", outcome: { kind: "completed" } });
+  await flush();
+  assert.equal(harness.clock.pending(), 0);
+  harness.clock.advance(BACKOFF * 2);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1, "no retry after the turn ended");
+  harness.delivery.dispose();
+});
+
 test("turn end, close and archive clear timers and subscriptions", async () => {
   for (const hook of ["agent.turn.after", "agent.close.after", "agent.archive.after"]) {
     const harness = createHarness();
-    const controller = await runningController(harness, "agent-1", "antigravity");
+    const controller = await runningController(harness, "agent-1");
     controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
     await flush();
-    harness.clock.advance(2000); // interrupt mode, force timer armed
+    harness.clock.advance(GRACE);
     await flush();
     assert.ok(harness.clock.pending() > 0, "a force timer should be armed before cleanup");
     await harness.fireHook(hook, { agent: { id: "agent-1" }, turnId: "t", outcome: { kind: "completed" }, archivedAt: new Date().toISOString() });
@@ -355,10 +530,10 @@ test("turn end, close and archive clear timers and subscriptions", async () => {
 
 test("dispose clears all timers, subscriptions and hooks", async () => {
   const harness = createHarness();
-  const controller = await runningController(harness, "agent-1", "antigravity");
+  const controller = await runningController(harness, "agent-1");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
-  harness.clock.advance(2000);
+  harness.clock.advance(GRACE);
   await flush();
   assert.ok(harness.clock.pending() > 0);
   harness.delivery.dispose();
@@ -366,62 +541,4 @@ test("dispose clears all timers, subscriptions and hooks", async () => {
   const counts = controller.listeners();
   assert.equal(counts.queue + counts.timeline + counts.update, 0);
   assert.equal(harness.hooks.length, 0);
-});
-
-test("untracked (non-controller) sessions are never affected", async () => {
-  const harness = createHarness();
-  await runningController(harness, "agent-1", "antigravity");
-  // Hooks for an untracked agent must be a no-op and must not create a handle.
-  await harness.fireHook("agent.turn.after", { agent: { id: "other" }, turnId: "t", outcome: { kind: "completed" } });
-  await harness.fireHook("agent.close.after", { agent: { id: "other" } });
-  assert.equal(harness.controller("other"), undefined);
-  assert.equal(harness.promoteCalls.length, 0);
-  harness.delivery.dispose();
-});
-
-test("disabling the setting stops all intervention", async () => {
-  const harness = createHarness({ settings: { notificationDeliveryEnabled: false } });
-  const controller = await runningController(harness, "agent-1", "antigravity");
-  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
-  await flush();
-  harness.clock.advance(200000);
-  controller.emitTimeline(toolGap());
-  await flush();
-  assert.equal(harness.promoteCalls.length, 0);
-  assert.equal(harness.clock.pending(), 0);
-  harness.delivery.dispose();
-});
-
-test("re-enabling the setting resumes delivery", async () => {
-  const harness = createHarness({ settings: { notificationDeliveryEnabled: false } });
-  const controller = await runningController(harness, "agent-1", "antigravity");
-  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
-  await flush();
-  assert.equal(harness.promoteCalls.length, 0);
-  harness.values.notificationDeliveryEnabled = true;
-  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
-  await flush();
-  assert.equal(harness.promoteCalls.length, 1);
-  harness.delivery.dispose();
-});
-
-test("a provider change resets the steer capability probe", async () => {
-  const harness = createHarness();
-  const controller = await runningController(harness, "agent-1", "claude");
-  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
-  await flush();
-  controller.emitQueue({ held: false, items: [] }); // steer confirmed
-  await flush();
-  assert.equal(harness.promoteCalls[0].behavior, "steer");
-  // Switch to a non-steering provider; the next candidate must be re-probed, not assumed steerable.
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
-  controller.emitQueue({ held: false, items: [qItem("b", { seq: 2 })] });
-  await flush();
-  assert.equal(harness.promoteCalls[1].behavior, "steer"); // probe again
-  harness.clock.advance(2000);
-  await flush();
-  controller.emitTimeline(toolGap());
-  await flush();
-  assert.ok(harness.promoteCalls.some((c) => c.messageId === "b" && c.behavior === "interrupt"));
-  harness.delivery.dispose();
 });

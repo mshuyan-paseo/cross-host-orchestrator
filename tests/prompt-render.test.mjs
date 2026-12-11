@@ -271,9 +271,10 @@ test("section nine item 2 covers recovery after result-delivery interrupts", () 
   const section = sectionNine();
   const item2 = section.split("\n2. ")[1].split("\n3. ")[0];
   assert.ok(item2.includes("**被结果投递打断后的恢复**"), "item 2 is the interrupt-recovery rule");
-  assert.ok(item2.includes("支持插入的执行器直接并入当前回合"), "item 2 describes steer delivery");
-  assert.ok(item2.includes("工具调用间隙打断当前回合"), "item 2 describes gap interrupts");
+  assert.ok(item2.includes("支持插入的执行器由 Paseo 直接并入当前回合"), "item 2 credits Paseo with auto-steer");
+  assert.ok(item2.includes("由插件在工具调用间隙打断当前回合"), "item 2 describes plugin gap interrupts");
   assert.ok(item2.includes("排队满 2 分钟则立即打断"), "item 2 describes the force deadline");
+  assert.ok(item2.includes("排在它之前的消息（包括用户排队的消息）按原顺序一并送达"), "item 2 states the send-now sweep semantics");
   assert.ok(item2.includes("`create_agent` / `send_agent_prompt`"), "item 2 names the calls to re-verify");
   assert.ok(item2.includes("`list_agents`、`get_agent_status`"), "item 2 names the readback tools");
   assert.ok(item2.includes("调用方中断不等于未执行"), "item 2 warns an interrupt is not proof of non-execution");
