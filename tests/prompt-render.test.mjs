@@ -185,6 +185,19 @@ test("remote model-switch guidance reflects 0.20.3 CLI agent update options", ()
   );
 });
 
+test("section four covers a create_agent call that times out or fails", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 四、")[1].split("# 五、")[0];
+  assert.ok(section.includes("逐个单路调用 `create_agent`"), "independent sessions on one host are created one at a time");
+  assert.ok(section.includes("严禁直接盲目重试"), "a timed-out create_agent must not be retried blindly");
+  assert.ok(section.includes("`list_hosts`"), "the link is checked through list_hosts first");
+  assert.ok(section.includes("`list_agents(serverId, workspaceId)`"), "the remote workspace is checked for a session that was created anyway");
+  assert.ok(section.includes("调用方超时不等于未创建"), "a caller timeout is not proof that nothing was created");
+  assert.ok(section.includes("**连续创建失败 2 次**"), "two failures in a row with the same config stop the controller");
+  assert.ok(section.includes("不无限盲试"), "the controller must report instead of retrying forever");
+  // The earlier items keep their numbering: section eight refers to "第四节第 3 条".
+  assert.ok(section.includes("3. **返工止损与升级**"), "the rework stop rule stays item 3");
+});
+
 test("archive_workspace is local-only and remote workspace archive goes through the paseo CLI", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
   const remoteClause = section.split("支持 `serverId`")[0];
