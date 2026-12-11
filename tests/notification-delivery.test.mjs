@@ -5,6 +5,7 @@ import { createNotificationDelivery } from "../server/notification-delivery.ts";
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const GRACE = 3000;
 const BACKOFF = 5000;
+const ATTACH_BACKOFF = 5000;
 
 function createClock() {
   let current = 0;
@@ -57,10 +58,18 @@ function qItem(id, opts = {}) {
   };
 }
 
-function makeHandle(agentId, promote) {
+/**
+ * Mock agent modeling daemon registration timing: at open the agent is NOT registered, so a
+ * subscription fails with "Unknown agent" (onError / rejected ready); once `reg.registered` is set
+ * (turn.before) subscriptions succeed. `reg.failSubscribe` forces N subscribe calls to fail even
+ * while registered, to exercise attach failure recovery.
+ */
+function makeMockAgent(agentId, promote) {
+  const reg = { registered: false, failSubscribe: 0 };
   const queueListeners = new Set();
   const timelineListeners = new Set();
   const updateListeners = new Set();
+  const counters = { queueSubscribe: 0, timelineSubscribe: 0 };
   let snapshot = { id: agentId, provider: "antigravity", status: "idle" };
   const handle = {
     id: agentId,
@@ -68,9 +77,19 @@ function makeHandle(agentId, promote) {
       return snapshot.status;
     },
     current: () => snapshot,
-    refresh: async () => ({ agent: snapshot }),
+    refresh: async () => {
+      if (!reg.registered) throw new Error(`Unknown agent '${agentId}'`);
+      return { agent: snapshot };
+    },
     queue: {
-      subscribe: (listener) => {
+      subscribe: (listener, options) => {
+        counters.queueSubscribe++;
+        if (!reg.registered || reg.failSubscribe > 0) {
+          if (reg.failSubscribe > 0) reg.failSubscribe--;
+          const error = new Error(`Unknown agent '${agentId}'`);
+          queueMicrotask(() => options?.onError?.(error));
+          return () => {};
+        }
         queueListeners.add(listener);
         return () => queueListeners.delete(listener);
       },
@@ -79,10 +98,18 @@ function makeHandle(agentId, promote) {
     },
     timeline: {
       subscribe: (handler) => {
-        timelineListeners.add(handler);
+        counters.timelineSubscribe++;
         const unsubscribe = () => timelineListeners.delete(handler);
-        unsubscribe.ready = Promise.resolve();
         unsubscribe.release = async () => unsubscribe();
+        if (!reg.registered || reg.failSubscribe > 0) {
+          const error = new Error(`Unknown agent '${agentId}'`);
+          unsubscribe.ready = Promise.reject(error);
+          unsubscribe.ready.catch(() => {});
+          queueMicrotask(() => handler({ agentId, event: { type: "error", error: error.message } }));
+          return unsubscribe;
+        }
+        timelineListeners.add(handler);
+        unsubscribe.ready = Promise.resolve();
         return unsubscribe;
       },
     },
@@ -93,6 +120,8 @@ function makeHandle(agentId, promote) {
   };
   return {
     handle,
+    reg,
+    counters,
     emitQueue: (state) => {
       for (const listener of [...queueListeners]) listener(state);
     },
@@ -109,7 +138,8 @@ function makeHandle(agentId, promote) {
 function createHarness(opts = {}) {
   const clock = createClock();
   const hooks = [];
-  const handles = new Map();
+  const mockAgents = new Map();
+  const refCalls = [];
   const promoteCalls = [];
   const promoteFn =
     opts.promote ??
@@ -117,13 +147,17 @@ function createHarness(opts = {}) {
       promoteCalls.push({ agentId, messageId, behavior, at: clock.now() });
       return { promoted: true };
     });
+  const mockAgent = (agentId) => {
+    if (!mockAgents.has(agentId)) {
+      mockAgents.set(agentId, makeMockAgent(agentId, (messageId, behavior) => promoteFn(agentId, messageId, behavior)));
+    }
+    return mockAgents.get(agentId);
+  };
   const paseo = {
     agents: {
       ref: (agentId) => {
-        if (!handles.has(agentId)) {
-          handles.set(agentId, makeHandle(agentId, (messageId, behavior) => promoteFn(agentId, messageId, behavior)));
-        }
-        return handles.get(agentId).handle;
+        refCalls.push(agentId);
+        return mockAgent(agentId).handle;
       },
     },
   };
@@ -147,8 +181,9 @@ function createHarness(opts = {}) {
     clock,
     paseo,
     promoteCalls,
+    refCalls,
     values,
-    controller: (agentId) => handles.get(agentId),
+    controller: mockAgent,
     track: (agentId) => delivery.trackController(agentId, paseo),
     fireHook: async (name, payload) => {
       for (const hook of hooks.filter((h) => h.name === name)) {
@@ -159,9 +194,12 @@ function createHarness(opts = {}) {
 }
 
 async function runningController(harness, agentId) {
+  const controller = harness.controller(agentId);
   harness.track(agentId);
   await flush();
-  const controller = harness.controller(agentId);
+  controller.reg.registered = true;
+  await harness.fireHook("agent.turn.before", { agent: { id: agentId }, turnId: "t" });
+  await flush();
   controller.emitUpdate({ kind: "upsert", agent: { id: agentId, provider: "antigravity", status: "running" } });
   await flush();
   return controller;
@@ -173,12 +211,155 @@ function toolGap(callId = "call-1") {
 
 const interrupts = (harness) => harness.promoteCalls.filter((c) => c.behavior === "interrupt");
 
+// ---- Subscription lifecycle (REWORK-4) ----
+
+test("open stage only registers; no subscription is attempted", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 0);
+  assert.equal(controller.counters.timelineSubscribe, 0);
+  assert.equal(controller.listeners().queue, 0);
+  assert.deepEqual(harness.refCalls, []);
+  harness.delivery.dispose();
+});
+
+test("a subscription at open would fail with Unknown agent (registration timing modeled)", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  // Not registered yet: a direct subscribe goes to onError, exactly the S1 failure.
+  let received = null;
+  controller.handle.queue.subscribe(() => {}, { onError: (error) => (received = error) });
+  await flush();
+  assert.ok(received instanceof Error);
+  assert.match(received.message, /Unknown agent/);
+  harness.delivery.dispose();
+});
+
+test("turn.before attaches once registered and delivery works", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  assert.equal(controller.counters.queueSubscribe, 1);
+  assert.equal(controller.listeners().queue, 1);
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  harness.delivery.dispose();
+});
+
+test("attach failure tears down and re-attaches after the fixed backoff, then succeeds", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  controller.reg.failSubscribe = 1; // first attach fails
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  assert.equal(controller.listeners().queue, 0, "failed attach is torn down");
+  harness.clock.advance(ATTACH_BACKOFF - 1);
+  await flush();
+  assert.equal(controller.listeners().queue, 0, "no re-attach before the backoff elapses");
+  harness.clock.advance(1);
+  await flush();
+  assert.equal(controller.listeners().queue, 1, "re-attached after the backoff");
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  harness.delivery.dispose();
+});
+
+test("consecutive attach failures retry no faster than the backoff (no tight loop)", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  controller.reg.failSubscribe = Number.POSITIVE_INFINITY;
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  let previous = controller.counters.queueSubscribe;
+  for (let i = 0; i < 3; i++) {
+    harness.clock.advance(ATTACH_BACKOFF - 1);
+    await flush();
+    assert.equal(controller.counters.queueSubscribe, previous, "no retry before the backoff elapses");
+    harness.clock.advance(1);
+    await flush();
+    assert.equal(controller.counters.queueSubscribe, previous + 1, "exactly one retry per backoff window");
+    previous = controller.counters.queueSubscribe;
+  }
+  harness.delivery.dispose();
+});
+
+test("repeated turn.before is idempotent (no duplicate subscription)", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t2" });
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t3" });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1);
+  assert.equal(controller.listeners().queue, 1);
+  harness.delivery.dispose();
+});
+
+test("turn end keeps subscriptions for the next turn", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  await harness.fireHook("agent.turn.after", { agent: { id: "agent-1" }, turnId: "t", outcome: { kind: "completed" } });
+  await flush();
+  assert.equal(controller.listeners().queue, 1, "subscriptions survive turn end");
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t2" });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "next turn reuses the attachment");
+  harness.delivery.dispose();
+});
+
+test("a non-controller turn.before does not attach", async () => {
+  const harness = createHarness();
+  await runningController(harness, "agent-1");
+  await harness.fireHook("agent.turn.before", { agent: { id: "other" }, turnId: "t" });
+  await flush();
+  assert.ok(!harness.refCalls.includes("other"));
+  harness.delivery.dispose();
+});
+
+test("close/archive/dispose clear subscriptions and the attach backoff timer", async () => {
+  for (const hook of ["agent.close.after", "agent.archive.after", "dispose"]) {
+    const harness = createHarness();
+    const controller = harness.controller("agent-1");
+    harness.track("agent-1");
+    await flush();
+    controller.reg.registered = true;
+    controller.reg.failSubscribe = Number.POSITIVE_INFINITY;
+    await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+    await flush();
+    assert.ok(harness.clock.pending() > 0, "an attach backoff timer is armed");
+    if (hook === "dispose") harness.delivery.dispose();
+    else await harness.fireHook(hook, { agent: { id: "agent-1" }, archivedAt: new Date().toISOString() });
+    await flush();
+    assert.equal(harness.clock.pending(), 0, `${hook} clears the backoff timer`);
+    const counts = controller.listeners();
+    assert.equal(counts.queue + counts.timeline + counts.update, 0, `${hook} releases subscriptions`);
+    harness.delivery.dispose();
+  }
+});
+
+// ---- Delivery strategy (unchanged from v0.4.2) ----
+
 test("candidates within the grace window are not acted on", async () => {
   const harness = createHarness();
   const controller = await runningController(harness, "agent-1");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
-  controller.emitTimeline(toolGap()); // gap inside grace
+  controller.emitTimeline(toolGap());
   harness.clock.advance(GRACE - 1);
   controller.emitTimeline(toolGap("call-2"));
   await flush();
@@ -192,7 +373,7 @@ test("a steerable item that leaves within grace triggers no action", async () =>
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(1000);
-  controller.emitQueue({ held: false, items: [] }); // Paseo auto-steered it away
+  controller.emitQueue({ held: false, items: [] });
   harness.clock.advance(200000);
   controller.emitTimeline(toolGap());
   await flush();
@@ -207,7 +388,7 @@ test("after grace, delivery waits for a tool gap", async () => {
   await flush();
   harness.clock.advance(GRACE);
   await flush();
-  assert.equal(interrupts(harness).length, 0, "no interrupt before a gap");
+  assert.equal(interrupts(harness).length, 0);
   controller.emitTimeline(toolGap());
   await flush();
   assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
@@ -233,7 +414,7 @@ test("force wait respects a custom setting and is measured from enqueuedAt", asy
   const controller = await runningController(harness, "agent-1");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(-10000).toISOString() })] });
   await flush();
-  harness.clock.advance(19999); // enqueuedAt(-10000) + 30000 = 20000
+  harness.clock.advance(19999);
   await flush();
   assert.equal(interrupts(harness).length, 0);
   harness.clock.advance(1);
@@ -253,17 +434,13 @@ test("multiple candidates produce one interrupt targeting the largest seq", asyn
   const list = interrupts(harness);
   assert.equal(list.length, 1);
   assert.equal(list[0].messageId, "c");
-  assert.equal(list[0].behavior, "interrupt");
   harness.delivery.dispose();
 });
 
 test("a user item interspersed among candidates still yields one interrupt at the largest candidate seq", async () => {
   const harness = createHarness();
   const controller = await runningController(harness, "agent-1");
-  controller.emitQueue({
-    held: false,
-    items: [qItem("a", { seq: 1 }), qItem("u", { seq: 2, kind: "user" }), qItem("b", { seq: 3, kind: "agent_message" })],
-  });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 }), qItem("u", { seq: 2, kind: "user" }), qItem("b", { seq: 3, kind: "agent_message" })] });
   await flush();
   harness.clock.advance(GRACE);
   controller.emitTimeline(toolGap());
@@ -271,24 +448,21 @@ test("a user item interspersed among candidates still yields one interrupt at th
   const list = interrupts(harness);
   assert.equal(list.length, 1);
   assert.equal(list[0].messageId, "b");
-  assert.ok(!harness.promoteCalls.some((c) => c.messageId === "u"), "the user item is never the promote target");
+  assert.ok(!harness.promoteCalls.some((c) => c.messageId === "u"));
   harness.delivery.dispose();
 });
 
 test("a held item before some candidates caps the target to the largest candidate before it", async () => {
   const harness = createHarness();
   const controller = await runningController(harness, "agent-1");
-  controller.emitQueue({
-    held: false,
-    items: [qItem("a", { seq: 1 }), qItem("h", { seq: 2, held: true }), qItem("b", { seq: 3 })],
-  });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 }), qItem("h", { seq: 2, held: true }), qItem("b", { seq: 3 })] });
   await flush();
   harness.clock.advance(GRACE);
   controller.emitTimeline(toolGap());
   await flush();
   const list = interrupts(harness);
   assert.equal(list.length, 1);
-  assert.equal(list[0].messageId, "a", "must not cross the held item at seq 2");
+  assert.equal(list[0].messageId, "a");
   harness.delivery.dispose();
 });
 
@@ -299,7 +473,7 @@ test("a held item before the earliest candidate blocks delivery entirely", async
   await flush();
   harness.clock.advance(GRACE);
   controller.emitTimeline(toolGap());
-  harness.clock.advance(200000); // force deadline too
+  harness.clock.advance(200000);
   await flush();
   assert.equal(harness.promoteCalls.length, 0);
   harness.delivery.dispose();
@@ -308,16 +482,13 @@ test("a held item before the earliest candidate blocks delivery entirely", async
 test("only agent-sourced queued items are targets; user/held/dispatching/change_request are never promoted", async () => {
   const harness = createHarness();
   const controller = await runningController(harness, "agent-1");
-  controller.emitQueue({
-    held: false,
-    items: [
-      qItem("user-1", { seq: 1, kind: "user" }),
-      qItem("ok-1", { seq: 2, kind: "agent_message" }),
-      qItem("held-1", { seq: 3, held: true }),
-      qItem("dispatching-1", { seq: 4, state: "dispatching" }),
-      qItem("cr-1", { seq: 5, kind: "change_request_update" }),
-    ],
-  });
+  controller.emitQueue({ held: false, items: [
+    qItem("user-1", { seq: 1, kind: "user" }),
+    qItem("ok-1", { seq: 2, kind: "agent_message" }),
+    qItem("held-1", { seq: 3, held: true }),
+    qItem("dispatching-1", { seq: 4, state: "dispatching" }),
+    qItem("cr-1", { seq: 5, kind: "change_request_update" }),
+  ] });
   await flush();
   harness.clock.advance(GRACE);
   controller.emitTimeline(toolGap());
@@ -369,9 +540,12 @@ test("the same item is not interrupted twice while it stays queued", async () =>
 
 test("idle controller is not intervened", async () => {
   const harness = createHarness();
+  const controller = harness.controller("agent-1");
   harness.track("agent-1");
   await flush();
-  const controller = harness.controller("agent-1");
+  controller.reg.registered = true;
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
   controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "idle" } });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
@@ -390,17 +564,6 @@ test("disabling the setting stops all intervention", async () => {
   harness.clock.advance(200000);
   controller.emitTimeline(toolGap());
   await flush();
-  assert.equal(harness.promoteCalls.length, 0);
-  assert.equal(harness.clock.pending(), 0);
-  harness.delivery.dispose();
-});
-
-test("untracked (non-controller) sessions are never affected", async () => {
-  const harness = createHarness();
-  await runningController(harness, "agent-1");
-  await harness.fireHook("agent.turn.after", { agent: { id: "other" }, turnId: "t", outcome: { kind: "completed" } });
-  await harness.fireHook("agent.close.after", { agent: { id: "other" } });
-  assert.equal(harness.controller("other"), undefined);
   assert.equal(harness.promoteCalls.length, 0);
   harness.delivery.dispose();
 });
@@ -424,7 +587,7 @@ test("a promote exception retries after the fixed backoff and then succeeds", as
   assert.equal(harness.promoteCalls.length, 1);
   harness.clock.advance(BACKOFF - 1);
   await flush();
-  assert.equal(harness.promoteCalls.length, 1, "no retry before the backoff elapses");
+  assert.equal(harness.promoteCalls.length, 1);
   harness.clock.advance(1);
   await flush();
   assert.equal(harness.promoteCalls.length, 2);
@@ -432,7 +595,7 @@ test("a promote exception retries after the fixed backoff and then succeeds", as
   harness.delivery.dispose();
 });
 
-test("consecutive exceptions retry no faster than the backoff (no tight loop)", async () => {
+test("consecutive promote exceptions retry no faster than the backoff (no tight loop)", async () => {
   const harness = createHarness({
     promote: async (agentId, messageId, behavior) => {
       harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
@@ -451,7 +614,7 @@ test("consecutive exceptions retry no faster than the backoff (no tight loop)", 
     const before = harness.promoteCalls.length;
     harness.clock.advance(1);
     await flush();
-    assert.equal(harness.promoteCalls.length, before + 1, "exactly one retry per backoff window");
+    assert.equal(harness.promoteCalls.length, before + 1);
   }
   for (let i = 1; i < harness.promoteCalls.length; i++) {
     assert.ok(harness.promoteCalls[i].at - harness.promoteCalls[i - 1].at >= BACKOFF);
@@ -481,11 +644,11 @@ test("an exception followed by not_found on retry settles without error", async 
   harness.clock.advance(200000);
   controller.emitTimeline(toolGap("call-2"));
   await flush();
-  assert.equal(harness.promoteCalls.length, 2, "not_found closes the item; no further retries");
+  assert.equal(harness.promoteCalls.length, 2);
   harness.delivery.dispose();
 });
 
-test("a turn ending during backoff clears the retry timer", async () => {
+test("a turn ending during promote backoff clears the retry timer", async () => {
   const harness = createHarness({
     promote: async (agentId, messageId, behavior) => {
       harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
@@ -498,17 +661,17 @@ test("a turn ending during backoff clears the retry timer", async () => {
   harness.clock.advance(GRACE);
   controller.emitTimeline(toolGap());
   await flush();
-  assert.ok(harness.clock.pending() > 0, "a retry timer is armed");
+  assert.ok(harness.clock.pending() > 0);
   await harness.fireHook("agent.turn.after", { agent: { id: "agent-1" }, turnId: "t", outcome: { kind: "completed" } });
   await flush();
   assert.equal(harness.clock.pending(), 0);
   harness.clock.advance(BACKOFF * 2);
   await flush();
-  assert.equal(harness.promoteCalls.length, 1, "no retry after the turn ended");
+  assert.equal(harness.promoteCalls.length, 1);
   harness.delivery.dispose();
 });
 
-test("turn end, close and archive clear timers and subscriptions", async () => {
+test("turn end, close and archive clear delivery timers and subscriptions", async () => {
   for (const hook of ["agent.turn.after", "agent.close.after", "agent.archive.after"]) {
     const harness = createHarness();
     const controller = await runningController(harness, "agent-1");

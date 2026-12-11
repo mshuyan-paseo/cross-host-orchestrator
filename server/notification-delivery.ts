@@ -24,8 +24,19 @@ type PaseoAgentUpdate = Parameters<Parameters<PaseoAgentHandle["subscribe"]>[0]>
  * while the controller runs is exactly one the executor cannot insert; steerable executors need no
  * plugin action at all. There is therefore no steer probe and no steer delivery path here.
  *
- * The plugin only interrupts, and only for items stuck past a grace window (to avoid racing Paseo's
- * automatic steer). Delivery uses the public queue handle `promote(target, "interrupt")`
+ * Subscription lifecycle (REWORK-4): `agent.open.before` fires BEFORE the session is registered in
+ * the daemon, so subscribing there fails with "Unknown agent" and the SDK does not retry. We only
+ * REGISTER the controller at open, and attach subscriptions at `agent.turn.before`, which is emitted
+ * only for an already-registered agent: `dispatchStream` resolves `this.agents.get(agentId)` and
+ * calls `publishAgentStream` only when that agent exists (`.../agent/agent-manager.js:5860,5870-5871`),
+ * and `publishAgentStream` emits `agent.turn.before` on `turn_started`
+ * (`.../plugins/lifecycle/index.js:192-193`); registration is `this.agents.set` (`agent-manager.js:4564`).
+ * Any subscription failure tears the controller's subscriptions down and re-attaches after a fixed
+ * backoff; the next `agent.turn.before` also re-attaches. Turn end keeps subscriptions for reuse;
+ * close/archive/dispose tear them down and drop the controller.
+ *
+ * The plugin only interrupts items stuck past a grace window (to avoid racing Paseo's automatic
+ * steer). Delivery uses the public queue handle `promote(target, "interrupt")`
  * (`@getpaseo/client/dist/index.d.ts:355-369`,
  * `@getpaseo/client/dist/daemon-client-core.js:2953-2972`). An explicit promote is Paseo's "send now":
  * it marks every queued item with `seq <= target` urgent, un-holds them and sets `promoted=true`
@@ -47,6 +58,8 @@ type PaseoAgentUpdate = Parameters<Parameters<PaseoAgentHandle["subscribe"]>[0]>
 const STUCK_GRACE_MS = 3000;
 /** Fixed backoff before retrying a promote that threw (result unknown). Never a tight loop. */
 const RETRY_BACKOFF_MS = 5000;
+/** Fixed backoff before re-attaching subscriptions after a subscription failure. Never a tight loop. */
+const ATTACH_RETRY_MS = 5000;
 
 type TimerHandle = unknown;
 
@@ -60,14 +73,16 @@ export interface NotificationDeliveryDeps {
 }
 
 export interface NotificationDelivery {
-  /** Register a controller session (called exactly where the injection predicate matched). */
+  /** Register a controller session at open (no subscription yet); attach happens at turn.before. */
   trackController(agentId: string, paseo: PaseoApi): void;
   dispose(): void;
 }
 
 interface ControllerState {
   agentId: string;
-  handle: PaseoAgentHandle;
+  paseo: PaseoApi;
+  handle: PaseoAgentHandle | null;
+  attached: boolean;
   running: boolean;
   items: PaseoAgentQueueItem[];
   inFlight: { messageId: string } | null;
@@ -76,6 +91,7 @@ interface ControllerState {
   staleSkip: Set<string>;
   forceTimer: TimerHandle | null;
   retryTimer: TimerHandle | null;
+  attachRetryTimer: TimerHandle | null;
   cleanups: Array<() => void>;
   disposed: boolean;
 }
@@ -138,6 +154,13 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     }
   }
 
+  function clearAttachRetryTimer(state: ControllerState): void {
+    if (state.attachRetryTimer !== null) {
+      clearTimer(state.attachRetryTimer);
+      state.attachRetryTimer = null;
+    }
+  }
+
   function armForceTimer(state: ControllerState): void {
     clearForceTimer(state);
     if (state.disposed || !enabled() || !state.running) return;
@@ -164,7 +187,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   }
 
   function tryInterrupt(state: ControllerState): boolean {
-    if (state.disposed || !enabled() || !state.running || busy(state)) return false;
+    if (state.disposed || !state.attached || !enabled() || !state.running || busy(state)) return false;
     const cands = candidates(state);
     const stuckExists = cands.some((item) => !state.attemptedInterrupt.has(item.id) && isStuck(state, item, now()));
     if (!stuckExists) return false;
@@ -178,8 +201,13 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   }
 
   async function doPromote(state: ControllerState, messageId: string): Promise<void> {
+    const handle = state.handle;
+    if (!handle) {
+      state.inFlight = null;
+      return;
+    }
     try {
-      const result = await state.handle.queue.promote(messageId, "interrupt");
+      const result = await handle.queue.promote(messageId, "interrupt");
       state.inFlight = null;
       if (state.disposed) return;
       if (!result.promoted) {
@@ -205,15 +233,20 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   }
 
   function onQueue(state: ControllerState, queueState: PaseoAgentQueueState): void {
-    if (state.disposed) return;
+    if (state.disposed || !state.attached) return;
     state.items = queueState.items;
     state.staleSkip.clear();
     evaluate(state);
   }
 
   function onTimeline(state: ControllerState, event: PaseoAgentTimelineEvent): void {
-    if (state.disposed) return;
-    if (!("event" in event) || event.event.type !== "timeline") return;
+    if (state.disposed || !state.attached) return;
+    if (!("event" in event)) return;
+    if (event.event.type === "error") {
+      onSubscriptionFailure(state);
+      return;
+    }
+    if (event.event.type !== "timeline") return;
     const item = event.event.item;
     if (item.type !== "tool_call") return;
     if (item.status !== "completed" && item.status !== "failed" && item.status !== "canceled") return;
@@ -235,9 +268,70 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     }
   }
 
+  /** Tear down subscriptions and delivery timers; mark unattached so a re-attach can follow. */
+  function teardownSubscriptions(state: ControllerState): void {
+    state.attached = false;
+    state.handle = null;
+    for (const cleanup of state.cleanups) {
+      try {
+        cleanup();
+      } catch {
+        // Best-effort release of subscriptions.
+      }
+    }
+    state.cleanups = [];
+    clearForceTimer(state);
+    clearRetryTimer(state);
+    state.items = [];
+    state.inFlight = null;
+  }
+
+  /** Any subscription failed: tear down once, then re-attach after a fixed backoff (no tight loop). */
+  function onSubscriptionFailure(state: ControllerState): void {
+    if (state.disposed || !state.attached) return;
+    teardownSubscriptions(state);
+    clearAttachRetryTimer(state);
+    state.attachRetryTimer = setTimer(() => {
+      state.attachRetryTimer = null;
+      attach(state);
+    }, ATTACH_RETRY_MS);
+  }
+
+  /** Idempotently attach subscriptions once the agent is registered and a turn is starting. */
+  function attach(state: ControllerState): void {
+    if (state.disposed || state.attached) return;
+    if (typeof state.paseo?.agents?.ref !== "function") return;
+    clearAttachRetryTimer(state);
+    const handle = state.paseo.agents.ref(state.agentId);
+    state.handle = handle;
+    state.attached = true;
+
+    state.cleanups.push(
+      handle.queue.subscribe((queueState) => onQueue(state, queueState), {
+        onError: () => onSubscriptionFailure(state),
+      }),
+    );
+    const timelineSub = handle.timeline.subscribe((event) => onTimeline(state, event));
+    state.cleanups.push(() => timelineSub());
+    // Establishment failure rejects `ready`; live errors also arrive as an error event.
+    void timelineSub.ready?.catch(() => onSubscriptionFailure(state));
+    state.cleanups.push(handle.subscribe((update) => onAgentUpdate(state, update)));
+
+    void handle
+      .refresh()
+      .then(() => {
+        if (state.disposed || !state.attached) return;
+        state.running = handle.status === "running";
+        evaluate(state);
+      })
+      .catch(() => onSubscriptionFailure(state));
+  }
+
+  /** Turn end keeps subscriptions for the next turn; only delivery timers/state are reset. */
   function perTurnCleanup(state: ControllerState): void {
     clearForceTimer(state);
     clearRetryTimer(state);
+    clearAttachRetryTimer(state);
     state.attemptedInterrupt.clear();
     state.inFlight = null;
   }
@@ -249,24 +343,20 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     state.disposed = true;
     clearForceTimer(state);
     clearRetryTimer(state);
-    for (const cleanup of state.cleanups) {
-      try {
-        cleanup();
-      } catch {
-        // Best-effort release of subscriptions.
-      }
-    }
-    state.cleanups = [];
+    clearAttachRetryTimer(state);
+    teardownSubscriptions(state);
   }
 
   function trackController(agentId: string, paseo: PaseoApi): void {
     if (disposed || controllers.has(agentId)) return;
     // Guard for contexts without a live SDK (e.g. unit tests of the injection hook).
     if (typeof paseo?.agents?.ref !== "function") return;
-    const handle = paseo.agents.ref(agentId);
+    // Open fires before the session is registered: only record the controller; attach at turn.before.
     const state: ControllerState = {
       agentId,
-      handle,
+      paseo,
+      handle: null,
+      attached: false,
       running: false,
       items: [],
       inFlight: null,
@@ -274,28 +364,19 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       staleSkip: new Set(),
       forceTimer: null,
       retryTimer: null,
+      attachRetryTimer: null,
       cleanups: [],
       disposed: false,
     };
     controllers.set(agentId, state);
-
-    state.cleanups.push(handle.queue.subscribe((queueState) => onQueue(state, queueState)));
-    const timelineSub = handle.timeline.subscribe((event) => onTimeline(state, event));
-    state.cleanups.push(() => timelineSub());
-    state.cleanups.push(handle.subscribe((update) => onAgentUpdate(state, update)));
-
-    void handle
-      .refresh()
-      .then(() => {
-        if (state.disposed) return;
-        state.running = handle.status === "running";
-        evaluate(state);
-      })
-      .catch(() => {
-        // A failed initial read is recovered by the agent_update subscription.
-      });
   }
 
+  hookRemovers.push(
+    deps.addHook("agent.turn.before", async ({ agent }) => {
+      const state = controllers.get(agent.id);
+      if (state) attach(state);
+    }),
+  );
   hookRemovers.push(
     deps.addHook("agent.turn.after", async ({ agent }) => {
       const state = controllers.get(agent.id);
