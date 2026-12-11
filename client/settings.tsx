@@ -267,69 +267,9 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
         />
       </SettingsCard>
 
+      {/* U4: group header card + sibling per-host cards; no SettingsCard nesting. */}
       <SettingsCard>
         <SettingsRow label="目标执行主机" hint="按 serverId 匹配在线主机，作为执行器派单目标。" />
-        {targetHosts.map((host, index) => (
-          <SettingsCard key={host.key}>
-            <SettingsInput
-              label="名称"
-              placeholder="例如：node-01 / srv_xxx"
-              initialValue={host.label}
-              error={hostErrorAt(index, "label")}
-              onChangeText={(text) => updateHost(host.key, "label", text)}
-              disabled={settings.saving}
-            />
-            <SettingsInput
-              label="serverId"
-              placeholder="例如：srv_xxx"
-              initialValue={host.serverId}
-              error={hostErrorAt(index, "serverId")}
-              onChangeText={(text) => updateHost(host.key, "serverId", text)}
-              disabled={settings.saving}
-            />
-            <SettingsSelect
-              label="操作系统"
-              value={host.os}
-              options={[
-                { label: "Windows", value: "windows" },
-                { label: "Linux", value: "linux" },
-                { label: "macOS", value: "macos" },
-              ]}
-              onValueChange={(value) => updateHost(host.key, "os", value)}
-              disabled={settings.saving}
-            />
-            <SettingsInput
-              label="主机名（可选）"
-              placeholder="例如：win-host"
-              initialValue={host.hostname}
-              onChangeText={(text) => updateHost(host.key, "hostname", text)}
-              disabled={settings.saving}
-            />
-            <SettingsInput
-              label="DSH 权限说明（可选）"
-              placeholder="例如：danger-full-access / never"
-              initialValue={host.dshPermissionNote}
-              onChangeText={(text) => updateHost(host.key, "dshPermissionNote", text)}
-              disabled={settings.saving}
-            />
-            <SettingsInput
-              label="兜底「杂项」目录（可选）"
-              placeholder="例如：E:\\ai-workspace\\杂项"
-              initialValue={host.fallbackProjectDir}
-              onChangeText={(text) => updateHost(host.key, "fallbackProjectDir", text)}
-              disabled={settings.saving}
-            />
-            <SettingsAction
-              label="删除这台主机"
-              actionLabel="删除"
-              onPress={() => {
-                setNotice("");
-                setTargetHosts((current) => current.filter((item) => item.key !== host.key));
-              }}
-              disabled={settings.saving}
-            />
-          </SettingsCard>
-        ))}
         <SettingsAction
           label="添加目标主机"
           hint={targetHosts.length >= 20 ? "最多 20 台" : undefined}
@@ -338,55 +278,75 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           disabled={settings.saving || targetHosts.length >= 20}
         />
       </SettingsCard>
+      {targetHosts.map((host, index) => (
+        <SettingsCard key={host.key}>
+          <SettingsInput
+            label="名称"
+            placeholder="例如：node-01 / srv_xxx"
+            initialValue={host.label}
+            error={hostErrorAt(index, "label")}
+            onChangeText={(text) => updateHost(host.key, "label", text)}
+            disabled={settings.saving}
+          />
+          <SettingsInput
+            label="serverId"
+            placeholder="例如：srv_xxx"
+            initialValue={host.serverId}
+            error={hostErrorAt(index, "serverId")}
+            onChangeText={(text) => updateHost(host.key, "serverId", text)}
+            disabled={settings.saving}
+          />
+          <SettingsSelect
+            label="操作系统"
+            value={host.os}
+            options={[
+              { label: "Windows", value: "windows" },
+              { label: "Linux", value: "linux" },
+              { label: "macOS", value: "macos" },
+            ]}
+            onValueChange={(value) => updateHost(host.key, "os", value)}
+            disabled={settings.saving}
+          />
+          <SettingsInput
+            label="主机名（可选）"
+            placeholder="例如：win-host"
+            initialValue={host.hostname}
+            onChangeText={(text) => updateHost(host.key, "hostname", text)}
+            disabled={settings.saving}
+          />
+          <SettingsInput
+            label="DSH 权限说明（可选）"
+            placeholder="例如：danger-full-access / never"
+            initialValue={host.dshPermissionNote}
+            onChangeText={(text) => updateHost(host.key, "dshPermissionNote", text)}
+            disabled={settings.saving}
+          />
+          <SettingsInput
+            label="兜底「杂项」目录（可选）"
+            placeholder="例如：E:\\ai-workspace\\杂项"
+            initialValue={host.fallbackProjectDir}
+            onChangeText={(text) => updateHost(host.key, "fallbackProjectDir", text)}
+            disabled={settings.saving}
+          />
+          <SettingsAction
+            label="删除这台主机"
+            actionLabel="删除"
+            onPress={() => {
+              setNotice("");
+              setTargetHosts((current) => current.filter((item) => item.key !== host.key));
+            }}
+            disabled={settings.saving}
+          />
+        </SettingsCard>
+      ))}
 
+      {/* U3/U4: the sync notice lives in the group header's hint (meaningful label); the group
+          header card carries the add action, and each mapping is a sibling card. */}
       <SettingsCard>
         <SettingsRow
           label="共享目录路径映射"
-          hint="配置本机路径前缀与远端主机路径前缀的换算关系。"
+          hint="配置本机路径前缀与远端主机路径前缀的换算关系。修改共享目录映射时，请同步更新对应 Windows 宿主机上 ctrl-click-explorer 插件的 Linux 路径映射设置。"
         />
-        <SettingsCard>
-          <SettingsRow
-            label=""
-            hint="修改共享目录映射时，请同步更新对应 Windows 宿主机上 ctrl-click-explorer 插件的 Linux 路径映射设置。"
-          />
-        </SettingsCard>
-        {pathMappings.map((mapping, index) => (
-          <SettingsCard key={mapping.key}>
-            <SettingsInput
-              label="本机前缀"
-              placeholder="例如：E:\\ai-workspace\\"
-              initialValue={mapping.localPrefix}
-              error={mappingErrorAt(index, "localPrefix")}
-              onChangeText={(text) => updateMapping(mapping.key, "localPrefix", text)}
-              disabled={settings.saving}
-            />
-            <SettingsInput
-              label="目标主机标签"
-              placeholder="例如：node-01 / srv_xxx"
-              initialValue={mapping.remoteHostLabel}
-              error={mappingErrorAt(index, "remoteHostLabel")}
-              onChangeText={(text) => updateMapping(mapping.key, "remoteHostLabel", text)}
-              disabled={settings.saving}
-            />
-            <SettingsInput
-              label="远端前缀"
-              placeholder="例如：/mnt/host-e/ai-workspace/"
-              initialValue={mapping.remotePrefix}
-              error={mappingErrorAt(index, "remotePrefix")}
-              onChangeText={(text) => updateMapping(mapping.key, "remotePrefix", text)}
-              disabled={settings.saving}
-            />
-            <SettingsAction
-              label="删除这条映射"
-              actionLabel="删除"
-              onPress={() => {
-                setNotice("");
-                setPathMappings((current) => current.filter((item) => item.key !== mapping.key));
-              }}
-              disabled={settings.saving}
-            />
-          </SettingsCard>
-        ))}
         <SettingsAction
           label="添加路径映射"
           hint={pathMappings.length >= 20 ? "最多 20 条" : undefined}
@@ -395,6 +355,43 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           disabled={settings.saving || pathMappings.length >= 20}
         />
       </SettingsCard>
+      {pathMappings.map((mapping, index) => (
+        <SettingsCard key={mapping.key}>
+          <SettingsInput
+            label="本机前缀"
+            placeholder="例如：E:\\ai-workspace\\"
+            initialValue={mapping.localPrefix}
+            error={mappingErrorAt(index, "localPrefix")}
+            onChangeText={(text) => updateMapping(mapping.key, "localPrefix", text)}
+            disabled={settings.saving}
+          />
+          <SettingsInput
+            label="目标主机标签"
+            placeholder="例如：node-01 / srv_xxx"
+            initialValue={mapping.remoteHostLabel}
+            error={mappingErrorAt(index, "remoteHostLabel")}
+            onChangeText={(text) => updateMapping(mapping.key, "remoteHostLabel", text)}
+            disabled={settings.saving}
+          />
+          <SettingsInput
+            label="远端前缀"
+            placeholder="例如：/mnt/host-e/ai-workspace/"
+            initialValue={mapping.remotePrefix}
+            error={mappingErrorAt(index, "remotePrefix")}
+            onChangeText={(text) => updateMapping(mapping.key, "remotePrefix", text)}
+            disabled={settings.saving}
+          />
+          <SettingsAction
+            label="删除这条映射"
+            actionLabel="删除"
+            onPress={() => {
+              setNotice("");
+              setPathMappings((current) => current.filter((item) => item.key !== mapping.key));
+            }}
+            disabled={settings.saving}
+          />
+        </SettingsCard>
+      ))}
 
       <SettingsCard>
         <SettingsInput
