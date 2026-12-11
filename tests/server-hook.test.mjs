@@ -15,6 +15,8 @@ function createMockServer() {
     targetHosts: [],
     pathMappings: [],
     extraNotes: "",
+    notificationDeliveryEnabled: true,
+    notificationForceWaitSeconds: 600,
   };
   let settingsState = { status: "ready", revision: "1", values: defaultValues };
   const settings = {
@@ -265,13 +267,22 @@ test("injected tool reads the latest settings after a settings change", async ()
 
 function makeDeliveryPaseo() {
   const counters = { queueSubscribe: 0, timelineSubscribe: 0, refresh: 0 };
+  const queueListeners = new Set();
+  const promoteCalls = [];
   const handle = {
     get status() { return "running"; },
     refresh: async () => { counters.refresh++; return { agent: { id: "agent-1", status: "running" } }; },
     queue: {
-      subscribe: () => { counters.queueSubscribe++; return () => {}; },
+      subscribe: (listener) => {
+        counters.queueSubscribe++;
+        queueListeners.add(listener);
+        return () => queueListeners.delete(listener);
+      },
       list: async () => ({ held: false, items: [] }),
-      promote: async () => ({ promoted: true }),
+      promote: async (messageId, behavior) => {
+        promoteCalls.push({ messageId, behavior });
+        return { promoted: true };
+      },
     },
     timeline: {
       subscribe: () => {
@@ -283,7 +294,12 @@ function makeDeliveryPaseo() {
     },
     subscribe: () => () => {},
   };
-  return { counters, paseo: { agents: { ref: () => handle } } };
+  return {
+    counters,
+    promoteCalls,
+    emitQueue: (state) => { for (const listener of [...queueListeners]) listener(state); },
+    paseo: { agents: { ref: () => handle } },
+  };
 }
 
 test("CH-D1: a refresh open attaches the delivery subscriptions immediately", async () => {
@@ -335,4 +351,48 @@ test("CH-D1: an open without a reason field stays deferred (strictly opt-in refr
   await hook.handler({ request }, { paseo });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(counters.queueSubscribe, 0);
+});
+
+// ---- P4-6 (R3-01): CH-L2 wiring — settings.subscribe must trigger settingsChanged() ----
+
+test("CH-L2 wiring: saving a smaller force wait recomputes via settings.subscribe and interrupts once", async (t) => {
+  const mock = createMockServer(); // defaults: delivery enabled, force wait 600s
+  const cleanup = contribute(mock.server);
+  t.after(() => cleanup()); // dispose clears every real timer even if an assertion fails
+  const openHook = mock.hooks.find((h) => h.name === "agent.open.before");
+  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
+  // A refresh replay attaches immediately; the mock agent is registered and running.
+  const request = {
+    agentId: "agent-1", provider: "antigravity", background: false, purpose: "interactive",
+    labels: {}, reason: "refresh",
+  };
+  const result = await openHook.handler({ request }, { paseo });
+  assert.ok(result, "refresh of a controller session still injects the rules");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(counters.queueSubscribe, 1, "the controller is attached and running");
+
+  // An agent-sourced item already 120s old: past the 3s grace, but the 600s force deadline is
+  // still ~480s ahead, so nothing may be promoted yet.
+  emitQueue({
+    held: false,
+    items: [{
+      id: "m1", seq: 1, enqueuedAt: new Date(Date.now() - 120000).toISOString(),
+      text: "sub-session result", sender: { kind: "agent_notification", agentId: "child-1" },
+      held: false, state: "queued",
+    }],
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(promoteCalls.length, 0, "the 600s deadline has not been reached");
+
+  // The user saves a smaller wait. The settings.subscribe callback must call settingsChanged(),
+  // which re-arms the force deadline; it is already past, so the delay clamps to 0 and the
+  // interrupt fires on the next timers phase (before this test's own 0ms flush timers).
+  mock.setSettings({ notificationForceWaitSeconds: 30 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(promoteCalls.length, 1,
+    "settings.subscribe → settingsChanged must flush the already-due delivery immediately");
+  assert.equal(promoteCalls[0].messageId, "m1");
+  assert.equal(promoteCalls[0].behavior, "interrupt");
 });
