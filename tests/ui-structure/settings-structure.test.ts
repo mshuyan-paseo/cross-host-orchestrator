@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement as h } from "react";
 import { act } from "react-test-renderer";
-import { renderStructure, assertCleanStructure, structureStats } from "../../scripts/ui-structure/structure-check.ts";
+import { renderStructure, assertCleanStructure, structureStats, unmountStructure } from "../../scripts/ui-structure/structure-check.ts";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state.ts";
 import { CrossHostOrchestratorSettings } from "../../client/settings.tsx";
 import { crossHostOrchestratorSettingsSchema } from "../../shared/settings.ts";
@@ -23,7 +23,8 @@ function ready(values: unknown, extra: Record<string, unknown> = {}) {
   return {
     status: "ready",
     values: crossHostOrchestratorSettingsSchema.parse(values),
-    revision: 1,
+    // SDK contracts.d.ts: useSettings revision is a string (v3-r2 double semantics alignment).
+    revision: "1",
     saving: false,
     saveError: null,
     save: async () => true,
@@ -62,7 +63,7 @@ test("loading: structure clean", async () => {
   harness.settingsOverride = { status: "loading" };
   const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
   assertCleanStructure(renderer.toJSON());
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("invalid (error): structure clean", async () => {
@@ -71,7 +72,7 @@ test("invalid (error): structure clean", async () => {
   const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
   assertCleanStructure(renderer.toJSON());
   assert.ok(countActions(renderer, "重新读取") >= 1);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("empty defaults: structure clean", async () => {
@@ -82,7 +83,7 @@ test("empty defaults: structure clean", async () => {
   assert.ok(result.stats.rows > 0);
   assert.equal(countActions(renderer, "删除这台主机"), 0);
   assert.equal(countActions(renderer, "删除这条映射"), 0);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("full data (hosts + mappings + notes): structure clean", async () => {
@@ -93,7 +94,7 @@ test("full data (hosts + mappings + notes): structure clean", async () => {
   assert.equal(countActions(renderer, "删除这台主机"), 2);
   assert.equal(countActions(renderer, "删除这条映射"), 2);
   assert.ok(result.stats.cards >= 12, `header + per-entry cards expected, got ${result.stats.cards}`);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("saving (all rows disabled/locked): structure clean", async () => {
@@ -103,7 +104,7 @@ test("saving (all rows disabled/locked): structure clean", async () => {
   assertCleanStructure(renderer.toJSON());
   const save = renderer.root.findAll((n: any) => typeof n.type === "string" && n.props?.label === "保存设置")[0];
   assert.equal(save.props.disabled, true);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("delivery disabled with custom wait: structure clean", async () => {
@@ -111,7 +112,7 @@ test("delivery disabled with custom wait: structure clean", async () => {
   harness.settingsOverride = ready({ ...fullValues, notificationDeliveryEnabled: false, notificationForceWaitSeconds: 30 });
   const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
   assertCleanStructure(renderer.toJSON());
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("compact render: structure identical (screen does not branch on layout)", async () => {
@@ -122,8 +123,8 @@ test("compact render: structure identical (screen does not branch on layout)", a
   assertCleanStructure(wide.toJSON());
   assertCleanStructure(compact.toJSON());
   assert.deepEqual(structureStats(compact.toJSON()), structureStats(wide.toJSON()));
-  wide.unmount();
-  compact.unmount();
+  await unmountStructure(wide);
+  await unmountStructure(compact);
 });
 
 test("interaction: add a target host — new sibling card stays clean", async () => {
@@ -137,7 +138,7 @@ test("interaction: add a target host — new sibling card stays clean", async ()
   assertCleanStructure(renderer.toJSON());
   assert.equal(countActions(renderer, "删除这台主机"), 1);
   assert.equal(structureStats(renderer.toJSON()).cards, before + 1);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("interaction: add a path mapping — new sibling card stays clean", async () => {
@@ -151,7 +152,7 @@ test("interaction: add a path mapping — new sibling card stays clean", async (
   assertCleanStructure(renderer.toJSON());
   assert.equal(countActions(renderer, "删除这条映射"), 1);
   assert.equal(structureStats(renderer.toJSON()).cards, before + 1);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("interaction: remove a target host — remaining cards stay clean", async () => {
@@ -163,7 +164,7 @@ test("interaction: remove a target host — remaining cards stay clean", async (
   });
   assertCleanStructure(renderer.toJSON());
   assert.equal(countActions(renderer, "删除这台主机"), 1);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("interaction: toggle delivery off — wait input disables, structure clean", async () => {
@@ -176,5 +177,5 @@ test("interaction: toggle delivery off — wait input disables, structure clean"
   assertCleanStructure(renderer.toJSON());
   const wait = renderer.root.findAll((n: any) => typeof n.type === "string" && n.props?.label === "强制投递等待秒数")[0];
   assert.equal(wait.props.disabled, true);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
