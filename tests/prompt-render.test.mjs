@@ -247,3 +247,46 @@ test("workspace recycling rules keep core rules free of hardcoded instance value
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /DESKTOP-/);
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /agt-[A-Za-z0-9]+/);
 });
+
+function sectionNine() {
+  return ORCHESTRATOR_CORE_RULES.split("# 九、")[1].split("# 十、")[0];
+}
+
+test("section nine item 1 forbids in-turn waiting and names the queueing reason", () => {
+  const section = sectionNine();
+  assert.ok(section.includes("\n1. "), "section nine must still start at item 1");
+  const item1 = section.split("\n1. ")[1].split("\n2. ")[0];
+  assert.ok(item1.includes("`notifyOnFinish`"), "item 1 keeps notifyOnFinish on");
+  assert.ok(item1.includes("派完立即结束本轮"), "item 1 ends the turn right after dispatch");
+  assert.ok(item1.includes("不会唤醒仍在运行的回合"), "item 1 explains notifications only queue mid-turn");
+  assert.ok(item1.includes("**禁止在本轮内等待子会话**"), "item 1 forbids waiting in-turn");
+  assert.ok(item1.includes("定时/Schedule/计时器工具"), "item 1 names executor timer tools");
+  assert.ok(item1.includes("sleep 或循环轮询"), "item 1 names sleep/polling");
+  assert.ok(item1.includes("`get_agent_status` / `get_agent_activity`"), "item 1 names repeated status polling");
+  assert.ok(item1.includes("`create_heartbeat` / `create_schedule`"), "item 1 allows only heartbeat/schedule fallback");
+  assert.ok(!item1.includes("不在本轮内阻塞等待或轮询"), "the old vague wording is replaced");
+});
+
+test("section nine item 2 covers recovery after result-delivery interrupts", () => {
+  const section = sectionNine();
+  const item2 = section.split("\n2. ")[1].split("\n3. ")[0];
+  assert.ok(item2.includes("**被结果投递打断后的恢复**"), "item 2 is the interrupt-recovery rule");
+  assert.ok(item2.includes("支持插入的执行器直接并入当前回合"), "item 2 describes steer delivery");
+  assert.ok(item2.includes("工具调用间隙打断当前回合"), "item 2 describes gap interrupts");
+  assert.ok(item2.includes("排队满 2 分钟则立即打断"), "item 2 describes the force deadline");
+  assert.ok(item2.includes("`create_agent` / `send_agent_prompt`"), "item 2 names the calls to re-verify");
+  assert.ok(item2.includes("`list_agents`、`get_agent_status`"), "item 2 names the readback tools");
+  assert.ok(item2.includes("调用方中断不等于未执行"), "item 2 warns an interrupt is not proof of non-execution");
+  assert.ok(item2.includes("不得盲目重做"), "item 2 forbids blind redo");
+  assert.ok(item2.includes("不得遗忘用户交代的任务"), "item 2 keeps the original task in scope");
+});
+
+test("section nine renumbers the old items 2 and 3 to 3 and 4", () => {
+  const section = sectionNine();
+  const item3 = section.split("\n3. ")[1].split("\n4. ")[0];
+  const item4 = section.split("\n4. ")[1];
+  assert.ok(item3.includes("唤醒后先用 `get_agent_status` 与 `get_agent_activity`"), "old item 2 becomes item 3");
+  assert.ok(item3.includes("needs permission"), "item 3 keeps the permission branch");
+  assert.ok(item4.includes("只处理自己派出的会话"), "old item 3 becomes item 4");
+  assert.ok(!section.includes("\n5. "), "section nine has exactly four items");
+});

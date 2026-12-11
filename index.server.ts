@@ -6,6 +6,7 @@ import {
 } from "./shared/settings.ts";
 import { buildCrossHostPrompt, shouldInjectCrossHostOrchestrator } from "./shared/prompt.ts";
 import { createListTargetProjectsTool } from "./server/target-projects-tool.ts";
+import { createNotificationDelivery } from "./server/notification-delivery.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -42,10 +43,16 @@ export default function contribute(server: PluginServerContext) {
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
   });
 
-  const removeHook = server.addHook("agent.open.before", async ({ request }) => {
+  const notificationDelivery = createNotificationDelivery({
+    addHook: (name, handler) => server.addHook(name, handler),
+    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
+  });
+
+  const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     await readyPromise;
     if (disposed || state.status !== "ready") return;
     if (!shouldInjectCrossHostOrchestrator(request, state.values)) return;
+    notificationDelivery.trackController(request.agentId, paseo);
     return {
       ...request,
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildCrossHostPrompt(state.values)],
@@ -57,5 +64,6 @@ export default function contribute(server: PluginServerContext) {
     disposed = true;
     unsubscribe();
     removeHook();
+    notificationDelivery.dispose();
   };
 }

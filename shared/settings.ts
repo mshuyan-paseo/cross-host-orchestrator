@@ -26,6 +26,8 @@ export const crossHostOrchestratorSettingsSchema = z.object({
   targetHosts: z.array(targetHostSchema).max(20).default([]),
   pathMappings: z.array(pathMappingSchema).max(20).default([]),
   extraNotes: z.string().max(4000).default(""),
+  notificationDeliveryEnabled: z.boolean().default(true),
+  notificationForceWaitSeconds: z.number().int().min(10).max(3600).default(120),
 });
 
 export const crossHostOrchestratorSettings = defineSettings({
@@ -82,12 +84,15 @@ const FIELD_LABELS: Record<string, string> = {
   localPrefix: "本机前缀",
   remoteHostLabel: "目标主机标签",
   remotePrefix: "远端前缀",
+  notificationDeliveryEnabled: "子会话结果及时投递",
+  notificationForceWaitSeconds: "强制投递等待秒数",
 };
 
 interface DraftIssue {
   code: string;
   path: PropertyKey[];
   maximum?: unknown;
+  minimum?: unknown;
 }
 
 /**
@@ -97,6 +102,16 @@ interface DraftIssue {
 function describeIssue(issue: DraftIssue): string {
   const key = String(issue.path[issue.path.length - 1] ?? "");
   const label = FIELD_LABELS[key] ?? key;
+  if (key === "notificationForceWaitSeconds") {
+    switch (issue.code) {
+      case "too_small":
+        return `${label}不能小于 ${String(issue.minimum)} 秒`;
+      case "too_big":
+        return `${label}不能大于 ${String(issue.maximum)} 秒`;
+      default:
+        return `${label}必须是 ${String(issue.minimum ?? 10)}–${String(issue.maximum ?? 3600)} 的整数秒数`;
+    }
+  }
   switch (issue.code) {
     case "too_small":
       return `${label}不能为空`;

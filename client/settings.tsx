@@ -58,6 +58,8 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const [targetHosts, setTargetHosts] = useState<HostRow[]>([]);
   const [pathMappings, setPathMappings] = useState<MappingRow[]>([]);
   const [extraNotes, setExtraNotes] = useState("");
+  const [notificationDeliveryEnabled, setNotificationDeliveryEnabled] = useState(true);
+  const [forceWaitText, setForceWaitText] = useState("120");
   const [errors, setErrors] = useState<CrossHostSettingsDraftErrors | null>(null);
   const [notice, setNotice] = useState("");
 
@@ -75,6 +77,8 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       setTargetHosts(toHostRows(values.targetHosts));
       setPathMappings(toMappingRows(values.pathMappings));
       setExtraNotes(values.extraNotes);
+      setNotificationDeliveryEnabled(values.notificationDeliveryEnabled);
+      setForceWaitText(String(values.notificationForceWaitSeconds));
       setErrors(null);
       setNotice("");
     }
@@ -103,6 +107,8 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       remotePrefix,
     })),
     extraNotes,
+    notificationDeliveryEnabled,
+    notificationForceWaitSeconds: forceWaitText.trim() === "" ? Number.NaN : Number(forceWaitText),
   }), [
     enabled,
     controllerLabel,
@@ -113,6 +119,8 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     targetHosts,
     pathMappings,
     extraNotes,
+    notificationDeliveryEnabled,
+    forceWaitText,
   ]);
 
   const preview = useMemo(() => ({
@@ -189,6 +197,25 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           value={enabled}
           onValueChange={setEnabled}
           disabled={settings.saving}
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsSwitch
+          label="启用子会话结果及时投递"
+          hint="主控回合运行中时，尽快把排队的子会话完成/报错通知送入主控：支持插入的执行器直接并入当前回合；不支持的在工具调用间隙打断，超过等待秒数则立即打断。关闭后完全不干预排队。"
+          value={notificationDeliveryEnabled}
+          onValueChange={setNotificationDeliveryEnabled}
+          disabled={settings.saving}
+        />
+        <SettingsInput
+          key={`${revision ?? "init"}-notificationForceWaitSeconds`}
+          label="强制投递等待秒数"
+          placeholder="例如：120"
+          initialValue={forceWaitText}
+          error={errors?.general?.find((e) => e.field === "notificationForceWaitSeconds")?.message ?? null}
+          onChangeText={setForceWaitText}
+          disabled={settings.saving || !notificationDeliveryEnabled}
         />
       </SettingsCard>
 

@@ -66,3 +66,32 @@ test("a valid draft still returns parsed values and no errors", () => {
   assert.equal(result.values.controllerLabel, "主控");
   assert.equal(result.values.targetHosts[0].fallbackProjectDir, "");
 });
+
+test("notification delivery defaults on with a 120s force wait", () => {
+  const result = validateCrossHostSettingsDraft({});
+  assert.equal(result.errors, null);
+  assert.equal(result.values.notificationDeliveryEnabled, true);
+  assert.equal(result.values.notificationForceWaitSeconds, 120);
+});
+
+test("force wait below the minimum returns a friendly range error", () => {
+  const result = validateCrossHostSettingsDraft({ notificationForceWaitSeconds: 5 });
+  assert.ok(result.errors?.general?.some((e) => e.field === "notificationForceWaitSeconds" && e.message.includes("10")));
+});
+
+test("force wait above the maximum returns a friendly range error", () => {
+  const result = validateCrossHostSettingsDraft({ notificationForceWaitSeconds: 4000 });
+  assert.ok(result.errors?.general?.some((e) => e.field === "notificationForceWaitSeconds" && e.message.includes("3600")));
+});
+
+test("a non-integer force wait is rejected", () => {
+  const result = validateCrossHostSettingsDraft({ notificationForceWaitSeconds: 120.5 });
+  assert.ok(result.errors?.general?.some((e) => e.field === "notificationForceWaitSeconds"));
+});
+
+test("a valid custom force wait is accepted", () => {
+  const result = validateCrossHostSettingsDraft({ notificationForceWaitSeconds: 60, notificationDeliveryEnabled: false });
+  assert.equal(result.errors, null);
+  assert.equal(result.values.notificationForceWaitSeconds, 60);
+  assert.equal(result.values.notificationDeliveryEnabled, false);
+});
