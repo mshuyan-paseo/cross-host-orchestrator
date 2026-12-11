@@ -1,13 +1,17 @@
-import type {
-  PaseoAgentHandle,
-  PaseoAgentQueueItem,
-  PaseoAgentQueueState,
-  PaseoAgentTimelineEvent,
-  PaseoAgentUpdate,
-  PaseoApi,
-} from "@getpaseo/client";
-import type { PluginLifecycleRegistration } from "@getpaseo/plugin/server";
+import type { AgentToolContext, PluginLifecycleRegistration } from "@getpaseo/plugin/server";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
+
+// Derive the Paseo API surface from the plugin SDK's own tool context type so this module never
+// imports `@getpaseo/client` (an undeclared transitive dependency) directly — the same convention
+// as server/target-projects-tool.ts:5-12. The real install build enforces this dependency boundary
+// (paseo-plugin-server-runtime-boundary); a dev node_modules happens to contain the transitive
+// package, which is why a plain typecheck alone does not catch the violation.
+type PaseoApi = AgentToolContext["paseo"];
+type PaseoAgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
+type PaseoAgentQueueState = Awaited<ReturnType<PaseoAgentHandle["queue"]["list"]>>;
+type PaseoAgentQueueItem = PaseoAgentQueueState["items"][number];
+type PaseoAgentTimelineEvent = Parameters<Parameters<PaseoAgentHandle["timeline"]["subscribe"]>[0]>[0];
+type PaseoAgentUpdate = Parameters<Parameters<PaseoAgentHandle["subscribe"]>[0]>[0];
 
 /**
  * Timely delivery of queued sub-session results to the cross-host controller (interrupt only).
