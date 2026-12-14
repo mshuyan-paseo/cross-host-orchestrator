@@ -396,3 +396,92 @@ test("CH-L2 wiring: saving a smaller force wait recomputes via settings.subscrib
   assert.equal(promoteCalls[0].messageId, "m1");
   assert.equal(promoteCalls[0].behavior, "interrupt");
 });
+
+// ---- W5: agent.open.before honours the provider's session capabilities ----
+
+function openCapabilityRequest(capabilities) {
+  return {
+    agentId: "agent-1",
+    provider: "antigravity",
+    background: false,
+    purpose: "interactive",
+    labels: {},
+    appendSystemPrompt: ["existing instruction"],
+    tools: [],
+    capabilities,
+  };
+}
+
+test("W5: tools=false keeps the orchestrator rules but attaches no tool and no tool guidance", async () => {
+  const { server, hooks } = createMockServer();
+  contribute(server);
+  const hook = hooks.find((h) => h.name === "agent.open.before");
+  const result = await hook.handler(
+    { request: openCapabilityRequest({ tools: false, disabledTools: [], appendSystemPrompt: true }) },
+    { paseo: {} },
+  );
+  assert.ok(result, "the core rules must still be injected");
+  // The original tools list is left untouched; the plugin's tool is not added to it.
+  assert.deepEqual(result.tools, []);
+  assert.deepEqual(result.appendSystemPrompt.slice(0, 1), ["existing instruction"]);
+  assert.doesNotMatch(result.appendSystemPrompt[1], /list_target_projects/);
+  assert.doesNotMatch(result.appendSystemPrompt[1], /recommendedFallback/);
+  assert.match(result.appendSystemPrompt[1], /角色与边界/);
+  assert.match(result.appendSystemPrompt[1], /含空项目/);
+});
+
+test("W5: disabledTools blocks list_target_projects and its prompt guidance", async () => {
+  const { server, hooks } = createMockServer();
+  contribute(server);
+  const hook = hooks.find((h) => h.name === "agent.open.before");
+  const result = await hook.handler(
+    { request: openCapabilityRequest({ tools: true, disabledTools: ["list_target_projects"], appendSystemPrompt: true }) },
+    { paseo: {} },
+  );
+  assert.ok(result);
+  assert.deepEqual(result.tools, []);
+  assert.doesNotMatch(result.appendSystemPrompt[1], /list_target_projects/);
+  assert.match(result.appendSystemPrompt[1], /角色与边界/);
+});
+
+test("W5: appendSystemPrompt=false attaches the tool without appending instructions", async () => {
+  const { server, hooks } = createMockServer();
+  contribute(server);
+  const hook = hooks.find((h) => h.name === "agent.open.before");
+  const result = await hook.handler(
+    { request: openCapabilityRequest({ tools: true, disabledTools: [], appendSystemPrompt: false }) },
+    { paseo: {} },
+  );
+  assert.ok(result);
+  assert.equal(result.tools.length, 1);
+  assert.equal(result.tools[0].name, "list_target_projects");
+  assert.deepEqual(result.appendSystemPrompt, ["existing instruction"]);
+});
+
+test("W5: the full default capabilities attach the tool and the complete rules", async () => {
+  const { server, hooks } = createMockServer();
+  contribute(server);
+  const hook = hooks.find((h) => h.name === "agent.open.before");
+  const result = await hook.handler(
+    { request: openCapabilityRequest({ tools: true, disabledTools: [], appendSystemPrompt: true }) },
+    { paseo: {} },
+  );
+  assert.equal(result.tools.length, 1);
+  assert.equal(result.tools[0].name, "list_target_projects");
+  assert.match(result.appendSystemPrompt[1], /必须先调用本插件提供的 `list_target_projects`/);
+  assert.match(result.appendSystemPrompt[1], /recommendedFallback/);
+});
+
+test("W5: with both capabilities off nothing is attached, but the controller is still tracked", async () => {
+  const mock = createMockServer();
+  contribute(mock.server);
+  const hook = mock.hooks.find((h) => h.name === "agent.open.before");
+  const { counters, paseo } = makeDeliveryPaseo();
+  const request = { ...openCapabilityRequest({ tools: false, disabledTools: [], appendSystemPrompt: false }), reason: "refresh" };
+  const result = await hook.handler({ request }, { paseo });
+  assert.equal(result, undefined);
+  // trackController still ran: the refresh replay attached the delivery subscriptions.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(counters.queueSubscribe, 1);
+  assert.equal(counters.timelineSubscribe, 1);
+});

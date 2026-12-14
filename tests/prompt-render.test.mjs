@@ -353,3 +353,40 @@ test("CH-L1: the settings preview path (buildCrossHostPrompt) and the injected p
   const preview = item2Of(buildCrossHostPrompt({ ...values }));
   assert.equal(injected, preview);
 });
+
+test("W5: a prompt without list_target_projects keeps the project-first contract and never points at the tool", () => {
+  const values = crossHostOrchestratorSettingsSchema.parse({
+    ...baseValues,
+    targetHosts: [{ label: "win-worker-01", serverId: "srv-1", os: "windows", fallbackProjectDir: "E:\\ai-workspace\\杂项" }],
+    pathMappings: [{ localPrefix: "/e/ai-workspace", remoteHostLabel: "win-worker-01", remotePrefix: "E:\\ai-workspace" }],
+  });
+  const prompt = buildCrossHostPrompt(values, { includeListTargetProjectsTool: false });
+  // The disabled tool is not named and its recommendation field is not promised.
+  assert.doesNotMatch(prompt, /list_target_projects/);
+  assert.doesNotMatch(prompt, /recommendedFallback/);
+  // Section two still enforces project-first selection, the misc fallback and the hard red line.
+  const section = prompt.split("# 二、")[1].split("# 三、")[0];
+  assert.ok(section.includes("含空项目"), "empty projects still covered");
+  assert.ok(section.includes("优先匹配目标主机已有项目"), "project-first still stated");
+  assert.ok(section.includes('create_workspace(isolation: "local", projectId, path)'), "workspace contract kept");
+  assert.ok(section.includes("杂项"), "misc fallback kept");
+  assert.ok(section.includes("向用户确认"), "uncertain paths still stop for the user");
+  assert.ok(section.includes("严禁"), "hard red line kept");
+  // The whole orchestrator body and the environment mapping stay intact.
+  for (const heading of ["# 一、", "# 二、", "# 三、", "# 四、", "# 五、", "# 六、", "# 七、", "# 八、", "# 九、", "# 十、"]) {
+    assert.ok(prompt.includes(heading), `missing section ${heading}`);
+  }
+  assert.match(prompt, /共享目录路径映射/);
+  assert.match(prompt, /\/e\/ai-workspace/);
+  assert.match(prompt, /E:\\ai-workspace\\杂项/);
+  // Notification-delivery rules are part of the body, not of the tool guidance.
+  assert.match(prompt, /排队满 2 分钟则立即打断/);
+});
+
+test("W5: the default prompt still guides the list_target_projects call", () => {
+  const prompt = buildCrossHostPrompt(baseValues, { includeListTargetProjectsTool: true });
+  const section = prompt.split("# 二、")[1].split("# 三、")[0];
+  assert.ok(section.includes("`list_target_projects`"), "the tool is named only when attached");
+  assert.ok(section.includes("recommendedFallback"), "its recommendation is used when attached");
+  assert.equal(buildCrossHostPrompt(baseValues), prompt, "the default rendering keeps the tool guidance");
+});

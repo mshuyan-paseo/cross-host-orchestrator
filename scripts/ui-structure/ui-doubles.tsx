@@ -131,6 +131,8 @@ export const SettingsAction = makeRowDouble("SettingsAction");
 
 export const Icon = "Icon";
 export const ProviderIcon = "ProviderIcon";
+// Added by @getpaseo/plugin 0.21.3: renders a project's icon (opaque marker like the other icons).
+export const ProjectIcon = "ProjectIcon";
 export const Loading = "Loading";
 export const Markdown = "Markdown";
 export const ScrollView = "ScrollView";

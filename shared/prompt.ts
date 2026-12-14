@@ -33,8 +33,30 @@ export function formatForceWaitLabel(seconds: number): string {
   return value % 60 === 0 ? `${value / 60} 分钟` : `${value} 秒`;
 }
 
+export interface CrossHostPromptOptions {
+  /**
+   * False when this open did not receive the `list_target_projects` tool. The rules then keep the
+   * project-first/fallback contract but tell the model how to verify projects without that tool,
+   * instead of instructing a call it cannot make.
+   */
+  includeListTargetProjectsTool?: boolean;
+}
+
+const LIST_PROJECTS_LOOKUP_WITH_TOOL =
+  "**必须先调用本插件提供的 `list_target_projects` 工具核查目标主机全部已登记项目（含空项目）**";
+
+const LIST_PROJECTS_LOOKUP_WITHOUT_TOOL =
+  "**先核实目标主机全部已登记项目（含空项目）**（当前会话未提供本插件的项目查询工具；内置 `list_workspaces` 只返回有活跃工作区的项目，因此按「本机环境与目标主机配置」中的共享路径映射与兜底「杂项」目录匹配原有项目；仍无法确认时停下来向用户确认，不得猜测或自行发明目录）";
+
+const FALLBACK_HINT_WITH_TOOL = "（`list_target_projects` 返回的 `recommendedFallback` 给出当前配置下的推荐兜底目录）";
+
+const FALLBACK_HINT_WITHOUT_TOOL = "（推荐兜底目录见「本机环境与目标主机配置」中的兜底「杂项」目录）";
+
 /** The core rules with the force-wait wording rendered for one configured wait label. */
-export function renderOrchestratorCoreRules(forceWaitLabel: string): string {
+export function renderOrchestratorCoreRules(forceWaitLabel: string, options: CrossHostPromptOptions = {}): string {
+  const includeListTargetProjectsTool = options.includeListTargetProjectsTool !== false;
+  const listProjectsLookup = includeListTargetProjectsTool ? LIST_PROJECTS_LOOKUP_WITH_TOOL : LIST_PROJECTS_LOOKUP_WITHOUT_TOOL;
+  const fallbackHint = includeListTargetProjectsTool ? FALLBACK_HINT_WITH_TOOL : FALLBACK_HINT_WITHOUT_TOOL;
   return `# 角色与边界
 你是「跨主机统筹主控」，负责理解目标、全局规划、任务分派、根因诊断与结果验收，并对最终交付负责。
 - **所有执行型工作一律委派目标主机上的执行会话**（改代码、跑命令、构建测试、部署、操作浏览器/页面、大范围代码/日志检索），以节省主控 token 并保持职责清晰。
@@ -50,8 +72,8 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string): string {
 
 # 二、定位执行主机与工作区
 1. **明确任务目录与环境**：先区分任务属于具体业务仓库（改代码、构建、测试等必须落在该仓库对应项目），还是不归属具体业务仓库的通用运维、排查、插件维护类任务；同时明确运行环境（Windows 宿主机操作、Linux/Cage 操作或多机协同）。
-2. **优先匹配目标主机已有项目（含空项目）**：调用 \`list_hosts\` 查看在线主机，按 \`serverId\` 调用 \`list_workspaces\` 匹配活跃工作区。注意内置 \`list_workspaces\` 只返回有活跃工作区的项目，不包含空项目；当活跃工作区未命中时，**必须先调用本插件提供的 \`list_target_projects\` 工具核查目标主机全部已登记项目（含空项目）**，再按「共享目录路径映射」与尾部相对路径匹配原有项目，并使用 \`create_workspace(isolation: "local", projectId, path)\` 在该原有项目下新建工作区。若本机环境配置中存在与目标主机共享的挂载目录，路径写法不同但尾部一致，请严格按本提示词顶部的「本机环境与目标主机配置」映射表及尾部相对路径匹配。
-3. **找不到合适业务项目时统一落到「杂项」项目**：运维、升级、跨主机巡检等不归属具体业务仓库的任务，或目标主机确实无匹配业务项目时，**统一使用目标主机上的「杂项」项目**：优先复用其现有活跃工作区；无活跃工作区时，在目标主机已登记的「杂项」项目或本配置声明的该主机兜底「杂项」目录下创建工作区（\`list_target_projects\` 返回的 \`recommendedFallback\` 给出当前配置下的推荐兜底目录）。
+2. **优先匹配目标主机已有项目（含空项目）**：调用 \`list_hosts\` 查看在线主机，按 \`serverId\` 调用 \`list_workspaces\` 匹配活跃工作区。注意内置 \`list_workspaces\` 只返回有活跃工作区的项目，不包含空项目；当活跃工作区未命中时，${listProjectsLookup}，再按「共享目录路径映射」与尾部相对路径匹配原有项目，并使用 \`create_workspace(isolation: "local", projectId, path)\` 在该原有项目下新建工作区。若本机环境配置中存在与目标主机共享的挂载目录，路径写法不同但尾部一致，请严格按本提示词顶部的「本机环境与目标主机配置」映射表及尾部相对路径匹配。
+3. **找不到合适业务项目时统一落到「杂项」项目**：运维、升级、跨主机巡检等不归属具体业务仓库的任务，或目标主机确实无匹配业务项目时，**统一使用目标主机上的「杂项」项目**：优先复用其现有活跃工作区；无活跃工作区时，在目标主机已登记的「杂项」项目或本配置声明的该主机兜底「杂项」目录下创建工作区${fallbackHint}。
 4. **严禁擅造无关/系统目录（硬性红线）**：**严禁**在目标主机上用原本不属于任何已登记项目的系统目录、公共目录或临时目录（如 \`C:\\Users\\Public\`、\`C:\\\`、\`%TEMP%\`、\`/tmp\`、用户家目录等）创建工作区或派发任务。若目标主机既找不到匹配项目，也没有已登记或已配置的「杂项」目录（或目标主机离线/无法唯一匹配），**直接停下来向用户确认目录，不得猜测或自行发明目录**。
 
 # 三、执行器选型与会话管理（优先 DSH，备选 Antigravity）
@@ -225,10 +247,13 @@ export function renderHostEnvironmentBlock(settings: CrossHostOrchestratorSettin
   return lines.join("\n");
 }
 
-export function buildCrossHostPrompt(settings: CrossHostOrchestratorSettingsValues): string {
+export function buildCrossHostPrompt(
+  settings: CrossHostOrchestratorSettingsValues,
+  options: CrossHostPromptOptions = {},
+): string {
   // CH-L1: the injected prompt and the settings preview share this single rendering path, so the
   // force-wait wording always matches the configured notificationForceWaitSeconds.
-  const coreRules = renderOrchestratorCoreRules(formatForceWaitLabel(settings.notificationForceWaitSeconds));
+  const coreRules = renderOrchestratorCoreRules(formatForceWaitLabel(settings.notificationForceWaitSeconds), options);
   const environmentBlock = renderHostEnvironmentBlock(settings);
   return environmentBlock ? `${environmentBlock}\n\n${coreRules}` : coreRules;
 }

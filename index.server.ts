@@ -59,10 +59,23 @@ export default function contribute(server: PluginServerContext) {
     // the running turn after a plugin reload). A first open stays register-only until turn.before,
     // exactly as REWORK-4 requires — subscribing at first open fails with "Unknown agent".
     notificationDelivery.trackController(request.agentId, paseo, { immediateAttach: request.reason === "refresh" });
+    const disabled = new Set(request.capabilities?.disabledTools ?? []);
+    const canAttachTool = (request.capabilities?.tools ?? true) && !disabled.has(listTargetProjectsTool.name);
+    const canAppendPrompt = request.capabilities?.appendSystemPrompt ?? true;
+    // The core rules are the point of this plugin, so they stay attached even without the tool; the
+    // rendered rules then avoid pointing at a `list_target_projects` call this open cannot make.
+    if (!canAttachTool && !canAppendPrompt) return;
     return {
       ...request,
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildCrossHostPrompt(state.values)],
-      tools: [...(request.tools ?? []), listTargetProjectsTool],
+      ...(canAppendPrompt
+        ? {
+            appendSystemPrompt: [
+              ...(request.appendSystemPrompt ?? []),
+              buildCrossHostPrompt(state.values, { includeListTargetProjectsTool: canAttachTool }),
+            ],
+          }
+        : {}),
+      ...(canAttachTool ? { tools: [...(request.tools ?? []), listTargetProjectsTool] } : {}),
     };
   });
 
