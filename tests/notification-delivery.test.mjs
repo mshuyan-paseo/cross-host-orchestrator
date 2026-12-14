@@ -909,3 +909,72 @@ test("a failed refresh attach recovers through the fixed backoff (no tight loop,
   assert.equal(controller.listeners().queue, 1, "re-attached after the backoff");
   harness.delivery.dispose();
 });
+
+test("a refresh open attaches a controller that is registered but not yet attached", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  // First open recorded the controller; turn.before has not fired, so it is still unattached.
+  harness.track("agent-1");
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 0, "first open stays register-only");
+  // The session is in fact registered and its turn already running when the refresh replay arrives.
+  controller.reg.registered = true;
+  harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "immediateAttach must attach the pending controller, not early-return");
+  assert.equal(controller.listeners().queue, 1);
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "the running turn is covered without waiting for the next turn.before");
+  harness.delivery.dispose();
+});
+
+test("immediateAttach on an already-attached controller does not double-subscribe", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "attach stays idempotent through the registered-state path");
+  assert.equal(controller.listeners().queue, 1);
+  harness.delivery.dispose();
+});
+
+test("a repeated normal open still leaves a pending controller unattached", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = true;
+  harness.track("agent-1");
+  await flush();
+  harness.delivery.trackController("agent-1", harness.paseo); // no immediateAttach
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 0, "only an immediateAttach replay may attach a pending controller");
+  assert.deepEqual(harness.refCalls, []);
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "turn.before still attaches as before");
+  harness.delivery.dispose();
+});
+
+test("a failed immediate attach on a pending controller recovers through the fixed backoff", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  // Pathological: the refresh replay arrives before daemon registration completed.
+  harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true });
+  await flush();
+  assert.equal(controller.listeners().queue, 0, "failed attach is torn down");
+  assert.ok(harness.clock.pending() > 0, "an attach backoff timer is armed");
+  controller.reg.registered = true;
+  harness.clock.advance(ATTACH_BACKOFF - 1);
+  await flush();
+  assert.equal(controller.listeners().queue, 0, "no re-attach before the backoff elapses");
+  harness.clock.advance(1);
+  await flush();
+  assert.equal(controller.listeners().queue, 1, "re-attached after the backoff");
+  harness.delivery.dispose();
+});

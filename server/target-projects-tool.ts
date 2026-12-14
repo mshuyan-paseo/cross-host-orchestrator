@@ -330,7 +330,7 @@ async function queryTarget(
     // workspaces.list() IS paginated (page.limit defaults to 200 server-side and the
     // response carries pageInfo.nextCursor/hasMore), so follow the cursor to collect
     // every active workspace instead of silently dropping the tail. The fetch filter
-    // has no includeArchived flag in @getpaseo/client 0.20.3; archived workspaces are
+    // has no includeArchived flag in @getpaseo/client 0.21.3; archived workspaces are
     // already excluded server-side, and archiving ones are skipped below.
     // A request that fails outright still fails the call at once; only a request that
     // has not answered when the budget runs out is handled as "not collected".

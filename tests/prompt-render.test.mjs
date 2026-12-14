@@ -146,7 +146,7 @@ test("antigravity keeps full-access mode in selection and permission sections", 
   );
 });
 
-test("remote-capable and local-only tool lists match the 0.20.3 hostTools contract", () => {
+test("remote-capable and local-only tool lists match the 0.21.3 hostTools contract", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
   const remoteClause = section.split("支持 `serverId`")[0];
   for (const tool of [
@@ -176,13 +176,47 @@ test("remote-capable and local-only tool lists match the 0.20.3 hostTools contra
   }
 });
 
-test("remote model-switch guidance reflects 0.20.3 CLI agent update options", () => {
+test("remote model-switch guidance reflects 0.21.3 CLI agent update/mode options", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 四、")[1].split("# 五、")[0];
   assert.ok(section.includes("`update_agent` 只作用于本机"), "update_agent must be local-only");
   assert.ok(
-    section.includes("CLI `paseo agent update` 只能改 `--name`/`--thinking`/`--label`，不能换模型或模式"),
-    "CLI agent update options must be accurate for 0.20.3",
+    section.includes("CLI `paseo agent update` 只能改 `--name`/`--thinking`/`--label`，不能换模型"),
+    "CLI agent update options must be accurate for 0.21.3 (no model switch)",
   );
+  assert.ok(
+    section.includes("运行模式可用 CLI `paseo agent mode <agentId> <mode>` 切换"),
+    "remote mode switch must name paseo agent mode instead of claiming the CLI cannot change mode",
+  );
+  assert.ok(!section.includes("不能换模型或模式"), "the outdated no-mode-switch claim must be gone");
+});
+
+test("remote session management names paseo agent mode for remote mode switches", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  const cliClause = section.split("只作用于主控所在的本机")[1];
+  assert.ok(cliClause.includes("`paseo agent mode <agentId> <mode>`"), "remote CLI list must include agent mode");
+  assert.ok(cliClause.includes("`--list`"), "agent mode --list lookup must be mentioned");
+});
+
+test("section three names list_profiles as a local-only selection aid", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  assert.ok(section.includes("`list_profiles`"), "local profile lookup must be named");
+  assert.ok(section.includes("本机另可调用"), "list_profiles must be scoped to the local host");
+});
+
+test("section three item 3 states the send_agent_prompt activeTurnBehavior default semantics", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  assert.ok(section.includes("`activeTurnBehavior`"), "the parameter must be named");
+  assert.ok(section.includes("默认即为 `steer`"), "agent-to-agent default must be steer");
+  assert.ok(section.includes("默认不会直接中断"), "steer must not be described as an interrupt");
+  assert.ok(section.includes("服务端自动降级为 `queue`"), "non-steering executors downgrade to queue server-side");
+  assert.ok(section.includes("显式传 `interrupt`"), "interrupt is opt-in for forced abort");
+  assert.ok(section.includes("显式传 `queue`"), "queue is opt-in for wait-until-turn-end");
+});
+
+test("section three item 4 keeps the modeless create_agent contract and explicit max permission", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  assert.ok(section.includes("省略 `modeId` 的契约不变"), "modeless targets keep the omit-modeId contract");
+  assert.ok(section.includes("无人值守开关仍须显式开启"), "explicit unattended settings stay required");
 });
 
 test("section four covers a create_agent call that times out or fails", () => {
@@ -258,6 +292,8 @@ test("section nine item 1 forbids in-turn waiting and names the queueing reason"
   const item1 = section.split("\n1. ")[1].split("\n2. ")[0];
   assert.ok(item1.includes("`notifyOnFinish`"), "item 1 keeps notifyOnFinish on");
   assert.ok(item1.includes("派完立即结束本轮"), "item 1 ends the turn right after dispatch");
+  assert.ok(item1.includes("原生进入 `waiting` 状态"), "item 1 names the native 0.21.x waiting state");
+  assert.ok(item1.includes("自动抑制误报的完成推送"), "item 1 names the native false-finish suppression");
   assert.ok(item1.includes("不会唤醒仍在运行的回合"), "item 1 explains notifications only queue mid-turn");
   assert.ok(item1.includes("**禁止在本轮内等待子会话**"), "item 1 forbids waiting in-turn");
   assert.ok(item1.includes("定时/Schedule/计时器工具"), "item 1 names executor timer tools");
@@ -271,7 +307,9 @@ test("section nine item 2 covers recovery after result-delivery interrupts", () 
   const section = sectionNine();
   const item2 = section.split("\n2. ")[1].split("\n3. ")[0];
   assert.ok(item2.includes("**被结果投递打断后的恢复**"), "item 2 is the interrupt-recovery rule");
+  assert.ok(item2.includes("agent 间投递默认 `steer`"), "item 2 names the agent-to-agent steer default");
   assert.ok(item2.includes("支持插入的执行器由 Paseo 直接并入当前回合"), "item 2 credits Paseo with auto-steer");
+  assert.ok(item2.includes("由服务端自动降级为排队"), "item 2 names the server-side queue downgrade for non-steering executors");
   assert.ok(item2.includes("由插件在工具调用间隙打断当前回合"), "item 2 describes plugin gap interrupts");
   assert.ok(item2.includes("排队满 2 分钟则立即打断"), "item 2 describes the force deadline");
   assert.ok(item2.includes("排在它之前的消息（包括用户排队的消息）按原顺序一并送达"), "item 2 states the send-now sweep semantics");

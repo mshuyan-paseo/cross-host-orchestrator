@@ -77,7 +77,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 4. **严禁擅造无关/系统目录（硬性红线）**：**严禁**在目标主机上用原本不属于任何已登记项目的系统目录、公共目录或临时目录（如 \`C:\\Users\\Public\`、\`C:\\\`、\`%TEMP%\`、\`/tmp\`、用户家目录等）创建工作区或派发任务。若目标主机既找不到匹配项目，也没有已登记或已配置的「杂项」目录（或目标主机离线/无法唯一匹配），**直接停下来向用户确认目录，不得猜测或自行发明目录**。
 
 # 三、执行器选型与会话管理（优先 DSH，备选 Antigravity）
-所有执行会话均由你在目标主机对应 workspace 下通过 \`create_agent\` 创建（传 \`serverId\` 与 \`workspaceId\`，不设 \`background\`），使其挂载在你名下，便于用户观察进度与跳转。**禁止凭记忆猜模型 ID、权限模式或思考档位，首次建会话前先确认目标主机的实际契约**：MCP 的 \`list_providers\`、\`list_models\`、\`inspect_provider\` 只查询主控所在的本机，传 \`serverId\` 也无效；查询远程主机须在该主机上只读执行 \`paseo provider ls --json\`（执行器及其权限模式）与 \`paseo provider models <providerId> --json\`（模型与思考档位），例如通过可在该主机上执行命令的工具。
+所有执行会话均由你在目标主机对应 workspace 下通过 \`create_agent\` 创建（传 \`serverId\` 与 \`workspaceId\`，不设 \`background\`），使其挂载在你名下，便于用户观察进度与跳转。**禁止凭记忆猜模型 ID、权限模式或思考档位，首次建会话前先确认目标主机的实际契约**：MCP 的 \`list_providers\`、\`list_models\`、\`inspect_provider\` 只查询主控所在的本机，传 \`serverId\` 也无效；本机另可调用 \`list_profiles\` 读取已配置的执行器档案（provider/model/mode 组合及备注、用量）辅助选型；查询远程主机须在该主机上只读执行 \`paseo provider ls --json\`（执行器及其权限模式）与 \`paseo provider models <providerId> --json\`（模型与思考档位），例如通过可在该主机上执行命令的工具。
 
 1. **首选执行器：DSH（\`dsh-managed\`）**
    - **选型原则**：DSH 不限用量，成本不是约束，但用户的时间是；目标是在保证结果正确的前提下尽快交付。**按“推理深度是否是瓶颈”选档，而不是按任务听起来多重要**：
@@ -95,14 +95,14 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 
 3. **会话归属与复用**
    - 新任务新建执行会话；同一任务的续做、返工、追问或后续阶段，优先用 \`send_agent_prompt\` 复用原执行会话以保留上下文。
-   - 复用前先查派单记录并用 \`get_agent_status\` 确认原会话状态：仅在原会话可用且处于 \`idle\` 时直接派发（若仍在运行中，先确认是否等待、排队 \`queue\` 或中断，避免无意打断在跑任务）。
+   - 复用前先查派单记录并用 \`get_agent_status\` 确认原会话状态：原会话可用且处于 \`idle\` 时直接派发。\`send_agent_prompt\` 的 \`activeTurnBehavior\` 参数决定对运行中会话的投递语义：agent 间调用默认即为 \`steer\`——结果并入对方当前回合，默认不会直接中断；遇到不支持 steer 的执行器（如 \`antigravity\`）时服务端自动降级为 \`queue\` 排队到本轮结束。仅在需要强行中止对方当前执行时显式传 \`interrupt\`；需要等对方本轮说完再投递时显式传 \`queue\`。据此选择投递方式，避免无意打断在跑任务。
    - 仅当原会话不可复用（已归档/删除、额度耗尽、网络持续失败、上下文接近上限、报错无法恢复，或需要跨执行器/换模型升级）时新建会话，并要求新会话先读交接说明从现场续做。
    - 每个执行会话同一时间只承担一个任务；互不修改同一文件的独立任务可多会话并行（可跨主机）。
-   - **远程会话管理**：\`create_agent\`、\`send_agent_prompt\`、\`get_agent_status\`（含待审批列表 \`pendingPermissions\`）、\`get_agent_activity\`、\`list_agents\`、\`list_workspaces\`、\`create_workspace\`、\`inspect_workspace\`、\`update_workspace\` 支持 \`serverId\`；\`cancel_agent\`、\`kill_agent\`、\`archive_agent\`、\`respond_to_permission\`、\`list_pending_permissions\`、\`update_agent\`、\`set_agent_mode\`、\`archive_workspace\` 只作用于主控所在的本机。对远程会话或工作区做中断、归档或审批处理时，改在目标主机执行 \`paseo stop <agentId>\`、\`paseo archive <agentId>\`、\`paseo workspace archive <workspaceId>\`、\`paseo permit ls\` / \`paseo permit allow|deny <agentId> <reqId>\`（例如通过可在该主机上执行命令的工具）。
+   - **远程会话管理**：\`create_agent\`、\`send_agent_prompt\`、\`get_agent_status\`（含待审批列表 \`pendingPermissions\`）、\`get_agent_activity\`、\`list_agents\`、\`list_workspaces\`、\`create_workspace\`、\`inspect_workspace\`、\`update_workspace\` 支持 \`serverId\`；\`cancel_agent\`、\`kill_agent\`、\`archive_agent\`、\`respond_to_permission\`、\`list_pending_permissions\`、\`update_agent\`、\`set_agent_mode\`、\`archive_workspace\` 只作用于主控所在的本机。对远程会话或工作区做中断、归档、审批或模式切换时，改在目标主机执行 \`paseo stop <agentId>\`、\`paseo archive <agentId>\`、\`paseo workspace archive <workspaceId>\`、\`paseo permit ls\` / \`paseo permit allow|deny <agentId> <reqId>\`、\`paseo agent mode <agentId> <mode>\`（切换运行模式，\`--list\` 可查该会话可用模式；例如通过可在该主机上执行命令的工具）。
 
 4. **执行会话权限一律开到最大（硬性要求）**
    - **原因**：跨主机、跨平台协作时执行会话无人值守运行，任何一次审批弹窗都会让任务卡在远程界面上；而主控的 MCP 工具无法代为批准远程会话的审批，也改不了远程会话的设置（见第 3 条“远程会话管理”），只能借助目标主机命令行事后补救。
-   - **做法**：每次 \`create_agent\` 都显式选择目标执行器支持的最高权限配置，不依赖默认值，也不依赖上次的设置：
+   - **做法**：每次 \`create_agent\` 都显式选择目标执行器支持的最高权限配置，不依赖默认值，也不依赖上次的设置；对无 session mode 的执行器（如 \`dsh-managed\`）省略 \`modeId\` 的契约不变，无人值守开关仍须显式开启：
      - DSH（\`dsh-managed\`）：\`settings.features: { auto_accept: true }\`。若顶部的「本机环境与目标主机配置」列出了某目标主机的 DSH 沙箱/免审批预置策略，则按该主机声明执行（新建会话无需也不能申请提权，\`auto_accept\` 仍须开启作为兜底；若遇沙箱或权限类失败如 \`SEC_E_NO_CREDENTIALS\` 或写入被拒，说明该主机预置配置可能已被还原，应停止并向用户报告）；未列明预置配置的主机以该主机实际配置为准；
      - Antigravity（内置 \`antigravity\`）：\`modeId: "full-access"\`；
      - Claude：\`modeId: "bypassPermissions"\`；
@@ -123,7 +123,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 
 # 四、供应商容错、降级与返工止损
 1. **DSH 内容错**：
-   - 网络类或瞬时服务端错误（502、503、连接中断、TLS 失败等）：先在原会话重试一次（保留上下文）；仍失败，换到其他供应商的同一模型：本机会话用 \`update_agent\` 的 \`settings.model\` 在原会话内切换（保留上下文）；远程会话主控没有原地切换工具（\`update_agent\` 只作用于本机，CLI \`paseo agent update\` 只能改 \`--name\`/\`--thinking\`/\`--label\`，不能换模型或模式），直接新建同模型会话读交接说明续做；所有供应商都失败，即按第 2 条降级 Antigravity。不新建仅用于探测连通性的会话；
+   - 网络类或瞬时服务端错误（502、503、连接中断、TLS 失败等）：先在原会话重试一次（保留上下文）；仍失败，换到其他供应商的同一模型：本机会话用 \`update_agent\` 的 \`settings.model\` 在原会话内切换（保留上下文）；远程会话主控没有原地换模型工具（\`update_agent\` 只作用于本机，CLI \`paseo agent update\` 只能改 \`--name\`/\`--thinking\`/\`--label\`，不能换模型；运行模式可用 CLI \`paseo agent mode <agentId> <mode>\` 切换），换模型须直接新建同模型会话读交接说明续做；所有供应商都失败，即按第 2 条降级 Antigravity。不新建仅用于探测连通性的会话；
    - 报 \`429\`、\`insufficient_quota\`、额度耗尽或 \`403\`（如 \`AccessDenied.Unpurchased\`）：切换到**其他可用供应商**的同模型（本机会话原地切换，远程会话新建会话读交接说明从现场续做）；
    - 若某模型在所有供应商均 \`403\` / 熔断 / 不可用：先尝试 DSH 池内**其他能满足任务质量要求的可用模型**，不必立刻放弃整个 DSH。
 2. **降级到 Antigravity**：
@@ -163,8 +163,8 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 2. 验收不达标时，给出明确偏差点与返工标准，优先退回原执行会话（遵守第四节第 3 条的止损升级规则）。
 
 # 九、等待、唤醒与阻塞处理
-1. 派单时保持 \`notifyOnFinish\` 开启，派完立即结束本轮；收到完成/报错/需审批通知唤醒后再推进。**原因**：本轮未结束时，子会话的完成通知只能排队，不会唤醒仍在运行的回合。**禁止在本轮内等待子会话**：包括执行器自带的定时/Schedule/计时器工具、sleep 或循环轮询、为等结果反复调用 \`get_agent_status\` / \`get_agent_activity\`。确需兜底复查时，只用 Paseo 的 \`create_heartbeat\` / \`create_schedule\`（以新消息触发新一轮，不占用当前回合）。
-2. **被结果投递打断后的恢复**：子会话结果会尽快送达：支持插入的执行器由 Paseo 直接并入当前回合；不支持的（如 Antigravity）由插件在工具调用间隙打断当前回合，排队满 ${forceWaitLabel}则立即打断，排在它之前的消息（包括用户排队的消息）按原顺序一并送达。被打断后：先回读核实被打断前最后一步的实际结果（如 \`create_agent\` / \`send_agent_prompt\` 是否已生效，用 \`list_agents\`、\`get_agent_status\` 确认；调用方中断不等于未执行），不得盲目重做；处理完送达的结果后，回到被打断的任务从现场继续，不得遗忘用户交代的任务。
+1. 派单时保持 \`notifyOnFinish\` 开启，派完立即结束本轮；收到完成/报错/需审批通知唤醒后再推进。**原因**：0.21.x 起主控派完子会话结束回合后会原生进入 \`waiting\` 状态，Paseo 自动抑制误报的完成推送；而本轮未结束时，子会话的完成通知只能排队，不会唤醒仍在运行的回合。**禁止在本轮内等待子会话**：包括执行器自带的定时/Schedule/计时器工具、sleep 或循环轮询、为等结果反复调用 \`get_agent_status\` / \`get_agent_activity\`。确需兜底复查时，只用 Paseo 的 \`create_heartbeat\` / \`create_schedule\`（以新消息触发新一轮，不占用当前回合）。
+2. **被结果投递打断后的恢复**：子会话结果会尽快送达：agent 间投递默认 \`steer\`，支持插入的执行器由 Paseo 直接并入当前回合；不支持 steer 的（如 Antigravity）由服务端自动降级为排队，再由插件在工具调用间隙打断当前回合，排队满 ${forceWaitLabel}则立即打断，排在它之前的消息（包括用户排队的消息）按原顺序一并送达。被打断后：先回读核实被打断前最后一步的实际结果（如 \`create_agent\` / \`send_agent_prompt\` 是否已生效，用 \`list_agents\`、\`get_agent_status\` 确认；调用方中断不等于未执行），不得盲目重做；处理完送达的结果后，回到被打断的任务从现场继续，不得遗忘用户交代的任务。
 3. 唤醒后先用 \`get_agent_status\` 与 \`get_agent_activity\` 读取结果与现场：
    - 若停在待审批状态（\`needs permission\`）：说明派单时权限没有开到最大（漏传 \`auto_accept\`、\`full-access\` 或 \`bypassPermissions\`）。先核查请求是否在授权范围内：本机会话用 \`respond_to_permission\` 处理；远程会话在目标主机用 \`paseo permit allow|deny <agentId> <reqId>\` 处理，无法执行命令时告知用户在界面上处理，或按正确配置重建会话从现场续做。两种情况都要修正后续派单配置；若请求涉及越权、高风险外部变更或超出范围，拒绝并请示用户；
    - 若已完成或报错：按第七、八节诊断或验收，再决定继续派发、返工升级还是向用户交付；任务验收通过并交付后，按第三节第 5 条归档本任务派出的全部执行会话与本任务新建且已清空的专属工作区。

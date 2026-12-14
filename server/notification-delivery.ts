@@ -18,19 +18,20 @@ type PaseoAgentUpdate = Parameters<Parameters<PaseoAgentHandle["subscribe"]>[0]>
  *
  * Paseo already steers finish notifications into a running turn when the executor supports it:
  * a finish report is enqueued with `activeTurnBehavior: "steer"`
- * (`@getpaseo/server .../agent/finish-subscriptions/index.js:237-238`), and when the recipient is
+ * (`@getpaseo/server .../agent/finish-subscriptions/index.js:267-268`), and when the recipient is
  * running but cannot steer, that steer is downgraded to a plain queue with `urgency=null`
- * (`.../agent/agent-messages/delivery.js:896-898`). So an agent-sourced item that is STILL queued
- * while the controller runs is exactly one the executor cannot insert; steerable executors need no
- * plugin action at all. There is therefore no steer probe and no steer delivery path here.
+ * (`.../agent/agent-messages/delivery.js:579-583`, `clearUrgency` at `delivery.js:404-410`). So an
+ * agent-sourced item that is STILL queued while the controller runs is exactly one the executor
+ * cannot insert; steerable executors need no plugin action at all. There is therefore no steer
+ * probe and no steer delivery path here.
  *
  * Subscription lifecycle (REWORK-4): `agent.open.before` fires BEFORE the session is registered in
  * the daemon, so subscribing there fails with "Unknown agent" and the SDK does not retry. We only
  * REGISTER the controller at open, and attach subscriptions at `agent.turn.before`, which is emitted
  * only for an already-registered agent: `dispatchStream` resolves `this.agents.get(agentId)` and
- * calls `publishAgentStream` only when that agent exists (`.../agent/agent-manager.js:5860,5870-5871`),
+ * calls `publishAgentStream` only when that agent exists (`.../agent/agent-manager.js:6312,6322-6323`),
  * and `publishAgentStream` emits `agent.turn.before` on `turn_started`
- * (`.../plugins/lifecycle/index.js:192-193`); registration is `this.agents.set` (`agent-manager.js:4564`).
+ * (`.../plugins/lifecycle/index.js:264-265`); registration is `this.agents.set` (`agent-manager.js:4890`).
  * Any subscription failure tears the controller's subscriptions down and re-attaches after a fixed
  * backoff; the next `agent.turn.before` also re-attaches. Turn end keeps subscriptions for reuse;
  * close/archive/dispose tear them down and drop the controller.
@@ -38,20 +39,20 @@ type PaseoAgentUpdate = Parameters<Parameters<PaseoAgentHandle["subscribe"]>[0]>
  * The plugin only interrupts items stuck past a grace window (to avoid racing Paseo's automatic
  * steer). Delivery uses the public queue handle `promote(target, "interrupt")`
  * (`@getpaseo/client/dist/index.d.ts:355-369`,
- * `@getpaseo/client/dist/daemon-client-core.js:2953-2972`). An explicit promote is Paseo's "send now":
+ * `@getpaseo/client/dist/daemon-client-core.js:3036-3058`). An explicit promote is Paseo's "send now":
  * it marks every queued item with `seq <= target` urgent, un-holds them and sets `promoted=true`
- * (`.../agent-messages/internal/sqlite-store.js:281-289`, `delivery.js:1067-1074`), which makes
+ * (`.../agent-messages/internal/sqlite-store.js:281-289`, `delivery.js:1097-1138`), which makes
  * `sweepsHumanQueued`/`replaceActiveTurn` true and releases the whole prefix in order — including
- * user-queued messages (`delivery.js:15,534-541,546-547`). The controller has accepted that inherent
+ * user-queued messages (`delivery.js:15,567-574`). The controller has accepted that inherent
  * "send now" semantics. To respect a user Stop, the target never crosses a held item: held items are
- * only produced by Stop (`delivery.js:777-787`) and cleared by a later prompt (`reopenHeld`,
- * `delivery.js:789`), so we pick the largest-seq candidate with no held item at or before it, and
+ * only produced by Stop (`delivery.js:819-828`) and cleared by a later prompt (`reopenHeld`,
+ * `delivery.js:832-833`), so we pick the largest-seq candidate with no held item at or before it, and
  * deliver nothing when a held item precedes the earliest candidate.
  *
  * Tool-call gaps come from the public timeline subscription: a terminal `tool_call`
  * (`completed/failed/canceled`) is flushed to subscribers immediately
  * (`.../agent/agent-stream-coalescer.js:12-14,42-44`; item shape
- * `@getpaseo/protocol/dist/agent-types.d.ts:309-325`).
+ * `@getpaseo/protocol/dist/agent-types.d.ts:298-326`).
  */
 
 /** Grace before a still-queued item is treated as stuck (lets Paseo's automatic steer win first). */
@@ -77,8 +78,10 @@ export interface NotificationDelivery {
    * Register a controller session at open (no subscription yet); attach happens at turn.before.
    * CH-D1: `immediateAttach` is ONLY for a refresh replay of an already-registered session
    * (`agent.open.before` with `request.reason === "refresh"`, see PluginSessionOpenRequest in
-   * `@getpaseo/plugin/dist/server/lifecycle.d.ts:120-143`); it covers the turn that is already
+   * `@getpaseo/plugin/dist/server/lifecycle.d.ts:130-155`); it covers the turn that is already
    * running when the plugin reloads. A first open must never attach early (Unknown agent, REWORK-4).
+   * If the controller is already registered but still unattached, an `immediateAttach` replay
+   * attaches it right away instead of being ignored.
    */
   trackController(agentId: string, paseo: PaseoApi, options?: { immediateAttach?: boolean }): void;
   /**
@@ -360,7 +363,20 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   }
 
   function trackController(agentId: string, paseo: PaseoApi, options?: { immediateAttach?: boolean }): void {
-    if (disposed || controllers.has(agentId)) return;
+    if (disposed) return;
+    const existing = controllers.get(agentId);
+    if (existing) {
+      // CH-D1: a refresh replay can arrive while the controller is already registered but NOT yet
+      // attached (the first open recorded it; turn.before has not fired). Do not drop the
+      // immediateAttach request: attach now so the already-running turn is covered instead of
+      // staying blind until the next turn. attach() is idempotent, and any failure still falls
+      // into the fixed-backoff re-attach recovery.
+      if (options?.immediateAttach && !existing.attached && typeof paseo?.agents?.ref === "function") {
+        existing.paseo = paseo;
+        attach(existing);
+      }
+      return;
+    }
     // Guard for contexts without a live SDK (e.g. unit tests of the injection hook).
     if (typeof paseo?.agents?.ref !== "function") return;
     // Open fires before the session is registered: only record the controller; attach at turn.before.
