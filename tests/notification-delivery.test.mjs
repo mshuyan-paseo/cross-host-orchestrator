@@ -978,3 +978,134 @@ test("a failed immediate attach on a pending controller recovers through the fix
   assert.equal(controller.listeners().queue, 1, "re-attached after the backoff");
   harness.delivery.dispose();
 });
+
+// ---- v0.5.3: force-timer early-fire / dropped-chain / invalid-timestamp boundaries ----
+
+test("force deadline ignores already-attempted items still sitting in the local snapshot", async () => {
+  const harness = createHarness(); // 120s force wait
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  // "a" stays queued in the local snapshot until the daemon dispatches it; "b" arrives later.
+  controller.emitQueue({ held: false, items: [
+    qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() }),
+    qItem("b", { seq: 2, enqueuedAt: new Date(90000).toISOString() }),
+  ] });
+  await flush();
+  // Old code measured the deadline from the attempted "a" (0 + 120s) and fired 30s after "b"
+  // arrived; the remaining candidate must get its OWN full wait measured from its enqueuedAt.
+  harness.clock.advance(120000 - GRACE); // t = 120000
+  await flush();
+  assert.equal(interrupts(harness).length, 1, "no early force off an attempted item's timestamp");
+  harness.clock.advance(90000); // t = 210000 = b.enqueuedAt + 120s
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a", "b"]);
+  assert.equal(interrupts(harness)[1].at, 210000);
+  harness.delivery.dispose();
+});
+
+test("force firing during an in-flight promote neither tight-loops nor drops the remaining chain", async () => {
+  let resolvePromote;
+  let calls = 0;
+  const harness = createHarness({
+    settings: { notificationForceWaitSeconds: 10 },
+    promote: async (agentId, messageId, behavior) => {
+      harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
+      calls++;
+      if (calls === 1) return new Promise((resolve) => { resolvePromote = resolve; });
+      return { promoted: true };
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [
+    qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() }),
+    qItem("b", { seq: 2, enqueuedAt: new Date(6000).toISOString() }),
+  ] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap()); // promotes the largest seq ("b") and hangs
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1);
+  harness.clock.advance(10000 - GRACE); // t = 10000: the force deadline fires while busy
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1, "no second promote while the first is in flight");
+  assert.equal(harness.clock.pending(), 0, "no zero-delay re-fire loop while busy");
+  resolvePromote({ promoted: true });
+  await flush();
+  // The settle path re-evaluates: "a" is still pending and its deadline has passed → force now.
+  harness.clock.advance(0);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["b", "a"]);
+  harness.delivery.dispose();
+});
+
+test("retry backoff that finds a held target re-evaluates; delivery resumes when the hold lifts", async () => {
+  let calls = 0;
+  const harness = createHarness({
+    promote: async (agentId, messageId, behavior) => {
+      harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
+      calls++;
+      if (calls === 1) throw new Error("daemon timeout");
+      return { promoted: true };
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap()); // promote throws → fixed retry backoff
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1);
+  // A user Stop holds the item before the retry fires.
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, held: true })] });
+  await flush();
+  harness.clock.advance(BACKOFF);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 1, "a held target is never promoted");
+  assert.equal(harness.clock.pending(), 0, "no timer stranded while everything is held");
+  // The hold lifts with a fresh snapshot → the force deadline is re-armed and delivery resumes.
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(120000);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 2, "the failed attempt plus the resumed delivery");
+  assert.equal(harness.promoteCalls[1].messageId, "a");
+  assert.equal(harness.promoteCalls[1].at, 120000);
+  harness.delivery.dispose();
+});
+
+test("an unparseable enqueuedAt is treated as enqueued at first observation (force path)", async () => {
+  const harness = createHarness({ settings: { notificationForceWaitSeconds: 30 } });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: "not-a-timestamp" })] });
+  await flush();
+  assert.equal(harness.clock.pending(), 1, "a real force deadline is armed from the observation time");
+  harness.clock.advance(29999);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "no NaN-driven immediate fire");
+  harness.clock.advance(1);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  assert.equal(interrupts(harness)[0].at, 30000);
+  harness.delivery.dispose();
+});
+
+test("an unparseable enqueuedAt still delivers through a tool gap after the grace", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: "" })] });
+  await flush();
+  harness.clock.advance(GRACE - 1);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "the normalized timestamp still respects the grace");
+  harness.clock.advance(1);
+  controller.emitTimeline(toolGap("call-2"));
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  harness.delivery.dispose();
+});

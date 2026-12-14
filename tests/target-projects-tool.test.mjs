@@ -522,3 +522,98 @@ test("CH-L4: registered misc fallback by path tail uses the same shape normaliza
     assert.equal(result.structuredContent.recommendedFallback.projectId, "p-tail");
   });
 });
+
+// ---- v0.5.3: Paseo 0.21.4 projectless workspaces (projectId null / absent project fields) ----
+
+test("projectless workspaces are reported separately, never keyed into a project or dropped", async () => {
+  const local = makeApi({
+    projects: [project()],
+    workspaces: [
+      workspace(),
+      workspace({
+        id: "ws-free",
+        projectId: null,
+        project: null,
+        projectRootPath: null,
+        workspaceDirectory: "/e/ai-workspace/free",
+        name: "free",
+        title: "无项目工作区",
+      }),
+    ],
+  });
+  const { context } = makeContext({ local });
+  const tool = makeTool(makeSettings());
+  const result = await tool.execute({}, context);
+  assert.equal(result.isError, undefined);
+  const payload = result.structuredContent;
+  assert.deepEqual(payload.projects[0].activeWorkspaces, [
+    { workspaceId: "ws-1", title: "repo", cwd: "/e/ai-workspace/repo" },
+  ], "the projects structure stays fully backward compatible");
+  assert.deepEqual(payload.projectlessWorkspaces, [
+    { workspaceId: "ws-free", title: "无项目工作区", cwd: "/e/ai-workspace/free" },
+  ]);
+  assert.deepEqual(JSON.parse(result.text), payload);
+});
+
+test("a projectless workspace without any directory fields falls back to an empty cwd", async () => {
+  const local = makeApi({
+    projects: [],
+    workspaces: [
+      workspace({ id: "ws-bare", projectId: null, project: null, projectRootPath: null, workspaceDirectory: null, name: null, title: null }),
+    ],
+  });
+  const { context } = makeContext({ local });
+  const tool = makeTool(makeSettings());
+  const result = await tool.execute({}, context);
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent.projectlessWorkspaces, [
+    { workspaceId: "ws-bare", title: "ws-bare", cwd: "" },
+  ]);
+  assert.deepEqual(result.structuredContent.projects, []);
+});
+
+test("undefined projectId (older shape omitting the field) is also treated as projectless", async () => {
+  const entry = workspace({ id: "ws-omit", workspaceDirectory: "/e/ai-workspace/omit" });
+  delete entry.projectId;
+  delete entry.projectRootPath;
+  const local = makeApi({ projects: [project()], workspaces: [entry] });
+  const { context } = makeContext({ local });
+  const tool = makeTool(makeSettings());
+  const result = await tool.execute({}, context);
+  assert.deepEqual(result.structuredContent.projectlessWorkspaces.map((w) => w.workspaceId), ["ws-omit"]);
+  assert.deepEqual(result.structuredContent.projects[0].activeWorkspaces, []);
+});
+
+test("internal and archiving projectless workspaces stay excluded", async () => {
+  const local = makeApi({
+    projects: [],
+    workspaces: [
+      workspace({ id: "ws-internal", projectId: null, internal: true }),
+      workspace({ id: "ws-archiving", projectId: null, archivingAt: "2026-12-14T00:00:00.000Z" }),
+      workspace({ id: "ws-ok", projectId: null, workspaceDirectory: "/e/ai-workspace/ok" }),
+    ],
+  });
+  const { context } = makeContext({ local });
+  const tool = makeTool(makeSettings());
+  const result = await tool.execute({}, context);
+  assert.deepEqual(result.structuredContent.projectlessWorkspaces.map((w) => w.workspaceId), ["ws-ok"]);
+});
+
+test("projectless workspaces on a remote host are reported and the client is disposed once", async () => {
+  const local = makeApi({ projects: [] });
+  const remote = makeApi({
+    projects: [project({ projectId: "p-remote", projectRootPath: "E:\\ai-workspace\\repo" })],
+    workspaces: [
+      workspace({ projectId: "p-remote", workspaceDirectory: "E:\\ai-workspace\\repo" }),
+      workspace({ id: "ws-remote-free", projectId: null, project: null, projectRootPath: null, workspaceDirectory: "E:\\ai-workspace\\free" }),
+    ],
+  });
+  const { context } = makeContext({ local, hosts: [hostEntry()], remotes: { "srv-remote": remote } });
+  const tool = makeTool(makeSettings());
+  const result = await tool.execute({ serverId: "srv-remote" }, context);
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent.projectlessWorkspaces, [
+    { workspaceId: "ws-remote-free", title: "repo", cwd: "E:\\ai-workspace\\free" },
+  ]);
+  assert.equal(remote.state.disposed, 1);
+});

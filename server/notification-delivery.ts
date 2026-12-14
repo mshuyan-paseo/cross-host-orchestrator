@@ -130,6 +130,16 @@ function isStuck(state: ControllerState, item: PaseoAgentQueueItem, now: number)
 }
 
 /**
+ * enqueuedAt as epoch ms, falling back to `fallbackNow` when the daemon sent an unparseable
+ * timestamp. NaN would otherwise make `isStuck` permanently false (the item never delivers)
+ * and the force deadline NaN (timer never fires or fires immediately).
+ */
+function enqueuedAtMs(item: PaseoAgentQueueItem, fallbackNow: number): number {
+  const parsed = Date.parse(item.enqueuedAt);
+  return Number.isFinite(parsed) ? parsed : fallbackNow;
+}
+
+/**
  * The interrupt target: the largest-seq candidate that no held item precedes (seq <= target), and
  * that has not already been attempted. Promoting it sweeps every earlier queued item in order.
  * Undefined when a held item precedes the earliest candidate (respect the user's Stop).
@@ -178,17 +188,30 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
 
   function armForceTimer(state: ControllerState): void {
     clearForceTimer(state);
-    if (state.disposed || !enabled() || !state.running) return;
+    // Unattached controllers have no live queue view; an in-flight promote or a retry backoff
+    // re-evaluates when it settles (doPromote / retry callback), so arming here would either
+    // fire into a torn-down state or re-fire at delay 0 in a tight loop while busy.
+    if (state.disposed || !enabled() || !state.running || !state.attached || busy(state)) return;
     const target = targetCandidate(state);
-    const earliest = candidates(state)[0];
+    // Only UNATTEMPTED candidates decide the deadline: an already-promoted item that still sits
+    // in the local snapshot must not pull the force deadline forward (early fire), and the
+    // longest-waiting remaining item is the one whose grace actually matters.
+    const pending = candidates(state).filter((item) => !state.attemptedInterrupt.has(item.id));
+    const earliest = pending[0];
     if (!target || !earliest) return;
     // The longest-waiting (earliest) candidate decides when to force; by then it is well past grace.
-    const deadline = Date.parse(earliest.enqueuedAt) + forceWaitMs();
-    const delay = Math.max(0, deadline - now());
+    const enqueuedMs = enqueuedAtMs(earliest, now());
+    const deadline = enqueuedMs + forceWaitMs();
+    // tryInterrupt only acts once an item is past the stuck grace; never arm a zero-delay
+    // re-fire loop before that even if forceWaitMs were configured below the grace.
+    const delay = Math.max(0, Math.max(deadline, enqueuedMs + STUCK_GRACE_MS) - now());
     state.forceTimer = setTimer(() => {
       state.forceTimer = null;
-      // Force delivery regardless of where the turn is (mid tool call included).
-      tryInterrupt(state);
+      // Force delivery regardless of where the turn is (mid tool call included). When the
+      // interrupt cannot run (nothing stuck yet, held target, busy), re-arm against the
+      // remaining grace instead of dropping the chain; armForceTimer's guards keep this
+      // from becoming a tight loop, and it stops entirely once no unattempted candidate is left.
+      if (!tryInterrupt(state)) evaluate(state);
     }, delay);
   }
 
@@ -219,6 +242,8 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     const handle = state.handle;
     if (!handle) {
       state.inFlight = null;
+      // Defensive: never strand the remaining candidates when the handle vanished mid-flight.
+      evaluate(state);
       return;
     }
     try {
@@ -242,14 +267,22 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       // Fixed backoff; busy() blocks any other promote until this fires, so no tight retry loop.
       state.retryTimer = setTimer(() => {
         state.retryTimer = null;
-        tryInterrupt(state);
+        // The retry may find nothing interruptible (item dispatched, held by a user Stop, turn
+        // ended); re-evaluate so remaining candidates keep a force deadline instead of stranding.
+        if (!tryInterrupt(state)) evaluate(state);
       }, RETRY_BACKOFF_MS);
     }
   }
 
   function onQueue(state: ControllerState, queueState: PaseoAgentQueueState): void {
     if (state.disposed || !state.attached) return;
-    state.items = queueState.items;
+    // Normalize unparseable enqueuedAt once at the snapshot boundary (treated as "enqueued at
+    // first observation"), so both the stuck-grace check and the force deadline measure a real
+    // wait instead of NaN. armForceTimer keeps the same validation as defense in depth.
+    const observedAt = now();
+    state.items = queueState.items.map((item) =>
+      Number.isFinite(Date.parse(item.enqueuedAt)) ? item : { ...item, enqueuedAt: new Date(observedAt).toISOString() },
+    );
     state.staleSkip.clear();
     evaluate(state);
   }

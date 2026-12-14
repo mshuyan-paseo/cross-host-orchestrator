@@ -179,3 +179,140 @@ test("interaction: toggle delivery off — wait input disables, structure clean"
   assert.equal(wait.props.disabled, true);
   await unmountStructure(renderer);
 });
+
+// ---- v0.5.3: hydration remount + toast feedback regressions ----
+
+function findInput(renderer: any, label: string): any {
+  const node = renderer.root.findAll((n: any) => n.type === "SettingsInput" && n.props?.label === label)[0];
+  assert.ok(node, `expected a SettingsInput labelled ${label}`);
+  return node;
+}
+
+test("hydration: loading→ready remounts inputs with the hydrated values, not the stale first frame", async () => {
+  resetHarness();
+  harness.settingsOverride = { status: "loading" };
+  const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
+  await act(async () => {
+    harness.settingsOverride = ready(fullValues);
+    // A fresh props reference forces the re-render the real host's reactive useSettings would
+    // deliver; the harness double reads settingsOverride at render time.
+    renderer.update(h(CrossHostOrchestratorSettings, { ...props }));
+  });
+  await act(async () => { await Promise.resolve(); });
+  // The uncontrolled host input only applies initialValue at mount: the key must change AFTER
+  // hydration (hydratedRevision), otherwise the first ready frame's empty draft stays on screen.
+  const label = findInput(renderer, "本机主控标识");
+  assert.equal(label.props["data-current-text"], "main-controller");
+  assert.equal(findInput(renderer, "强制投递等待秒数").props["data-current-text"], "600");
+  assert.equal(findInput(renderer, "本机节点提示").props["data-current-text"], "node-01");
+  assert.equal(findInput(renderer, "补充环境约定").props["data-current-text"], fullValues.extraNotes);
+  assertCleanStructure(renderer.toJSON());
+  await unmountStructure(renderer);
+});
+
+test("hydration: reset() bumps the revision and remounts inputs with the restored defaults", async () => {
+  resetHarness();
+  harness.settingsOverride = ready(fullValues, {
+    reset: async () => {
+      harness.settingsOverride = ready({}, { revision: "2" });
+      return true;
+    },
+  });
+  const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
+  await act(async () => {
+    findInput(renderer, "本机主控标识").props.onChangeText("未保存的草稿");
+  });
+  assert.equal(findInput(renderer, "本机主控标识").props["data-current-text"], "未保存的草稿");
+  // Park a REAL validation error first (invalid wait text with delivery on): the subsequent
+  // reset's setNotice("")/setErrors(null) then change state for real, so the revision bump is
+  // observed by a committed update. (A no-op setState would let React's bailout-verification
+  // render consume the effect deps against the harness's non-reactive settings double.)
+  await act(async () => {
+    findInput(renderer, "强制投递等待秒数").props.onChangeText("abc");
+  });
+  await act(async () => {
+    renderer.root.findByProps({ label: "保存设置" }).props.onPress();
+  });
+  assert.ok(renderer.root.findByProps({ label: "保存设置" }).props.hint, "validation error is parked");
+  await act(async () => {
+    renderer.root.findByProps({ label: "恢复默认设置" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.update(h(CrossHostOrchestratorSettings, { ...props }));
+  });
+  const label = findInput(renderer, "本机主控标识");
+  assert.equal(label.props["data-current-text"], "", "reset must show the restored default, not the stale draft");
+  assert.equal(findInput(renderer, "强制投递等待秒数").props["data-current-text"], "120");
+  assertCleanStructure(renderer.toJSON());
+  await unmountStructure(renderer);
+});
+
+test("save feedback: success toast survives the post-save hydration that clears the inline notice", async () => {
+  resetHarness();
+  harness.settingsOverride = ready(fullValues, {
+    save: async () => {
+      harness.settingsOverride = ready({ ...fullValues, controllerLabel: "saved-label" }, { revision: "2" });
+      return true;
+    },
+  });
+  const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
+  // Park a real validation error, then repair it: the successful save's setErrors(null) is a real
+  // state change, so the post-save revision bump hydrates through a committed update (see the
+  // reset scenario for why a no-op setState would mask the effect against the static double).
+  await act(async () => {
+    findInput(renderer, "强制投递等待秒数").props.onChangeText("abc");
+  });
+  await act(async () => {
+    renderer.root.findByProps({ label: "保存设置" }).props.onPress();
+  });
+  await act(async () => {
+    findInput(renderer, "强制投递等待秒数").props.onChangeText("600");
+  });
+  await act(async () => {
+    renderer.root.findByProps({ label: "保存设置" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.update(h(CrossHostOrchestratorSettings, { ...props }));
+  });
+  const success = harness.toastCalls.find((call) => call.message === "已保存，立即生效。");
+  assert.ok(success, "save success must be reported through useToast");
+  assert.equal(success!.kind, "show");
+  assert.equal(success!.options?.variant, "success");
+  // The revision bump hydrates and clears `notice` in the same commit; the toast is independent.
+  const saveAction = renderer.root.findByProps({ label: "保存设置" });
+  assert.ok(!String(saveAction.props.hint ?? "").includes("已保存"), "the inline notice is cleared by hydration");
+  assert.equal(findInput(renderer, "本机主控标识").props["data-current-text"], "saved-label");
+  assertCleanStructure(renderer.toJSON());
+  await unmountStructure(renderer);
+});
+
+test("save feedback: a revision conflict reports an error toast", async () => {
+  resetHarness();
+  harness.settingsOverride = ready(fullValues, { save: async () => false });
+  const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
+  await act(async () => {
+    renderer.root.findByProps({ label: "保存设置" }).props.onPress();
+  });
+  const conflict = harness.toastCalls.find((call) => call.message === "未保存：设置已在别处修改，请重新读取后再试。");
+  assert.ok(conflict, "a conflict must be reported through useToast");
+  assert.equal(conflict!.kind, "error");
+  await unmountStructure(renderer);
+});
+
+test("copy prompt: success and clipboard failure both give explicit toast feedback", async () => {
+  resetHarness();
+  harness.settingsOverride = ready(fullValues);
+  const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
+  await act(async () => {
+    renderer.root.findByProps({ label: "复制完整渲染 Prompt" }).props.onPress();
+  });
+  assert.deepEqual(harness.toastCalls.at(-1), { kind: "show", message: "已复制完整渲染 Prompt。", options: { variant: "success" } });
+  harness.copyTextImpl = async () => { throw new Error("clipboard denied"); };
+  await act(async () => {
+    renderer.root.findByProps({ label: "复制完整渲染 Prompt" }).props.onPress();
+  });
+  const failure = harness.toastCalls.at(-1)!;
+  assert.equal(failure.kind, "error");
+  assert.match(failure.message, /复制失败/);
+  await unmountStructure(renderer);
+});

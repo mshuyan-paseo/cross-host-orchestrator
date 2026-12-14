@@ -9,6 +9,7 @@ import {
   SettingsSelect,
   SettingsSwitch,
   copyText,
+  useToast,
 } from "@getpaseo/plugin/client/ui";
 import {
   crossHostOrchestratorSettings,
@@ -49,6 +50,7 @@ function emptyMapping(): MappingRow {
 
 export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const settings = useSettings(crossHostOrchestratorSettings);
+  const toast = useToast();
   const [enabled, setEnabled] = useState(false);
   const [controllerLabel, setControllerLabel] = useState("");
   const [controllerNodeHint, setControllerNodeHint] = useState("");
@@ -62,6 +64,12 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const [forceWaitText, setForceWaitText] = useState("120");
   const [errors, setErrors] = useState<CrossHostSettingsDraftErrors | null>(null);
   const [notice, setNotice] = useState("");
+  // The revision whose values have actually been hydrated into the draft state. SettingsInput is
+  // uncontrolled (initialValue only applies at mount), so keying it by the raw `revision` would
+  // remount inputs on the FIRST ready frame — before the hydration effect ran — leaving them
+  // showing empty/stale defaults, and would never remount after reset()/CH-L3 fallback hydration.
+  // Keying by hydratedRevision remounts exactly once, AFTER the state reflects the new snapshot.
+  const [hydratedRevision, setHydratedRevision] = useState<string | null>(null);
 
   const revision = settings.status === "ready" ? settings.revision : null;
 
@@ -81,6 +89,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       setForceWaitText(String(values.notificationForceWaitSeconds));
       setErrors(null);
       setNotice("");
+      setHydratedRevision(revision);
     }
   }, [revision]);
 
@@ -167,7 +176,14 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     }
     setErrors(null);
     const saved = await settings.save(result.values, settings.revision);
-    setNotice(saved ? "已保存，立即生效。" : "未保存：设置已在别处修改，请重新读取后再试。");
+    // A successful save bumps the revision, whose hydration effect clears `notice` in the same
+    // commit — an inline notice would be erased before the user sees it. Toasts live outside the
+    // settings state, so the confirmation survives hydration (and reset/CH-L3 fallback).
+    if (saved) {
+      toast.show("已保存，立即生效。", { variant: "success" });
+    } else {
+      toast.error("未保存：设置已在别处修改，请重新读取后再试。");
+    }
   };
 
   const reset = async () => {
@@ -221,7 +237,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           disabled={settings.saving}
         />
         <SettingsInput
-          key={`${revision ?? "init"}-notificationForceWaitSeconds`}
+          key={`${hydratedRevision ?? "init"}-notificationForceWaitSeconds`}
           label="强制投递等待秒数"
           placeholder="例如：120"
           initialValue={forceWaitText}
@@ -233,7 +249,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
 
       <SettingsCard>
         <SettingsInput
-          key={`${revision ?? "init"}-controllerLabel`}
+          key={`${hydratedRevision ?? "init"}-controllerLabel`}
           label="本机主控标识"
           placeholder="例如：main-controller"
           initialValue={controllerLabel}
@@ -241,7 +257,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           disabled={settings.saving}
         />
         <SettingsInput
-          key={`${revision ?? "init"}-controllerNodeHint`}
+          key={`${hydratedRevision ?? "init"}-controllerNodeHint`}
           label="本机节点提示"
           placeholder="例如：node-01 / srv_xxx"
           initialValue={controllerNodeHint}
@@ -259,7 +275,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           disabled={settings.saving}
         />
         <SettingsInput
-          key={`${revision ?? "init"}-controllerFallbackProjectDir`}
+          key={`${hydratedRevision ?? "init"}-controllerFallbackProjectDir`}
           label="本机兜底「杂项」目录（可选）"
           placeholder="例如：/e/ai-workspace/杂项"
           initialValue={controllerFallbackProjectDir}
@@ -403,7 +419,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
 
       <SettingsCard>
         <SettingsInput
-          key={`${revision ?? "init"}-extraNotes`}
+          key={`${hydratedRevision ?? "init"}-extraNotes`}
           label="补充环境约定"
           placeholder="额外的主机环境或协作约定…"
           initialValue={extraNotes}
@@ -436,7 +452,12 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           label="复制完整渲染 Prompt"
           actionLabel="复制"
           onPress={() => {
-            void copyText(preview.fullPrompt);
+            // copyText rejects when the clipboard is unavailable/denied; give explicit feedback
+            // for both outcomes instead of silently swallowing the failure.
+            void copyText(preview.fullPrompt).then(
+              () => toast.show("已复制完整渲染 Prompt。", { variant: "success" }),
+              () => toast.error("复制失败：无法访问剪贴板，请手动选择预览文本复制。"),
+            );
           }}
           disabled={settings.saving}
         />

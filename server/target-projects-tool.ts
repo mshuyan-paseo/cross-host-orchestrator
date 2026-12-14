@@ -9,7 +9,18 @@ import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts"
 type PaseoApiLike = AgentToolContext["paseo"];
 type HostDirectoryLike = Awaited<ReturnType<PaseoApiLike["hosts"]["list"]>>;
 type ProjectEntryLike = Awaited<ReturnType<PaseoApiLike["projects"]["list"]>>["projects"][number];
-type WorkspaceEntryLike = Awaited<ReturnType<PaseoApiLike["workspaces"]["list"]>>["entries"][number];
+type SdkWorkspaceEntryLike = Awaited<ReturnType<PaseoApiLike["workspaces"]["list"]>>["entries"][number];
+/**
+ * Paseo 0.21.4 forward compatibility: projectless workspaces (created without a project) carry
+ * `projectId: null` and may omit/null the project descriptor and root path. SDK 0.21.3 still
+ * types these as required strings, so widen exactly those fields while keeping every other
+ * field's SDK shape. Older hosts keep satisfying this type unchanged.
+ */
+type WorkspaceEntryLike = Omit<SdkWorkspaceEntryLike, "projectId" | "project" | "projectRootPath"> & {
+  projectId?: string | null;
+  project?: SdkWorkspaceEntryLike["project"] | null;
+  projectRootPath?: string | null;
+};
 
 export interface ListTargetProjectsToolOptions {
   /** Reads the latest settings at call time so edits apply without a restart. */
@@ -70,7 +81,7 @@ function projectDisplayName(project: ProjectEntryLike): string {
 }
 
 function workspaceCwd(entry: WorkspaceEntryLike): string {
-  return entry.workspaceDirectory ?? entry.project?.checkout?.cwd ?? entry.projectRootPath;
+  return entry.workspaceDirectory ?? entry.project?.checkout?.cwd ?? entry.projectRootPath ?? "";
 }
 
 /** Workspaces per page; the server defaults page.limit to 200. */
@@ -237,7 +248,7 @@ export function createListTargetProjectsTool({ getSettings, timeoutMs = defaultQ
     name: "list_target_projects",
     title: "列出目标主机项目与兜底目录",
     description:
-      "只读列出本机或指定在线远端主机的全部已登记 Paseo 项目（含空项目）与活跃工作区，并基于当前主控配置返回推荐的「杂项」兜底目录，供跨主机派单前选址。省略 serverId 查询本机；传 serverId 查询已登记且在线的远端主机。不会修改任何数据。整次查询有时间预算（默认 45 秒）：超时会返回截止前已获取的部分结果，并在 warnings 或错误信息中说明。",
+      "只读列出本机或指定在线远端主机的全部已登记 Paseo 项目（含空项目）与活跃工作区，并基于当前主控配置返回推荐的「杂项」兜底目录，供跨主机派单前选址。无项目的活跃工作区单独汇总在 projectlessWorkspaces 数组中。省略 serverId 查询本机；传 serverId 查询已登记且在线的远端主机。不会修改任何数据。整次查询有时间预算（默认 45 秒）：超时会返回截止前已获取的部分结果，并在 warnings 或错误信息中说明。",
     input: z.object({
       serverId: z.string().trim().min(1).optional(),
     }),
@@ -356,14 +367,22 @@ async function queryTarget(
     const workspaceEntries = workspacePageList.entries;
 
     const activeByProject = new Map<string, ActiveWorkspaceSummary[]>();
+    // 0.21.4 projectless workspaces have no projectId to group by; report them separately
+    // instead of keying a Map by null/undefined or silently dropping them.
+    const projectlessWorkspaces: ActiveWorkspaceSummary[] = [];
     for (const entry of workspaceEntries) {
       if (entry.internal === true || entry.archivingAt) continue;
-      const list = activeByProject.get(entry.projectId) ?? [];
-      list.push({
+      const summary: ActiveWorkspaceSummary = {
         workspaceId: entry.id,
         title: firstNonBlank(entry.title, entry.name, entry.id),
         cwd: workspaceCwd(entry),
-      });
+      };
+      if (entry.projectId == null) {
+        projectlessWorkspaces.push(summary);
+        continue;
+      }
+      const list = activeByProject.get(entry.projectId) ?? [];
+      list.push(summary);
       activeByProject.set(entry.projectId, list);
     }
 
@@ -384,6 +403,7 @@ async function queryTarget(
       hostLabel,
       isSelf: resolvedServerId === selfServerId,
       projects,
+      projectlessWorkspaces,
       recommendedFallback: computeRecommendedFallback(projectsResult.projects, configuredFallbackDir),
       ...(workspacePageList.warning ? { warnings: [workspacePageList.warning] } : {}),
     };

@@ -178,3 +178,55 @@ test('completes release when the build:check script passes', (t) => {
   assert.equal(read('package.json').version, '0.2.4');
   assert.equal(git('tag', '--list'), 'v0.2.4');
 });
+
+// v0.5.3: the full gate set (typecheck + build:check + test) runs after the idempotent tag check.
+test('blocks release when typecheck fails and leaves worktree, HEAD and tags untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(1)"',
+      'build:check': 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(0)"',
+    },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /typecheck failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('blocks release when the test script fails and leaves worktree, HEAD and tags untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: {
+      typecheck: 'node -e "process.exit(0)"',
+      'build:check': 'node -e "process.exit(0)"',
+      test: 'node -e "process.exit(1)"',
+    },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /test failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('an idempotent re-release returns before the gates (no gate re-run)', (t) => {
+  // Each gate script appends one byte to .git/gate-runs (inside .git, so the worktree stays
+  // clean). A repeated release of the same version must not run any gate again.
+  const marker = "require('fs').appendFileSync(require('path').join('.git','gate-runs'),'1')";
+  const { cwd, run } = fixture(t, {
+    scripts: {
+      typecheck: `node -e "${marker}"`,
+      'build:check': `node -e "${marker}"`,
+      test: `node -e "${marker}"`,
+    },
+  });
+  const first = run('patch');
+  assert.equal(first.status, 0, first.stderr);
+  const markerPath = join(cwd, '.git', 'gate-runs');
+  assert.equal(readFileSync(markerPath, 'utf8'), '111', 'all three gates ran exactly once');
+  const again = run('0.2.4');
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /already released/);
+  assert.equal(readFileSync(markerPath, 'utf8'), '111', 'the idempotent path skips the gates');
+});

@@ -29,6 +29,7 @@ import {
   forwardRef,
   isValidElement,
   useImperativeHandle,
+  useState,
   type ReactNode,
 } from "react";
 import { View, Text } from "./rn-mock";
@@ -126,8 +127,48 @@ function makeRowDouble(name: string) {
 export const SettingsRow = makeRowDouble("SettingsRow");
 export const SettingsSwitch = makeRowDouble("SettingsSwitch");
 export const SettingsSelect = makeRowDouble("SettingsSelect");
-export const SettingsInput = makeRowDouble("SettingsInput");
 export const SettingsAction = makeRowDouble("SettingsAction");
+
+/**
+ * Faithful UNCONTROLLED SettingsInput double (v0.5.3): the host input applies `initialValue`
+ * only at MOUNT — later prop changes do not rewrite the displayed text; a key change remounts
+ * and re-applies it. The double keeps that internal text state so scenario tests can assert
+ * what the user actually sees (via the rendered `data-current-text` marker or ref.getText()),
+ * not merely which initialValue prop was passed. All passed props still render unchanged, so
+ * structural checks and existing prop assertions behave exactly as before.
+ */
+export const SettingsInput = forwardRef<any, any>((props, ref) => {
+  const [text, setText] = useState<string>(props?.initialValue ?? "");
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus: () => harness.inputHandleCalls.push({ method: "focus", args: [] }),
+      blur: () => harness.inputHandleCalls.push({ method: "blur", args: [] }),
+      getText: () => text,
+      replaceText: (next: string) => {
+        setText(next);
+        harness.inputHandleCalls.push({ method: "replaceText", args: [next] });
+      },
+    }),
+    [text],
+  );
+  const { children, onChangeText, ...rest } = props ?? {};
+  return createElement(
+    "SettingsInput",
+    {
+      ...rest,
+      "data-current-text": text,
+      onChangeText: (next: string) => {
+        setText(next);
+        onChangeText?.(next);
+      },
+    },
+    children != null
+      ? createElement(View, { "data-spike": "row-control", style: { flexShrink: 1, maxWidth: "100%" } }, children)
+      : null,
+  );
+});
+SettingsInput.displayName = "SettingsInput";
 
 export const Icon = "Icon";
 export const ProviderIcon = "ProviderIcon";
@@ -171,7 +212,9 @@ export const TextInput = forwardRef<any, any>((props, ref) => {
 });
 TextInput.displayName = "TextInput";
 
-export async function copyText(_text: string): Promise<void> {}
+export async function copyText(text: string): Promise<void> {
+  if (harness.copyTextImpl) return harness.copyTextImpl(text);
+}
 
 export function useToast() {
   return toastApi;

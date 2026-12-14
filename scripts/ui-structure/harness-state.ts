@@ -46,6 +46,7 @@ export interface HarnessState {
   externalUrls: string[]; // openExternalUrl calls
   externalUrlImpl: ((url: string) => Promise<void>) | null;
   shareCalls: Array<{ content: any }>; // react-native Share.share calls
+  copyTextImpl: ((text: string) => Promise<void>) | null; // copyText override (reject to simulate denial)
 
   // --- PaseoApi (usePaseo / getPaseoClient) ---
   paseoApi: any | null; // full override
@@ -86,6 +87,7 @@ export const harness: HarnessState = {
   externalUrls: [],
   externalUrlImpl: null,
   shareCalls: [],
+  copyTextImpl: null,
 
   paseoApi: null,
   paseoClients: {},
@@ -120,6 +122,7 @@ export function resetHarness() {
   harness.externalUrls = [];
   harness.externalUrlImpl = null;
   harness.shareCalls = [];
+  harness.copyTextImpl = null;
   harness.paseoApi = null;
   harness.paseoClients = {};
   harness.paseoListResults = {};
