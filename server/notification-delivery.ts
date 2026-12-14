@@ -345,34 +345,71 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     }, ATTACH_RETRY_MS);
   }
 
-  /** Idempotently attach subscriptions once the agent is registered and a turn is starting. */
+  /**
+   * Register a subscription release. If a synchronous failure already tore the state down while
+   * the subscription was being established (`attached` flipped back to false), the just-created
+   * subscription is released right away instead of being pushed into a cleanup list nobody runs.
+   */
+  function registerCleanup(state: ControllerState, cleanup: () => void): void {
+    if (state.attached && !state.disposed) {
+      state.cleanups.push(cleanup);
+      return;
+    }
+    try {
+      cleanup();
+    } catch {
+      // Best-effort release of a subscription established during a failed attach.
+    }
+  }
+
+  /**
+   * Idempotently attach subscriptions once the agent is registered and a turn is starting.
+   *
+   * CH-R3-2: `attached` is set BEFORE the establishment block and the whole block is guarded.
+   * `handle.queue.subscribe` calls `daemonClient.agentQueue(id)` → `assertAgentMessageQueueSupported()`
+   * on its first line (`@getpaseo/client/dist/index.js:431`, `daemon-client-core.js:2992-2994,3059-3064`),
+   * which throws synchronously when the host does not advertise the queue feature; `timeline.subscribe`,
+   * `handle.subscribe` and an abnormal `handle.refresh()` can throw synchronously as well. Before
+   * this guard such a throw left `attached = true` with no subscription and no re-attach, and escaped
+   * `attach()` as an uncaught exception from the `agent.open.before` (immediateAttach) hook or the
+   * attach-retry timer callback. Every synchronous failure now funnels through
+   * `onSubscriptionFailure`: the cleanups that did register are released once, `attached` is reset
+   * and the fixed-backoff re-attach is scheduled.
+   */
   function attach(state: ControllerState): void {
     if (state.disposed || state.attached) return;
     if (typeof state.paseo?.agents?.ref !== "function") return;
     clearAttachRetryTimer(state);
-    const handle = state.paseo.agents.ref(state.agentId);
-    state.handle = handle;
     state.attached = true;
+    try {
+      const handle = state.paseo.agents.ref(state.agentId);
+      state.handle = handle;
 
-    state.cleanups.push(
-      handle.queue.subscribe((queueState) => onQueue(state, queueState), {
+      const unsubscribeQueue = handle.queue.subscribe((queueState) => onQueue(state, queueState), {
         onError: () => onSubscriptionFailure(state),
-      }),
-    );
-    const timelineSub = handle.timeline.subscribe((event) => onTimeline(state, event));
-    state.cleanups.push(() => timelineSub());
-    // Establishment failure rejects `ready`; live errors also arrive as an error event.
-    void timelineSub.ready?.catch(() => onSubscriptionFailure(state));
-    state.cleanups.push(handle.subscribe((update) => onAgentUpdate(state, update)));
+      });
+      registerCleanup(state, unsubscribeQueue);
+      // A synchronous onError inside subscribe already tore the state down: stop establishing.
+      if (!state.attached) return;
+      const timelineSub = handle.timeline.subscribe((event) => onTimeline(state, event));
+      registerCleanup(state, () => timelineSub());
+      if (!state.attached) return;
+      // Establishment failure rejects `ready`; live errors also arrive as an error event.
+      void timelineSub.ready?.catch(() => onSubscriptionFailure(state));
+      registerCleanup(state, handle.subscribe((update) => onAgentUpdate(state, update)));
+      if (!state.attached) return;
 
-    void handle
-      .refresh()
-      .then(() => {
-        if (state.disposed || !state.attached) return;
-        state.running = handle.status === "running";
-        evaluate(state);
-      })
-      .catch(() => onSubscriptionFailure(state));
+      void handle
+        .refresh()
+        .then(() => {
+          if (state.disposed || !state.attached) return;
+          state.running = handle.status === "running";
+          evaluate(state);
+        })
+        .catch(() => onSubscriptionFailure(state));
+    } catch {
+      onSubscriptionFailure(state);
+    }
   }
 
   /** Turn end keeps subscriptions for the next turn; only delivery timers/state are reset. */

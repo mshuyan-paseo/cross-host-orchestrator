@@ -163,7 +163,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 2. 验收不达标时，给出明确偏差点与返工标准，优先退回原执行会话（遵守第四节第 3 条的止损升级规则）。
 
 # 九、等待、唤醒与阻塞处理
-1. 派单时保持 \`notifyOnFinish\` 开启，派完立即结束本轮；收到完成/报错/需审批通知唤醒后再推进。**原因**：0.21.x 起主控派完子会话结束回合后会原生进入 \`waiting\` 状态，Paseo 自动抑制误报的完成推送；而本轮未结束时，子会话的完成通知只能排队，不会唤醒仍在运行的回合。**禁止在本轮内等待子会话**：包括执行器自带的定时/Schedule/计时器工具、sleep 或循环轮询、为等结果反复调用 \`get_agent_status\` / \`get_agent_activity\`。确需兜底复查时，只用 Paseo 的 \`create_heartbeat\` / \`create_schedule\`（以新消息触发新一轮，不占用当前回合）。
+1. 派单时依赖默认完成通知/订阅机制（不要显式关闭完成通知，也不要把需要回调的子会话设为后台静默），派完立即结束本轮；收到完成/报错/需审批通知唤醒后再推进。**原因**：0.21.x 起主控派完子会话结束回合后会原生进入 \`waiting\` 状态，Paseo 自动抑制误报的完成推送；而本轮未结束时，子会话的完成通知只能排队，不会唤醒仍在运行的回合。**禁止在本轮内等待子会话**：包括执行器自带的定时/Schedule/计时器工具、sleep 或循环轮询、为等结果反复调用 \`get_agent_status\` / \`get_agent_activity\`。确需兜底复查时，只用 Paseo 的 \`create_heartbeat\` / \`create_schedule\`（以新消息触发新一轮，不占用当前回合）。若因跨主机或网络异常长时间未收到完成唤醒，再用上述兜底方式显式核查状态，不在本轮内空等。
 2. **被结果投递打断后的恢复**：子会话结果会尽快送达：agent 间投递默认 \`steer\`，支持插入的执行器由 Paseo 直接并入当前回合；不支持 steer 的（如 Antigravity）由服务端自动降级为排队，再由插件在工具调用间隙打断当前回合，排队满 ${forceWaitLabel}则立即打断，排在它之前的消息（包括用户排队的消息）按原顺序一并送达。被打断后：先回读核实被打断前最后一步的实际结果（如 \`create_agent\` / \`send_agent_prompt\` 是否已生效，用 \`list_agents\`、\`get_agent_status\` 确认；调用方中断不等于未执行），不得盲目重做；处理完送达的结果后，回到被打断的任务从现场继续，不得遗忘用户交代的任务。
 3. 唤醒后先用 \`get_agent_status\` 与 \`get_agent_activity\` 读取结果与现场：
    - 若停在待审批状态（\`needs permission\`）：说明派单时权限没有开到最大（漏传 \`auto_accept\`、\`full-access\` 或 \`bypassPermissions\`）。先核查请求是否在授权范围内：本机会话用 \`respond_to_permission\` 处理；远程会话在目标主机用 \`paseo permit allow|deny <agentId> <reqId>\` 处理，无法执行命令时告知用户在界面上处理，或按正确配置重建会话从现场续做。两种情况都要修正后续派单配置；若请求涉及越权、高风险外部变更或超出范围，拒绝并请示用户；

@@ -62,10 +62,14 @@ function qItem(id, opts = {}) {
  * Mock agent modeling daemon registration timing: at open the agent is NOT registered, so a
  * subscription fails with "Unknown agent" (onError / rejected ready); once `reg.registered` is set
  * (turn.before) subscriptions succeed. `reg.failSubscribe` forces N subscribe calls to fail even
- * while registered, to exercise attach failure recovery.
+ * while registered, to exercise attach failure recovery. `reg.syncThrowQueue` makes
+ * `queue.subscribe` throw synchronously BEFORE registering anything (the SDK path
+ * `agentQueue(id)` → `assertAgentMessageQueueSupported()` throws before `store.subscribe`);
+ * `reg.syncThrowTimeline` does the same for `timeline.subscribe` after the queue subscription
+ * already succeeded (CH-R3-2).
  */
 function makeMockAgent(agentId, promote) {
-  const reg = { registered: false, failSubscribe: 0 };
+  const reg = { registered: false, failSubscribe: 0, syncThrowQueue: 0, syncThrowTimeline: 0 };
   const queueListeners = new Set();
   const timelineListeners = new Set();
   const updateListeners = new Set();
@@ -84,6 +88,10 @@ function makeMockAgent(agentId, promote) {
     queue: {
       subscribe: (listener, options) => {
         counters.queueSubscribe++;
+        if (reg.syncThrowQueue > 0) {
+          reg.syncThrowQueue--;
+          throw new Error("Update the host to view or manage an agent's message queue.");
+        }
         if (!reg.registered || reg.failSubscribe > 0) {
           if (reg.failSubscribe > 0) reg.failSubscribe--;
           const error = new Error(`Unknown agent '${agentId}'`);
@@ -99,6 +107,10 @@ function makeMockAgent(agentId, promote) {
     timeline: {
       subscribe: (handler) => {
         counters.timelineSubscribe++;
+        if (reg.syncThrowTimeline > 0) {
+          reg.syncThrowTimeline--;
+          throw new Error("Update the host to see an agent's timeline.");
+        }
         const unsubscribe = () => timelineListeners.delete(handler);
         unsubscribe.release = async () => unsubscribe();
         if (!reg.registered || reg.failSubscribe > 0) {
@@ -1107,5 +1119,132 @@ test("an unparseable enqueuedAt still delivers through a tool gap after the grac
   controller.emitTimeline(toolGap("call-2"));
   await flush();
   assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
+  harness.delivery.dispose();
+});
+
+// ---- v0.5.4 CH-R3-2: synchronous throws while establishing subscriptions ----
+
+test("a synchronous queue.subscribe throw does not escape attach(); attached resets and the fixed backoff re-attaches and delivers", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  controller.reg.syncThrowQueue = 1; // assertAgentMessageQueueSupported() throws synchronously once
+  // Before the fix this hook rejected: the throw escaped attach() into agent.turn.before.
+  await assert.doesNotReject(
+    () => harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" }),
+    "a synchronous establishment throw must not escape into the lifecycle hook",
+  );
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "the failing subscribe was attempted once");
+  const counts = controller.listeners();
+  assert.equal(counts.queue + counts.timeline + counts.update, 0, "nothing stays subscribed after the throw");
+  assert.ok(harness.clock.pending() > 0, "the fixed-backoff re-attach is armed instead of being lost");
+  harness.clock.advance(ATTACH_BACKOFF - 1);
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "no re-attach before the backoff elapses");
+  assert.equal(controller.listeners().queue, 0);
+  harness.clock.advance(1);
+  await flush();
+  // `attached` was reset to false: the retry could attach (a stuck `true` would have skipped it).
+  assert.equal(controller.counters.queueSubscribe, 2, "exactly one re-attach after the backoff");
+  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 1 }, "fully attached after the retry");
+  assert.equal(harness.clock.pending(), 0, "the attach retry timer is consumed");
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "delivery works normally after the recovery");
+  harness.delivery.dispose();
+});
+
+test("a synchronous throw during an immediateAttach open does not fail agent.open.before and still recovers", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = true; // a refresh replay targets an already-registered session
+  controller.reg.syncThrowQueue = 1;
+  assert.doesNotThrow(
+    () => harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true }),
+    "agent.open.before must not throw when the immediate attach fails synchronously",
+  );
+  await flush();
+  assert.deepEqual(harness.refCalls, ["agent-1"], "the controller was resolved once");
+  assert.equal(controller.listeners().queue, 0, "the failed attach is torn down");
+  assert.ok(harness.clock.pending() > 0, "an attach backoff timer is armed");
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 2, "the retry re-attached");
+  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 1 });
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "the running turn is covered after recovery");
+  harness.delivery.dispose();
+});
+
+test("a synchronous throw inside the attach-retry callback is contained and the backoff cycle continues", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  controller.reg.syncThrowQueue = Number.POSITIVE_INFINITY; // every establishment throws synchronously
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1);
+  let previous = controller.counters.queueSubscribe;
+  for (let i = 0; i < 3; i++) {
+    // clock.advance runs the retry callback synchronously: a throw here would surface as an
+    // uncaught exception and fail the test (the pre-fix behaviour from the timer callback).
+    harness.clock.advance(ATTACH_BACKOFF - 1);
+    await flush();
+    assert.equal(controller.counters.queueSubscribe, previous, "no retry before the backoff elapses");
+    harness.clock.advance(1);
+    await flush();
+    assert.equal(controller.counters.queueSubscribe, previous + 1, "exactly one retry per backoff window");
+    assert.ok(harness.clock.pending() > 0, "the next backoff is armed again (no tight loop, no give-up)");
+    previous = controller.counters.queueSubscribe;
+  }
+  assert.equal(controller.listeners().queue + controller.listeners().timeline + controller.listeners().update, 0);
+  // Stop failing: the next retry succeeds.
+  controller.reg.syncThrowQueue = 0;
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush();
+  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 1 }, "recovers once the host supports the queue again");
+  harness.delivery.dispose();
+});
+
+test("a throw after a partial establishment releases the subscriptions that did register", async () => {
+  // queue.subscribe fully succeeded (its cleanup is registered), then timeline.subscribe threw
+  // synchronously: the already-attached queue listener must be released by the failure path.
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  controller.reg.syncThrowTimeline = 1;
+  await assert.doesNotReject(() => harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" }));
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "the queue subscription was attempted before the throw");
+  assert.equal(controller.counters.timelineSubscribe, 1, "the throwing timeline subscribe was attempted once");
+  const counts = controller.listeners();
+  assert.equal(counts.queue + counts.timeline + counts.update, 0, "the partially registered queue subscription is released");
+  assert.ok(harness.clock.pending() > 0, "a re-attach is scheduled");
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush();
+  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 1 }, "exactly one attachment after recovery (no duplicate listener)");
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "delivery works after the partial-establishment recovery");
   harness.delivery.dispose();
 });

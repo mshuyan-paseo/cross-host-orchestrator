@@ -290,7 +290,8 @@ test("section nine item 1 forbids in-turn waiting and names the queueing reason"
   const section = sectionNine();
   assert.ok(section.includes("\n1. "), "section nine must still start at item 1");
   const item1 = section.split("\n1. ")[1].split("\n2. ")[0];
-  assert.ok(item1.includes("`notifyOnFinish`"), "item 1 keeps notifyOnFinish on");
+  assert.ok(item1.includes("依赖默认完成通知/订阅机制"), "item 1 relies on the default completion notification/subscription mechanism");
+  assert.ok(item1.includes("不要显式关闭完成通知，也不要把需要回调的子会话设为后台静默"), "item 1 forbids silencing completion callbacks without naming a tool parameter");
   assert.ok(item1.includes("派完立即结束本轮"), "item 1 ends the turn right after dispatch");
   assert.ok(item1.includes("原生进入 `waiting` 状态"), "item 1 names the native 0.21.x waiting state");
   assert.ok(item1.includes("自动抑制误报的完成推送"), "item 1 names the native false-finish suppression");
@@ -300,7 +301,24 @@ test("section nine item 1 forbids in-turn waiting and names the queueing reason"
   assert.ok(item1.includes("sleep 或循环轮询"), "item 1 names sleep/polling");
   assert.ok(item1.includes("`get_agent_status` / `get_agent_activity`"), "item 1 names repeated status polling");
   assert.ok(item1.includes("`create_heartbeat` / `create_schedule`"), "item 1 allows only heartbeat/schedule fallback");
+  assert.ok(item1.includes("若因跨主机或网络异常长时间未收到完成唤醒"), "item 1 keeps a version-neutral fallback for a lost completion wake-up");
   assert.ok(!item1.includes("不在本轮内阻塞等待或轮询"), "the old vague wording is replaced");
+});
+
+// CH-R3-1: 0.21.4 (PR #13335) removes the `notifyOnFinish` parameter from create_agent /
+// send_agent_prompt in favour of a persistent subscription (`subscribe: !detached`). The 0.21.3
+// schema is `.strict()`, so a prompt that names the parameter makes the model pass it and the
+// create call fails on 0.21.4. Agent callers already default to notified on 0.21.2 / 0.21.3.
+test("CH-R3-1: the rendered prompt never names the notifyOnFinish parameter (0.21.4 forward compatibility)", () => {
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /notifyOnFinish/, "core rules must not instruct the model to pass notifyOnFinish");
+  assert.doesNotMatch(buildCrossHostPrompt(baseValues), /notifyOnFinish/, "the injected prompt must not name notifyOnFinish either");
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /保持\s*`?notifyOnFinish`?\s*开启/, "the old keep-notifyOnFinish-on wording is gone");
+  // The other nine sections keep their headings and the section count stays at ten.
+  const headings = ORCHESTRATOR_CORE_RULES.match(/^# [一二三四五六七八九十]+、/gm) ?? [];
+  assert.equal(headings.length, 10, "ten sections remain");
+  for (const heading of ["# 一、", "# 二、", "# 三、", "# 四、", "# 五、", "# 六、", "# 七、", "# 八、", "# 九、", "# 十、"]) {
+    assert.ok(headings.some((h) => h.startsWith(heading)), `section ${heading} heading is preserved`);
+  }
 });
 
 test("section nine item 2 covers recovery after result-delivery interrupts", () => {
