@@ -617,3 +617,54 @@ test("projectless workspaces on a remote host are reported and the client is dis
   ]);
   assert.equal(remote.state.disposed, 1);
 });
+
+// ---- v0.5.6: a workspace whose projectId is absent from projects.list must not vanish ----
+
+test("a workspace pointing at an orphan projectId is reported with the projectless ones", async () => {
+  const local = makeApi({
+    projects: [project()],
+    workspaces: [
+      workspace(),
+      workspace({
+        id: "ws-orphan",
+        projectId: "p-gone",
+        projectDisplayName: "gone",
+        projectRootPath: "/e/ai-workspace/gone",
+        workspaceDirectory: "/e/ai-workspace/gone",
+        name: "gone",
+        title: "已移除项目的工作区",
+      }),
+    ],
+  });
+  const { context } = makeContext({ local });
+  const tool = makeTool(makeSettings());
+  const result = await tool.execute({}, context);
+  assert.equal(result.isError, undefined);
+  const payload = result.structuredContent;
+  // The known project keeps only its own workspaces; the orphan never disappears from the listing.
+  assert.deepEqual(payload.projects[0].activeWorkspaces, [
+    { workspaceId: "ws-1", title: "repo", cwd: "/e/ai-workspace/repo" },
+  ]);
+  assert.deepEqual(payload.projectlessWorkspaces, [
+    { workspaceId: "ws-orphan", title: "已移除项目的工作区", cwd: "/e/ai-workspace/gone", orphanProjectId: "p-gone" },
+  ]);
+  assert.deepEqual(JSON.parse(result.text), payload);
+});
+
+test("a genuinely projectless workspace keeps its shape without an orphanProjectId", async () => {
+  const local = makeApi({
+    projects: [project()],
+    workspaces: [
+      workspace({ id: "ws-free", projectId: null, project: null, projectRootPath: null, workspaceDirectory: "/e/ai-workspace/free" }),
+      workspace({ id: "ws-orphan", projectId: "p-gone", workspaceDirectory: "/e/ai-workspace/gone" }),
+    ],
+  });
+  const { context } = makeContext({ local });
+  const tool = makeTool(makeSettings());
+  const result = await tool.execute({}, context);
+  assert.equal(result.isError, undefined);
+  const [free, orphan] = result.structuredContent.projectlessWorkspaces;
+  assert.equal(Object.hasOwn(free, "orphanProjectId"), false);
+  assert.equal(orphan.orphanProjectId, "p-gone");
+  assert.deepEqual(orphan, { workspaceId: "ws-orphan", title: "repo", cwd: "/e/ai-workspace/gone", orphanProjectId: "p-gone" });
+});

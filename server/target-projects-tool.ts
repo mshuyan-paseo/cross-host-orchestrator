@@ -12,7 +12,7 @@ type ProjectEntryLike = Awaited<ReturnType<PaseoApiLike["projects"]["list"]>>["p
 type SdkWorkspaceEntryLike = Awaited<ReturnType<PaseoApiLike["workspaces"]["list"]>>["entries"][number];
 /**
  * Paseo 0.21.4 forward compatibility: projectless workspaces (created without a project) carry
- * `projectId: null` and may omit/null the project descriptor and root path. SDK 0.21.3 still
+ * `projectId: null` and may omit/null the project descriptor and root path. SDK 0.21.4 still
  * types these as required strings, so widen exactly those fields while keeping every other
  * field's SDK shape. Older hosts keep satisfying this type unchanged.
  */
@@ -39,6 +39,11 @@ interface ActiveWorkspaceSummary {
   workspaceId: string;
   title: string;
   cwd: string;
+  /**
+   * Present only when the workspace carries a non-null projectId that `projects.list()` did not
+   * return. It is then reported with the projects-less workspaces instead of vanishing.
+   */
+  orphanProjectId?: string;
 }
 
 interface ProjectSummary {
@@ -341,7 +346,7 @@ async function queryTarget(
     // workspaces.list() IS paginated (page.limit defaults to 200 server-side and the
     // response carries pageInfo.nextCursor/hasMore), so follow the cursor to collect
     // every active workspace instead of silently dropping the tail. The fetch filter
-    // has no includeArchived flag in @getpaseo/client 0.21.3; archived workspaces are
+    // has no includeArchived flag in @getpaseo/client 0.21.4; archived workspaces are
     // already excluded server-side, and archiving ones are skipped below.
     // A request that fails outright still fails the call at once; only a request that
     // has not answered when the budget runs out is handled as "not collected".
@@ -367,8 +372,13 @@ async function queryTarget(
     const workspaceEntries = workspacePageList.entries;
 
     const activeByProject = new Map<string, ActiveWorkspaceSummary[]>();
+    const knownProjectIds = new Set(projectsResult.projects.map((project) => project.projectId));
     // 0.21.4 projectless workspaces have no projectId to group by; report them separately
-    // instead of keying a Map by null/undefined or silently dropping them.
+    // instead of keying a Map by null/undefined or silently dropping them. A non-null projectId
+    // that projects.list() does not return (a project removed while its workspaces keep the
+    // stale id) would be grouped under a project that is never rendered, so it is reported with
+    // the projects-less workspaces and tagged with the id instead of vanishing from this
+    // read-only listing.
     const projectlessWorkspaces: ActiveWorkspaceSummary[] = [];
     for (const entry of workspaceEntries) {
       if (entry.internal === true || entry.archivingAt) continue;
@@ -379,6 +389,10 @@ async function queryTarget(
       };
       if (entry.projectId == null) {
         projectlessWorkspaces.push(summary);
+        continue;
+      }
+      if (!knownProjectIds.has(entry.projectId)) {
+        projectlessWorkspaces.push({ ...summary, orphanProjectId: entry.projectId });
         continue;
       }
       const list = activeByProject.get(entry.projectId) ?? [];
