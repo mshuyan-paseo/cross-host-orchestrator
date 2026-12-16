@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildCrossHostPrompt, renderHostEnvironmentBlock, renderSessionContextBlock, formatForceWaitLabel, ORCHESTRATOR_CORE_RULES } from "../shared/prompt.ts";
+import { buildCrossHostPrompt, renderHostEnvironmentBlock, formatForceWaitLabel, ORCHESTRATOR_CORE_RULES } from "../shared/prompt.ts";
 import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
 
 const baseValues = crossHostOrchestratorSettingsSchema.parse({
@@ -132,7 +132,7 @@ test("core rules still contain no hardcoded environment instance values", () => 
 test("fallback executor is builtin antigravity, not a legacy forms variant", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
   assert.ok(section.includes("内置 `antigravity`"), "fallback must name builtin antigravity");
-  assert.ok(section.includes("antigravity/<sameModelId>"), "R8: create_agent example must lock antigravity/<sameModelId>");
+  assert.ok(section.includes("antigravity/gemini-pro-orchestrator-neon"), "R8-V2: create_agent contract must lock antigravity/gemini-pro-orchestrator-neon");
   assert.ok(section.includes("以目标主机 `paseo provider ls` 实际启用者为准"), "must defer to target host provider ls");
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /antigravity-/);
 });
@@ -474,80 +474,85 @@ test("section eight item 3 echoes the waiting rule for staged deliveries pausing
   assert.ok(injected.includes("不要一直挂着 `in_progress`"), "the injected prompt must forbid lingering in_progress");
 });
 
-// --- R8: Antigravity fallback locks the CURRENT controller-session model ------
+// --- R8-V2: Antigravity fallback is hard-locked to Orchestrator (Neon) ------
 
-test("R8: core rules drop the old free-choice Antigravity selection wording", () => {
-  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /综合评估任务难度/);
-  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /性价比与速度更均衡/);
-  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /综合评估选型/);
+test("R8-V2: old free-choice and session-following wording is gone from core rules and every rendered prompt", () => {
+  const oldWording = [
+    "综合评估任务难度",
+    "性价比与速度更均衡",
+    "综合评估选型",
+    "与当前主控会话完全相同",
+    "当前主控会话上下文",
+    "传入顶部「当前主控会话 ID」",
+    "实时读取当前会话最新的",
+    "antigravity/<sameModelId>",
+  ];
+  const rendered = [
+    ORCHESTRATOR_CORE_RULES,
+    buildCrossHostPrompt(baseValues),
+    buildCrossHostPrompt(baseValues, { includeListTargetProjectsTool: false }),
+  ];
+  for (const text of rendered) {
+    for (const phrase of oldWording) {
+      assert.ok(!text.includes(phrase), `old wording must be gone: ${phrase}`);
+    }
+  }
 });
 
-test("R8: section three locks the fallback to the exact current-session model with a live get_agent_status read", () => {
+test("R8-V2: section three hard-locks Orchestrator (Neon) independent of the controller session", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
-  assert.ok(section.includes("只能使用与当前主控会话完全相同的模型"), "section three must lock the same model");
-  assert.ok(section.includes("严禁**自行改选、降级、升级或按任务难度/性价比挑选其他 Antigravity 模型"), "free re-selection must be forbidden");
-  assert.ok(section.includes("必须先调用本机 `get_agent_status`"), "a live local get_agent_status read is mandatory before fallback");
-  assert.ok(section.includes("传入顶部「当前主控会话 ID」，省略 `serverId`"), "the read targets the controller session via the context block");
-  assert.ok(section.includes("实时读取当前会话最新的 `provider` 与 `model`"), "the read must be live, not a stale snapshot");
-  assert.ok(section.includes("paseo provider models antigravity --json"), "the target host model list must be verified");
-  assert.ok(section.includes("若当前会话不是 `antigravity`"), "non-antigravity sessions must stop");
-  assert.ok(section.includes("由用户指定替代模型，不得自行更换模型"), "the user picks any alternative model");
-  assert.ok(section.includes("antigravity/<sameModelId>"), "the call contract names the locked same-model provider");
+  assert.ok(section.includes("选型原则（硬性锁定 `Orchestrator (Neon)`）"), "the selection principle must name the locked model");
+  assert.ok(section.includes("固定只允许使用 `Orchestrator (Neon)`（模型 ID：`gemini-pro-orchestrator-neon`）"), "the lock must name display name and model id");
+  assert.ok(section.includes("与当前主控会话使用什么执行器或模型无关"), "the lock must be independent of the controller session");
+  assert.ok(section.includes("**严禁**自行改选、降级、升级、按主控会话模型跟随切换，或按任务难度/性价比挑选其他 Antigravity 模型"), "free re-selection and session-following must be forbidden");
+  assert.ok(section.includes("每次降级前须核实目标主机 `paseo provider models antigravity --json`（本机可用 `list_models`）包含 `gemini-pro-orchestrator-neon`"), "the target host model list must be verified before fallback");
+  assert.ok(section.includes("若目标主机不存在该模型，或该模型额度耗尽/需人工验证/不可用"), "stop conditions cover missing/exhausted/manual-verification/unavailable");
+  assert.ok(section.includes("立即停止并向用户说明，由用户指定替代模型，不得自行更换模型"), "the user picks any alternative model");
+  assert.ok(section.includes("`provider` 固定传 `antigravity/gemini-pro-orchestrator-neon`"), "the call contract fixes the provider string");
   assert.ok(section.includes('modeId: "full-access"'), "full-access stays mandatory");
   assert.ok(section.includes("仅在目标主机该模型实际声明了 `thinkingOptions` 时传对应 `thinkingOptionId`"), "thinking options stay contract-bound");
+  assert.ok(!section.includes("实时读取当前会话最新的"), "the live controller-model read step is gone");
 });
 
-test("R8: section four fallback verifies the live session model and stops for the user when unavailable", () => {
+test("R8-V2: section four fallback switches to the locked Neon model and stops for the user when unavailable", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 四、")[1].split("# 五、")[0];
-  assert.ok(section.includes("先调用本机 `get_agent_status` 实时核验当前主控会话模型"), "section four must require the live read");
-  assert.ok(section.includes("与当前会话完全相同的 Antigravity 模型"), "section four must lock the same model");
+  assert.ok(section.includes("按第三节第 2 条核实目标主机存在 `gemini-pro-orchestrator-neon`"), "section four must verify the locked model on the target host");
+  assert.ok(section.includes("固定切换至目标主机上的 `antigravity/gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）"), "section four must switch to the locked model");
+  assert.ok(section.includes("与当前主控会话模型无关"), "the switch must be independent of the controller session model");
   assert.ok(section.includes("严禁自行改选其他 Antigravity 模型"), "section four must forbid re-selection");
-  assert.ok(section.includes("若当前会话并非 Antigravity、目标主机不存在该同模型"), "stop conditions cover non-antigravity and missing same model");
-  assert.ok(section.includes("当前会话模型、试过哪些执行器/模型/供应商及各自报错"), "the stop report must carry the session model and tried executors");
-  assert.ok(section.includes("恢复后或改选模型后如何续做"), "the stop report must explain how to resume");
+  assert.ok(section.includes("若目标主机不存在 `gemini-pro-orchestrator-neon`，或该模型额度耗尽、需人工验证或不可用"), "stop conditions cover missing/exhausted/manual-verification/unavailable");
+  assert.ok(section.includes("试过哪些执行器/模型/供应商及各自报错"), "the stop report must carry the tried executors and errors");
+  assert.ok(section.includes("当前进度与交接文件路径"), "the stop report must carry progress and the handoff path");
+  assert.ok(section.includes("恢复后或用户指定替代模型后如何续做"), "the stop report must explain how to resume");
+  assert.ok(!section.includes("get_agent_status"), "the live controller-model read step is gone from section four");
 });
 
-test("R8: section five propagates the same-model lock to every derived subagent layer", () => {
+test("R8-V2: section five propagates the Neon lock to every derived subagent layer", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 五、")[1].split("# 六、")[0];
-  assert.ok(section.includes("只能使用与当前主控会话完全相同的模型"), "section five must lock the same model");
-  assert.ok(section.includes("并在派单中显式传递该锁定模型"), "the locked model must be passed explicitly in dispatches");
-  assert.ok(section.includes("不得自行改选"), "subagents must not re-select");
+  assert.ok(section.includes("固定只允许使用 `antigravity/gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）"), "section five must lock the Neon model");
+  assert.ok(section.includes("不得自行改选其他 Antigravity 模型"), "subagents must not re-select");
+  assert.ok(section.includes("遵循同样的执行器选型与降级原则"), "subagents inherit the same selection/fallback principles (incl. session independence, model-list verification and stop-for-user)");
+  assert.ok(section.includes("优先 DSH 按第三节第 1 条按需选型"), "DSH-first selection stays referenced");
+  assert.ok(section.includes("按第三节第 4 条把权限开到最大"), "max permission propagation stays");
 });
 
-test("R8: no sessionContext renders no session block (settings preview) and core rules hardcode no IDs", () => {
+test("R8-V2: no session-context block anywhere and core rules hardcode no IDs", () => {
   assert.doesNotMatch(buildCrossHostPrompt(baseValues), /# 当前主控会话上下文/);
   assert.doesNotMatch(buildCrossHostPrompt(baseValues, { includeListTargetProjectsTool: false }), /# 当前主控会话上下文/);
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /# 当前主控会话上下文/);
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /agent-[0-9a-f-]{8,}/i);
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /srv_[A-Za-z0-9_]+/);
-  assert.equal(renderSessionContextBlock(undefined), "");
-  assert.equal(renderSessionContextBlock({}), "");
-  assert.equal(renderSessionContextBlock({ agentId: "   ", provider: "antigravity" }), "");
-  assert.equal(renderSessionContextBlock({ provider: "antigravity" }), "");
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /cordis\.patch\.yml/);
+  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /DESKTOP-/);
 });
 
-test("R8: sessionContext renders the context block between environment and core rules", () => {
-  const prompt = buildCrossHostPrompt(baseValues, {
-    sessionContext: { agentId: "agent-r8-0001", provider: "antigravity" },
-  });
-  assert.ok(prompt.includes("# 当前主控会话上下文"));
-  assert.ok(prompt.includes("- 当前主控会话 ID：`agent-r8-0001`"));
-  assert.ok(prompt.includes("- 当前主控执行器：`antigravity`"));
-  const envIdx = prompt.indexOf("# 本机环境与目标主机配置");
-  const ctxIdx = prompt.indexOf("# 当前主控会话上下文");
-  const rulesIdx = prompt.indexOf("# 角色与边界");
-  assert.ok(envIdx >= 0 && ctxIdx > envIdx && rulesIdx > ctxIdx, "order: environment → session context → core rules");
-  // The core rules themselves stay free of the concrete session identity.
-  assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /agent-r8-0001/);
-});
-
-test("R8: sessionContext trims values and omits an empty provider line", () => {
-  const block = renderSessionContextBlock({ agentId: "  agent-r8-0002  ", provider: "  " });
-  assert.equal(block, "# 当前主控会话上下文\n- 当前主控会话 ID：`agent-r8-0002`");
-  const withProvider = renderSessionContextBlock({ agentId: "agent-r8-0002", provider: " dsh-managed " });
-  assert.ok(withProvider.includes("- 当前主控执行器：`dsh-managed`"));
-  // Without the environment block the context block still leads the prompt.
+test("R8-V2: buildCrossHostPrompt joins only the environment block and the core rules", () => {
+  // Without controller info the environment block is empty, so the prompt is exactly the core rules.
   const bare = crossHostOrchestratorSettingsSchema.parse({ enabled: true, localHostPathStyle: "posix" });
-  const prompt = buildCrossHostPrompt(bare, { sessionContext: { agentId: "agent-r8-0003" } });
-  assert.ok(prompt.startsWith("# 当前主控会话上下文\n- 当前主控会话 ID：`agent-r8-0003`\n\n# 角色与边界"));
+  assert.equal(buildCrossHostPrompt(bare), ORCHESTRATOR_CORE_RULES);
+  // With controller info the prompt is environment + core rules joined by one blank line — no third block.
+  const prompt = buildCrossHostPrompt(baseValues);
+  const env = renderHostEnvironmentBlock(baseValues);
+  assert.ok(env.length > 0);
+  assert.equal(prompt, [env, ORCHESTRATOR_CORE_RULES].join("\n\n"));
 });

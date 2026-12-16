@@ -40,14 +40,6 @@ export interface CrossHostPromptOptions {
    * instead of instructing a call it cannot make.
    */
   includeListTargetProjectsTool?: boolean;
-  /**
-   * R8: live controller-session identity for the injected prompt. When a non-empty agentId is
-   * present the prompt gains a「当前主控会话上下文」block so the Antigravity fallback rules can
-   * read the session's CURRENT provider/model via get_agent_status instead of a stale snapshot.
-   * The settings preview and ORCHESTRATOR_CORE_RULES never pass this, so no session or host ID
-   * is ever rendered into the shared rules.
-   */
-  sessionContext?: { agentId?: string; provider?: string };
 }
 
 const LIST_PROJECTS_LOOKUP_WITH_TOOL =
@@ -98,8 +90,8 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 
 2. **备选执行器：Antigravity（内置 \`antigravity\`，以目标主机 \`paseo provider ls\` 实际启用者为准）**
    - **触发条件**：仅当目标主机无可用 DSH，或 DSH 全部可用模型/供应商均耗尽或不可用（见第四节）时启用。
-   - **选型原则（硬性锁定当前会话同模型）**：Antigravity 存在额度约束，但**降级到 \`antigravity\` 时只能使用与当前主控会话完全相同的模型**，**严禁**自行改选、降级、升级或按任务难度/性价比挑选其他 Antigravity 模型。每次降级前必须先调用本机 \`get_agent_status\`（传入顶部「当前主控会话 ID」，省略 \`serverId\`）实时读取当前会话最新的 \`provider\` 与 \`model\`（避免会话中途切过模型后沿用旧快照）；再核实目标主机 \`paseo provider models antigravity --json\` 包含完全一致的该 \`modelId\`。若当前会话不是 \`antigravity\`，或目标主机模型列表中不存在完全相同的模型 ID，或该同模型额度耗尽/不可用，**立即停止并向用户说明，由用户指定替代模型，不得自行更换模型**。
-   - **调用契约**：\`create_agent\` 的 \`provider\` 传 \`<providerId>/<当前会话同模型 ID>\`（例如 \`antigravity/<sameModelId>\`）；一律显式设置 \`modeId: "full-access"\`（见第 4 条）；仅在目标主机该模型实际声明了 \`thinkingOptions\` 时传对应 \`thinkingOptionId\`（\`thinkingOptions\` 为空时不传）。
+   - **选型原则（硬性锁定 \`Orchestrator (Neon)\`）**：Antigravity 存在额度约束，**降级到 \`antigravity\` 时固定只允许使用 \`Orchestrator (Neon)\`（模型 ID：\`gemini-pro-orchestrator-neon\`）**，与当前主控会话使用什么执行器或模型无关；**严禁**自行改选、降级、升级、按主控会话模型跟随切换，或按任务难度/性价比挑选其他 Antigravity 模型。每次降级前须核实目标主机 \`paseo provider models antigravity --json\`（本机可用 \`list_models\`）包含 \`gemini-pro-orchestrator-neon\`。若目标主机不存在该模型，或该模型额度耗尽/需人工验证/不可用，**立即停止并向用户说明，由用户指定替代模型，不得自行更换模型**。
+   - **调用契约**：\`create_agent\` 的 \`provider\` 固定传 \`antigravity/gemini-pro-orchestrator-neon\`；一律显式设置 \`modeId: "full-access"\`（见第 4 条）；仅在目标主机该模型实际声明了 \`thinkingOptions\` 时传对应 \`thinkingOptionId\`（\`thinkingOptions\` 为空时不传）。
 
 3. **会话归属与复用**
    - 新任务新建执行会话；同一任务的续做、返工、追问或后续阶段，优先用 \`send_agent_prompt\` 复用原执行会话以保留上下文。
@@ -135,8 +127,8 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
    - 报 \`429\`、\`insufficient_quota\`、额度耗尽或 \`403\`（如 \`AccessDenied.Unpurchased\`）：切换到**其他可用供应商**的同模型（本机会话原地切换，远程会话新建会话读交接说明从现场续做）；
    - 若某模型在所有供应商均 \`403\` / 熔断 / 不可用：先尝试 DSH 池内**其他能满足任务质量要求的可用模型**，不必立刻放弃整个 DSH。
 2. **降级到 Antigravity**：
-   - 仅当目标主机无 DSH，或 DSH 全部可用模型与供应商均耗尽/不可用时，按第三节第 2 条先调用本机 \`get_agent_status\` 实时核验当前主控会话模型，仅在同模型可用时切换至目标主机上与当前会话完全相同的 Antigravity 模型，读取共享交接说明从现场续做；严禁自行改选其他 Antigravity 模型。
-   - 若当前会话并非 Antigravity、目标主机不存在该同模型，或 Antigravity 同模型额度耗尽、需人工验证或不可用，立即停止并向用户汇报：当前会话模型、试过哪些执行器/模型/供应商及各自报错、当前进度与交接文件路径、恢复后或改选模型后如何续做。
+   - 仅当目标主机无 DSH，或 DSH 全部可用模型与供应商均耗尽/不可用时，按第三节第 2 条核实目标主机存在 \`gemini-pro-orchestrator-neon\` 后，固定切换至目标主机上的 \`antigravity/gemini-pro-orchestrator-neon\`（\`Orchestrator (Neon)\`），读取共享交接说明从现场续做；与当前主控会话模型无关，严禁自行改选其他 Antigravity 模型。
+   - 若目标主机不存在 \`gemini-pro-orchestrator-neon\`，或该模型额度耗尽、需人工验证或不可用，立即停止并向用户汇报：试过哪些执行器/模型/供应商及各自报错、当前进度与交接文件路径、恢复后或用户指定替代模型后如何续做。
 3. **返工止损与升级**：
    - 同一执行会话连续返工 **2 轮** 仍未达标或出现原地打转，不要继续同配硬磨：若当前在 DSH 的轻量模型/低档位上，先升级到更强 DSH 模型与更高思考档位；若已在 DSH 最强档位仍无进展，可评估切换备选 Antigravity，或立即停下由主控重审方案是否本身有缺陷并向用户汇报。
 4. **创建会话（\`create_agent\`）本身超时或失败**（调用报错或超时，而非会话建出后的 turn 级错误）：
@@ -149,7 +141,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 2. **可写边界逐层收敛（防跨分支写冲突）**：每一层向下派单时，必须为每个子 agent 明确划定独占的可写文件/目录范围；下层再拆分时只能在父层授予的边界内继续细分，严禁任何跨分支子 agent 同时修改同一文件。
 3. **权威依据直达（防多层传话失真）**：跨层派单时必须直接传递共享工作目录中的权威契约、交接文档或源码位置指针与明确验收标准，不依赖多手口头转述。
 4. **逐层验收与归属负责**：**谁派生、谁整合、谁验收**——每一层必须亲自核对下属子 agent 的真实产出（diff、测试/运行证据）并完成本层汇总整合，再向上一层交付，同时说明调用了哪些子 agent、各自负责范围与结论，不得仅转发口头汇报。**谁派生、谁回收**：每一层在验收并整合完下属子 agent 的产出后，按第三节第 5 条归档自己派出的子 agent 与本层新建且已清空的专属工作区，再向上交付，并在交付报告中列出已回收与待回收的子会话及新建工作区；派单时须把这条要求写给执行会话。
-5. **统一执行器策略与能力兜底**：各层派生出的子 agent 遵循同样的执行器选型与降级原则（优先 DSH 按第三节第 1 条按需选型，全不可用时改备选 Antigravity 且**只能使用与当前主控会话完全相同的模型**，并在派单中显式传递该锁定模型，不得自行改选），并同样按第三节第 4 条把权限开到最大；若某层执行器本身不具备派生子 agent 能力或需跨主机协作，将拆分方案回报上一层（或由主控）统一派单协调。
+5. **统一执行器策略与能力兜底**：各层派生出的子 agent 遵循同样的执行器选型与降级原则（优先 DSH 按第三节第 1 条按需选型，全不可用时改备选 Antigravity 且**固定只允许使用 \`antigravity/gemini-pro-orchestrator-neon\`（\`Orchestrator (Neon)\`）**，不得自行改选其他 Antigravity 模型），并同样按第三节第 4 条把权限开到最大；若某层执行器本身不具备派生子 agent 能力或需跨主机协作，将拆分方案回报上一层（或由主控）统一派单协调。
 
 # 六、派单与交接规范
 1. 每次派单必须写清：
@@ -256,21 +248,6 @@ export function renderHostEnvironmentBlock(settings: CrossHostOrchestratorSettin
   return lines.join("\n");
 }
 
-/**
- * R8: renders the live controller-session context block. Only a non-empty trimmed agentId
- * produces the block; the provider line is added only when provider is non-empty. The settings
- * preview and the ORCHESTRATOR_CORE_RULES constant never pass sessionContext, so no session or
- * host ID is ever hardcoded into the shared rules.
- */
-export function renderSessionContextBlock(sessionContext?: { agentId?: string; provider?: string }): string {
-  const agentId = sessionContext?.agentId?.trim();
-  if (!agentId) return "";
-  const lines = ["# 当前主控会话上下文", `- 当前主控会话 ID：\`${agentId}\``];
-  const provider = sessionContext?.provider?.trim();
-  if (provider) lines.push(`- 当前主控执行器：\`${provider}\``);
-  return lines.join("\n");
-}
-
 export function buildCrossHostPrompt(
   settings: CrossHostOrchestratorSettingsValues,
   options: CrossHostPromptOptions = {},
@@ -279,8 +256,5 @@ export function buildCrossHostPrompt(
   // force-wait wording always matches the configured notificationForceWaitSeconds.
   const coreRules = renderOrchestratorCoreRules(formatForceWaitLabel(settings.notificationForceWaitSeconds), options);
   const environmentBlock = renderHostEnvironmentBlock(settings);
-  // R8: the session-context block sits after the environment block and before the core rules;
-  // empty blocks are dropped so the preview (no sessionContext) renders exactly as before.
-  const sessionContextBlock = renderSessionContextBlock(options.sessionContext);
-  return [environmentBlock, sessionContextBlock, coreRules].filter(Boolean).join("\n\n");
+  return [environmentBlock, coreRules].filter(Boolean).join("\n\n");
 }

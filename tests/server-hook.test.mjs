@@ -486,32 +486,40 @@ test("W5: with both capabilities off nothing is attached, but the controller is 
   assert.equal(counters.timelineSubscribe, 1);
 });
 
-// --- R8: the hook injects the live controller-session context -----------------
+// --- R8-V2: the hook injects the fixed Neon lock for every controller provider ---
 
-test("R8: agent.open.before injects request.agentId and request.provider into the session context block", async () => {
+test("R8-V2: every controller provider injects the identical fixed Neon lock without a session context block", async () => {
   const { server, hooks } = createMockServer();
   contribute(server);
   const hook = hooks.find((h) => h.name === "agent.open.before");
-  const request = {
-    agentId: "agent-r8-hook-01",
-    provider: "antigravity",
-    background: false,
-    purpose: "interactive",
-    labels: {},
-    appendSystemPrompt: [],
-  };
-  const result = await hook.handler({ request }, { paseo: {} });
-  assert.ok(result.appendSystemPrompt.length > 0);
-  const injected = result.appendSystemPrompt[0];
-  assert.match(injected, /# 当前主控会话上下文/);
-  assert.ok(injected.includes("- 当前主控会话 ID：`agent-r8-hook-01`"), "the live request.agentId is injected");
-  assert.ok(injected.includes("- 当前主控执行器：`antigravity`"), "the live request.provider is injected");
-  assert.match(injected, /角色与边界/);
-  // The same-model fallback lock travels with the injected rules.
-  assert.ok(injected.includes("只能使用与当前主控会话完全相同的模型"));
+  const injections = [];
+  for (const provider of ["antigravity", "claude", "dsh-managed", "other-executor"]) {
+    const request = {
+      agentId: `agent-r8v2-${provider}`,
+      provider,
+      background: false,
+      purpose: "interactive",
+      labels: {},
+      appendSystemPrompt: [],
+    };
+    const result = await hook.handler({ request }, { paseo: {} });
+    assert.ok(result.appendSystemPrompt.length > 0);
+    const injected = result.appendSystemPrompt[0];
+    assert.doesNotMatch(injected, /# 当前主控会话上下文/);
+    assert.ok(!injected.includes(`agent-r8v2-${provider}`), "no session identity is injected");
+    assert.match(injected, /角色与边界/);
+    // The fixed Neon lock travels with the injected rules regardless of the controller provider.
+    assert.ok(injected.includes("固定只允许使用 `Orchestrator (Neon)`（模型 ID：`gemini-pro-orchestrator-neon`）"), "section three lock");
+    assert.ok(injected.includes("`provider` 固定传 `antigravity/gemini-pro-orchestrator-neon`"), "call contract lock");
+    assert.ok(injected.includes("与当前主控会话使用什么执行器或模型无关"), "session independence");
+    assert.ok(injected.includes("固定切换至目标主机上的 `antigravity/gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）"), "section four lock");
+    assert.ok(injected.includes("固定只允许使用 `antigravity/gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）"), "section five lock");
+    injections.push(injected);
+  }
+  assert.ok(injections.every((text) => text === injections[0]), "the injected rules are provider-independent");
 });
 
-test("R8: a legacy fixture without agentId injects the rules without a session context block", async () => {
+test("R8-V2: a legacy fixture without agentId injects the fixed Neon lock without a session context block", async () => {
   const { server, hooks } = createMockServer();
   contribute(server);
   const hook = hooks.find((h) => h.name === "agent.open.before");
@@ -526,9 +534,10 @@ test("R8: a legacy fixture without agentId injects the rules without a session c
   assert.ok(result.appendSystemPrompt.length > 0);
   assert.doesNotMatch(result.appendSystemPrompt[0], /# 当前主控会话上下文/);
   assert.match(result.appendSystemPrompt[0], /角色与边界/);
+  assert.ok(result.appendSystemPrompt[0].includes("antigravity/gemini-pro-orchestrator-neon"));
 });
 
-test("R8: a whitespace agentId injects no session context block", async () => {
+test("R8-V2: a whitespace agentId injects the fixed Neon lock without a session context block", async () => {
   const { server, hooks } = createMockServer();
   contribute(server);
   const hook = hooks.find((h) => h.name === "agent.open.before");
@@ -543,4 +552,5 @@ test("R8: a whitespace agentId injects no session context block", async () => {
   const result = await hook.handler({ request }, { paseo: {} });
   assert.ok(result.appendSystemPrompt.length > 0);
   assert.doesNotMatch(result.appendSystemPrompt[0], /# 当前主控会话上下文/);
+  assert.ok(result.appendSystemPrompt[0].includes("antigravity/gemini-pro-orchestrator-neon"));
 });
