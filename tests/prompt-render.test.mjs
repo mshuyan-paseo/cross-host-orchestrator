@@ -307,11 +307,11 @@ test("section nine item 1 forbids in-turn waiting and names the queueing reason"
 
 // CH-R3-1: PR #13335 removes the `notifyOnFinish` parameter from create_agent /
 // send_agent_prompt in favour of a persistent subscription (`subscribe: !detached`).
-// The removal landed on main and ships in a release AFTER 0.21.4 — NOT in 0.21.4 itself
+// The removal landed on main and ships in a release AFTER 0.21.5 — NOT in 0.21.4 / 0.21.5
 // (verified 2026-12-16: the 0.21.5 host create-agent contract still carries notifyOnFinish).
-// The 0.21.3 schema is `.strict()`, so a prompt that names the parameter makes the model
-// pass it and the create call fails once the removal ships. Agent callers already default
-// to notified on 0.21.2 / 0.21.3.
+// The host create-agent schema is `.strict()`, so a prompt that names the parameter makes
+// the model pass it and the create call fails once the removal ships. Agent callers already
+// default to notified on every supported host (>=0.21.4).
 test("CH-R3-1: the rendered prompt never names the notifyOnFinish parameter (forward compatibility with the post-0.21.4 removal)", () => {
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /notifyOnFinish/, "core rules must not instruct the model to pass notifyOnFinish");
   assert.doesNotMatch(buildCrossHostPrompt(baseValues), /notifyOnFinish/, "the injected prompt must not name notifyOnFinish either");
