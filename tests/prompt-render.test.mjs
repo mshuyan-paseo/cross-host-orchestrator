@@ -446,3 +446,15 @@ test("W5: the default prompt still guides the list_target_projects call", () => 
   assert.ok(section.includes("recommendedFallback"), "its recommendation is used when attached");
   assert.equal(buildCrossHostPrompt(baseValues), prompt, "the default rendering keeps the tool guidance");
 });
+
+test("section eight closes accepted requirements immediately via the requirement checklist tools", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 八、")[1].split("# 九、")[0];
+  assert.ok(section.includes("3. 若当前会话启用了需求清单工具"), "section eight must add item 3 for the requirement checklist");
+  assert.ok(section.includes("`requirement_upsert`"), "section eight must name requirement_upsert");
+  assert.ok(section.includes("`requirement_list`"), "section eight must name requirement_list");
+  assert.ok(section.includes("`done`"), "accepted requirements must be marked done");
+  assert.ok(section.includes("当轮向用户汇报前立即"), "closing must happen in the same turn before reporting to the user");
+  assert.ok(section.includes("不要攒到全部任务结束再统一关闭"), "batch closing after all tasks is forbidden");
+  assert.ok(section.includes("含用户自行完成经主控实测确认的单项"), "user-completed items verified by the controller are covered");
+  assert.ok(section.includes("`changeNote`"), "a concise changeNote must be filled in");
+});
