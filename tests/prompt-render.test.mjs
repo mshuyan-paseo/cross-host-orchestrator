@@ -305,11 +305,14 @@ test("section nine item 1 forbids in-turn waiting and names the queueing reason"
   assert.ok(!item1.includes("不在本轮内阻塞等待或轮询"), "the old vague wording is replaced");
 });
 
-// CH-R3-1: 0.21.4 (PR #13335) removes the `notifyOnFinish` parameter from create_agent /
-// send_agent_prompt in favour of a persistent subscription (`subscribe: !detached`). The 0.21.3
-// schema is `.strict()`, so a prompt that names the parameter makes the model pass it and the
-// create call fails on 0.21.4. Agent callers already default to notified on 0.21.2 / 0.21.3.
-test("CH-R3-1: the rendered prompt never names the notifyOnFinish parameter (0.21.4 forward compatibility)", () => {
+// CH-R3-1: PR #13335 removes the `notifyOnFinish` parameter from create_agent /
+// send_agent_prompt in favour of a persistent subscription (`subscribe: !detached`).
+// The removal landed on main and ships in a release AFTER 0.21.4 — NOT in 0.21.4 itself
+// (verified 2026-12-16: the 0.21.5 host create-agent contract still carries notifyOnFinish).
+// The 0.21.3 schema is `.strict()`, so a prompt that names the parameter makes the model
+// pass it and the create call fails once the removal ships. Agent callers already default
+// to notified on 0.21.2 / 0.21.3.
+test("CH-R3-1: the rendered prompt never names the notifyOnFinish parameter (forward compatibility with the post-0.21.4 removal)", () => {
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /notifyOnFinish/, "core rules must not instruct the model to pass notifyOnFinish");
   assert.doesNotMatch(buildCrossHostPrompt(baseValues), /notifyOnFinish/, "the injected prompt must not name notifyOnFinish either");
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /保持\s*`?notifyOnFinish`?\s*开启/, "the old keep-notifyOnFinish-on wording is gone");
@@ -457,4 +460,16 @@ test("section eight closes accepted requirements immediately via the requirement
   assert.ok(section.includes("不要攒到全部任务结束再统一关闭"), "batch closing after all tasks is forbidden");
   assert.ok(section.includes("含用户自行完成经主控实测确认的单项"), "user-completed items verified by the controller are covered");
   assert.ok(section.includes("`changeNote`"), "a concise changeNote must be filled in");
+});
+
+test("section eight item 3 echoes the waiting rule for staged deliveries pausing on user confirmation", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 八、")[1].split("# 九、")[0];
+  assert.ok(section.includes("若阶段性交付后停下来等用户确认、拍板或外部条件恢复"), "the waiting trigger must name staged delivery pauses");
+  assert.ok(section.includes("当轮汇报前须改标 `waiting`"), "the pause must be marked waiting before the same-turn report");
+  assert.ok(section.includes("在 `changeNote` 写清待确认事项"), "the pending confirmation must be written into changeNote");
+  assert.ok(section.includes("不要一直挂着 `in_progress`"), "leaving the item in_progress while paused is forbidden");
+  // The injected prompt and the settings preview share the same rendering path.
+  const injected = buildCrossHostPrompt(baseValues);
+  assert.ok(injected.includes("当轮汇报前须改标 `waiting`"), "the injected prompt must carry the waiting rule");
+  assert.ok(injected.includes("不要一直挂着 `in_progress`"), "the injected prompt must forbid lingering in_progress");
 });
