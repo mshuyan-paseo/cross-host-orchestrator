@@ -1,7 +1,7 @@
 跨主机统筹主控插件为 Paseo 主控主机提供跨主机任务调度与会话管理能力。
 
 - 注入条件：仅在主控主机上、用户交互的根会话打开时注入统筹规则；后台任务、历史会话、派生子会话以及被标记为 worker 的会话均不注入。
-- 模型无关：注入不区分执行器/模型，Claude、内置 Antigravity（antigravity）及其他模型均生效；统筹规则优先 DSH（dsh-managed），备选为 Paseo 内置 antigravity 执行器。
+- 模型无关：注入不区分执行器/模型，Claude、内置 Antigravity（antigravity）及其他模型均生效；统筹规则优先 DSH（dsh-managed），备选为 Paseo 内置 antigravity 执行器，且降级到 antigravity 时硬性锁定与当前主控会话完全相同的模型（R8）：注入提示词顶部携带「当前主控会话上下文」（当前会话 ID 与执行器），降级前必须先调本机 get_agent_status 实时读取当前会话最新 provider/model，再核实目标主机存在完全相同的模型 ID；非 antigravity 会话、无同模型或同模型额度耗尽时立即停手由用户指定替代模型，严禁自行改选。
 - 子会话结果及时投递：主控回合运行中时，插件把排队的子会话完成/报错/需审批通知尽快送入主控。支持插入（steer）的执行器直接并入当前回合；不支持的执行器（如内置 antigravity）在最近一个工具调用间隙打断当前回合，排队超过「强制投递等待秒数」（默认 120 秒）则不论位置立即打断。仅处理 agent 来源的排队消息，不触碰用户手动排队、held 或正在投递的项；同一主控同一时刻最多一个在途提升，回合结束/会话关闭/归档/插件停用时清理订阅与计时器。可在设置中关闭该能力或调整等待秒数。
 - 选址工具：注入只读 list_target_projects 工具，完整列出本机或指定在线远端主机的全部已登记项目（含空项目）与全部活跃工作区（分页聚合，避免漏项），并按当前配置推荐「杂项」兜底目录。整次查询有时间预算（默认 45 秒）：目标主机链路慢或翻动时，工具在预算内返回截止前已获取的部分结果，并通过 warnings 或错误信息说明结果可能不完整，不会长时间阻塞派单。
 - 本机配置：通过 Settings > Plugins > 跨主机主控维护目标执行主机清单、共享目录路径映射、本机路径汇报规范开关及补充约定；配置项超长或半填时给出逐项中文提示。
@@ -12,3 +12,5 @@
 2026-12-16（0.5.7）：验收规则新增第 3 条，与需求清单插件的状态实时同步契约呼应——若当前会话启用了需求清单工具（requirement_upsert / requirement_list），每完成并验收通过一条需求（含用户自行完成经主控实测确认的单项），须在当轮向用户汇报前立即将该条标为 done 并填写简明 changeNote，不要攒到全部任务结束再统一关闭。prompt-render 测试新增独立断言覆盖该规则；核心规则未引入任何硬编码主机/环境 ID。
 
 2026-12-16（0.5.8）：验收规则第 3 条补充 waiting 待确认呼应——若阶段性交付后停下来等用户确认、拍板或外部条件恢复，当轮汇报前须改标 waiting 并在 changeNote 写清待确认事项，不要一直挂着 in_progress（与 requirement-checklist v0.3.0 的状态流转契约一致）。prompt-render 测试新增独立断言覆盖渲染提示词与注入路径的 waiting 规则，并修正 CH-R3-1 注释的版本归因：PR #13335 移除 notifyOnFinish 发生在 main/0.21.4 之后的版本，而非 0.21.4 本身（已实测 0.21.5 宿主 create-agent 契约仍携带该参数）。SDK 升级 0.21.5；核心规则未引入任何硬编码主机/环境 ID，未添加任何 Devin 相关规则。
+
+2026-12-16（0.5.10）：R8 降级 Antigravity 锁定当前会话同模型。第三节第 2 条删除原「综合评估任务难度/性价比」自由选型，改为硬性锁定：降级前必须先调本机 get_agent_status（传入注入的当前主控会话 ID、省略 serverId）实时读取当前会话最新 provider/model，再核实目标主机 paseo provider models antigravity --json 含完全一致的 modelId；调用契约 provider 传 antigravity/<sameModelId>，modeId 一律 full-access，thinkingOptionId 仅随目标主机该模型实际声明。第四节第 2 条与第五节第 5 条同步改写，消除跨节矛盾：非 antigravity 会话、目标主机无同模型或同模型额度耗尽/需人工验证/不可用时立即停手向用户汇报（含当前会话模型、已试执行器与报错、进度与交接路径、续做方式），由用户指定替代模型；各层子 agent 派单显式传递该锁定模型，不得自行改选。agent.open.before 注入时新增「当前主控会话上下文」块（request.agentId/request.provider，位于环境块之后、核心规则之前）；设置页预览与 ORCHESTRATOR_CORE_RULES 常量不传 sessionContext，绝不渲染该块，核心规则无任何硬编码会话/主机 ID。prompt-render 与 server-hook 测试新增 R8 断言组（旧自由选型文案清零、三节锁定一致、上下文块注入与缺省 agentId 兼容）。

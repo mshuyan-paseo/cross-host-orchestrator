@@ -485,3 +485,62 @@ test("W5: with both capabilities off nothing is attached, but the controller is 
   assert.equal(counters.queueSubscribe, 1);
   assert.equal(counters.timelineSubscribe, 1);
 });
+
+// --- R8: the hook injects the live controller-session context -----------------
+
+test("R8: agent.open.before injects request.agentId and request.provider into the session context block", async () => {
+  const { server, hooks } = createMockServer();
+  contribute(server);
+  const hook = hooks.find((h) => h.name === "agent.open.before");
+  const request = {
+    agentId: "agent-r8-hook-01",
+    provider: "antigravity",
+    background: false,
+    purpose: "interactive",
+    labels: {},
+    appendSystemPrompt: [],
+  };
+  const result = await hook.handler({ request }, { paseo: {} });
+  assert.ok(result.appendSystemPrompt.length > 0);
+  const injected = result.appendSystemPrompt[0];
+  assert.match(injected, /# 当前主控会话上下文/);
+  assert.ok(injected.includes("- 当前主控会话 ID：`agent-r8-hook-01`"), "the live request.agentId is injected");
+  assert.ok(injected.includes("- 当前主控执行器：`antigravity`"), "the live request.provider is injected");
+  assert.match(injected, /角色与边界/);
+  // The same-model fallback lock travels with the injected rules.
+  assert.ok(injected.includes("只能使用与当前主控会话完全相同的模型"));
+});
+
+test("R8: a legacy fixture without agentId injects the rules without a session context block", async () => {
+  const { server, hooks } = createMockServer();
+  contribute(server);
+  const hook = hooks.find((h) => h.name === "agent.open.before");
+  const request = {
+    provider: "claude",
+    background: false,
+    purpose: "interactive",
+    labels: {},
+    appendSystemPrompt: [],
+  };
+  const result = await hook.handler({ request }, { paseo: {} });
+  assert.ok(result.appendSystemPrompt.length > 0);
+  assert.doesNotMatch(result.appendSystemPrompt[0], /# 当前主控会话上下文/);
+  assert.match(result.appendSystemPrompt[0], /角色与边界/);
+});
+
+test("R8: a whitespace agentId injects no session context block", async () => {
+  const { server, hooks } = createMockServer();
+  contribute(server);
+  const hook = hooks.find((h) => h.name === "agent.open.before");
+  const request = {
+    agentId: "   ",
+    provider: "antigravity",
+    background: false,
+    purpose: "interactive",
+    labels: {},
+    appendSystemPrompt: [],
+  };
+  const result = await hook.handler({ request }, { paseo: {} });
+  assert.ok(result.appendSystemPrompt.length > 0);
+  assert.doesNotMatch(result.appendSystemPrompt[0], /# 当前主控会话上下文/);
+});

@@ -71,7 +71,15 @@ export default function contribute(server: PluginServerContext) {
         ? {
             appendSystemPrompt: [
               ...(request.appendSystemPrompt ?? []),
-              buildCrossHostPrompt(state.values, { includeListTargetProjectsTool: canAttachTool }),
+              // R8: inject the live controller-session identity so the Antigravity fallback can
+              // lock onto the session's CURRENT model via get_agent_status (no extra async RPC).
+              buildCrossHostPrompt(state.values, {
+                includeListTargetProjectsTool: canAttachTool,
+                sessionContext: {
+                  agentId: request.agentId,
+                  provider: request.provider,
+                },
+              }),
             ],
           }
         : {}),
