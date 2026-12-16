@@ -11,10 +11,14 @@ type HostDirectoryLike = Awaited<ReturnType<PaseoApiLike["hosts"]["list"]>>;
 type ProjectEntryLike = Awaited<ReturnType<PaseoApiLike["projects"]["list"]>>["projects"][number];
 type SdkWorkspaceEntryLike = Awaited<ReturnType<PaseoApiLike["workspaces"]["list"]>>["entries"][number];
 /**
- * Paseo 0.21.4 forward compatibility: projectless workspaces (created without a project) carry
- * `projectId: null` and may omit/null the project descriptor and root path. SDK 0.21.4 still
- * types these as required strings, so widen exactly those fields while keeping every other
- * field's SDK shape. Older hosts keep satisfying this type unchanged.
+ * Forward compatibility with Paseo 0.21.6+ (A-P1-1): projectless workspaces (created without a
+ * project) carry `projectId: null` and may omit/null the project descriptor and root path. They
+ * are a capability-gated feature of 0.21.6+/nightly, NOT native 0.21.4 behavior: the 0.21.4/0.21.5
+ * wire always carries a string projectId, and the daemon only sends projectless entries to
+ * clients that advertise `projectless_workspaces` — a capability the plugin SDK connection does
+ * not declare yet (upstream blocker). SDK 0.21.5 still types these fields as required strings,
+ * so widen exactly those fields while keeping every other field's SDK shape. Older hosts keep
+ * satisfying this type unchanged.
  */
 type WorkspaceEntryLike = Omit<SdkWorkspaceEntryLike, "projectId" | "project" | "projectRootPath"> & {
   projectId?: string | null;
@@ -101,17 +105,29 @@ interface WorkspacePageList {
 }
 
 /**
+ * Cooperative abort marker shared by the whole call and its background workspace paging
+ * (A-P2-2). Once the call fails or finishes, no further page request may be issued.
+ */
+interface QueryAbort {
+  aborted: boolean;
+}
+
+/**
  * Follows the workspace list cursor until the host reports no more pages, so a host with
  * more than one page of active workspaces is not truncated. A host that repeats a cursor it
  * already served is stopped at the first repeat instead of being asked for the same page again.
  * A page that has not arrived when the call's deadline passes ends the listing with the pages
- * read so far.
+ * read so far. When the shared abort marker is set (the call failed or finished elsewhere),
+ * the loop stops before issuing the next page request instead of paging on outside the budget.
  */
-async function listAllActiveWorkspaces(api: PaseoApiLike, deadline: QueryDeadline): Promise<WorkspacePageList> {
+async function listAllActiveWorkspaces(api: PaseoApiLike, deadline: QueryDeadline, abort: QueryAbort): Promise<WorkspacePageList> {
   const entries: WorkspaceEntryLike[] = [];
   const requested = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < workspacePageCap; page++) {
+    if (abort.aborted) {
+      return { entries, warning: `本次查询已提前结束或失败，工作区列表在第 ${page} 页后中止翻页，列表可能不完整。` };
+    }
     let result;
     try {
       result = await deadline.race(api.workspaces.list({ page: { limit: workspacePageLimit, ...(cursor ? { cursor } : {}) } }));
@@ -253,7 +269,7 @@ export function createListTargetProjectsTool({ getSettings, timeoutMs = defaultQ
     name: "list_target_projects",
     title: "列出目标主机项目与兜底目录",
     description:
-      "只读列出本机或指定在线远端主机的全部已登记 Paseo 项目（含空项目）与活跃工作区，并基于当前主控配置返回推荐的「杂项」兜底目录，供跨主机派单前选址。无项目的活跃工作区单独汇总在 projectlessWorkspaces 数组中。省略 serverId 查询本机；传 serverId 查询已登记且在线的远端主机。不会修改任何数据。整次查询有时间预算（默认 45 秒）：超时会返回截止前已获取的部分结果，并在 warnings 或错误信息中说明。",
+      "只读列出本机或指定在线远端主机的全部已登记 Paseo 项目（含空项目）与活跃工作区，并基于当前主控配置返回推荐的「杂项」兜底目录，供跨主机派单前选址。无项目的活跃工作区单独汇总在 projectlessWorkspaces 数组中。省略 serverId 查询本机；传 serverId 查询已登记且在线的远端主机。不会修改任何数据。整次查询有时间预算（默认 45 秒）：超时会返回截止前已获取的部分结果，并在 warnings 或错误信息中说明。边界提示：无项目工作区是 Paseo 0.21.6+ 的能力门控特性；若宿主启用了无项目工作区但尚未向插件 SDK 开放 projectless_workspaces 能力声明，本列表可能不包含无项目工作区（projectlessWorkspaces 可能为空），选址时请向用户确认，不要据此断定主机没有活跃工作区。",
     input: z.object({
       serverId: z.string().trim().min(1).optional(),
     }),
@@ -261,9 +277,17 @@ export function createListTargetProjectsTool({ getSettings, timeoutMs = defaultQ
       // One budget for the whole call: a host whose link is flapping must not hold the
       // controller's dispatch open for minutes, so every request below shares this deadline.
       const deadline = new QueryDeadline(timeoutMs);
+      const abort: QueryAbort = { aborted: false };
+      const background: { paging: Promise<WorkspacePageList> | null } = { paging: null };
       try {
-        return await queryTarget(input, context, getSettings(), deadline);
+        return await queryTarget(input, context, getSettings(), deadline, abort, background);
       } finally {
+        // A-P2-2: a failed or finished call must not leave background paging running outside
+        // the shared budget. Stop new pages at once, let any in-flight page settle while the
+        // deadline timer is still alive (so it stays bounded by the budget), and only then
+        // release the timer.
+        abort.aborted = true;
+        if (background.paging) await Promise.allSettled([background.paging]);
         deadline.dispose();
       }
     },
@@ -275,6 +299,8 @@ async function queryTarget(
   context: AgentToolContext,
   settings: CrossHostOrchestratorSettingsValues,
   deadline: QueryDeadline,
+  abort: QueryAbort,
+  background: { paging: Promise<WorkspacePageList> | null },
 ): Promise<AgentToolResult> {
   const { timeoutMs } = deadline;
   let directory: HostDirectoryLike;
@@ -350,6 +376,8 @@ async function queryTarget(
     // already excluded server-side, and archiving ones are skipped below.
     // A request that fails outright still fails the call at once; only a request that
     // has not answered when the budget runs out is handled as "not collected".
+    const paging = listAllActiveWorkspaces(targetApi, deadline, abort);
+    background.paging = paging;
     const [projectsOutcome, workspacePageList] = await Promise.all([
       deadline.race(targetApi.projects.list()).then(
         (value) => ({ ok: true as const, value }),
@@ -358,7 +386,7 @@ async function queryTarget(
           throw error;
         },
       ),
-      listAllActiveWorkspaces(targetApi, deadline),
+      paging,
     ]);
     if (!projectsOutcome.ok) {
       // Without the project list there is nothing to choose a location from, so an empty
@@ -373,12 +401,12 @@ async function queryTarget(
 
     const activeByProject = new Map<string, ActiveWorkspaceSummary[]>();
     const knownProjectIds = new Set(projectsResult.projects.map((project) => project.projectId));
-    // 0.21.4 projectless workspaces have no projectId to group by; report them separately
-    // instead of keying a Map by null/undefined or silently dropping them. A non-null projectId
-    // that projects.list() does not return (a project removed while its workspaces keep the
-    // stale id) would be grouped under a project that is never rendered, so it is reported with
-    // the projects-less workspaces and tagged with the id instead of vanishing from this
-    // read-only listing.
+    // Projectless workspaces (a capability-gated Paseo 0.21.6+ feature, see WorkspaceEntryLike)
+    // have no projectId to group by; report them separately instead of keying a Map by
+    // null/undefined or silently dropping them. A non-null projectId that projects.list() does
+    // not return (a project removed while its workspaces keep the stale id) would be grouped
+    // under a project that is never rendered, so it is reported with the projects-less
+    // workspaces and tagged with the id instead of vanishing from this read-only listing.
     const projectlessWorkspaces: ActiveWorkspaceSummary[] = [];
     for (const entry of workspaceEntries) {
       if (entry.internal === true || entry.archivingAt) continue;
@@ -412,6 +440,12 @@ async function queryTarget(
         ? settings.controllerFallbackProjectDir
         : (settings.targetHosts.find((host) => host.serverId === resolvedServerId)?.fallbackProjectDir ?? "");
 
+    const warnings: string[] = [];
+    if (workspacePageList.warning) warnings.push(workspacePageList.warning);
+    if (projects.length === 0 && projectlessWorkspaces.length === 0) {
+      // A-P1-1 mitigation: an empty listing is not proof that the host has no active work.
+      warnings.push("本次未返回任何项目或无项目工作区。若目标宿主已启用无项目工作区（Paseo 0.21.6+ 能力门控特性）而插件 SDK 尚未声明 projectless_workspaces 能力，列表可能不含无项目工作区；请调用 list_hosts 核对主机状态并向用户确认，不要据此断定主机没有活跃工作区。");
+    }
     const payload = {
       serverId: resolvedServerId,
       hostLabel,
@@ -419,10 +453,14 @@ async function queryTarget(
       projects,
       projectlessWorkspaces,
       recommendedFallback: computeRecommendedFallback(projectsResult.projects, configuredFallbackDir),
-      ...(workspacePageList.warning ? { warnings: [workspacePageList.warning] } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
     return { text: JSON.stringify(payload, null, 2), structuredContent: payload };
   } catch (err) {
+    // A-P2-2: projects.list (or a page request) failed outright; stop the background paging
+    // before it can issue another request outside the shared budget. execute's finally then
+    // waits for the in-flight page to settle under the still-live deadline.
+    abort.aborted = true;
     return {
       isError: true,
       text: `查询目标主机 "${hostLabel}" (${resolvedServerId}) 的项目失败：${err instanceof Error ? err.message : String(err)}`,

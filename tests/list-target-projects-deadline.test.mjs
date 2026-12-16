@@ -193,3 +193,57 @@ test("a remote query that finishes inside the budget carries no deadline warning
   assert.equal("warnings" in payload, false);
   assert.equal(remote.state.disposed, 1);
 });
+
+// ---- A-P2-2: a failed call must not leave background paging outside the shared budget ----
+
+test("A-P2-2: a fast projects.list failure aborts the next page request at once", async () => {
+  const pageCalls = [];
+  const page1 = deferred();
+  const remote = remoteApi({
+    projects: { list: async () => { throw new Error("permission denied"); } },
+    workspaces: { list: async (options) => { pageCalls.push(options?.page?.cursor ?? null); return page1.promise; } },
+  });
+  const context = makeContext({ hosts: onlineHosts(), client: async () => remote.api, local: remoteApi().api });
+  const tool = createListTargetProjectsTool({ getSettings: () => settings, timeoutMs: 5_000 });
+  const call = tool.execute({ serverId: "srv-remote" }, context);
+  // The projects.list failure has landed and set the abort; page 1 is still in flight.
+  await settle();
+  assert.equal(pageCalls.length, 1);
+  page1.resolve({ requestId: "r", entries: [workspace({ id: "ws-a" })], pageInfo: { nextCursor: "c1", prevCursor: null, hasMore: true } });
+  const result = await call;
+  assert.equal(result.isError, true);
+  assert.match(result.text, /permission denied/);
+  assert.equal(pageCalls.length, 1, "the abort check stops the loop before requesting page 2");
+  assert.equal(remote.state.disposed, 1, "the client is released exactly once");
+});
+
+test("A-P2-2: an in-flight page at failure time stays bounded by the budget and never pages again", async () => {
+  const pageCalls = [];
+  const stall = deferred();
+  const remote = remoteApi({
+    projects: { list: async () => { throw new Error("permission denied"); } },
+    workspaces: {
+      list: async (options) => {
+        pageCalls.push(options?.page?.cursor ?? null);
+        if (pageCalls.length === 1) {
+          return { requestId: "r", entries: [workspace({ id: "ws-a" })], pageInfo: { nextCursor: "c1", prevCursor: null, hasMore: true } };
+        }
+        return stall.promise;
+      },
+    },
+  });
+  const context = makeContext({ hosts: onlineHosts(), client: async () => remote.api, local: remoteApi().api });
+  const { result, elapsedMs } = await timed(() => makeTool().execute({ serverId: "srv-remote" }, context));
+  assert.equal(result.isError, true);
+  assert.match(result.text, /permission denied/);
+  assert.ok(elapsedMs >= BUDGET_MS - 5, "the call waits for the in-flight page under the still-live deadline");
+  assert.ok(elapsedMs < BUDGET_MS + 1_000, "and returns within the budget plus scheduling slack");
+  const callsAtReturn = pageCalls.length;
+  assert.ok(callsAtReturn <= 2, "at most the page that was already in flight");
+  // The stalled page answers long after the call returned: it must not trigger another request.
+  stall.resolve({ requestId: "r", entries: [workspace({ id: "ws-b" })], pageInfo: { nextCursor: "c2", prevCursor: "c1", hasMore: true } });
+  await settle();
+  await settle();
+  assert.equal(pageCalls.length, callsAtReturn, "no further paging after the call failed");
+  assert.equal(remote.state.disposed, 1);
+});

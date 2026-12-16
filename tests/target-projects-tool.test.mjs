@@ -523,7 +523,9 @@ test("CH-L4: registered misc fallback by path tail uses the same shape normaliza
   });
 });
 
-// ---- v0.5.3: Paseo 0.21.4 projectless workspaces (projectId null / absent project fields) ----
+// ---- v0.5.3: projectless workspaces (projectId null / absent project fields) ----
+// Capability-gated Paseo 0.21.6+ feature (A-P1-1); the widened entry shape is forward
+// compatibility, not native 0.21.4 behavior (0.21.4/0.21.5 wire always carries a string id).
 
 test("projectless workspaces are reported separately, never keyed into a project or dropped", async () => {
   const local = makeApi({
@@ -667,4 +669,33 @@ test("a genuinely projectless workspace keeps its shape without an orphanProject
   assert.equal(Object.hasOwn(free, "orphanProjectId"), false);
   assert.equal(orphan.orphanProjectId, "p-gone");
   assert.deepEqual(orphan, { workspaceId: "ws-orphan", title: "repo", cwd: "/e/ai-workspace/gone", orphanProjectId: "p-gone" });
+});
+
+// ---- A-P1-1 mitigation: honest capability-gating boundary (0.21.6+ projectless) ----
+
+test("A-P1-1: the tool description states the projectless capability-gating boundary", () => {
+  const tool = makeTool(makeSettings());
+  assert.match(tool.description, /projectless_workspaces/);
+  assert.match(tool.description, /0\.21\.6\+/);
+});
+
+test("A-P1-1: an empty listing carries the capability-boundary warning instead of claiming no work", async () => {
+  const local = makeApi({ projects: [], workspaces: [] });
+  const { context } = makeContext({ local });
+  const result = await makeTool(makeSettings()).execute({}, context);
+  assert.equal(result.isError, undefined);
+  const payload = result.structuredContent;
+  assert.deepEqual(payload.projects, []);
+  assert.deepEqual(payload.projectlessWorkspaces, []);
+  assert.ok(Array.isArray(payload.warnings) && payload.warnings.length >= 1);
+  assert.ok(payload.warnings.some((w) => /projectless_workspaces/.test(w)), "the boundary note names the gated capability");
+  assert.deepEqual(JSON.parse(result.text), payload);
+});
+
+test("A-P1-1: a non-empty listing carries no capability warning", async () => {
+  const local = makeApi({ projects: [project()], workspaces: [] });
+  const { context } = makeContext({ local });
+  const result = await makeTool(makeSettings()).execute({}, context);
+  assert.equal(result.isError, undefined);
+  assert.equal("warnings" in result.structuredContent, false);
 });
