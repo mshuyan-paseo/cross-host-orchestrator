@@ -107,6 +107,8 @@ interface WorkspacePageList {
 /**
  * Cooperative abort marker shared by the whole call and its background workspace paging
  * (A-P2-2). Once the call fails or finishes, no further page request may be issued.
+ * The host's `context.signal` abort (A1) sets the same marker, so a cancelled turn
+ * stops paging through the identical path.
  */
 interface QueryAbort {
   aborted: boolean;
@@ -132,6 +134,9 @@ async function listAllActiveWorkspaces(api: PaseoApiLike, deadline: QueryDeadlin
     try {
       result = await deadline.race(api.workspaces.list({ page: { limit: workspacePageLimit, ...(cursor ? { cursor } : {}) } }));
     } catch (err) {
+      if (err instanceof QueryCancelled) {
+        return { entries, warning: `查询已被宿主取消，工作区列表在第 ${page} 页后中止翻页，已停止向目标主机继续请求。` };
+      }
       if (err instanceof QueryDeadlineExceeded) {
         return {
           entries,
@@ -160,19 +165,41 @@ class QueryDeadlineExceeded extends Error {
   }
 }
 
+/** The host cancelled the turn/session (A1): stop at once, never spend the rest of the budget. */
+class QueryCancelled extends Error {
+  constructor() {
+    super("the query was cancelled by the host");
+    this.name = "QueryCancelled";
+  }
+}
+
 /**
  * One deadline for every request of a tool call. A request that has not answered when the
  * deadline passes is given up at that moment, whatever the other requests are doing. A request
  * still outstanding once the caller has moved on has its eventual rejection handled here, so
  * it cannot surface later as an unhandled rejection.
+ *
+ * A1: the official `context.signal` abort channel is wired into the same wait set — an abort
+ * rejects every in-flight wait with `QueryCancelled` at once, so a cancelled turn never keeps
+ * waiting out the 45-second budget against a remote host whose result the host will discard.
+ * The budget itself stays: signal and deadline are complementary (Arch-1 C1), and a slow but
+ * live link still returns partial results inside the budget.
  */
 class QueryDeadline {
   readonly timeoutMs: number;
   #timer: ReturnType<typeof setTimeout>;
   #expired = false;
-  #waiting = new Set<(error: QueryDeadlineExceeded) => void>();
+  #cancelled = false;
+  #waiting = new Set<(error: Error) => void>();
+  #signal: AbortSignal | undefined;
+  readonly #onAbort = () => {
+    this.#cancelled = true;
+    const error = new QueryCancelled();
+    for (const reject of this.#waiting) reject(error);
+    this.#waiting.clear();
+  };
 
-  constructor(timeoutMs: number) {
+  constructor(timeoutMs: number, signal?: AbortSignal) {
     this.timeoutMs = timeoutMs;
     this.#timer = setTimeout(() => {
       this.#expired = true;
@@ -182,10 +209,19 @@ class QueryDeadline {
     }, timeoutMs);
     // The budget only limits the call; it must not keep the daemon's process alive.
     this.#timer.unref();
+    this.#signal = signal;
+    if (signal) {
+      if (signal.aborted) this.#cancelled = true;
+      else signal.addEventListener("abort", this.#onAbort, { once: true });
+    }
   }
 
   /** Settles with the request, or rejects with `QueryDeadlineExceeded` once the budget is spent. */
   race<T>(request: Promise<T>): Promise<T> {
+    if (this.#cancelled) {
+      void request.then(undefined, () => {});
+      return Promise.reject(new QueryCancelled());
+    }
     if (this.#expired) {
       void request.then(undefined, () => {});
       return Promise.reject(new QueryDeadlineExceeded(this.timeoutMs));
@@ -202,7 +238,16 @@ class QueryDeadline {
   dispose(): void {
     clearTimeout(this.#timer);
     this.#waiting.clear();
+    this.#signal?.removeEventListener("abort", this.#onAbort);
   }
+}
+
+/** What the caller is told when the host cancelled the turn/session mid-query (A1). */
+function cancelledResult(): AgentToolResult {
+  return {
+    isError: true,
+    text: "查询已被宿主取消（回合取消、会话关闭或插件停用），已停止向目标主机继续请求并释放远端连接。",
+  };
 }
 
 /** What a caller is told when a step of the query had not finished when the budget ran out. */
@@ -274,19 +319,35 @@ export function createListTargetProjectsTool({ getSettings, timeoutMs = defaultQ
       serverId: z.string().trim().min(1).optional(),
     }),
     async execute(input, context): Promise<AgentToolResult> {
+      // A1: the official host cancellation channel. A pre-cancelled call does no
+      // work at all; an abort mid-call stops paging and every in-flight wait at
+      // once (QueryDeadline wires the same signal), instead of spending the rest
+      // of the budget on a remote host whose result the host will discard.
+      const signal = context.signal;
+      if (signal?.aborted) return cancelledResult();
       // One budget for the whole call: a host whose link is flapping must not hold the
       // controller's dispatch open for minutes, so every request below shares this deadline.
-      const deadline = new QueryDeadline(timeoutMs);
+      // The budget stays complementary to the signal (Arch-1 C1): a slow but live
+      // link still returns partial results inside the budget.
+      const deadline = new QueryDeadline(timeoutMs, signal);
       const abort: QueryAbort = { aborted: false };
+      const onAbort = () => { abort.aborted = true; };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const background: { paging: Promise<WorkspacePageList> | null } = { paging: null };
       try {
-        return await queryTarget(input, context, getSettings(), deadline, abort, background);
+        const result = await queryTarget(input, context, getSettings(), deadline, abort, background);
+        if (signal?.aborted) return cancelledResult();
+        return result;
+      } catch (err) {
+        if (err instanceof QueryCancelled) return cancelledResult();
+        throw err;
       } finally {
         // A-P2-2: a failed or finished call must not leave background paging running outside
         // the shared budget. Stop new pages at once, let any in-flight page settle while the
         // deadline timer is still alive (so it stays bounded by the budget), and only then
         // release the timer.
         abort.aborted = true;
+        signal?.removeEventListener("abort", onAbort);
         if (background.paging) await Promise.allSettled([background.paging]);
         deadline.dispose();
       }
@@ -303,10 +364,12 @@ async function queryTarget(
   background: { paging: Promise<WorkspacePageList> | null },
 ): Promise<AgentToolResult> {
   const { timeoutMs } = deadline;
+  if (context.signal?.aborted) throw new QueryCancelled();
   let directory: HostDirectoryLike;
   try {
     directory = await deadline.race(context.paseo.hosts.list());
   } catch (err) {
+    if (err instanceof QueryCancelled) throw err;
     if (err instanceof QueryDeadlineExceeded) {
       return { isError: true, text: `读取本机主机目录在 ${timeoutMs} 毫秒内未返回，已停止等待。${retryHint(timeoutMs)}` };
     }
@@ -316,6 +379,7 @@ async function queryTarget(
     };
   }
 
+  if (context.signal?.aborted) throw new QueryCancelled();
   const selfServerId = directory.self.serverId;
   const requestedServerId = input.serverId?.trim() ?? "";
   const isSelf = requestedServerId === "" || requestedServerId === selfServerId;
@@ -351,8 +415,9 @@ async function queryTarget(
     try {
       remoteApi = await deadline.race(pendingClient);
     } catch (err) {
-      if (err instanceof QueryDeadlineExceeded) {
+      if (err instanceof QueryDeadlineExceeded || err instanceof QueryCancelled) {
         void pendingClient.then((client) => client.dispose()).catch(() => {});
+        if (err instanceof QueryCancelled) throw err;
         return {
           isError: true,
           text: `连接目标主机 "${hostLabel}" (${requestedServerId}) 在 ${timeoutMs} 毫秒内未建立，已停止等待。${retryHint(timeoutMs)}`,
@@ -366,13 +431,14 @@ async function queryTarget(
     targetApi = remoteApi;
   }
 
+  if (context.signal?.aborted) throw new QueryCancelled();
   try {
     // projects.list() returns every registered project in one response (the wire
     // ProjectListRequest has no page/cursor, so there is nothing to paginate).
     // workspaces.list() IS paginated (page.limit defaults to 200 server-side and the
     // response carries pageInfo.nextCursor/hasMore), so follow the cursor to collect
     // every active workspace instead of silently dropping the tail. The fetch filter
-    // has no includeArchived flag in @getpaseo/client 0.21.4; archived workspaces are
+    // has no includeArchived flag in @getpaseo/client 0.21.5; archived workspaces are
     // already excluded server-side, and archiving ones are skipped below.
     // A request that fails outright still fails the call at once; only a request that
     // has not answered when the budget runs out is handled as "not collected".
@@ -457,6 +523,9 @@ async function queryTarget(
     };
     return { text: JSON.stringify(payload, null, 2), structuredContent: payload };
   } catch (err) {
+    // A1: a host cancellation propagates to execute, which reports it and releases
+    // the remote client in the finally below — never a partial payload.
+    if (err instanceof QueryCancelled) throw err;
     // A-P2-2: projects.list (or a page request) failed outright; stop the background paging
     // before it can issue another request outside the shared budget. execute's finally then
     // waits for the in-flight page to settle under the still-live deadline.

@@ -16,11 +16,15 @@ type PaseoAgentUpdate = Parameters<Parameters<PaseoAgentHandle["subscribe"]>[0]>
 /**
  * Timely delivery of queued sub-session results to the cross-host controller (interrupt only).
  *
+ * Host behavior references below are stable module + function descriptions verified against
+ * @getpaseo/server 0.21.5 (A2). Internal line numbers are deliberately NOT cited: they drift
+ * across releases, while the module/function names and the described behavior stay authoritative.
+ *
  * Paseo already steers finish notifications into a running turn when the executor supports it:
  * a finish report is enqueued with `activeTurnBehavior: "steer"`
- * (`@getpaseo/server .../agent/finish-subscriptions/index.js:267-268`), and when the recipient is
- * running but cannot steer, that steer is downgraded to a plain queue with `urgency=null`
- * (`.../agent/agent-messages/delivery.js:579-583`, `clearUrgency` at `delivery.js:404-410`). So an
+ * (server `agent/finish-subscriptions` module, finish-notification enqueue), and when the recipient
+ * is running but cannot steer, that steer is downgraded to a plain queue with `urgency=null`
+ * (server `agent/agent-messages/delivery` module, steer→queue downgrade via `clearUrgency`). So an
  * agent-sourced item that is STILL queued while the controller runs is exactly one the executor
  * cannot insert; steerable executors need no plugin action at all. There is therefore no steer
  * probe and no steer delivery path here.
@@ -29,30 +33,31 @@ type PaseoAgentUpdate = Parameters<Parameters<PaseoAgentHandle["subscribe"]>[0]>
  * the daemon, so subscribing there fails with "Unknown agent" and the SDK does not retry. We only
  * REGISTER the controller at open, and attach subscriptions at `agent.turn.before`, which is emitted
  * only for an already-registered agent: `dispatchStream` resolves `this.agents.get(agentId)` and
- * calls `publishAgentStream` only when that agent exists (`.../agent/agent-manager.js:6312,6322-6323`),
- * and `publishAgentStream` emits `agent.turn.before` on `turn_started`
- * (`.../plugins/lifecycle/index.js:264-265`); registration is `this.agents.set` (`agent-manager.js:4890`).
+ * calls `publishAgentStream` only when that agent exists (server `agent/agent-manager` module,
+ * `dispatchStream`), and `publishAgentStream` emits `agent.turn.before` on `turn_started`
+ * (server `plugins/lifecycle` module, stream dispatch); registration is `this.agents.set`
+ * (`agent-manager` module, agent registration).
  * Any subscription failure tears the controller's subscriptions down and re-attaches after a fixed
  * backoff; the next `agent.turn.before` also re-attaches. Turn end keeps subscriptions for reuse;
  * close/archive/dispose tear them down and drop the controller.
  *
  * The plugin only interrupts items stuck past a grace window (to avoid racing Paseo's automatic
  * steer). Delivery uses the public queue handle `promote(target, "interrupt")`
- * (`@getpaseo/client/dist/index.d.ts:355-369`,
- * `@getpaseo/client/dist/daemon-client-core.js:3036-3058`). An explicit promote is Paseo's "send now":
- * it marks every queued item with `seq <= target` urgent, un-holds them and sets `promoted=true`
- * (`.../agent-messages/internal/sqlite-store.js:281-289`, `delivery.js:1097-1138`), which makes
+ * (`@getpaseo/client` public `PaseoAgentQueueHandle.promote`, backed by `DaemonClientCore`).
+ * An explicit promote is Paseo's "send now": it marks every queued item with `seq <= target` urgent,
+ * un-holds them and sets `promoted=true` (server `agent/agent-messages/internal/sqlite-store` module,
+ * promote marking; `agent/agent-messages/delivery` module, `promote` dispatch), which makes
  * `sweepsHumanQueued`/`replaceActiveTurn` true and releases the whole prefix in order — including
- * user-queued messages (`delivery.js:15,567-574`). The controller has accepted that inherent
+ * user-queued messages (`delivery` module, prefix release). The controller has accepted that inherent
  * "send now" semantics. To respect a user Stop, the target never crosses a held item: held items are
- * only produced by Stop (`delivery.js:819-828`) and cleared by a later prompt (`reopenHeld`,
- * `delivery.js:832-833`), so we pick the largest-seq candidate with no held item at or before it, and
+ * only produced by Stop (`delivery` module, hold-on-stop) and cleared by a later prompt
+ * (`reopenHeld`), so we pick the largest-seq candidate with no held item at or before it, and
  * deliver nothing when a held item precedes the earliest candidate.
  *
  * Tool-call gaps come from the public timeline subscription: a terminal `tool_call`
  * (`completed/failed/canceled`) is flushed to subscribers immediately
- * (`.../agent/agent-stream-coalescer.js:12-14,42-44`; item shape
- * `@getpaseo/protocol/dist/agent-types.d.ts:298-326`).
+ * (server `agent/agent-stream-coalescer` module, terminal-item flush; item shape:
+ * `@getpaseo/protocol` `agent-types` timeline `tool_call` item).
  */
 
 /** Grace before a still-queued item is treated as stuck (lets Paseo's automatic steer win first). */
