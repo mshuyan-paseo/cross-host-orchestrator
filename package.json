@@ -10,7 +10,7 @@
     "test:ui-structure": "node --experimental-strip-types --import ./scripts/ui-structure/node-test-adapter.mjs --test tests/ui-structure/*.test.ts"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.21.5",
+    "@getpaseo/plugin": "0.21.6",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.3.1",

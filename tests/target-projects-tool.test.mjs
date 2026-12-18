@@ -524,7 +524,7 @@ test("CH-L4: registered misc fallback by path tail uses the same shape normaliza
 });
 
 // ---- v0.5.3: projectless workspaces (projectId null / absent project fields) ----
-// Capability-gated Paseo 0.21.6+ feature (A-P1-1); the widened entry shape is forward
+// Capability-gated feature of versions after Paseo 0.21.6 (not included as of 0.21.6) (A-P1-1); the widened entry shape is forward
 // compatibility, not native 0.21.4 behavior (0.21.4/0.21.5 wire always carries a string id).
 
 test("projectless workspaces are reported separately, never keyed into a project or dropped", async () => {
@@ -671,12 +671,14 @@ test("a genuinely projectless workspace keeps its shape without an orphanProject
   assert.deepEqual(orphan, { workspaceId: "ws-orphan", title: "repo", cwd: "/e/ai-workspace/gone", orphanProjectId: "p-gone" });
 });
 
-// ---- A-P1-1 mitigation: honest capability-gating boundary (0.21.6+ projectless) ----
+// ---- A-P1-1 mitigation: honest capability-gating boundary (post-0.21.6 projectless) ----
 
 test("A-P1-1: the tool description states the projectless capability-gating boundary", () => {
   const tool = makeTool(makeSettings());
   assert.match(tool.description, /projectless_workspaces/);
-  assert.match(tool.description, /0\.21\.6\+/);
+  // Dispatch 24: projectless landed after v0.21.6 (PRs #12887/#13327/#13340/#13413 are not in
+  // v0.21.6), so the description must say "versions after 0.21.6", not "0.21.6+".
+  assert.match(tool.description, /0\.21\.6 之后的版本（截至 0\.21\.6 尚未包含）/);
 });
 
 test("A-P1-1: an empty listing carries the capability-boundary warning instead of claiming no work", async () => {

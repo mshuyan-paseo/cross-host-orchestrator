@@ -11,9 +11,9 @@ type HostDirectoryLike = Awaited<ReturnType<PaseoApiLike["hosts"]["list"]>>;
 type ProjectEntryLike = Awaited<ReturnType<PaseoApiLike["projects"]["list"]>>["projects"][number];
 type SdkWorkspaceEntryLike = Awaited<ReturnType<PaseoApiLike["workspaces"]["list"]>>["entries"][number];
 /**
- * Forward compatibility with Paseo 0.21.6+ (A-P1-1): projectless workspaces (created without a
+ * Forward compatibility with versions after Paseo 0.21.6 (A-P1-1): projectless workspaces (created without a
  * project) carry `projectId: null` and may omit/null the project descriptor and root path. They
- * are a capability-gated feature of 0.21.6+/nightly, NOT native 0.21.4 behavior: the 0.21.4/0.21.5
+ * are a capability-gated feature of post-0.21.6 versions (not included as of 0.21.6)/nightly, NOT native 0.21.4 behavior: the 0.21.4/0.21.5
  * wire always carries a string projectId, and the daemon only sends projectless entries to
  * clients that advertise `projectless_workspaces` — a capability the plugin SDK connection does
  * not declare yet (upstream blocker). SDK 0.21.5 still types these fields as required strings,
@@ -314,7 +314,7 @@ export function createListTargetProjectsTool({ getSettings, timeoutMs = defaultQ
     name: "list_target_projects",
     title: "列出目标主机项目与兜底目录",
     description:
-      "只读列出本机或指定在线远端主机的全部已登记 Paseo 项目（含空项目）与活跃工作区，并基于当前主控配置返回推荐的「杂项」兜底目录，供跨主机派单前选址。无项目的活跃工作区单独汇总在 projectlessWorkspaces 数组中。省略 serverId 查询本机；传 serverId 查询已登记且在线的远端主机。不会修改任何数据。整次查询有时间预算（默认 45 秒）：超时会返回截止前已获取的部分结果，并在 warnings 或错误信息中说明。边界提示：无项目工作区是 Paseo 0.21.6+ 的能力门控特性；若宿主启用了无项目工作区但尚未向插件 SDK 开放 projectless_workspaces 能力声明，本列表可能不包含无项目工作区（projectlessWorkspaces 可能为空），选址时请向用户确认，不要据此断定主机没有活跃工作区。",
+      "只读列出本机或指定在线远端主机的全部已登记 Paseo 项目（含空项目）与活跃工作区，并基于当前主控配置返回推荐的「杂项」兜底目录，供跨主机派单前选址。无项目的活跃工作区单独汇总在 projectlessWorkspaces 数组中。省略 serverId 查询本机；传 serverId 查询已登记且在线的远端主机。不会修改任何数据。整次查询有时间预算（默认 45 秒）：超时会返回截止前已获取的部分结果，并在 warnings 或错误信息中说明。边界提示：无项目工作区是 Paseo 0.21.6 之后的版本（截至 0.21.6 尚未包含）的能力门控特性；若宿主启用了无项目工作区但尚未向插件 SDK 开放 projectless_workspaces 能力声明，本列表可能不包含无项目工作区（projectlessWorkspaces 可能为空），选址时请向用户确认，不要据此断定主机没有活跃工作区。",
     input: z.object({
       serverId: z.string().trim().min(1).optional(),
     }),
@@ -467,7 +467,7 @@ async function queryTarget(
 
     const activeByProject = new Map<string, ActiveWorkspaceSummary[]>();
     const knownProjectIds = new Set(projectsResult.projects.map((project) => project.projectId));
-    // Projectless workspaces (a capability-gated Paseo 0.21.6+ feature, see WorkspaceEntryLike)
+    // Projectless workspaces (a capability-gated feature of versions after Paseo 0.21.6, not included as of 0.21.6; see WorkspaceEntryLike)
     // have no projectId to group by; report them separately instead of keying a Map by
     // null/undefined or silently dropping them. A non-null projectId that projects.list() does
     // not return (a project removed while its workspaces keep the stale id) would be grouped
@@ -510,7 +510,7 @@ async function queryTarget(
     if (workspacePageList.warning) warnings.push(workspacePageList.warning);
     if (projects.length === 0 && projectlessWorkspaces.length === 0) {
       // A-P1-1 mitigation: an empty listing is not proof that the host has no active work.
-      warnings.push("本次未返回任何项目或无项目工作区。若目标宿主已启用无项目工作区（Paseo 0.21.6+ 能力门控特性）而插件 SDK 尚未声明 projectless_workspaces 能力，列表可能不含无项目工作区；请调用 list_hosts 核对主机状态并向用户确认，不要据此断定主机没有活跃工作区。");
+      warnings.push("本次未返回任何项目或无项目工作区。若目标宿主已启用无项目工作区（Paseo 0.21.6 之后的版本〔截至 0.21.6 尚未包含〕的能力门控特性）而插件 SDK 尚未声明 projectless_workspaces 能力，列表可能不含无项目工作区；请调用 list_hosts 核对主机状态并向用户确认，不要据此断定主机没有活跃工作区。");
     }
     const payload = {
       serverId: resolvedServerId,
