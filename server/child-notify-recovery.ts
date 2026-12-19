@@ -21,12 +21,16 @@ import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts"
  *   D idle since before the outage       -> parent rebuilds the subscription
  *
  * closed is NOT terminal (dispatch 44 rework, verified against 0.22.0 agent-manager.js): closed
- * sessions are resumable (send_agent_prompt resumes them), a daemon restart loads EVERY stored
- * session as lifecycle "closed" with updatedAt preserved, and retiring a provider closes all its
- * sessions. A child that finished during the outage and then saw its host restart is closed with
- * updatedAt >= Td — its result must still be re-delivered. closed therefore rides the SAME Td gate
- * and timeline-tail path as idle/error: last turn ended at/after Td -> A (marked closed, with resume
- * guidance); otherwise -> D. Only running/initializing are B.
+ * sessions are resumable (send_agent_prompt resumes them), and retiring a provider closes all its
+ * sessions. Daemon restart (dispatch 47 R1-2 correction, verified against 0.22.0
+ * restart-recovery/index.js + agent-projections.js): startup recovery rewrites ONLY stored
+ * running/initializing records to lastStatus "closed"; idle/error/closed keep their lastStatus.
+ * Stored-state EVENTS are dispatched with lifecycle "closed", but the agents.list projection
+ * returns record.lastStatus — after a restart a child may therefore list as idle, error, or
+ * closed, with updatedAt preserved either way. Because closed rides the SAME Td gate and
+ * timeline-tail path as idle/error, a child that finished during the outage is re-delivered as A
+ * under ANY of those statuses (the closed marker and resume guidance appear when the list
+ * actually shows closed); otherwise -> D. Only running/initializing are B.
  *
  * Capability premises verified against @getpaseo/plugin + @getpaseo/client 0.22.0 (see report-39 §1):
  *   - hosts.observe() / hosts.list() expose host status + connectedAt (event-driven, read-only).
@@ -129,6 +133,14 @@ interface HostWatch {
   seenOnline: boolean;
   /** Failed recovery attempts in the current episode (bounded retry). */
   attempts: number;
+  /**
+   * Monotonic episode counter (dispatch 47). Bumped at EVERY boundary that starts or supersedes
+   * an episode: a fresh outage, a re-drop while an episode is pending, a merge-window (re)arm,
+   * and settings disable. attemptRecovery captures it before runRecovery and discards the stale
+   * result when it changed mid-flight, so an old recovery can never clear the new pendingTd,
+   * touch its attempts, or overwrite its timer.
+   */
+  episodeSeq: number;
 }
 
 /** Backoff between failed recovery retries, and the per-episode attempt cap (never silent, never infinite). */
@@ -286,6 +298,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
 
   function scheduleRecovery(watch: HostWatch, td: number): void {
     cancelRecoveryTimer(watch);
+    watch.episodeSeq += 1;
     watch.pendingTd = td;
     watch.attempts = 0;
     watch.timer = setTimer(() => {
@@ -301,9 +314,14 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
    */
   async function attemptRecovery(watch: HostWatch): Promise<void> {
     const td = watch.pendingTd;
-    if (td === null || disposed) return;
+    if (td === null || disposed || !enabled()) return;
+    const ep = watch.episodeSeq;
     const outcome = await runRecovery(watch, td);
-    if (disposed) return;
+    // Dispatch 47: a newer episode took over while this recovery was in flight (another
+    // offline/online, an absence, or a settings disable). Discard the stale result entirely —
+    // ok/busy/failed alike: never clear the new pendingTd, never touch its attempts, never
+    // overwrite its timer. The new episode's own merge-window timer drives the next attempt.
+    if (disposed || !enabled() || watch.episodeSeq !== ep) return;
     if (outcome === "ok") {
       watch.pendingTd = null;
       watch.attempts = 0;
@@ -348,7 +366,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       present.add(serverId);
       let watch = watches.get(serverId);
       if (!watch) {
-        watch = { serverId, label: row.label ?? null, lastConnectedAt: null, lastStatus: null, pendingTd: null, timer: null, seenOnline: false, attempts: 0 };
+        watch = { serverId, label: row.label ?? null, lastConnectedAt: null, lastStatus: null, pendingTd: null, timer: null, seenOnline: false, attempts: 0, episodeSeq: 0 };
         watches.set(serverId, watch);
       }
       watch.label = row.label ?? watch.label;
@@ -378,6 +396,15 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         if (watch.seenOnline) {
           if (watch.pendingTd === null) {
             watch.pendingTd = now();
+            watch.episodeSeq += 1;
+            watch.attempts = 0;
+            logTransition(watch, prev, status, watch.pendingTd);
+          } else if (prev === "online") {
+            // Dispatch 47: a fresh drop while an episode is pending (in-flight recovery or merge
+            // window) supersedes it: keep the EARLIEST Td, but invalidate any in-flight result
+            // and reset the retry budget. The reconnect re-arms via scheduleRecovery.
+            watch.episodeSeq += 1;
+            watch.attempts = 0;
             logTransition(watch, prev, status, watch.pendingTd);
           }
           cancelRecoveryTimer(watch);
@@ -392,6 +419,14 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       if (watch.seenOnline) {
         if (watch.pendingTd === null) {
           watch.pendingTd = now();
+          watch.episodeSeq += 1;
+          watch.attempts = 0;
+          logTransition(watch, watch.lastStatus, "absent", watch.pendingTd);
+        } else if (watch.lastStatus === "online") {
+          // Dispatch 47: symmetric to the non-online re-drop above — disappearance while an
+          // episode is pending supersedes it, keeping the earliest Td.
+          watch.episodeSeq += 1;
+          watch.attempts = 0;
           logTransition(watch, watch.lastStatus, "absent", watch.pendingTd);
         }
         cancelRecoveryTimer(watch);
@@ -436,8 +471,10 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       return { ...base, category: "C" };
     }
     // Only running/initializing children are genuinely "still running". errored children need their
-    // lost ERROR notice re-delivered; closed children are resumable (host restart loads all sessions
-    // as closed) and need their last-turn result re-delivered — both ride the A/D path below.
+    // lost ERROR notice re-delivered; closed children are resumable and need their last-turn result
+    // re-delivered — both ride the A/D path below. (Restart nuance, dispatch 47 R1-2: startup only
+    // rewrites running/initializing to closed; idle/error keep lastStatus in the list projection and
+    // ride this same path, so the result is re-delivered under any of these statuses.)
     if (child.status !== "idle" && child.status !== "error" && child.status !== "closed") {
       return { ...base, category: "B" };
     }
@@ -710,6 +747,8 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         for (const watch of watches.values()) {
           cancelRecoveryTimer(watch);
           watch.pendingTd = null;
+          watch.attempts = 0;
+          watch.episodeSeq += 1;
         }
       }
     },

@@ -132,6 +132,13 @@ interface ControllerState {
   disposed: boolean;
   /** Consecutive attach/promote/subscription failures; drives the throttled failure log. */
   failStreak: number;
+  /**
+   * Monotonic attach-round counter (dispatch 47 / R17 R1-1). Every attach round captures its
+   * generation; teardownSubscriptions bumps it. Async callbacks of a round (queue onError,
+   * timeline ready, refresh, timeline/agent-update events) only act while their generation is
+   * current, so a stale RPC answer from an old round can never tear down or mislabel a newer one.
+   */
+  attachGeneration: number;
 }
 
 function isAgentSource(item: PaseoAgentQueueItem): boolean {
@@ -381,6 +388,8 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   function teardownSubscriptions(state: ControllerState): void {
     state.attached = false;
     state.handle = null;
+    // Dispatch 47: invalidate every async callback still pending for the torn-down round.
+    state.attachGeneration += 1;
     for (const cleanup of state.cleanups) {
       try {
         cleanup();
@@ -442,39 +451,60 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     if (state.disposed || state.attached) return;
     if (typeof state.paseo?.agents?.ref !== "function") return;
     clearAttachRetryTimer(state);
+    // Dispatch 47 (R1-1): this round's generation. Captured AFTER the idempotency guards so a
+    // no-op attach call never invalidates the live round's callbacks.
+    const gen = ++state.attachGeneration;
     state.attached = true;
     try {
       const handle = state.paseo.agents.ref(state.agentId);
       state.handle = handle;
 
-      const unsubscribeQueue = handle.queue.subscribe((queueState) => onQueue(state, queueState), {
-        onError: (error) => onSubscriptionFailure(state, "queue subscription", error),
-      });
+      const unsubscribeQueue = handle.queue.subscribe(
+        (queueState) => {
+          if (state.attachGeneration === gen) onQueue(state, queueState);
+        },
+        {
+          onError: (error) => {
+            if (state.attachGeneration === gen) onSubscriptionFailure(state, "queue subscription", error);
+          },
+        },
+      );
       registerCleanup(state, unsubscribeQueue);
       // A synchronous onError inside subscribe already tore the state down: stop establishing.
       if (!state.attached) return;
-      const timelineSub = handle.timeline.subscribe((event) => onTimeline(state, event));
+      const timelineSub = handle.timeline.subscribe((event) => {
+        if (state.attachGeneration === gen) onTimeline(state, event);
+      });
       registerCleanup(state, () => timelineSub());
       if (!state.attached) return;
-      // Establishment failure rejects `ready`; live errors also arrive as an error event.
-      void timelineSub.ready?.catch((error) => onSubscriptionFailure(state, "timeline ready", error));
-      registerCleanup(state, handle.subscribe((update) => onAgentUpdate(state, update)));
+      registerCleanup(state, handle.subscribe((update) => {
+        if (state.attachGeneration === gen) onAgentUpdate(state, update);
+      }));
       if (!state.attached) return;
 
-      void handle
-        .refresh()
-        .then(() => {
-          if (state.disposed || !state.attached) return;
-          state.running = handle.status === "running";
-          evaluate(state);
-        })
-        .catch((error) => onSubscriptionFailure(state, "refresh", error));
-      // Subscriptions established without a synchronous throw. Establishment failures arrive as
-      // microtasks (onError / rejected ready) queued BEFORE this one: decide after them, so a round
-      // that is about to tear down does not reset the failure streak.
-      queueMicrotask(() => {
-        if (!state.disposed && state.attached) noteRecovered(state, "attach");
+      // Dispatch 47 (R1-1): establishment is confirmed by the REAL async answers, not by a
+      // microtask. In the 0.22.0 client, ready rejection / refresh failure / queue onError arrive
+      // after RPC round-trips (macrotasks), so a microtask here would always run FIRST and log a
+      // spurious "attach recovered" before every async failure, defeating the throttle. Contract
+      // boundary: timelineSub.ready AND handle.refresh() must both resolve while this generation
+      // is still attached before a recovery line is logged. The first onQueue snapshot is
+      // deliberately NOT awaited: queue.subscribe exposes no ready promise and an empty queue may
+      // not push a snapshot immediately; a queue failure still tears down via its onError.
+      const readyCheck = Promise.resolve(timelineSub.ready).catch((error) => {
+        if (state.attachGeneration === gen) onSubscriptionFailure(state, "timeline ready", error);
+        throw error;
       });
+      const refreshCheck = handle.refresh().then(() => {
+        if (state.disposed || !state.attached || state.attachGeneration !== gen) return;
+        state.running = handle.status === "running";
+        evaluate(state);
+      }, (error) => {
+        if (state.attachGeneration === gen) onSubscriptionFailure(state, "refresh", error);
+        throw error;
+      });
+      void Promise.all([readyCheck, refreshCheck]).then(() => {
+        if (!state.disposed && state.attached && state.attachGeneration === gen) noteRecovered(state, "attach");
+      }, () => {});
     } catch (error) {
       onSubscriptionFailure(state, "attach", error);
     }
@@ -534,6 +564,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       cleanups: [],
       disposed: false,
       failStreak: 0,
+      attachGeneration: 0,
     };
     controllers.set(agentId, state);
     // CH-D1: a refresh replay targets an already-registered session, so attaching now is safe and

@@ -609,8 +609,9 @@ test("finding 1: error child with unreadable timeline still redelivers via updat
   h.recovery.dispose();
 });
 
-// ---- Dispatch 44 rework (v0.6.4): closed is NOT terminal (resumable; daemon restart loads all
-// sessions as closed with updatedAt preserved). closed rides the same Td/timeline path as idle/error. ----
+// ---- Dispatch 44 rework (v0.6.4): closed is NOT terminal (resumable). Daemon restart rewrites only
+// running/initializing to closed; idle/error keep lastStatus in the list projection (dispatch 47
+// R1-2). closed rides the same Td/timeline path as idle/error, so the result is re-delivered either way. ----
 
 test("rework v0.6.4: closed child with a turn ended after Td is redelivered as A with closed marker and excerpt", async () => {
   const td = BASE + 10_000;
