@@ -1,0 +1,104 @@
+# 跨主机统筹主控 — 原始需求档案
+
+- 插件 ID：`cross-host-orchestrator`
+- 最后更新：`2026-12-20`
+- 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
+
+## 需求条目
+
+### REQ-01：子会话排队结果在主控回合运行中及时送达（工具间隙尽快插入、超等待秒数强制插入）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20 线上截图复现排队通知近 10 分钟未插入，派单 51-A 增补必修 G1-00；artifacts/goal-zero/fix-51a/report-51a.md §八）；核心语义另见历史提交与文档还原（OVERVIEW.md「及时投递」段，待用户核对）。
+- 原始需求：主控会话正在运行时，子会话完成后排队的结果通知应当尽快被主控看到——在两次工具调用的间隙立即插入；若长时间没有工具间隙，超过配置的等待秒数（默认 120 秒）后必须强制插入，绝不能让排队结果无限期滞留。插件热升级重载后，老主控会话即使没有重新打开也应自动恢复投递；worker 与子会话绝不会被误打断。
+- 验收场景与真实宿主契约：
+  1. 真实 Paseo 0.22.0 中 `handle.subscribe()` 只注册本地监听、不发服务端订阅 RPC（`@getpaseo/client/dist/index.js:83-90,564-572`，仅由 `agents.list({subscribe})` 喂送），故运行态必须由权威生命周期钩子 `agent.turn.before`/`agent.turn.after` 驱动；`handle.queue.subscribe` 与 `handle.timeline.subscribe` 才是真实服务端订阅（见 Dimension 0 核验）。
+  2. 工具间隙到达且排队项超过宽限期 → 立即 interrupt 插入；无间隙时在 enqueuedAt + 等待秒数强制插入；turn.after 后立即停止投递。
+  3. 热重载后老主控会话直接进入 turn.before（无 open.before refresh）→ 自动补登记并及时投递；background/parentAgentId 非空或 worker 标签的会话绝不被追踪或打断。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/notification-delivery.test.mjs` :: `G1-00: turn.before/turn.after alone drive gap and 120s force insertion`
+  - `tests/notification-delivery.test.mjs` :: `G1-00: a hot-reloaded controller entering turn.before without open.before is auto-registered`
+  - `tests/notification-delivery.test.mjs` :: `G1-00: worker/sub-session turn.before is never tracked or interrupted`
+  - `tests/notification-delivery.test.mjs` :: `after grace, delivery waits for a tool gap`
+  - `tests/notification-delivery.test.mjs` :: `with no gap, force delivery fires at enqueuedAt + wait seconds`
+
+### REQ-02：中继断线恢复后补发丢失的子会话完成/报错通知
+- 状态：`active`
+- 来源：历史提交与文档还原（OVERVIEW.md「中继恢复补发」段、CHANGELOG v0.6.3/v0.6.4/v0.6.5，待用户核对）；唯一 messageId 与重试根治为用户原始指令（派单 51-A G1-01/04/08，artifacts/goal-zero/r1-audit-G1.md）。
+- 原始需求：目标主机从中继断线恢复后，断线期间可能丢失的子会话完成/报错通知应被补发给本机父会话，使父会话不必手动排查就能拿到结果；closed（宿主重启/provider 重载）与 error 子会话的最后一轮结果也要补发并可续派恢复；反复抖动、在途恢复期间再次掉线、多台主机同毫秒断线都不能丢通知或重复打扰。
+- 验收场景与真实宿主契约：
+  1. closed/error 子会话最后一轮在断线时刻 Td 之后结束 → 按 A 类补发最后回复摘要（closed 附续派恢复指导）；Td 之前结束归 D 仅重建订阅。
+  2. 在途恢复期间再次掉线保留最早 Td，新 episode 不被旧在途结果吞掉；补发 messageId 跨主机/跨 episode/跨重试绝对唯一，真实 daemon 0.22.0 的 fingerprint 持久回执判重（`agent_request_key_conflict`）不会拒收更新后的聚合消息。
+  3. 单父瞬时投递失败有界重试且只重发失败父；父已归档/消失不无效重试；A 类去重标记增量持久化，重启不重复补发。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/child-notify-recovery.test.mjs` :: `G1-01: re-drop after an in-flight delivery redelivers newly completed children`
+  - `tests/child-notify-recovery.test.mjs` :: `G1-01: two hosts with identical Td delivering to the same parent both succeed`
+  - `tests/child-notify-recovery.test.mjs` :: `rework v0.6.4: closed child with a turn ended after Td is redelivered as A`
+  - `tests/child-notify-recovery.test.mjs` :: `finding 1: error child with activity at/after Td is re-delivered as A`
+  - `tests/child-notify-recovery.test.mjs` :: `G1-04: retry redelivers only the failed parent, never the already-succeeded one`
+  - `tests/child-notify-recovery.test.mjs` :: `flap merge: several offline/online within the window produce one recovery`
+
+### REQ-03：跨主机选址项目优先、杂项兜底、严禁系统/临时目录
+- 状态：`active`
+- 来源：历史提交与文档还原（OVERVIEW.md「选址工具」段、shared/prompt.ts 第二节，待用户核对）。
+- 原始需求：主控派单选址时应先完整核查目标主机全部已登记项目（含空项目）与活跃工作区，优先匹配业务项目；无合适项目时用配置的「杂项」兜底目录；绝不在系统目录或临时目录自建项目；查询有总时间预算，链路慢时返回预算内部分结果并明示不完整。
+- 验收场景与真实宿主契约：
+  1. `list_target_projects` 完整分页列出目标主机全部已登记项目（含空项目）与活跃工作区，排除 internal/archiving；远端客户端用后恰好一次释放。
+  2. 配置兜底目录优先并按目标主机路径风格归一化匹配；无配置兜底时按已登记「杂项」项目名/路径尾匹配；查询超预算返回部分结果与 warning，signal 取消立即停翻页。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/target-projects-tool.test.mjs` :: `self query lists all registered projects including empty ones`
+  - `tests/target-projects-tool.test.mjs` :: `configured controller fallback wins and matches registered project with normalized path`
+  - `tests/target-projects-tool.test.mjs` :: `without configured fallback, registered misc project is matched by custom name`
+  - `tests/list-target-projects-deadline.test.mjs` :: `a workspace listing that stalls between pages returns the pages already collected`
+
+### REQ-04：协作提示词同步到 daemon 配置（备份、幂等、损坏 fail-closed、脱敏）
+- 状态：`active`
+- 来源：历史提交与文档还原（scripts/sync-collaboration-prompt.mjs 顶部说明，待用户核对）；损坏脱敏为用户原始指令（派单 51-A G1-11）。
+- 原始需求：把 agent-evolver 的协作提示词同步进 Paseo daemon 的 appendSystemPrompt，同步前备份原配置、重复运行幂等、配置损坏时停止且不写坏文件，错误信息不回显配置内容片段。
+- 验收场景与真实宿主契约：
+  1. 首次更新创建 .bak 备份并保留其他字段；二次运行幂等不重复备份；dry-run 不改文件。
+  2. 配置根非 JSON 对象或非法 JSON → 拒绝且不写任何文件，错误消息含文件路径但不含配置内容/凭据片段。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/sync-collaboration.test.mjs` :: `first update creates backup and keeps other fields`
+  - `tests/sync-collaboration.test.mjs` :: `second run is idempotent and does not create extra backup`
+  - `tests/sync-collaboration.test.mjs` :: `G1-11: a corrupt (non-JSON) config is rejected with a sanitized message`
+
+### REQ-05：仅向用户交互根会话注入主控调度规则，排除后台与 worker/子会话
+- 状态：`active`
+- 来源：历史提交与文档还原（shared/prompt.ts、OVERVIEW.md「注入」段，待用户核对）。
+- 原始需求：插件只给主控所在主机上的用户交互根会话注入跨主机统筹调度规则与本机环境/路径映射配置，自动排除后台会话、worker 与子会话，避免污染执行会话。
+- 验收场景与真实宿主契约：
+  1. enabled=false / background=true / purpose 非 interactive / orchestrator.role 或 dsh-orchestrator.role=worker / parent-agent-id 非空 → 不注入。
+  2. 交互根会话注入完整十节核心规则与环境块；无 list_target_projects 工具时会话改用内置查询路径而非指示调用不可用工具。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/injection-filter.test.mjs` :: `background=true does not inject`
+  - `tests/injection-filter.test.mjs` :: `orchestrator.role=worker does not inject`
+  - `tests/injection-filter.test.mjs` :: `paseo.parent-agent-id non-empty does not inject`
+  - `tests/prompt-render.test.mjs` :: `prompt contains all ten sections and role boundary`
+
+### REQ-06：设置单一 schema 校验、保存即时生效
+- 状态：`active`
+- 来源：历史提交与文档还原（shared/settings.ts、OVERVIEW.md 设置段，待用户核对）。
+- 原始需求：插件设置由唯一 schema 校验，非法值给出友好错误，保存后无需重启即时生效（含投递等待秒数变更立即重算强制 deadline）。
+- 验收场景与真实宿主契约：
+  1. 非法/越界/重复 serverId 等被 schema 拒绝并映射回原始行索引；空行过滤不误判。
+  2. 投递开关 off→on 立即按最新等待秒数重算 deadline，已过期立即强制插入；禁用立即清除 pending 定时器。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/settings.test.mjs` :: `settings reject invalid values`
+  - `tests/settings.test.mjs` :: `validateCrossHostSettingsDraft rejects duplicate serverId`
+  - `tests/notification-delivery.test.mjs` :: `settingsChanged: off→on recomputes the deadline and forces delivery when already past due`
+
+## 非目标与显式取舍
+
+- 不修改 Paseo 本体、不直接操作内部持久订阅库：插件侧以公开 hosts/agents API 与自有标记消息补偿断线丢失通知，B/C/D 类为对父会话的指令而非插件代操作（用户已决定，OVERVIEW.md/child-notify-recovery.ts 顶部）。
+- 无项目工作区（projectless_workspaces）能力声明上游尚未向插件 SDK 开放：工具描述与空结果 warnings 如实注明边界，不自建第二客户端绕行（用户已接受的平台边界）。
+- 不用心跳唤醒会话：恢复轮询只读本机 hosts 目录，唯一唤醒是确有受影响子会话时给父会话的补发消息。
+
+## 需求变更记录
+
+- `2026-12-20`：建档。REQ-01 纳入线上必修 G1-00（钩子驱动 running、热重载补登记、worker/子会话保护，commit 05ac241）；REQ-02 纳入 G1-01/04/08（唯一 messageId、单父重试、增量持久化，commit ce17631）；REQ-04 纳入 G1-11（损坏脱敏）；REQ-06 纳入设置即时生效。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md。
