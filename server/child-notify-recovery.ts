@@ -14,9 +14,13 @@ import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts"
  * an offline episode, it lists that host's child sessions whose parent lives on THIS daemon,
  * classifies them, and delivers ONE aggregate message per local parent so the parent can act:
  *   A completed during/after the outage  -> re-delivered completion notice (with last reply excerpt)
- *   B still running                      -> parent rebuilds the subscription (unsubscribe+subscribe)
+ *     (also covers children that ERRORED during/after the outage: the lost error notice is
+ *      re-delivered with the last reply excerpt and explicit "子会话已报错结束" wording)
+ *   B still running/initializing         -> parent rebuilds the subscription (unsubscribe+subscribe)
  *   C archived                           -> parent unsubscribes (cleans residue)
  *   D idle since before the outage       -> parent rebuilds the subscription
+ *   E closed (not archived)              -> parent unsubscribes; a closed child never finishes again,
+ *     so the message must NOT instruct rebuild-and-wait
  *
  * Capability premises verified against @getpaseo/plugin + @getpaseo/client 0.22.0 (see report-39 §1):
  *   - hosts.observe() / hosts.list() expose host status + connectedAt (event-driven, read-only).
@@ -61,7 +65,7 @@ const REPLY_EXCERPT_LIMIT = 400;
 const DEDUP_TTL_MS = 7 * 24 * 3600 * 1000;
 const DEDUP_MAX_ENTRIES = 2000;
 
-export type RecoveryCategory = "A" | "B" | "C" | "D";
+export type RecoveryCategory = "A" | "B" | "C" | "D" | "E";
 
 export interface ClassifiedChild {
   id: string;
@@ -72,6 +76,8 @@ export interface ClassifiedChild {
   turnToken?: string;
   /** For A: truncated last assistant reply, when readable. */
   replyExcerpt?: string;
+  /** For A: the child ended in a terminal error (status=error); the notice says so explicitly. */
+  errored?: boolean;
 }
 
 export interface ChildNotifyRecoveryDeps {
@@ -120,6 +126,21 @@ interface HostWatch {
 /** Backoff between failed recovery retries, and the per-episode attempt cap (never silent, never infinite). */
 const RECOVERY_RETRY_BACKOFF_MS = 15_000;
 const RECOVERY_MAX_ATTEMPTS = 4;
+/**
+ * Total budget for one runRecovery (dispatch 44 finding 2). Checked cooperatively between RPCs:
+ * an in-flight RPC may still run to its own client timeout (60s list/refetch, 150s send), so the
+ * wall-clock overrun is bounded by one RPC, not unbounded. Exceeding the budget counts as ONE
+ * failure and follows the normal backoff retry; lock contention does NOT consume an attempt.
+ */
+const RECOVERY_BUDGET_MS = 120_000;
+
+/** Thrown when a recovery run exceeds RECOVERY_BUDGET_MS between RPCs. */
+class RecoveryBudgetError extends Error {
+  constructor() {
+    super(`recovery exceeded its ${RECOVERY_BUDGET_MS} ms budget`);
+    this.name = "RecoveryBudgetError";
+  }
+}
 
 function defaultStorageFolder(): string {
   return join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "plugin-data", "cross-host-orchestrator");
@@ -204,6 +225,9 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   const watches = new Map<string, HostWatch>();
   let dedup: Record<string, number> = {};
   let dedupLoaded = false;
+  /** First-failure-of-streak flags for dedup storage logging (reset on success). */
+  let dedupLoadFailedLogged = false;
+  let dedupSaveFailedLogged = false;
 
   const enabled = () => deps.getSettings().childNotifyRecoveryEnabled === true;
   const mergeWindowMs = () => Math.max(1, deps.getSettings().childNotifyRecoveryMergeWindowSeconds) * 1000;
@@ -211,7 +235,17 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
 
   async function ensureDedupLoaded(): Promise<void> {
     if (dedupLoaded) return;
-    dedup = await storage.load().catch(() => ({}));
+    dedup = await storage.load().then(
+      (records) => { dedupLoadFailedLogged = false; return records; },
+      (error: unknown) => {
+        // Dispatch 44 finding 7: a broken store must not be silent; one line per failure streak.
+        if (!dedupLoadFailedLogged) {
+          dedupLoadFailedLogged = true;
+          logError(`[child-notify-recovery] dedup storage load failed (dedup starts empty): ${describeError(error)}`);
+        }
+        return {};
+      },
+    );
     dedupLoaded = true;
   }
 
@@ -224,7 +258,15 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
 
   async function persistDedup(): Promise<void> {
     pruneDedup();
-    await storage.save(dedup).catch(() => undefined);
+    await storage.save(dedup).then(
+      () => { dedupSaveFailedLogged = false; },
+      (error: unknown) => {
+        if (!dedupSaveFailedLogged) {
+          dedupSaveFailedLogged = true;
+          logError(`[child-notify-recovery] dedup storage save failed (records kept in memory only): ${describeError(error)}`);
+        }
+      },
+    );
   }
 
   function cancelRecoveryTimer(watch: HostWatch): void {
@@ -252,11 +294,22 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   async function attemptRecovery(watch: HostWatch): Promise<void> {
     const td = watch.pendingTd;
     if (td === null || disposed) return;
-    const ok = await runRecovery(watch, td);
+    const outcome = await runRecovery(watch, td);
     if (disposed) return;
-    if (ok) {
+    if (outcome === "ok") {
       watch.pendingTd = null;
       watch.attempts = 0;
+      return;
+    }
+    if (outcome === "busy") {
+      // Dispatch 44 finding 2: another host's recovery holds the lock. Contention is not a failure:
+      // rearm the backoff WITHOUT consuming an attempt, so a slow recovery (up to the budget plus
+      // one in-flight RPC) can never exhaust this episode's retry cap and drop it.
+      cancelRecoveryTimer(watch);
+      watch.timer = setTimer(() => {
+        watch.timer = null;
+        void attemptRecovery(watch);
+      }, RECOVERY_RETRY_BACKOFF_MS);
       return;
     }
     watch.attempts += 1;
@@ -342,10 +395,11 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     }
   }
 
-  async function listChildren(remote: PaseoApiLike, localServerId: string): Promise<AgentSnapshotLike[]> {
+  async function listChildren(remote: PaseoApiLike, localServerId: string, overBudget: () => boolean): Promise<AgentSnapshotLike[]> {
     const children: AgentSnapshotLike[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < LIST_PAGE_CAP; page++) {
+      if (overBudget()) throw new RecoveryBudgetError();
       const result = await remote.agents.list({
         filter: {
           labels: { [PARENT_SERVER_ID_LABEL]: localServerId },
@@ -373,10 +427,22 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       if (archivedMs !== null && archivedMs < td) return null;
       return { ...base, category: "C" };
     }
-    if (child.status !== "idle") return { ...base, category: "B" };
+    // Dispatch 44 finding 1: a closed child is terminal — it will never finish again, so the parent
+    // must clean the residual subscription, NOT rebuild it and wait. Mirrors the C archive gate:
+    // closes before the outage were normally notified already and are ignored.
+    if (child.status === "closed") {
+      const closedUpdatedMs = parseMs(child.updatedAt);
+      if (closedUpdatedMs !== null && closedUpdatedMs < td) return null;
+      return { ...base, category: "E" };
+    }
+    // Only running/initializing children are genuinely "still running". An errored child is
+    // terminal too, but its lost ERROR notice deserves the A redelivery path below.
+    if (child.status !== "idle" && child.status !== "error") return { ...base, category: "B" };
     const updatedMs = parseMs(child.updatedAt);
     if (updatedMs !== null && updatedMs < td) return { ...base, category: "D" };
-    // Idle with activity at/after Td: read the latest turn to decide A vs D and grab the last reply.
+    // Idle or errored with activity at/after Td: read the latest turn to decide A vs D and grab the
+    // last reply (for an errored child this is the last reply before the failure).
+    const errored = child.status === "error";
     try {
       const page = await remote.agents.ref(child.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
       const { endMs, reply, turnId } = readLastTurn(page);
@@ -385,6 +451,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         return {
           ...base,
           category: "A",
+          ...(errored ? { errored: true } : {}),
           turnToken: turnId ?? (effectiveEnd !== null ? new Date(effectiveEnd).toISOString() : child.updatedAt),
           ...(reply ? { replyExcerpt: excerpt(reply) } : {}),
         };
@@ -393,7 +460,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     } catch {
       // Timeline unreadable: fall back to updatedAt as the turn-end proxy.
       if (updatedMs !== null && updatedMs >= td) {
-        return { ...base, category: "A", turnToken: child.updatedAt };
+        return { ...base, category: "A", ...(errored ? { errored: true } : {}), turnToken: child.updatedAt };
       }
       return { ...base, category: "D" };
     }
@@ -405,12 +472,13 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     lines.push(`主机: ${hostLabel ?? serverId} (${serverId})`);
     lines.push(`断线窗口: ${new Date(td).toISOString()} → ${new Date(now()).toISOString()}（合并窗口 ${deps.getSettings().childNotifyRecoveryMergeWindowSeconds}s）`);
     lines.push("说明: 中继断线可能导致子会话完成通知丢失或订阅失效。如果你已收到某个子会话的正常完成通知，可忽略对应条目。");
-    const order: RecoveryCategory[] = ["A", "B", "C", "D"];
+    const order: RecoveryCategory[] = ["A", "B", "C", "D", "E"];
     const labels: Record<RecoveryCategory, string> = {
-      A: "A 断线期间/之后已完成（补发完成通知）",
+      A: "A 断线期间/之后已完成或已报错（补发完成/报错通知）",
       B: "B 仍在运行（订阅可能已失效）",
       C: "C 已归档（清理残留订阅）",
       D: "D 断线前已空闲、断线期间无新一轮（订阅可能已失效）",
+      E: "E 已关闭（清理残留订阅）",
     };
     for (const category of order) {
       const group = children.filter((child) => child.category === category);
@@ -418,12 +486,14 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       lines.push("");
       lines.push(`【${labels[category]}】`);
       for (const child of group) {
-        lines.push(`- id=${child.id} 标题=${child.title ?? "(无)"} 状态=${child.status}`);
+        const errorSuffix = category === "A" && child.errored ? "（子会话已报错结束）" : "";
+        lines.push(`- id=${child.id} 标题=${child.title ?? "(无)"} 状态=${child.status}${errorSuffix}`);
         if (category === "A" && child.replyExcerpt) lines.push(`  最后回复摘要: ${child.replyExcerpt}`);
       }
-      if (category === "A") lines.push("  → 以上为补发的完成通知，无需重复处理。");
+      if (category === "A") lines.push("  → 以上为补发的完成/报错通知，无需重复处理。");
       if (category === "B" || category === "D") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent + subscribe_agent 重建订阅。");
       if (category === "C") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent 清理残留订阅。");
+      if (category === "E") lines.push("  → 上述子会话已被关闭，不会再产生完成通知，请执行 unsubscribe_agent 清理残留订阅，无需重建后等待。");
     }
     return lines.join("\n");
   }
@@ -442,19 +512,28 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     return true;
   }
 
-  async function runRecovery(watch: HostWatch, td: number): Promise<boolean> {
-    if (disposed || !enabled() || !paseo || running) return false;
-    if (selfServerId === null) return false;
+  /**
+   * "busy" means another host's recovery holds the global serial lock: contention, NOT a failure.
+   * The caller rearms without consuming an attempt so a slow recovery can never starve another
+   * host's episode (dispatch 44 finding 2).
+   */
+  async function runRecovery(watch: HostWatch, td: number): Promise<"ok" | "failed" | "busy"> {
+    if (disposed || !enabled() || !paseo) return "failed";
+    if (selfServerId === null) return "failed";
+    if (running) return "busy";
     running = true;
     const local = paseo;
     const localServerId = selfServerId;
     let remote: PaseoApiLike | null = null;
-    const counts: Record<RecoveryCategory, number> = { A: 0, B: 0, C: 0, D: 0 };
+    const counts: Record<RecoveryCategory, number> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
     let parentsNotified = 0;
+    const deadline = now() + RECOVERY_BUDGET_MS;
+    const overBudget = () => now() >= deadline;
     try {
       await ensureDedupLoaded();
       remote = await local.hosts.client(watch.serverId);
-      const children = await listChildren(remote, localServerId);
+      const children = await listChildren(remote, localServerId, overBudget);
+      if (overBudget()) throw new RecoveryBudgetError();
       const byParent = new Map<string, AgentSnapshotLike[]>();
       for (const child of children) {
         const parentId = child.labels?.[PARENT_AGENT_ID_LABEL];
@@ -464,6 +543,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         byParent.set(parentId, list);
       }
       for (const [parentId, group] of byParent) {
+        if (overBudget()) throw new RecoveryBudgetError();
         // Skip parents not on this host or already archived.
         let parentSnapshot: AgentSnapshotLike | null = null;
         try {
@@ -476,6 +556,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
 
         const classified: ClassifiedChild[] = [];
         for (const child of group) {
+          if (overBudget()) throw new RecoveryBudgetError();
           const info = await classifyChild(remote, child, td);
           if (!info) continue; // archived before the outage: ignored, not delivered
           if (info.category === "A" && info.turnToken) {
@@ -503,15 +584,22 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       log(
         `[child-notify-recovery] host=${watch.label ?? watch.serverId} serverId=${watch.serverId} ` +
           `window=${new Date(td).toISOString()}..${new Date(now()).toISOString()} ` +
-          `A=${counts.A} B=${counts.B} C=${counts.C} D=${counts.D} parentsNotified=${parentsNotified}`,
+          `A=${counts.A} B=${counts.B} C=${counts.C} D=${counts.D} E=${counts.E} parentsNotified=${parentsNotified}`,
       );
-      return true;
+      return "ok";
     } catch (error) {
-      // Host offline again / route or listing failed: log (sanitized) and let attemptRecovery retry.
-      logError(
-        `[child-notify-recovery] recovery failed host=${watch.label ?? watch.serverId} serverId=${watch.serverId}: ${describeError(error)}`,
-      );
-      return false;
+      if (error instanceof RecoveryBudgetError) {
+        // Over budget: one failure, normal backoff retry (dispatch 44 finding 2).
+        logError(
+          `[child-notify-recovery] recovery budget exceeded host=${watch.label ?? watch.serverId} serverId=${watch.serverId}: ${describeError(error)}; will retry`,
+        );
+      } else {
+        // Host offline again / route or listing failed: log (sanitized) and let attemptRecovery retry.
+        logError(
+          `[child-notify-recovery] recovery failed host=${watch.label ?? watch.serverId} serverId=${watch.serverId}: ${describeError(error)}`,
+        );
+      }
+      return "failed";
     } finally {
       if (remote) await remote.dispose().catch(() => undefined);
       running = false;

@@ -67,6 +67,11 @@ const STUCK_GRACE_MS = 3000;
 const RETRY_BACKOFF_MS = 5000;
 /** Fixed backoff before re-attaching subscriptions after a subscription failure. Never a tight loop. */
 const ATTACH_RETRY_MS = 5000;
+/**
+ * Failure-log throttle (dispatch 44 finding 3): log the first failure of a streak, then every
+ * FAILURE_LOG_EVERY-th; one recovery line when a streak ends. Never one line per retry.
+ */
+const FAILURE_LOG_EVERY = 10;
 
 type TimerHandle = unknown;
 
@@ -83,6 +88,10 @@ export interface NotificationDeliveryDeps {
    * handler for the same hook name. Optional; no-op when absent.
    */
   onControllerHook?: (paseo: PaseoApi) => void;
+  /** Sanitized stdout line for recovery notices; must not contain credentials. */
+  log?: (line: string) => void;
+  /** Sanitized stderr line for attach/promote/subscription failures; throttled by failure streak. */
+  logError?: (line: string) => void;
 }
 
 export interface NotificationDelivery {
@@ -121,6 +130,8 @@ interface ControllerState {
   attachRetryTimer: TimerHandle | null;
   cleanups: Array<() => void>;
   disposed: boolean;
+  /** Consecutive attach/promote/subscription failures; drives the throttled failure log. */
+  failStreak: number;
 }
 
 function isAgentSource(item: PaseoAgentQueueItem): boolean {
@@ -188,6 +199,29 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   const enabled = () => deps.getSettings().notificationDeliveryEnabled === true;
   const forceWaitMs = () => deps.getSettings().notificationForceWaitSeconds * 1000;
   const busy = (state: ControllerState) => state.inFlight !== null || state.retryTimer !== null;
+  const log = deps.log ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const logError = deps.logError ?? ((line: string) => process.stderr.write(`${line}\n`));
+
+  /** Sanitized failure text: message only (no stack/objects/credentials), bounded length. */
+  function describeError(error: unknown): string {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.length > 200 ? `${message.slice(0, 200)}…` : message;
+  }
+
+  function noteFailure(state: ControllerState, context: string, error: unknown): void {
+    state.failStreak += 1;
+    if (state.failStreak === 1 || state.failStreak % FAILURE_LOG_EVERY === 0) {
+      logError(
+        `[notification-delivery] ${context} failed agent=${state.agentId} (streak ${state.failStreak}): ${describeError(error)}`,
+      );
+    }
+  }
+
+  function noteRecovered(state: ControllerState, context: string): void {
+    if (state.failStreak === 0) return;
+    log(`[notification-delivery] ${context} recovered agent=${state.agentId} after ${state.failStreak} failure(s)`);
+    state.failStreak = 0;
+  }
 
   function clearForceTimer(state: ControllerState): void {
     if (state.forceTimer !== null) {
@@ -274,6 +308,8 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       const result = await handle.queue.promote(messageId, "interrupt");
       state.inFlight = null;
       if (state.disposed) return;
+      // The RPC settled (promoted or already handled elsewhere): any failure streak ends here.
+      noteRecovered(state, "promote");
       if (!result.promoted) {
         // not_found / already_dispatching: already handled elsewhere; never an error. Skip the item
         // until the next fresh queue snapshot so a stale local view cannot cause a retry loop.
@@ -282,8 +318,9 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
         return;
       }
       evaluate(state);
-    } catch {
+    } catch (error) {
       // Result unknown (e.g. daemon timeout/disconnect): do not permanently give up the item.
+      noteFailure(state, "promote", error);
       state.inFlight = null;
       state.attemptedInterrupt.delete(messageId);
       if (state.disposed) return;
@@ -315,7 +352,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     if (state.disposed || !state.attached) return;
     if (!("event" in event)) return;
     if (event.event.type === "error") {
-      onSubscriptionFailure(state);
+      onSubscriptionFailure(state, "timeline subscription", event.event.error);
       return;
     }
     if (event.event.type !== "timeline") return;
@@ -359,8 +396,9 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   }
 
   /** Any subscription failed: tear down once, then re-attach after a fixed backoff (no tight loop). */
-  function onSubscriptionFailure(state: ControllerState): void {
+  function onSubscriptionFailure(state: ControllerState, context: string, error: unknown): void {
     if (state.disposed || !state.attached) return;
+    noteFailure(state, context, error);
     teardownSubscriptions(state);
     clearAttachRetryTimer(state);
     state.attachRetryTimer = setTimer(() => {
@@ -410,7 +448,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       state.handle = handle;
 
       const unsubscribeQueue = handle.queue.subscribe((queueState) => onQueue(state, queueState), {
-        onError: () => onSubscriptionFailure(state),
+        onError: (error) => onSubscriptionFailure(state, "queue subscription", error),
       });
       registerCleanup(state, unsubscribeQueue);
       // A synchronous onError inside subscribe already tore the state down: stop establishing.
@@ -419,7 +457,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       registerCleanup(state, () => timelineSub());
       if (!state.attached) return;
       // Establishment failure rejects `ready`; live errors also arrive as an error event.
-      void timelineSub.ready?.catch(() => onSubscriptionFailure(state));
+      void timelineSub.ready?.catch((error) => onSubscriptionFailure(state, "timeline ready", error));
       registerCleanup(state, handle.subscribe((update) => onAgentUpdate(state, update)));
       if (!state.attached) return;
 
@@ -430,9 +468,15 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
           state.running = handle.status === "running";
           evaluate(state);
         })
-        .catch(() => onSubscriptionFailure(state));
-    } catch {
-      onSubscriptionFailure(state);
+        .catch((error) => onSubscriptionFailure(state, "refresh", error));
+      // Subscriptions established without a synchronous throw. Establishment failures arrive as
+      // microtasks (onError / rejected ready) queued BEFORE this one: decide after them, so a round
+      // that is about to tear down does not reset the failure streak.
+      queueMicrotask(() => {
+        if (!state.disposed && state.attached) noteRecovered(state, "attach");
+      });
+    } catch (error) {
+      onSubscriptionFailure(state, "attach", error);
     }
   }
 
@@ -489,6 +533,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       attachRetryTimer: null,
       cleanups: [],
       disposed: false,
+      failStreak: 0,
     };
     controllers.set(agentId, state);
     // CH-D1: a refresh replay targets an already-registered session, so attaching now is safe and

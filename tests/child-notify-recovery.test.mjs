@@ -754,17 +754,14 @@ test("finding 2: a slow first recovery never starves the second host's episode (
 test("finding 2: a recovery exceeding the 120s budget fails once, logs, and retries to success", async () => {
   const h = makeHarness({ children: [child("c1", { status: "running" })], mergeWindowSeconds: 5 });
   let listCalls = 0;
-  const originalClient = h.local.hosts.client;
-  h.local.hosts.client = async (serverId) => {
-    const remote = await originalClient(serverId);
-    const originalList = remote.agents.list;
-    remote.agents.list = async (args) => {
-      listCalls++;
-      // First call simulates a 130s RPC by advancing the injected clock past the 120s budget.
-      if (listCalls === 1) h.clock.advance(130_000);
-      return originalList(args);
-    };
-    return remote;
+  // The harness returns the SAME remote object for every client() call: wrap its list exactly once.
+  const remote = await h.local.hosts.client("srv-remote");
+  const originalList = remote.agents.list;
+  remote.agents.list = async (args) => {
+    listCalls++;
+    // First call simulates a 130s RPC by advancing the injected clock past the 120s budget.
+    if (listCalls === 1) h.clock.advance(130_000);
+    return originalList(args);
   };
   await start(h);
   h.clock.advance(1000);
