@@ -19,8 +19,14 @@ import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts"
  *   B still running/initializing         -> parent rebuilds the subscription (unsubscribe+subscribe)
  *   C archived                           -> parent unsubscribes (cleans residue)
  *   D idle since before the outage       -> parent rebuilds the subscription
- *   E closed (not archived)              -> parent unsubscribes; a closed child never finishes again,
- *     so the message must NOT instruct rebuild-and-wait
+ *
+ * closed is NOT terminal (dispatch 44 rework, verified against 0.22.0 agent-manager.js): closed
+ * sessions are resumable (send_agent_prompt resumes them), a daemon restart loads EVERY stored
+ * session as lifecycle "closed" with updatedAt preserved, and retiring a provider closes all its
+ * sessions. A child that finished during the outage and then saw its host restart is closed with
+ * updatedAt >= Td — its result must still be re-delivered. closed therefore rides the SAME Td gate
+ * and timeline-tail path as idle/error: last turn ended at/after Td -> A (marked closed, with resume
+ * guidance); otherwise -> D. Only running/initializing are B.
  *
  * Capability premises verified against @getpaseo/plugin + @getpaseo/client 0.22.0 (see report-39 §1):
  *   - hosts.observe() / hosts.list() expose host status + connectedAt (event-driven, read-only).
@@ -65,7 +71,7 @@ const REPLY_EXCERPT_LIMIT = 400;
 const DEDUP_TTL_MS = 7 * 24 * 3600 * 1000;
 const DEDUP_MAX_ENTRIES = 2000;
 
-export type RecoveryCategory = "A" | "B" | "C" | "D" | "E";
+export type RecoveryCategory = "A" | "B" | "C" | "D";
 
 export interface ClassifiedChild {
   id: string;
@@ -78,6 +84,8 @@ export interface ClassifiedChild {
   replyExcerpt?: string;
   /** For A: the child ended in a terminal error (status=error); the notice says so explicitly. */
   errored?: boolean;
+  /** For A: the child is closed (resumable — host restart / provider reload); the notice says so. */
+  closed?: boolean;
 }
 
 export interface ChildNotifyRecoveryDeps {
@@ -427,22 +435,18 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       if (archivedMs !== null && archivedMs < td) return null;
       return { ...base, category: "C" };
     }
-    // Dispatch 44 finding 1: a closed child is terminal — it will never finish again, so the parent
-    // must clean the residual subscription, NOT rebuild it and wait. Mirrors the C archive gate:
-    // closes before the outage were normally notified already and are ignored.
-    if (child.status === "closed") {
-      const closedUpdatedMs = parseMs(child.updatedAt);
-      if (closedUpdatedMs !== null && closedUpdatedMs < td) return null;
-      return { ...base, category: "E" };
+    // Only running/initializing children are genuinely "still running". errored children need their
+    // lost ERROR notice re-delivered; closed children are resumable (host restart loads all sessions
+    // as closed) and need their last-turn result re-delivered — both ride the A/D path below.
+    if (child.status !== "idle" && child.status !== "error" && child.status !== "closed") {
+      return { ...base, category: "B" };
     }
-    // Only running/initializing children are genuinely "still running". An errored child is
-    // terminal too, but its lost ERROR notice deserves the A redelivery path below.
-    if (child.status !== "idle" && child.status !== "error") return { ...base, category: "B" };
     const updatedMs = parseMs(child.updatedAt);
     if (updatedMs !== null && updatedMs < td) return { ...base, category: "D" };
-    // Idle or errored with activity at/after Td: read the latest turn to decide A vs D and grab the
-    // last reply (for an errored child this is the last reply before the failure).
+    // Idle/errored/closed with activity at/after Td: read the latest turn to decide A vs D and grab
+    // the last reply (for an errored child this is the last reply before the failure).
     const errored = child.status === "error";
+    const closed = child.status === "closed";
     try {
       const page = await remote.agents.ref(child.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
       const { endMs, reply, turnId } = readLastTurn(page);
@@ -452,6 +456,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
           ...base,
           category: "A",
           ...(errored ? { errored: true } : {}),
+          ...(closed ? { closed: true } : {}),
           turnToken: turnId ?? (effectiveEnd !== null ? new Date(effectiveEnd).toISOString() : child.updatedAt),
           ...(reply ? { replyExcerpt: excerpt(reply) } : {}),
         };
@@ -460,7 +465,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     } catch {
       // Timeline unreadable: fall back to updatedAt as the turn-end proxy.
       if (updatedMs !== null && updatedMs >= td) {
-        return { ...base, category: "A", ...(errored ? { errored: true } : {}), turnToken: child.updatedAt };
+        return { ...base, category: "A", ...(errored ? { errored: true } : {}), ...(closed ? { closed: true } : {}), turnToken: child.updatedAt };
       }
       return { ...base, category: "D" };
     }
@@ -472,13 +477,12 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     lines.push(`主机: ${hostLabel ?? serverId} (${serverId})`);
     lines.push(`断线窗口: ${new Date(td).toISOString()} → ${new Date(now()).toISOString()}（合并窗口 ${deps.getSettings().childNotifyRecoveryMergeWindowSeconds}s）`);
     lines.push("说明: 中继断线可能导致子会话完成通知丢失或订阅失效。如果你已收到某个子会话的正常完成通知，可忽略对应条目。");
-    const order: RecoveryCategory[] = ["A", "B", "C", "D", "E"];
+    const order: RecoveryCategory[] = ["A", "B", "C", "D"];
     const labels: Record<RecoveryCategory, string> = {
       A: "A 断线期间/之后已完成或已报错（补发完成/报错通知）",
       B: "B 仍在运行（订阅可能已失效）",
       C: "C 已归档（清理残留订阅）",
       D: "D 断线前已空闲、断线期间无新一轮（订阅可能已失效）",
-      E: "E 已关闭（清理残留订阅）",
     };
     for (const category of order) {
       const group = children.filter((child) => child.category === category);
@@ -486,14 +490,17 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       lines.push("");
       lines.push(`【${labels[category]}】`);
       for (const child of group) {
-        const errorSuffix = category === "A" && child.errored ? "（子会话已报错结束）" : "";
-        lines.push(`- id=${child.id} 标题=${child.title ?? "(无)"} 状态=${child.status}${errorSuffix}`);
+        const marker = category === "A" && child.errored ? "（子会话已报错结束）"
+          : category === "A" && child.closed ? "（子会话已关闭）" : "";
+        lines.push(`- id=${child.id} 标题=${child.title ?? "(无)"} 状态=${child.status}${marker}`);
+        if (category === "A" && child.closed) {
+          lines.push("  子会话已关闭（可能因宿主重启或 provider 重载），以下是它最后一轮的结果；如果这一轮是被中断的、任务没有完成，请用 send_agent_prompt 续派恢复（约 1 分钟后恢复运行），并执行 unsubscribe_agent + subscribe_agent 重建订阅。");
+        }
         if (category === "A" && child.replyExcerpt) lines.push(`  最后回复摘要: ${child.replyExcerpt}`);
       }
       if (category === "A") lines.push("  → 以上为补发的完成/报错通知，无需重复处理。");
       if (category === "B" || category === "D") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent + subscribe_agent 重建订阅。");
       if (category === "C") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent 清理残留订阅。");
-      if (category === "E") lines.push("  → 上述子会话已被关闭，不会再产生完成通知，请执行 unsubscribe_agent 清理残留订阅，无需重建后等待。");
     }
     return lines.join("\n");
   }
@@ -525,7 +532,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     const local = paseo;
     const localServerId = selfServerId;
     let remote: PaseoApiLike | null = null;
-    const counts: Record<RecoveryCategory, number> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
+    const counts: Record<RecoveryCategory, number> = { A: 0, B: 0, C: 0, D: 0 };
     let parentsNotified = 0;
     const deadline = now() + RECOVERY_BUDGET_MS;
     const overBudget = () => now() >= deadline;
@@ -584,7 +591,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       log(
         `[child-notify-recovery] host=${watch.label ?? watch.serverId} serverId=${watch.serverId} ` +
           `window=${new Date(td).toISOString()}..${new Date(now()).toISOString()} ` +
-          `A=${counts.A} B=${counts.B} C=${counts.C} D=${counts.D} E=${counts.E} parentsNotified=${parentsNotified}`,
+          `A=${counts.A} B=${counts.B} C=${counts.C} D=${counts.D} parentsNotified=${parentsNotified}`,
       );
       return "ok";
     } catch (error) {
