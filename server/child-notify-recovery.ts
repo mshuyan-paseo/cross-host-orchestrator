@@ -47,6 +47,13 @@ const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
 const RECOVERY_MARKER = "[cross-host-orchestrator] 中继恢复补发";
+/**
+ * Plugin-owned messageId prefix for recovery messages. The daemon sets the queued item's `id` to the
+ * sent messageId (server agent-messages/delivery.js enqueueMessage), and the queue payload exposes
+ * `id`, so notification-delivery can recognize these items by this prefix WITHOUT impersonating a
+ * child agent (no sourceAgentId). Exported so notification-delivery shares the single source.
+ */
+export const RECOVERY_MESSAGE_PREFIX = "chnotify-recovery:";
 const LIST_PAGE_LIMIT = 200;
 const LIST_PAGE_CAP = 50;
 const REPLY_EXCERPT_LIMIT = 400;
@@ -279,9 +286,15 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     return children;
   }
 
-  async function classifyChild(remote: PaseoApiLike, child: AgentSnapshotLike, td: number): Promise<ClassifiedChild> {
+  async function classifyChild(remote: PaseoApiLike, child: AgentSnapshotLike, td: number): Promise<ClassifiedChild | null> {
     const base = { id: child.id, title: child.title ?? null, status: child.status };
-    if (child.archivedAt) return { ...base, category: "C" };
+    if (child.archivedAt) {
+      // Only archives at/after the outage can be residual subscriptions this recovery should clean.
+      // Earlier archives are ignored so repeated reconnects do not keep waking the parent about them.
+      const archivedMs = parseMs(child.archivedAt);
+      if (archivedMs !== null && archivedMs < td) return null;
+      return { ...base, category: "C" };
+    }
     if (child.status !== "idle") return { ...base, category: "B" };
     const updatedMs = parseMs(child.updatedAt);
     if (updatedMs !== null && updatedMs < td) return { ...base, category: "D" };
@@ -338,14 +351,13 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   }
 
   async function deliverToParent(local: PaseoApiLike, parentId: string, serverId: string, td: number, children: ClassifiedChild[], hostLabel: string | null): Promise<boolean> {
-    // Prefer a non-archived child (A first) as the agent source so notification-delivery can promote
-    // the queued item mid-turn; an all-archived group falls back to a user-sourced message.
-    const nonArchived = children.filter((child) => child.category !== "C");
-    const representative = nonArchived.find((child) => child.category === "A") ?? nonArchived[0];
+    // No sourceAgentId: impersonating a child would forge provenance and could markReported on its
+    // watch, swallowing a real finish notice. Instead the message is plugin/user-sourced and carries
+    // the RECOVERY_MESSAGE_PREFIX in its messageId; notification-delivery recognizes that marker and
+    // promotes the queued item mid-turn (other user-sourced items stay untouched).
     const options: SendOptionsLike = {
       activeTurnBehavior: "queue",
-      messageId: `chnotify-recovery:${parentId}:${td}`,
-      ...(representative ? { sourceAgentId: representative.id, sourceAgentServerId: serverId } : {}),
+      messageId: `${RECOVERY_MESSAGE_PREFIX}${parentId}:${td}`,
     };
     const text = buildMessage(hostLabel, serverId, td, children);
     await local.agents.ref(parentId).send(text, options);
@@ -387,6 +399,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         const classified: ClassifiedChild[] = [];
         for (const child of group) {
           const info = await classifyChild(remote, child, td);
+          if (!info) continue; // archived before the outage: ignored, not delivered
           if (info.category === "A" && info.turnToken) {
             const key = `${info.id}@${info.turnToken}`;
             if (dedup[key] !== undefined) continue; // this turn's completion already re-delivered

@@ -1248,3 +1248,71 @@ test("a throw after a partial establishment releases the subscriptions that did 
   assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "delivery works after the partial-establishment recovery");
   harness.delivery.dispose();
 });
+
+// ---- Relay-recovery messages (dispatch 39 rework): plugin-owned marker, no child impersonation ----
+
+test("a running parent's recovery-marker queued item is promoted timely", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("chnotify-recovery:parent-1:123", { seq: 1, kind: "user" })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["chnotify-recovery:parent-1:123"]);
+  harness.delivery.dispose();
+});
+
+test("a plain user-sourced queued item is NOT a candidate (only the recovery marker is exempt)", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("plain-user-message", { seq: 1, kind: "user" })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), [], "ordinary user items are never force-promoted");
+  harness.delivery.dispose();
+});
+
+test("mixed queue: agent + recovery-marker items promote, plain user item stays excluded", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({
+    held: false,
+    items: [
+      qItem("plain-user-message", { seq: 1, kind: "user" }),
+      qItem("chnotify-recovery:parent-1:123", { seq: 2, kind: "user" }),
+      qItem("agent-note", { seq: 3, kind: "agent_notification" }),
+    ],
+  });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  // The largest-seq eligible candidate (agent-note) is the interrupt target; promoting it sweeps the
+  // earlier recovery item too. The plain user item at seq 1 is swept only as a prefix side effect of
+  // promote's "send now" semantics, but it is never itself chosen as a candidate/target.
+  const targets = interrupts(harness).map((c) => c.messageId);
+  assert.ok(targets.includes("agent-note"), "agent item is a candidate");
+  assert.ok(!targets.includes("plain-user-message"), "plain user item is never the interrupt target");
+  harness.delivery.dispose();
+});
+
+test("recovery-marker item alone is chosen as the interrupt target when it is the largest eligible seq", async () => {
+  const harness = createHarness();
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({
+    held: false,
+    items: [
+      qItem("plain-user-message", { seq: 1, kind: "user" }),
+      qItem("chnotify-recovery:parent-1:123", { seq: 2, kind: "user" }),
+    ],
+  });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["chnotify-recovery:parent-1:123"]);
+  harness.delivery.dispose();
+});

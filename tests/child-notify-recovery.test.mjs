@@ -273,6 +273,44 @@ test("idle with updatedAt >= Td but last turn ended before Td is D, not A", asyn
   assert.match(h.logs[0], /A=0 B=0 C=0 D=1/);
 });
 
+test("C category is filtered by Td: earlier archives ignored, at/after Td kept", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("arch-before", { status: "idle", archivedAt: iso(td - 1000), updatedAt: iso(td - 1000) }),
+      child("arch-at", { status: "idle", archivedAt: iso(td), updatedAt: iso(td) }),
+      child("arch-after", { status: "idle", archivedAt: iso(td + 2000), updatedAt: iso(td + 2000) }),
+    ],
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  const text = h.sent[0].text;
+  assert.doesNotMatch(text, /arch-before/, "archive earlier than Td is ignored");
+  assert.match(text, /arch-at/);
+  assert.match(text, /arch-after/);
+  assert.match(h.logs[0], /A=0 B=0 C=2 D=0/);
+});
+
+test("no delivery when every child is ignored (all archived before Td)", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("arch-old-1", { status: "idle", archivedAt: iso(td - 5000), updatedAt: iso(td - 5000) }),
+      child("arch-old-2", { status: "idle", archivedAt: iso(td - 1000), updatedAt: iso(td - 1000) }),
+    ],
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 0, "all-ignored group does not wake the parent");
+});
+
 test("parent not on this host or archived is skipped", async () => {
   const td = BASE + 10_000;
   const h = makeHarness({
@@ -329,7 +367,7 @@ test("dedup persistence: an already-delivered completion is not re-delivered", a
   assert.equal(h.sent.length, 0, "the same turn's completion is re-delivered at most once");
 });
 
-test("delivery: idle parent is woken and running parent is queued with agent provenance", async () => {
+test("delivery: idle parent is woken and running parent is queued, without impersonating a child", async () => {
   for (const parentStatus of ["idle", "running"]) {
     const td = BASE + 10_000;
     const h = makeHarness({
@@ -344,8 +382,10 @@ test("delivery: idle parent is woken and running parent is queued with agent pro
     await fireRecovery(h);
     assert.equal(h.sent.length, 1, `parent ${parentStatus}`);
     assert.equal(h.sent[0].options.activeTurnBehavior, "queue");
-    assert.equal(h.sent[0].options.sourceAgentId, "c1");
-    assert.equal(h.sent[0].options.sourceAgentServerId, REMOTE);
+    // No forged child provenance; the plugin-owned messageId prefix is the marker instead.
+    assert.equal(h.sent[0].options.sourceAgentId, undefined);
+    assert.equal(h.sent[0].options.sourceAgentServerId, undefined);
+    assert.match(h.sent[0].options.messageId, /^chnotify-recovery:parent-1:/);
     assert.match(h.sent[0].text, /\[cross-host-orchestrator\] 中继恢复补发/);
     assert.match(h.sent[0].text, /可忽略对应条目/);
   }

@@ -1,5 +1,6 @@
 import type { AgentToolContext, PluginLifecycleRegistration } from "@getpaseo/plugin/server";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
+import { RECOVERY_MESSAGE_PREFIX } from "./child-notify-recovery.ts";
 
 // Derive the Paseo API surface from the plugin SDK's own tool context type so this module never
 // imports `@getpaseo/client` (an undeclared transitive dependency) directly — the same convention
@@ -120,12 +121,24 @@ function isAgentSource(item: PaseoAgentQueueItem): boolean {
   return item.sender.kind === "agent_notification" || item.sender.kind === "agent_message";
 }
 
-/** Candidate queued results: agent-sourced, still queued, not held. Never user/change_request. */
+/**
+ * A relay-recovery message from this plugin's child-notify-recovery module. It is user-sourced (no
+ * impersonated child agent) but carries the plugin-owned messageId prefix, so it is the ONLY kind of
+ * user-sourced item we promote. The queued item's `id` is the sent messageId (daemon enqueueMessage).
+ */
+function isRecoveryMessage(item: PaseoAgentQueueItem): boolean {
+  return typeof item.id === "string" && item.id.startsWith(RECOVERY_MESSAGE_PREFIX);
+}
+
+/** Candidate queued results: agent-sourced or plugin recovery messages; still queued, not held. Other user/change_request items are never candidates. */
 function candidates(state: ControllerState): PaseoAgentQueueItem[] {
   return state.items
     .filter(
       (item) =>
-        isAgentSource(item) && item.state === "queued" && item.held === false && !state.staleSkip.has(item.id),
+        (isAgentSource(item) || isRecoveryMessage(item)) &&
+        item.state === "queued" &&
+        item.held === false &&
+        !state.staleSkip.has(item.id),
     )
     .sort((a, b) => a.seq - b.seq);
 }
