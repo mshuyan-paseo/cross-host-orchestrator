@@ -77,6 +77,12 @@ export interface NotificationDeliveryDeps {
   now?: () => number;
   setTimer?: (callback: () => void, ms: number) => TimerHandle;
   clearTimer?: (handle: TimerHandle) => void;
+  /**
+   * Tap invoked with the hook's PaseoApi whenever a controller lifecycle hook fires. Lets another
+   * module (child-notify-recovery) ride these SAME hook registrations instead of adding a second
+   * handler for the same hook name. Optional; no-op when absent.
+   */
+  onControllerHook?: (paseo: PaseoApi) => void;
 }
 
 export interface NotificationDelivery {
@@ -509,13 +515,15 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   }
 
   hookRemovers.push(
-    deps.addHook("agent.turn.before", async ({ agent }) => {
+    deps.addHook("agent.turn.before", async ({ agent }, context) => {
+      deps.onControllerHook?.(context.paseo);
       const state = controllers.get(agent.id);
       if (state) attach(state);
     }),
   );
   hookRemovers.push(
-    deps.addHook("agent.turn.after", async ({ agent }) => {
+    deps.addHook("agent.turn.after", async ({ agent }, context) => {
+      deps.onControllerHook?.(context.paseo);
       const state = controllers.get(agent.id);
       if (state) perTurnCleanup(state);
     }),
@@ -526,7 +534,8 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     }),
   );
   hookRemovers.push(
-    deps.addHook("agent.archive.after", async ({ agent }) => {
+    deps.addHook("agent.archive.after", async ({ agent }, context) => {
+      deps.onControllerHook?.(context.paseo);
       untrack(agent.id);
     }),
   );

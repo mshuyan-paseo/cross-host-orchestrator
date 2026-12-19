@@ -59,6 +59,83 @@ test("server hook is registered", () => {
   assert.ok(hook);
 });
 
+// ---- Startup-defect fix: recovery must start from activity hooks, not only agent.open.before ----
+// The host replays agent.open.before(reason=refresh) only lazily on the next prompt/tool call, so a
+// plugin reload with an idle session would never attach via open.before alone. These tests prove the
+// watcher starts from create.after / the merged turn.before hook without any open.before, using
+// hosts.observe being called as the observable "watcher started" signal.
+
+const flushMicro = () => new Promise((resolve) => setImmediate(resolve));
+
+function hostsCapablePaseo() {
+  const calls = { observe: 0, list: 0 };
+  const directory = {
+    self: { serverId: "srv-local", label: "local" },
+    hosts: [
+      {
+        registrationId: "h", serverId: "srv-remote", label: "remote", source: { id: "s", key: "k" },
+        metadata: {}, enabled: true, status: "online", targetDescription: "", lastOnlineAt: null,
+        nextRetryAt: null, error: null, connectedAt: new Date().toISOString(),
+      },
+    ],
+  };
+  const paseo = {
+    hosts: {
+      list: async () => { calls.list++; return directory; },
+      observe: () => { calls.observe++; return { ready: Promise.resolve(directory), subscribe: () => () => {}, release: async () => {} }; },
+      client: async () => { throw new Error("not used in this test"); },
+    },
+    agents: { ref: () => ({ refresh: async () => null, send: async () => {} }) },
+  };
+  return { paseo, calls };
+}
+
+const recoverySettings = {
+  childNotifyRecoveryEnabled: true,
+  childNotifyRecoveryMergeWindowSeconds: 30,
+  childNotifyRecoveryPollSeconds: 10,
+};
+
+test("recovery watcher starts on agent.create.after without any open.before", async () => {
+  const mock = createMockServer();
+  mock.setSettings(recoverySettings);
+  const cleanup = contribute(mock.server);
+  const { paseo, calls } = hostsCapablePaseo();
+  const hook = mock.hooks.find((h) => h.name === "agent.create.after");
+  assert.ok(hook, "agent.create.after is registered");
+  await hook.handler({ agent: { id: "a" } }, { paseo });
+  await flushMicro(); await flushMicro();
+  assert.ok(calls.observe >= 1, "recovery started watching without open.before");
+  cleanup();
+});
+
+test("recovery watcher starts on the merged agent.turn.before hook without open.before", async () => {
+  const mock = createMockServer();
+  mock.setSettings(recoverySettings);
+  const cleanup = contribute(mock.server);
+  const { paseo, calls } = hostsCapablePaseo();
+  const hook = mock.hooks.find((h) => h.name === "agent.turn.before");
+  assert.ok(hook, "agent.turn.before is registered (by notification-delivery)");
+  await hook.handler({ agent: { id: "a" }, turnId: "t" }, { paseo });
+  await flushMicro(); await flushMicro();
+  assert.ok(calls.observe >= 1, "recovery rides the merged turn.before hook");
+  cleanup();
+});
+
+test("recovery attach is idempotent across multiple activity hooks (single watcher)", async () => {
+  const mock = createMockServer();
+  mock.setSettings(recoverySettings);
+  const cleanup = contribute(mock.server);
+  const { paseo, calls } = hostsCapablePaseo();
+  const createHook = mock.hooks.find((h) => h.name === "agent.create.after");
+  const turnHook = mock.hooks.find((h) => h.name === "agent.turn.before");
+  await createHook.handler({ agent: { id: "a" } }, { paseo });
+  await turnHook.handler({ agent: { id: "a" }, turnId: "t" }, { paseo });
+  await flushMicro(); await flushMicro();
+  assert.equal(calls.observe, 1, "only one watcher despite two hooks firing");
+  cleanup();
+});
+
 test("server hook injects prompt for interactive root session", async () => {
   const { server, hooks } = createMockServer();
   contribute(server);

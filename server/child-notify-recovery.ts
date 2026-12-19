@@ -502,9 +502,14 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
           // Seed status without arming startup catch-up: ingest with seenOnline=false semantics.
           ingestDirectory(directory);
           startWatching();
+          const hostCount = (directory.hosts ?? []).filter(
+            (row) => typeof row.serverId === "string" && row.serverId.length > 0 && row.serverId !== selfServerId,
+          ).length;
+          log(`[child-notify-recovery] attached; watching ${hostCount} hosts`);
         })
         .catch(() => {
           startWatching();
+          log("[child-notify-recovery] attached; initial hosts.list failed, poll fallback armed");
         });
     },
     settingsChanged() {

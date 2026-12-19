@@ -186,6 +186,7 @@ function createHarness(opts = {}) {
     now: clock.now,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
+    ...(opts.onControllerHook ? { onControllerHook: opts.onControllerHook } : {}),
   });
   return {
     delivery,
@@ -1314,5 +1315,23 @@ test("recovery-marker item alone is chosen as the interrupt target when it is th
   controller.emitTimeline(toolGap());
   await flush();
   assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["chnotify-recovery:parent-1:123"]);
+  harness.delivery.dispose();
+});
+
+// ---- onControllerHook tap: lets child-notify-recovery ride these same hook registrations ----
+
+test("onControllerHook tap fires on turn.before/turn.after/archive.after with the hook paseo", async () => {
+  const calls = [];
+  const harness = createHarness({ onControllerHook: (paseo) => calls.push(paseo) });
+  await runningController(harness, "agent-1"); // fires agent.turn.before -> tap #1
+  await harness.fireHook("agent.turn.after", { agent: { id: "agent-1" }, turnId: "t", outcome: { kind: "completed" } });
+  await harness.fireHook("agent.archive.after", { agent: { id: "agent-1" }, archivedAt: new Date().toISOString() });
+  await flush();
+  assert.equal(calls.length, 3, "turn.before + turn.after + archive.after each tap once");
+  assert.ok(calls.every((paseo) => paseo === harness.paseo), "tap receives the hook's PaseoApi");
+  // close.after is not one of the merged recovery hooks; it must not tap.
+  await harness.fireHook("agent.close.after", { agent: { id: "agent-1" } });
+  await flush();
+  assert.equal(calls.length, 3, "close.after does not tap");
   harness.delivery.dispose();
 });

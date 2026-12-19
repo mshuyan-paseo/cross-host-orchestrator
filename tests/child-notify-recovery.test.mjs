@@ -47,6 +47,9 @@ function iso(ms) {
   return new Date(ms).toISOString();
 }
 
+/** The per-trigger recovery summary line (attach also logs, so do not assume logs[0]). */
+const recoveryLog = (h) => h.logs.find((line) => line.includes("[child-notify-recovery] host="));
+
 function hostRow(status, connectedAt) {
   return {
     registrationId: "hst-1",
@@ -195,7 +198,7 @@ test("flap merge: several offline/online within the window produce one recovery,
   assert.match(h.sent[0].text, /c1/);
   assert.match(h.sent[0].text, /unsubscribe_agent \+ subscribe_agent/);
   // Td is the earliest offline observation (BASE+1000), not the later flap.
-  assert.match(h.logs[0], new RegExp(iso(firstOffline).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(recoveryLog(h), new RegExp(iso(firstOffline).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
 test("Td fallback: reconnect without a witnessed offline frame uses the previous connectedAt", async () => {
@@ -206,7 +209,7 @@ test("Td fallback: reconnect without a witnessed offline frame uses the previous
   h.drive(directory("online", iso(BASE + 60_000)));
   await fireRecovery(h);
   assert.equal(h.sent.length, 1);
-  assert.match(h.logs[0], new RegExp(previousConnectedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(recoveryLog(h), new RegExp(previousConnectedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
 test("startup catch-up suppressed: a host already offline at attach does not trigger on first online", async () => {
@@ -254,7 +257,7 @@ test("classification boundaries: exactly at Td is A; latest of several later tur
   assert.match(text, /B 仍在运行/);
   assert.match(text, /C 已归档/);
   assert.match(text, /D 断线前已空闲/);
-  assert.match(h.logs[0], /A=2 B=1 C=1 D=1/);
+  assert.match(recoveryLog(h), /A=2 B=1 C=1 D=1/);
 });
 
 test("idle with updatedAt >= Td but last turn ended before Td is D, not A", async () => {
@@ -270,7 +273,7 @@ test("idle with updatedAt >= Td but last turn ended before Td is D, not A", asyn
   await fireRecovery(h);
   assert.equal(h.sent.length, 1);
   assert.match(h.sent[0].text, /D 断线前已空闲/);
-  assert.match(h.logs[0], /A=0 B=0 C=0 D=1/);
+  assert.match(recoveryLog(h), /A=0 B=0 C=0 D=1/);
 });
 
 test("C category is filtered by Td: earlier archives ignored, at/after Td kept", async () => {
@@ -292,7 +295,7 @@ test("C category is filtered by Td: earlier archives ignored, at/after Td kept",
   assert.doesNotMatch(text, /arch-before/, "archive earlier than Td is ignored");
   assert.match(text, /arch-at/);
   assert.match(text, /arch-after/);
-  assert.match(h.logs[0], /A=0 B=0 C=2 D=0/);
+  assert.match(recoveryLog(h), /A=0 B=0 C=2 D=0/);
 });
 
 test("no delivery when every child is ignored (all archived before Td)", async () => {
@@ -399,7 +402,29 @@ test("switch off: no detection, no recovery, no delivery", async () => {
   h.drive(directory("online", iso(BASE + 2000)));
   await fireRecovery(h);
   assert.equal(h.sent.length, 0);
+  // attach still logs once (watcher armed), but no recovery trigger/delivery happens when disabled.
+  assert.equal(recoveryLog(h), undefined);
+});
+
+test("attach logs once with the remote host count and is idempotent", async () => {
+  const h = makeHarness({ children: [] });
+  await start(h); // first attach
+  const attachedLogs = h.logs.filter((line) => line.includes("[child-notify-recovery] attached"));
+  assert.equal(attachedLogs.length, 1);
+  assert.match(attachedLogs[0], /attached; watching 1 hosts/);
+  // Re-attach (as later hooks do) must not start a second watcher or log again.
+  h.recovery.attach(h.local);
+  await settle();
+  assert.equal(h.logs.filter((line) => line.includes("[child-notify-recovery] attached")).length, 1);
+  h.recovery.dispose();
+});
+
+test("attach without a connected-hosts surface is a silent no-op", async () => {
+  const h = makeHarness({ children: [] });
+  h.recovery.attach({}); // no hosts.list
+  await settle();
   assert.equal(h.logs.length, 0);
+  h.recovery.dispose();
 });
 
 test("one message per parent aggregates multiple children", async () => {

@@ -26,13 +26,23 @@ export default function contribute(server: PluginServerContext) {
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
   });
 
-  const notificationDelivery = createNotificationDelivery({
-    addHook: (name, handler) => server.addHook(name, handler),
+  const childNotifyRecovery = createChildNotifyRecovery({
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
   });
 
-  const childNotifyRecovery = createChildNotifyRecovery({
+  const notificationDelivery = createNotificationDelivery({
+    addHook: (name, handler) => server.addHook(name, handler),
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
+    // Merge recovery attach into notification-delivery's EXISTING turn.before/turn.after/archive.after
+    // registrations (no second addHook for those names). The host only replays agent.open.before
+    // (reason=refresh) lazily on the next prompt/tool call, so these activity hooks are what start the
+    // watcher after a plugin reload when no new session opens.
+    onControllerHook: (paseo) => childNotifyRecovery.attach(paseo),
+  });
+
+  // create.after is not registered by notification-delivery; register it once here for recovery attach.
+  const removeCreateHook = server.addHook("agent.create.after", async (_payload, { paseo }) => {
+    childNotifyRecovery.attach(paseo);
   });
 
   const unsubscribe = settings.subscribe((next) => {
@@ -93,6 +103,7 @@ export default function contribute(server: PluginServerContext) {
     disposed = true;
     unsubscribe();
     removeHook();
+    removeCreateHook();
     notificationDelivery.dispose();
     childNotifyRecovery.dispose();
   };
