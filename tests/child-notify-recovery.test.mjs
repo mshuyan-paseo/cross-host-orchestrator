@@ -98,6 +98,7 @@ function makeHarness(opts = {}) {
   const clock = createClock();
   const sent = [];
   const logs = [];
+  const errors = [];
   const dedupStore = { records: opts.initialDedup ?? {} };
   const storage = {
     load: async () => ({ ...dedupStore.records }),
@@ -118,7 +119,10 @@ function makeHarness(opts = {}) {
   const remoteDisposed = { count: 0 };
   const remote = {
     agents: {
-      list: async () => ({ entries: children.map((agent) => ({ agent })), pageInfo: { hasMore: false } }),
+      list: async () => {
+        if (opts.failList) throw new Error("simulated agents.list failure");
+        return { entries: children.map((agent) => ({ agent })), pageInfo: { hasMore: false } };
+      },
       ref: (id) => ({ timeline: { refetch: async () => timelines[id] ?? { entries: [] } } }),
     },
     dispose: async () => {
@@ -131,7 +135,10 @@ function makeHarness(opts = {}) {
     hosts: {
       list: async () => currentDirectory,
       observe: () => ({ ready: new Promise(() => {}), subscribe: () => () => {}, release: async () => {} }),
-      client: async () => remote,
+      client: async () => {
+        if (opts.failClient) throw new Error("simulated hosts.client failure");
+        return remote;
+      },
     },
     agents: {
       ref: (id) => ({
@@ -150,6 +157,7 @@ function makeHarness(opts = {}) {
     clearTimer: clock.clearTimer,
     storage,
     log: (line) => logs.push(line),
+    logError: (line) => errors.push(line),
   });
 
   const drive = (dir) => {
@@ -157,7 +165,7 @@ function makeHarness(opts = {}) {
     recovery.ingestDirectory(dir);
   };
 
-  return { recovery, clock, sent, logs, storage, dedupStore, settings, drive, remoteDisposed, local, children, parents };
+  return { recovery, clock, sent, logs, errors, storage, dedupStore, settings, drive, remoteDisposed, local, children, parents };
 }
 
 async function start(h) {
@@ -210,6 +218,90 @@ test("Td fallback: reconnect without a witnessed offline frame uses the previous
   await fireRecovery(h);
   assert.equal(h.sent.length, 1);
   assert.match(recoveryLog(h), new RegExp(previousConnectedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
+test("disable then enable (row stays, status=disabled) triggers recovery", async () => {
+  const h = makeHarness({ children: [child("c1", { status: "running" })] });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("disabled", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  assert.ok(h.logs.some((l) => l.includes("transition") && l.includes("→disabled")), "logs online→disabled transition");
+  assert.ok(h.logs.some((l) => l.includes("transition") && l.includes("→online")), "logs disabled→online transition");
+});
+
+test("host disappears then reappears is treated as an outage (Td = disappearance)", async () => {
+  const h = makeHarness({ children: [child("c1", { status: "running" })] });
+  await start(h);
+  h.clock.advance(1000);
+  const disappearAt = h.clock.now();
+  h.drive({ self: { serverId: LOCAL, label: "cage" }, hosts: [] });
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  assert.ok(h.logs.some((l) => l.includes("→absent")), "logs disappearance as an outage");
+  assert.match(recoveryLog(h), new RegExp(iso(disappearAt).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "Td is the disappearance time");
+});
+
+test("continued online polls during the merge window must not perpetually reset the timer", async () => {
+  const h = makeHarness({ children: [child("c1", { status: "running" })], mergeWindowSeconds: 30, pollSeconds: 10 });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  // Simulate the poll delivering online every 10s across the 30s window (as on a real host).
+  for (let i = 0; i < 4; i++) {
+    h.clock.advance(10_000);
+    h.drive(directory("online", iso(BASE + 2000)));
+    await settle();
+  }
+  assert.equal(h.sent.length, 1, "recovery fires once despite repeated online polls");
+});
+
+test("all non-online states (offline/connecting/error/disabled) form an outage→recovery", async () => {
+  for (const status of ["offline", "connecting", "error", "disabled"]) {
+    const h = makeHarness({ children: [child("c1", { status: "running" })] });
+    await start(h);
+    h.clock.advance(1000);
+    h.drive(directory(status, null));
+    h.clock.advance(1000);
+    h.drive(directory("online", iso(BASE + 2000)));
+    await fireRecovery(h);
+    assert.equal(h.sent.length, 1, `status=${status}`);
+    h.recovery.dispose();
+  }
+});
+
+test("recovery/list failure is logged to stderr and retried, not silently dropped", async () => {
+  const h = makeHarness({ children: [child("c1", { status: "running" })], failList: true, mergeWindowSeconds: 5 });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // first attempt fails (list throws)
+  assert.equal(h.sent.length, 0);
+  assert.ok(h.errors.some((l) => l.includes("recovery failed") && l.includes("simulated agents.list failure")), "failure logged to stderr");
+  // A bounded backoff retry is armed; the episode is not dropped.
+  assert.ok(h.clock.pending() > 0, "a retry is scheduled");
+  h.recovery.dispose();
+});
+
+test("hosts.client failure is logged to stderr", async () => {
+  const h = makeHarness({ children: [child("c1", { status: "running" })], failClient: true });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h);
+  assert.ok(h.errors.some((l) => l.includes("recovery failed") && l.includes("simulated hosts.client failure")));
+  h.recovery.dispose();
 });
 
 test("startup catch-up suppressed: a host already offline at attach does not trigger on first online", async () => {

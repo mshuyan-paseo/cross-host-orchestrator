@@ -82,8 +82,10 @@ export interface ChildNotifyRecoveryDeps {
   clearTimer?: (handle: unknown) => void;
   /** Dedup persistence; defaults to a JSON file under $PASEO_HOME/plugin-data. */
   storage?: DedupStorage;
-  /** One stdout line per trigger; must not contain credentials. */
+  /** One stdout line per trigger/transition; must not contain credentials. */
   log?: (line: string) => void;
+  /** Sanitized stderr line for recovery/list/delivery failures; never silent. */
+  logError?: (line: string) => void;
 }
 
 export interface DedupStorage {
@@ -104,12 +106,20 @@ interface HostWatch {
   serverId: string;
   label: string | null;
   lastConnectedAt: string | null;
+  /** Last observed status ("online"/"offline"/"connecting"/"error"/"disabled"/"absent"); for transition logs. */
+  lastStatus: string | null;
   /** Earliest observed offline time (ms) of the current merged outage episode; null when none. */
   pendingTd: number | null;
   timer: unknown | null;
   /** Observed online at least once since attach; gates out startup catch-up. */
   seenOnline: boolean;
+  /** Failed recovery attempts in the current episode (bounded retry). */
+  attempts: number;
 }
+
+/** Backoff between failed recovery retries, and the per-episode attempt cap (never silent, never infinite). */
+const RECOVERY_RETRY_BACKOFF_MS = 15_000;
+const RECOVERY_MAX_ATTEMPTS = 4;
 
 function defaultStorageFolder(): string {
   return join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "plugin-data", "cross-host-orchestrator");
@@ -169,6 +179,20 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   const clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   const storage = deps.storage ?? createFileDedupStorage();
   const log = deps.log ?? ((line) => process.stdout.write(`${line}\n`));
+  const logError = deps.logError ?? ((line) => process.stderr.write(`${line}\n`));
+
+  /** Sanitized failure text: message only (no stack/objects/credentials), bounded length. */
+  function describeError(error: unknown): string {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.length > 200 ? `${message.slice(0, 200)}…` : message;
+  }
+
+  function logTransition(watch: HostWatch, from: string | null, to: string, td: number | null): void {
+    log(
+      `[child-notify-recovery] transition host=${watch.label ?? watch.serverId} serverId=${watch.serverId} ` +
+        `${from ?? "(new)"}→${to}${td !== null ? ` Td=${new Date(td).toISOString()}` : ""}`,
+    );
+  }
 
   let paseo: PaseoApiLike | null = null;
   let selfServerId: string | null = null;
@@ -213,12 +237,43 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   function scheduleRecovery(watch: HostWatch, td: number): void {
     cancelRecoveryTimer(watch);
     watch.pendingTd = td;
+    watch.attempts = 0;
     watch.timer = setTimer(() => {
       watch.timer = null;
-      const episodeTd = watch.pendingTd;
-      watch.pendingTd = null;
-      if (episodeTd !== null) void runRecovery(watch, episodeTd);
+      void attemptRecovery(watch);
     }, mergeWindowMs());
+  }
+
+  /**
+   * Runs one recovery attempt for the pending episode. pendingTd is cleared only on success; on
+   * failure it is kept and a bounded backoff retry is armed, so a transient list/route error is logged
+   * and retried instead of silently dropping the episode.
+   */
+  async function attemptRecovery(watch: HostWatch): Promise<void> {
+    const td = watch.pendingTd;
+    if (td === null || disposed) return;
+    const ok = await runRecovery(watch, td);
+    if (disposed) return;
+    if (ok) {
+      watch.pendingTd = null;
+      watch.attempts = 0;
+      return;
+    }
+    watch.attempts += 1;
+    if (watch.attempts >= RECOVERY_MAX_ATTEMPTS) {
+      logError(
+        `[child-notify-recovery] giving up host=${watch.label ?? watch.serverId} serverId=${watch.serverId} ` +
+          `after ${watch.attempts} failed attempts (Td=${new Date(td).toISOString()})`,
+      );
+      watch.pendingTd = null;
+      watch.attempts = 0;
+      return;
+    }
+    cancelRecoveryTimer(watch);
+    watch.timer = setTimer(() => {
+      watch.timer = null;
+      void attemptRecovery(watch);
+    }, RECOVERY_RETRY_BACKOFF_MS);
   }
 
   /** Transition detector shared by the observe stream and the poll safety net. */
@@ -232,32 +287,55 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       present.add(serverId);
       let watch = watches.get(serverId);
       if (!watch) {
-        watch = { serverId, label: row.label ?? null, lastConnectedAt: null, pendingTd: null, timer: null, seenOnline: false };
+        watch = { serverId, label: row.label ?? null, lastConnectedAt: null, lastStatus: null, pendingTd: null, timer: null, seenOnline: false, attempts: 0 };
         watches.set(serverId, watch);
       }
       watch.label = row.label ?? watch.label;
-      if (row.status === "online") {
+      const prev = watch.lastStatus;
+      const status = typeof row.status === "string" ? row.status : "offline";
+      if (status === "online") {
         const connectedAt = typeof row.connectedAt === "string" ? row.connectedAt : null;
+        // Arm the merge window ONLY on the transition INTO online. Continued online observations must
+        // NOT re-arm it, or a poll faster than the window would reset the timer forever (never fire).
         if (watch.pendingTd !== null) {
-          // Recovering from a witnessed outage; (re)arm the merge window with the earliest offline time.
-          scheduleRecovery(watch, watch.pendingTd);
+          if (prev !== "online") {
+            logTransition(watch, prev, "online", watch.pendingTd);
+            scheduleRecovery(watch, watch.pendingTd);
+          }
         } else if (watch.seenOnline && watch.lastConnectedAt && connectedAt && connectedAt !== watch.lastConnectedAt) {
           // Reconnected without a witnessed offline frame: fall back to the previous connectedAt as Td.
           const td = parseMs(watch.lastConnectedAt);
-          if (td !== null) scheduleRecovery(watch, td);
+          if (td !== null) {
+            logTransition(watch, prev, "online", td);
+            scheduleRecovery(watch, td);
+          }
         }
         watch.seenOnline = true;
         if (connectedAt) watch.lastConnectedAt = connectedAt;
       } else {
-        // Only arm an outage after we have seen the host online (no startup catch-up).
+        // Any non-online state (offline/connecting/error/disabled) forms an outage once seen online.
         if (watch.seenOnline) {
-          if (watch.pendingTd === null) watch.pendingTd = now();
+          if (watch.pendingTd === null) {
+            watch.pendingTd = now();
+            logTransition(watch, prev, status, watch.pendingTd);
+          }
           cancelRecoveryTimer(watch);
         }
       }
+      watch.lastStatus = status;
     }
+    // A host that disappears from the directory is treated as an outage (Td = disappearance time); the
+    // watch is KEPT so a later reappearance recovers. Only never-seen-online hosts are dropped.
     for (const [serverId, watch] of watches) {
-      if (!present.has(serverId)) {
+      if (present.has(serverId)) continue;
+      if (watch.seenOnline) {
+        if (watch.pendingTd === null) {
+          watch.pendingTd = now();
+          logTransition(watch, watch.lastStatus, "absent", watch.pendingTd);
+        }
+        cancelRecoveryTimer(watch);
+        watch.lastStatus = "absent";
+      } else {
         cancelRecoveryTimer(watch);
         watches.delete(serverId);
       }
@@ -364,9 +442,9 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     return true;
   }
 
-  async function runRecovery(watch: HostWatch, td: number): Promise<void> {
-    if (disposed || !enabled() || !paseo || running) return;
-    if (selfServerId === null) return;
+  async function runRecovery(watch: HostWatch, td: number): Promise<boolean> {
+    if (disposed || !enabled() || !paseo || running) return false;
+    if (selfServerId === null) return false;
     running = true;
     const local = paseo;
     const localServerId = selfServerId;
@@ -414,8 +492,11 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
           for (const info of classified) {
             if (info.category === "A" && info.turnToken) dedup[`${info.id}@${info.turnToken}`] = now();
           }
-        } catch {
-          // Delivery failed (parent gone / host dropped): do not mark dedup so a later recovery retries.
+        } catch (error) {
+          // Delivery failed (parent gone / host dropped): log it, do not mark dedup. Not silent.
+          logError(
+            `[child-notify-recovery] delivery failed host=${watch.serverId} parent=${parentId}: ${describeError(error)}`,
+          );
         }
       }
       await persistDedup();
@@ -424,8 +505,13 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
           `window=${new Date(td).toISOString()}..${new Date(now()).toISOString()} ` +
           `A=${counts.A} B=${counts.B} C=${counts.C} D=${counts.D} parentsNotified=${parentsNotified}`,
       );
-    } catch {
-      // Host offline again or listing failed: the transition detector re-arms on the next recovery.
+      return true;
+    } catch (error) {
+      // Host offline again / route or listing failed: log (sanitized) and let attemptRecovery retry.
+      logError(
+        `[child-notify-recovery] recovery failed host=${watch.label ?? watch.serverId} serverId=${watch.serverId}: ${describeError(error)}`,
+      );
+      return false;
     } finally {
       if (remote) await remote.dispose().catch(() => undefined);
       running = false;
@@ -445,6 +531,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     }
   }
 
+  let pollListFailing = false;
   function armPoll(): void {
     if (disposed || pollTimer !== null) return;
     const tick = () => {
@@ -452,8 +539,17 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       if (disposed || !paseo) return;
       void paseo.hosts
         .list()
-        .then((directory) => ingestDirectory(directory))
-        .catch(() => undefined)
+        .then((directory) => {
+          pollListFailing = false;
+          ingestDirectory(directory);
+        })
+        .catch((error) => {
+          // Log the first failure of a streak (not every poll) so a persistent fault is visible, not silent.
+          if (!pollListFailing) {
+            pollListFailing = true;
+            logError(`[child-notify-recovery] hosts.list poll failed: ${describeError(error)}`);
+          }
+        })
         .finally(() => {
           if (!disposed) pollTimer = setTimer(tick, pollMs());
         });
@@ -469,7 +565,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       hostsSubscription = subscription;
       void subscription.ready
         .then((snapshot) => ingestDirectory(snapshot))
-        .catch(() => undefined);
+        .catch((error) => logError(`[child-notify-recovery] hosts.observe ready failed: ${describeError(error)}`));
       subscription.subscribe({
         snapshot: (snapshot) => ingestDirectory(snapshot),
         update: (message) => {
@@ -478,10 +574,11 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
             ingestDirectory(payload.directory);
           }
         },
-        error: () => undefined,
+        error: (error) => logError(`[child-notify-recovery] hosts.observe error: ${describeError(error)}`),
       });
-    } catch {
-      // observe unavailable: the poll backbone still detects transitions.
+    } catch (error) {
+      // observe unavailable: the poll backbone still detects transitions. Not silent.
+      logError(`[child-notify-recovery] hosts.observe unavailable: ${describeError(error)}`);
     }
     armPoll();
   }
