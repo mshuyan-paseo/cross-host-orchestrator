@@ -1,6 +1,7 @@
 import type { AgentToolContext, PluginLifecycleRegistration } from "@getpaseo/plugin/server";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
 import { RECOVERY_MESSAGE_PREFIX } from "./child-notify-recovery.ts";
+import { describeError } from "./sanitize.ts";
 
 // Derive the Paseo API surface from the plugin SDK's own tool context type so this module never
 // imports `@getpaseo/client` (an undeclared transitive dependency) directly — the same convention
@@ -139,6 +140,13 @@ interface ControllerState {
    * current, so a stale RPC answer from an old round can never tear down or mislabel a newer one.
    */
   attachGeneration: number;
+  /**
+   * Monotonic promote-round counter (dispatch 51-A G1-03). Bumped by teardownSubscriptions,
+   * perTurnCleanup, untrack and dispose. A doPromote continuation captured before the bump must not
+   * mutate inFlight / failStreak / staleSkip / retryTimer of a newer round, so a stale promote result
+   * can neither block nor mislabel the current delivery round.
+   */
+  promoteGeneration: number;
 }
 
 function isAgentSource(item: PaseoAgentQueueItem): boolean {
@@ -208,12 +216,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   const busy = (state: ControllerState) => state.inFlight !== null || state.retryTimer !== null;
   const log = deps.log ?? ((line: string) => process.stdout.write(`${line}\n`));
   const logError = deps.logError ?? ((line: string) => process.stderr.write(`${line}\n`));
-
-  /** Sanitized failure text: message only (no stack/objects/credentials), bounded length. */
-  function describeError(error: unknown): string {
-    const message = error instanceof Error ? error.message : String(error);
-    return message.length > 200 ? `${message.slice(0, 200)}…` : message;
-  }
 
   function noteFailure(state: ControllerState, context: string, error: unknown): void {
     state.failStreak += 1;
@@ -311,10 +313,20 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       evaluate(state);
       return;
     }
+    // Dispatch 51-A G1-03: capture this promote's round. A continuation that lands after a teardown /
+    // turn boundary / untrack / dispose (or onto a different handle) must not mutate the newer round's
+    // inFlight / failStreak / staleSkip / retryTimer.
+    const attachGen = state.attachGeneration;
+    const promoteGen = state.promoteGeneration;
+    const stale = () =>
+      state.disposed ||
+      state.attachGeneration !== attachGen ||
+      state.promoteGeneration !== promoteGen ||
+      state.handle !== handle;
     try {
       const result = await handle.queue.promote(messageId, "interrupt");
+      if (stale()) return;
       state.inFlight = null;
-      if (state.disposed) return;
       // The RPC settled (promoted or already handled elsewhere): any failure streak ends here.
       noteRecovered(state, "promote");
       if (!result.promoted) {
@@ -326,11 +338,11 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       }
       evaluate(state);
     } catch (error) {
+      if (stale()) return;
       // Result unknown (e.g. daemon timeout/disconnect): do not permanently give up the item.
       noteFailure(state, "promote", error);
       state.inFlight = null;
       state.attemptedInterrupt.delete(messageId);
-      if (state.disposed) return;
       clearRetryTimer(state);
       // Fixed backoff; busy() blocks any other promote until this fires, so no tight retry loop.
       state.retryTimer = setTimer(() => {
@@ -390,6 +402,8 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     state.handle = null;
     // Dispatch 47: invalidate every async callback still pending for the torn-down round.
     state.attachGeneration += 1;
+    // Dispatch 51-A G1-03: also invalidate any in-flight promote continuation of this round.
+    state.promoteGeneration += 1;
     for (const cleanup of state.cleanups) {
       try {
         cleanup();
@@ -482,7 +496,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       }));
       if (!state.attached) return;
 
-      // Dispatch 47 (R1-1): establishment is confirmed by the REAL async answers, not by a
+      // Dispatch 47 (R1-1) + 51-A G1-02: establishment is confirmed by the REAL async answers, not by a
       // microtask. In the 0.22.0 client, ready rejection / refresh failure / queue onError arrive
       // after RPC round-trips (macrotasks), so a microtask here would always run FIRST and log a
       // spurious "attach recovered" before every async failure, defeating the throttle. Contract
@@ -490,20 +504,27 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       // is still attached before a recovery line is logged. The first onQueue snapshot is
       // deliberately NOT awaited: queue.subscribe exposes no ready promise and an empty queue may
       // not push a snapshot immediately; a queue failure still tears down via its onError.
-      const readyCheck = Promise.resolve(timelineSub.ready).catch((error) => {
+      // G1-02: both checks are Promise<boolean> that NEVER reject (failure branches return false after
+      // the generation-guarded teardown), and refresh is invoked inside a microtask so even a
+      // SYNCHRONOUS throw becomes a handled rejection. Promise.all therefore always constructs and
+      // always settles — there is no unhandledRejection window from a late ready rejection.
+      const readyCheck = Promise.resolve(timelineSub.ready).then(() => true, (error) => {
         if (state.attachGeneration === gen) onSubscriptionFailure(state, "timeline ready", error);
-        throw error;
+        return false;
       });
-      const refreshCheck = handle.refresh().then(() => {
-        if (state.disposed || !state.attached || state.attachGeneration !== gen) return;
+      const refreshCheck = Promise.resolve().then(() => handle.refresh()).then(() => {
+        if (state.disposed || !state.attached || state.attachGeneration !== gen) return false;
         state.running = handle.status === "running";
         evaluate(state);
+        return true;
       }, (error) => {
         if (state.attachGeneration === gen) onSubscriptionFailure(state, "refresh", error);
-        throw error;
+        return false;
       });
-      void Promise.all([readyCheck, refreshCheck]).then(() => {
-        if (!state.disposed && state.attached && state.attachGeneration === gen) noteRecovered(state, "attach");
+      void Promise.all([readyCheck, refreshCheck]).then(([readyOk, refreshOk]) => {
+        if (readyOk && refreshOk && !state.disposed && state.attached && state.attachGeneration === gen) {
+          noteRecovered(state, "attach");
+        }
       }, () => {});
     } catch (error) {
       onSubscriptionFailure(state, "attach", error);
@@ -512,6 +533,9 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
 
   /** Turn end keeps subscriptions for the next turn; only delivery timers/state are reset. */
   function perTurnCleanup(state: ControllerState): void {
+    // Dispatch 51-A G1-03: invalidate any in-flight promote of the ending turn so its late result
+    // cannot pollute the next turn's delivery state (subscriptions stay attached, same attachGen).
+    state.promoteGeneration += 1;
     clearForceTimer(state);
     clearRetryTimer(state);
     clearAttachRetryTimer(state);
@@ -565,6 +589,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       disposed: false,
       failStreak: 0,
       attachGeneration: 0,
+      promoteGeneration: 0,
     };
     controllers.set(agentId, state);
     // CH-D1: a refresh replay targets an already-registered session, so attaching now is safe and

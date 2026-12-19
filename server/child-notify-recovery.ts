@@ -1,8 +1,10 @@
 import type { AgentToolContext } from "@getpaseo/plugin/server";
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
+import { describeError } from "./sanitize.ts";
 
 /**
  * Relay-recovery child notification re-delivery (dispatch 39 / R15).
@@ -134,6 +136,12 @@ interface HostWatch {
   /** Failed recovery attempts in the current episode (bounded retry). */
   attempts: number;
   /**
+   * Parents already successfully delivered in the CURRENT episode (dispatch 51-A G1-04). A retry
+   * after a transient per-parent delivery failure skips these, so a succeeded parent is never
+   * re-delivered while a failed one is retried. Cleared whenever the episode is superseded or ends.
+   */
+  deliveredParents: Set<string>;
+  /**
    * Monotonic episode counter (dispatch 47). Bumped at EVERY boundary that starts or supersedes
    * an episode: a fresh outage, a re-drop while an episode is pending, a merge-window (re)arm,
    * and settings disable. attemptRecovery captures it before runRecovery and discards the stale
@@ -222,12 +230,6 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   const log = deps.log ?? ((line) => process.stdout.write(`${line}\n`));
   const logError = deps.logError ?? ((line) => process.stderr.write(`${line}\n`));
 
-  /** Sanitized failure text: message only (no stack/objects/credentials), bounded length. */
-  function describeError(error: unknown): string {
-    const message = error instanceof Error ? error.message : String(error);
-    return message.length > 200 ? `${message.slice(0, 200)}…` : message;
-  }
-
   function logTransition(watch: HostWatch, from: string | null, to: string, td: number | null): void {
     log(
       `[child-notify-recovery] transition host=${watch.label ?? watch.serverId} serverId=${watch.serverId} ` +
@@ -299,6 +301,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   function scheduleRecovery(watch: HostWatch, td: number): void {
     cancelRecoveryTimer(watch);
     watch.episodeSeq += 1;
+    watch.deliveredParents.clear();
     watch.pendingTd = td;
     watch.attempts = 0;
     watch.timer = setTimer(() => {
@@ -325,6 +328,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     if (outcome === "ok") {
       watch.pendingTd = null;
       watch.attempts = 0;
+      watch.deliveredParents.clear();
       return;
     }
     if (outcome === "busy") {
@@ -346,6 +350,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       );
       watch.pendingTd = null;
       watch.attempts = 0;
+      watch.deliveredParents.clear();
       return;
     }
     cancelRecoveryTimer(watch);
@@ -366,7 +371,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       present.add(serverId);
       let watch = watches.get(serverId);
       if (!watch) {
-        watch = { serverId, label: row.label ?? null, lastConnectedAt: null, lastStatus: null, pendingTd: null, timer: null, seenOnline: false, attempts: 0, episodeSeq: 0 };
+        watch = { serverId, label: row.label ?? null, lastConnectedAt: null, lastStatus: null, pendingTd: null, timer: null, seenOnline: false, attempts: 0, episodeSeq: 0, deliveredParents: new Set() };
         watches.set(serverId, watch);
       }
       watch.label = row.label ?? watch.label;
@@ -397,6 +402,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
           if (watch.pendingTd === null) {
             watch.pendingTd = now();
             watch.episodeSeq += 1;
+            watch.deliveredParents.clear();
             watch.attempts = 0;
             logTransition(watch, prev, status, watch.pendingTd);
           } else if (prev === "online") {
@@ -404,6 +410,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
             // window) supersedes it: keep the EARLIEST Td, but invalidate any in-flight result
             // and reset the retry budget. The reconnect re-arms via scheduleRecovery.
             watch.episodeSeq += 1;
+            watch.deliveredParents.clear();
             watch.attempts = 0;
             logTransition(watch, prev, status, watch.pendingTd);
           }
@@ -441,6 +448,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   async function listChildren(remote: PaseoApiLike, localServerId: string, overBudget: () => boolean): Promise<AgentSnapshotLike[]> {
     const children: AgentSnapshotLike[] = [];
     let cursor: string | undefined;
+    let hasMorePages = false;
     for (let page = 0; page < LIST_PAGE_CAP; page++) {
       if (overBudget()) throw new RecoveryBudgetError();
       const result = await remote.agents.list({
@@ -455,8 +463,15 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         if (entry?.agent) children.push(entry.agent);
       }
       const next = result.pageInfo?.nextCursor;
-      if (!result.pageInfo?.hasMore || !next) break;
-      cursor = next;
+      hasMorePages = Boolean(result.pageInfo?.hasMore && next);
+      if (!hasMorePages) break;
+      cursor = next ?? undefined;
+    }
+    // Dispatch 51-A G1-10: a capped listing is incomplete — surface it instead of silently truncating.
+    if (hasMorePages) {
+      logError(
+        `[child-notify-recovery] child list reached the ${LIST_PAGE_CAP}-page cap for serverId=${localServerId}; listing may be incomplete`,
+      );
     }
     return children;
   }
@@ -542,14 +557,20 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     return lines.join("\n");
   }
 
-  async function deliverToParent(local: PaseoApiLike, parentId: string, serverId: string, td: number, children: ClassifiedChild[], hostLabel: string | null): Promise<boolean> {
+  async function deliverToParent(local: PaseoApiLike, parentId: string, serverId: string, td: number, ep: number, children: ClassifiedChild[], hostLabel: string | null): Promise<boolean> {
     // No sourceAgentId: impersonating a child would forge provenance and could markReported on its
     // watch, swallowing a real finish notice. Instead the message is plugin/user-sourced and carries
     // the RECOVERY_MESSAGE_PREFIX in its messageId; notification-delivery recognizes that marker and
     // promotes the queued item mid-turn (other user-sourced items stay untouched).
+    // Dispatch 51-A G1-01: the messageId MUST be unique per delivery. The daemon (0.22.0) keeps a
+    // permanent fingerprint receipt per messageId and rejects a re-send of the same id with different
+    // text (`agent_request_key_conflict`). Reusing `parent:td` across episodes/retries/hosts made an
+    // updated aggregate permanently unsendable, losing the new completion notice. serverId + episodeSeq
+    // + a random suffix make it unique across hosts, episodes, retries and restarts; A-class idempotency
+    // is still guaranteed by the persisted dedup store (not by the messageId).
     const options: SendOptionsLike = {
       activeTurnBehavior: "queue",
-      messageId: `${RECOVERY_MESSAGE_PREFIX}${parentId}:${td}`,
+      messageId: `${RECOVERY_MESSAGE_PREFIX}${parentId}:${serverId}:${td}:${ep}:${randomUUID().slice(0, 8)}`,
     };
     const text = buildMessage(hostLabel, serverId, td, children);
     await local.agents.ref(parentId).send(text, options);
@@ -566,11 +587,17 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     if (selfServerId === null) return "failed";
     if (running) return "busy";
     running = true;
+    // Capture this run's episode: a stale in-flight run must never mutate a newer episode's
+    // deliveredParents (the newer episode cleared it on supersede; a late add would skip its parent).
+    const ep = watch.episodeSeq;
     const local = paseo;
     const localServerId = selfServerId;
     let remote: PaseoApiLike | null = null;
     const counts: Record<RecoveryCategory, number> = { A: 0, B: 0, C: 0, D: 0 };
     let parentsNotified = 0;
+    // Dispatch 51-A G1-04: a transient delivery failure to a still-live parent makes the whole round
+    // retryable (bounded backoff); retries skip parents already delivered this episode.
+    let hadRetryableDeliveryFailure = false;
     const deadline = now() + RECOVERY_BUDGET_MS;
     const overBudget = () => now() >= deadline;
     try {
@@ -588,6 +615,8 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
       }
       for (const [parentId, group] of byParent) {
         if (overBudget()) throw new RecoveryBudgetError();
+        // Skip parents already delivered this episode (zero duplicate on retry).
+        if (watch.deliveredParents.has(parentId)) continue;
         // Skip parents not on this host or already archived.
         let parentSnapshot: AgentSnapshotLike | null = null;
         try {
@@ -612,16 +641,31 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         if (classified.length === 0) continue;
         for (const info of classified) counts[info.category] += 1;
         try {
-          await deliverToParent(local, parentId, watch.serverId, td, classified, watch.label);
+          await deliverToParent(local, parentId, watch.serverId, td, watch.episodeSeq, classified, watch.label);
           parentsNotified += 1;
+          if (watch.episodeSeq === ep) watch.deliveredParents.add(parentId);
           for (const info of classified) {
             if (info.category === "A" && info.turnToken) dedup[`${info.id}@${info.turnToken}`] = now();
           }
+          // Dispatch 51-A G1-08: persist incrementally so a later failure / budget overrun / restart
+          // never loses the dedup marks of already-delivered A-class completions.
+          await persistDedup();
         } catch (error) {
-          // Delivery failed (parent gone / host dropped): log it, do not mark dedup. Not silent.
+          // Delivery failed: log it (sanitized), do not mark dedup. Not silent.
           logError(
             `[child-notify-recovery] delivery failed host=${watch.serverId} parent=${parentId}: ${describeError(error)}`,
           );
+          // Recheck the parent live: only a still-live, unarchived parent is worth retrying. An
+          // archived/vanished parent has no recipient — retrying would be futile.
+          let retryable = true;
+          try {
+            const rechecked = await local.agents.ref(parentId).refresh();
+            const snap = rechecked?.agent ?? null;
+            if (!snap || snap.archivedAt) retryable = false;
+          } catch {
+            retryable = true; // parent state unknown (host down): retry conservatively
+          }
+          if (retryable) hadRetryableDeliveryFailure = true;
         }
       }
       await persistDedup();
@@ -630,7 +674,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
           `window=${new Date(td).toISOString()}..${new Date(now()).toISOString()} ` +
           `A=${counts.A} B=${counts.B} C=${counts.C} D=${counts.D} parentsNotified=${parentsNotified}`,
       );
-      return "ok";
+      return hadRetryableDeliveryFailure ? "failed" : "ok";
     } catch (error) {
       if (error instanceof RecoveryBudgetError) {
         // Over budget: one failure, normal backoff retry (dispatch 44 finding 2).
@@ -665,10 +709,11 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
 
   let pollListFailing = false;
   function armPoll(): void {
-    if (disposed || pollTimer !== null) return;
+    // Dispatch 51-A G1-09: a disabled feature does no background hosts.list polling (zero idle RPC).
+    if (disposed || pollTimer !== null || !enabled()) return;
     const tick = () => {
       pollTimer = null;
-      if (disposed || !paseo) return;
+      if (disposed || !paseo || !enabled()) return;
       void paseo.hosts
         .list()
         .then((directory) => {
@@ -683,7 +728,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
           }
         })
         .finally(() => {
-          if (!disposed) pollTimer = setTimer(tick, pollMs());
+          if (!disposed && enabled()) pollTimer = setTimer(tick, pollMs());
         });
     };
     pollTimer = setTimer(tick, pollMs());
@@ -744,12 +789,21 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     settingsChanged() {
       if (disposed) return;
       if (!enabled()) {
+        // Dispatch 51-A G1-09: stop background polling immediately while disabled.
+        if (pollTimer !== null) {
+          clearTimer(pollTimer);
+          pollTimer = null;
+        }
         for (const watch of watches.values()) {
           cancelRecoveryTimer(watch);
           watch.pendingTd = null;
           watch.attempts = 0;
           watch.episodeSeq += 1;
+          watch.deliveredParents.clear();
         }
+      } else {
+        // Re-enabled: re-arm the poll backbone (idempotent; no-op if already running).
+        armPoll();
       }
     },
     dispose() {

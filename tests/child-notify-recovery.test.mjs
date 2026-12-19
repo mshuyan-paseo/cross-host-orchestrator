@@ -13,6 +13,27 @@ const settle = async (rounds = 8) => {
   for (let i = 0; i < rounds; i++) await new Promise((resolve) => setImmediate(resolve));
 };
 
+/**
+ * Reproduces the Paseo 0.22.0 send dedup contract (session.js handleSendAgentMessageRequest →
+ * messageReceipts.accept / delivery.js enqueueMessage): a persistent receipt Map<messageId, text>.
+ * Re-sending the SAME messageId with DIFFERENT text throws `agent_request_key_conflict` (permanent —
+ * the daemon keeps the completed receipt). Same id + same text is an idempotent no-op. A fresh
+ * messageId always inserts. `record` observes each accepted delivery.
+ */
+function createDaemonSend() {
+  const receipts = new Map();
+  const send = async (text, options) => {
+    const id = options?.messageId;
+    if (id !== undefined) {
+      if (receipts.has(id) && receipts.get(id) !== text) {
+        throw new Error("agent_request_key_conflict");
+      }
+      receipts.set(id, text);
+    }
+  };
+  return { send, receipts };
+}
+
 function createClock() {
   let current = BASE;
   let nextId = 1;
@@ -99,6 +120,10 @@ function makeHarness(opts = {}) {
   const sent = [];
   const logs = [];
   const errors = [];
+  const daemon = createDaemonSend();
+  // opts.failSendOnce: a Set of parentIds whose FIRST send throws a transient error (then succeeds).
+  const failSendOnce = new Set(opts.failSendOnce ?? []);
+  const refreshCalls = [];
   const dedupStore = { records: opts.initialDedup ?? {} };
   const storage = opts.storage ?? {
     load: async () => ({ ...dedupStore.records }),
@@ -142,8 +167,17 @@ function makeHarness(opts = {}) {
     },
     agents: {
       ref: (id) => ({
-        refresh: async () => (parents[id] ? { agent: parents[id] } : null),
+        refresh: async () => {
+          refreshCalls.push(id);
+          return parents[id] ? { agent: parents[id] } : null;
+        },
         send: async (text, options) => {
+          if (failSendOnce.has(id)) {
+            failSendOnce.delete(id);
+            opts.onSendFailure?.(id);
+            throw new Error("simulated transient delivery failure");
+          }
+          await daemon.send(text, options);
           sent.push({ parentId: id, text, options });
         },
       }),
@@ -165,7 +199,7 @@ function makeHarness(opts = {}) {
     recovery.ingestDirectory(dir);
   };
 
-  return { recovery, clock, sent, logs, errors, storage, dedupStore, settings, drive, remoteDisposed, local, children, parents };
+  return { recovery, clock, sent, logs, errors, storage, dedupStore, settings, drive, remoteDisposed, local, children, parents, receipts: daemon.receipts, refreshCalls };
 }
 
 async function start(h) {
@@ -738,6 +772,7 @@ test("finding 2: a slow first recovery never starves the second host's episode (
   const sent = [];
   const logs = [];
   const errors = [];
+  const daemon = createDaemonSend();
   const settings = {
     ...DEFAULT_CROSS_HOST_SETTINGS,
     childNotifyRecoveryEnabled: true,
@@ -777,7 +812,7 @@ test("finding 2: a slow first recovery never starves the second host's episode (
     agents: {
       ref: (id) => ({
         refresh: async () => ({ agent: { id, status: "idle", archivedAt: null } }),
-        send: async (text, options) => { sent.push({ parentId: id, text, options }); },
+        send: async (text, options) => { await daemon.send(text, options); sent.push({ parentId: id, text, options }); },
       }),
     },
   };
@@ -1055,6 +1090,7 @@ test("dispatch 47 anchor: a busy re-arm never overwrites a newer episode's merge
   // cancellable by a newer episode, and the newer episode must deliver exactly once.
   const clock = createClock();
   const sent = [];
+  const daemon = createDaemonSend();
   const settings = {
     ...DEFAULT_CROSS_HOST_SETTINGS,
     childNotifyRecoveryEnabled: true,
@@ -1097,7 +1133,7 @@ test("dispatch 47 anchor: a busy re-arm never overwrites a newer episode's merge
     agents: {
       ref: (id) => ({
         refresh: async () => ({ agent: { id, status: "idle", archivedAt: null } }),
-        send: async (text, options) => { sent.push({ parentId: id, text, options }); },
+        send: async (text, options) => { await daemon.send(text, options); sent.push({ parentId: id, text, options }); },
       }),
     },
   };
@@ -1136,4 +1172,253 @@ test("dispatch 47 anchor: a busy re-arm never overwrites a newer episode's merge
   await settle();
   assert.equal(sent.length, 2, "no duplicate delivery from a stale busy re-arm");
   recovery.dispose();
+});
+
+// ---- Dispatch 51-A G1-01: unique messageId defeats the daemon's permanent dedup conflict ----
+
+test("G1-01: re-drop after an in-flight delivery redelivers newly completed children with a unique messageId (zero conflict)", async () => {
+  const h = makeHarness({
+    children: [child("c1", { status: "running" })],
+    timelines: { c2: timeline(BASE + 7_500, "second outage result", "turn-2") },
+    mergeWindowSeconds: 5,
+  });
+  const remote = await h.local.hosts.client(REMOTE);
+  let listCalls = 0;
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  const originalList = remote.agents.list;
+  remote.agents.list = async (args) => {
+    listCalls++;
+    if (listCalls === 1) {
+      await gate;
+      return { entries: [{ agent: child("c1", { status: "running" }) }], pageInfo: { hasMore: false } };
+    }
+    return originalList(args);
+  };
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // recovery #1 in flight (gated)
+  assert.equal(h.sent.length, 0);
+  // Re-drop while recovery #1 is in flight: earliest Td preserved, episode superseded.
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.children.push(child("c2", { status: "idle", updatedAt: iso(BASE + 7_500) }));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 4000)));
+  releaseGate();
+  await settle(); // recovery #1 delivers M1 (c1 only)
+  assert.equal(h.sent.length, 1);
+  await fireRecovery(h); // episode 2 delivers M2 (c1 + newly completed c2)
+  assert.equal(h.sent.length, 2, "the updated aggregate is delivered, not rejected by the daemon dedup");
+  assert.match(h.sent[1].text, /c2/);
+  assert.match(h.sent[1].text, /second outage result/);
+  assert.notEqual(h.sent[0].options.messageId, h.sent[1].options.messageId, "messageId is unique per delivery");
+  assert.ok(!h.errors.some((l) => l.includes("agent_request_key_conflict")), "zero dedup conflict");
+  h.recovery.dispose();
+});
+
+test("G1-01: two hosts with identical Td delivering to the same parent both succeed (serverId disambiguates)", async () => {
+  const clock = createClock();
+  const sent = [];
+  const daemon = createDaemonSend();
+  const settings = {
+    ...DEFAULT_CROSS_HOST_SETTINGS,
+    childNotifyRecoveryEnabled: true,
+    childNotifyRecoveryMergeWindowSeconds: 5,
+    childNotifyRecoveryPollSeconds: 15,
+  };
+  const remoteFor = (cid) => ({
+    agents: {
+      list: async () => ({ entries: [{ agent: child(cid, { status: "running" }) }], pageInfo: { hasMore: false } }),
+      ref: () => ({ timeline: { refetch: async () => ({ entries: [] }) } }),
+    },
+    dispose: async () => {},
+  });
+  const remotes = { "srv-a": remoteFor("a-c1"), "srv-b": remoteFor("b-c1") };
+  const row = (serverId, label, status, connectedAt) => ({ ...hostRow(status, connectedAt), serverId, label });
+  const dir = (status, connectedAt) => ({
+    self: { serverId: LOCAL, label: "cage" },
+    hosts: [row("srv-a", "a", status, connectedAt), row("srv-b", "b", status, connectedAt)],
+  });
+  let currentDir = dir("online", iso(BASE));
+  const local = {
+    hosts: {
+      list: async () => currentDir,
+      observe: () => ({ ready: new Promise(() => {}), subscribe: () => () => {}, release: async () => {} }),
+      client: async (serverId) => remotes[serverId],
+    },
+    agents: {
+      ref: (id) => ({
+        refresh: async () => ({ agent: { id, status: "idle", archivedAt: null } }),
+        send: async (text, options) => { await daemon.send(text, options); sent.push({ parentId: id, text, options }); },
+      }),
+    },
+  };
+  const recovery = createChildNotifyRecovery({
+    getSettings: () => settings,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    storage: { load: async () => ({}), save: async () => {} },
+    log: () => {},
+    logError: () => {},
+  });
+  const drive = (d) => { currentDir = d; recovery.ingestDirectory(d); };
+  recovery.attach(local);
+  await settle();
+  clock.advance(1000);
+  drive(dir("offline", null)); // both hosts offline at the SAME clock => identical Td
+  clock.advance(1000);
+  drive(dir("online", iso(BASE + 2000)));
+  clock.advance(5000); // merge window: srv-a grabs the lock, srv-b returns busy
+  await settle();
+  clock.advance(15000); // srv-b busy backoff retry
+  await settle();
+  assert.equal(sent.length, 2, "both hosts deliver to the same parent");
+  assert.ok(sent.every((s) => s.parentId === "parent-1"));
+  assert.notEqual(sent[0].options.messageId, sent[1].options.messageId, "serverId makes the messageId unique");
+  recovery.dispose();
+});
+
+// ---- Dispatch 51-A G1-04 / G1-08: per-parent delivery retry + incremental dedup persistence ----
+
+test("G1-04: a single parent's transient delivery failure triggers a bounded retry that succeeds", async () => {
+  const h = makeHarness({
+    children: [child("c1", { status: "running" })],
+    failSendOnce: ["parent-1"],
+    mergeWindowSeconds: 5,
+  });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // attempt 1: send throws (transient)
+  assert.equal(h.sent.length, 0, "first delivery failed");
+  assert.ok(h.errors.some((l) => l.includes("delivery failed")), "failure is logged");
+  h.clock.advance(15_000); await settle(); // bounded backoff retry
+  assert.equal(h.sent.length, 1, "retry delivers the lost notification");
+  assert.match(h.sent[0].text, /c1/);
+  h.recovery.dispose();
+});
+
+test("G1-04: retry redelivers only the failed parent, never the already-succeeded one", async () => {
+  const h = makeHarness({
+    children: [child("c1", { status: "running", parent: "p-ok" }), child("c2", { status: "running", parent: "p-bad" })],
+    parents: {
+      "p-ok": { id: "p-ok", status: "idle", archivedAt: null },
+      "p-bad": { id: "p-bad", status: "idle", archivedAt: null },
+    },
+    failSendOnce: ["p-bad"],
+    mergeWindowSeconds: 5,
+  });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // p-ok delivered, p-bad failed
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].parentId, "p-ok");
+  h.clock.advance(15_000); await settle(); // retry
+  assert.equal(h.sent.length, 2, "only the failed parent is redelivered");
+  assert.equal(h.sent[1].parentId, "p-bad");
+  assert.equal(h.sent.filter((s) => s.parentId === "p-ok").length, 1, "succeeded parent never duplicated");
+  h.recovery.dispose();
+});
+
+test("G1-04: a delivery failure to a parent that archived meanwhile is rechecked and not futilely retried", async () => {
+  const h = makeHarness({
+    children: [child("c1", { status: "running" })],
+    failSendOnce: ["parent-1"],
+    onSendFailure: (id) => { h.parents[id].archivedAt = iso(BASE + 9_000); },
+    mergeWindowSeconds: 5,
+  });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // main-loop refresh sees alive; send fails; recheck sees archived
+  assert.equal(h.sent.length, 0);
+  assert.ok(h.refreshCalls.filter((id) => id === "parent-1").length >= 2, "failure triggers a live recheck of the parent");
+  h.clock.advance(60_000); await settle(); // well past any backoff
+  assert.equal(h.sent.length, 0, "no futile retry to an archived parent");
+  h.recovery.dispose();
+});
+
+test("G1-04/G1-08: A-class dedup marks are persisted incrementally even when the round ends in a retryable failure", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("c-ok", { status: "idle", updatedAt: iso(td + 1000), parent: "p-ok" }),
+      child("c-bad", { status: "running", parent: "p-bad" }),
+    ],
+    timelines: { "c-ok": timeline(td + 1000, "ok result", "turn-ok") },
+    parents: {
+      "p-ok": { id: "p-ok", status: "idle", archivedAt: null },
+      "p-bad": { id: "p-bad", status: "idle", archivedAt: null },
+    },
+    failSendOnce: ["p-bad"],
+    mergeWindowSeconds: 5,
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h); // p-ok A-class delivered + persisted; p-bad fails => round failed
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].parentId, "p-ok");
+  assert.ok(Object.keys(h.dedupStore.records).some((k) => k.startsWith("c-ok@")), "A-class mark persisted incrementally before the failure");
+  h.clock.advance(15_000); await settle(); // retry redelivers p-bad
+  assert.equal(h.sent.length, 2);
+  assert.equal(h.sent[1].parentId, "p-bad");
+  h.recovery.dispose();
+});
+
+// ---- Dispatch 51-A G1-09: disabled feature stops background polling; re-enable re-arms ----
+
+test("G1-09: disabling stops the hosts.list poll and re-enabling re-arms it (zero idle polling while off)", async () => {
+  const h = makeHarness({ children: [], pollSeconds: 5 });
+  let listCalls = 0;
+  const originalList = h.local.hosts.list;
+  h.local.hosts.list = async () => { listCalls++; return originalList(); };
+  await start(h);
+  const baseline = listCalls;
+  h.clock.advance(5000); await settle(); // one poll while enabled
+  assert.ok(listCalls > baseline, "poll runs while enabled");
+  h.settings.childNotifyRecoveryEnabled = false;
+  h.recovery.settingsChanged();
+  const offBaseline = listCalls;
+  h.clock.advance(60_000); await settle(); // long window while disabled
+  assert.equal(listCalls, offBaseline, "zero hosts.list polling while disabled");
+  h.settings.childNotifyRecoveryEnabled = true;
+  h.recovery.settingsChanged();
+  h.clock.advance(5000); await settle();
+  assert.ok(listCalls > offBaseline, "poll re-armed after re-enable");
+  h.recovery.dispose();
+});
+
+// ---- Dispatch 51-A G1-10: listChildren page-cap truncation is surfaced, not silent ----
+
+test("G1-10: reaching the child-list page cap logs a sanitized incomplete-listing warning", async () => {
+  const h = makeHarness({ children: [], mergeWindowSeconds: 5 });
+  const remote = await h.local.hosts.client(REMOTE);
+  // Every page reports hasMore with a fresh cursor, forcing the cap (50 pages).
+  let page = 0;
+  remote.agents.list = async () => {
+    page++;
+    return { entries: [{ agent: child(`c${page}`, { status: "running" }) }], pageInfo: { hasMore: true, nextCursor: `cur-${page}` } };
+  };
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h);
+  assert.ok(h.errors.some((l) => l.includes("page cap") || l.includes("incomplete")), "truncation is surfaced as a warning");
+  h.recovery.dispose();
 });

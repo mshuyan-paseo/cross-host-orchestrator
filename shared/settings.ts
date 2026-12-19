@@ -28,6 +28,13 @@ export const crossHostOrchestratorSettingsSchema = z.object({
   extraNotes: z.string().max(4000).default(""),
   notificationDeliveryEnabled: z.boolean().default(true),
   notificationForceWaitSeconds: z.number().int().min(10).max(3600).default(120),
+  // Relay-recovery redelivery of child finish notices lost during a host outage.
+  // Cross-disable-window Td semantics (dispatch 51-A G1-09): while this switch is OFF the plugin does
+  // no background hosts.list polling and clears any pending episode. If an outage STRADDLES the
+  // disabled window (host went offline while OFF and is still offline when re-enabled), the new
+  // episode's Td is the RE-ENABLE time, not the original outage start — children that completed
+  // before re-enable are classified D (rebuild subscription) rather than A (redeliver result). Turning
+  // the switch off therefore forfeits recovery for outages wholly or partly inside the disabled window.
   childNotifyRecoveryEnabled: z.boolean().default(true),
   childNotifyRecoveryMergeWindowSeconds: z.number().int().min(5).max(600).default(30),
   childNotifyRecoveryPollSeconds: z.number().int().min(5).max(15).default(10),

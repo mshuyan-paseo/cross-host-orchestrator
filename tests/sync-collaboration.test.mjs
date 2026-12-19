@@ -106,6 +106,27 @@ test("a config.json whose root is not a JSON object is rejected without writing 
   }
 });
 
+test("G1-11: a corrupt (non-JSON) config is rejected with a sanitized message that never quotes config content", async () => {
+  await writeFile(sourcePath, "# 协作原则\n", "utf8");
+  const configPath = path.join(paseoHome, "config.json");
+  // Invalid JSON whose parse error would normally echo a fragment containing a secret-like value.
+  const secretFragment = "api_key=SUPERSECRETVALUE1234567890abcdef";
+  const damaged = `{"daemon":{ ${secretFragment} ,, broken`;
+  await writeFile(configPath, damaged, "utf8");
+  await assert.rejects(
+    () => syncCollaborationPrompt({ source: sourcePath, paseoHome, noReload: true }),
+    (error) => {
+      assert.match(error.message, /不是合法 JSON/);
+      assert.ok(error.message.includes(configPath), error.message);
+      assert.ok(!error.message.includes(secretFragment), "must not echo config content");
+      assert.ok(!error.message.includes("SUPERSECRETVALUE"), "must not leak the secret fragment");
+      return true;
+    },
+  );
+  assert.equal(await readFile(configPath, "utf8"), damaged);
+  assert.deepEqual((await readdir(paseoHome)).sort(), ["config.json"]);
+});
+
 test("CLI exits 1 with a clear message for a non-object config root and leaves the file as is", async () => {
   await writeFile(sourcePath, "# CLI 测试\n", "utf8");
   const scriptPath = fileURLToPath(new URL("../scripts/sync-collaboration-prompt.mjs", import.meta.url));

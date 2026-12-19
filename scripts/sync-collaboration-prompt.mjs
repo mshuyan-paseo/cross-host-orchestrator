@@ -85,7 +85,17 @@ export async function syncCollaborationPrompt(options, deps = {}) {
 
   let cfg = {};
   if (await fileExists(configPath)) {
-    cfg = JSON.parse(await readFile(configPath, "utf8"));
+    const rawConfig = await readFile(configPath, "utf8");
+    // Dispatch 51-A G1-11: a JSON.parse SyntaxError echoes a fragment of the offending text, which
+    // could leak config content (potentially sensitive) into stderr. Catch it separately and throw a
+    // sanitized message that names the file but never quotes its contents.
+    try {
+      cfg = JSON.parse(rawConfig);
+    } catch {
+      throw new Error(
+        `${configPath} 不是合法 JSON；为避免改坏已有配置，已停止且未写入任何文件，请先手工检查或用 .bak 备份恢复。`,
+      );
+    }
     // A damaged file must be repaired by hand; spreading an array would turn it into a
     // different kind of damaged config, and a non-object root cannot hold daemon at all.
     if (!isPlainObject(cfg)) {

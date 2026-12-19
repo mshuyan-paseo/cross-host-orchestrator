@@ -80,7 +80,7 @@ function qItem(id, opts = {}) {
  * that externally controlled promise, so a test can land a stale rejection late.
  */
 function makeMockAgent(agentId, promote) {
-  const reg = { registered: false, failSubscribe: 0, syncThrowQueue: 0, syncThrowTimeline: 0, asyncFailSubscribe: 0, asyncRound: false, refreshGate: null };
+  const reg = { registered: false, failSubscribe: 0, syncThrowQueue: 0, syncThrowTimeline: 0, asyncFailSubscribe: 0, asyncRound: false, refreshGate: null, syncThrowRefresh: false };
   const queueListeners = new Set();
   const timelineListeners = new Set();
   const updateListeners = new Set();
@@ -92,17 +92,20 @@ function makeMockAgent(agentId, promote) {
       return snapshot.status;
     },
     current: () => snapshot,
-    refresh: async () => {
+    // Non-async so `reg.syncThrowRefresh` throws SYNCHRONOUSLY (the defensive contract G1-02 guards);
+    // every other path returns a promise exactly like the real 0.22.0 async refresh.
+    refresh: () => {
       if (reg.refreshGate) {
         const gate = reg.refreshGate;
         reg.refreshGate = null;
         return gate.promise;
       }
-      if (!reg.registered) throw new Error(`Unknown agent '${agentId}'`);
+      if (reg.syncThrowRefresh) throw new Error("sync refresh boom");
+      if (!reg.registered) return Promise.reject(new Error(`Unknown agent '${agentId}'`));
       if (reg.asyncRound) {
         return new Promise((_, reject) => setTimeout(() => reject(new Error(`Unknown agent '${agentId}'`)), 0));
       }
-      return { agent: snapshot };
+      return Promise.resolve({ agent: snapshot });
     },
     queue: {
       subscribe: (listener, options) => {
@@ -1530,5 +1533,83 @@ test("dispatch 47: a stale delayed refresh failure must not tear down a newer at
   controller.emitTimeline(toolGap());
   await flush();
   assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "the surviving attach still delivers");
+  harness.delivery.dispose();
+});
+
+// ---- Dispatch 51-A G1-02: zero unhandledRejection from the readyCheck/refresh establishment window ----
+
+test("G1-02: synchronous refresh throw + delayed ready rejection causes zero unhandledRejection and still tears down/retries", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const harness = createHarness({ log: () => {}, logError: () => {} });
+    const controller = harness.controller("agent-1");
+    controller.reg.registered = true;
+    controller.reg.asyncFailSubscribe = 1; // timeline.ready rejects on a macrotask
+    controller.reg.syncThrowRefresh = true; // refresh throws SYNCHRONOUSLY (defensive contract)
+    harness.track("agent-1");
+    await flush();
+    await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+    await settleReal(); // sync refresh throw tears down; delayed ready rejection lands afterwards
+    assert.equal(unhandled.length, 0, "no unhandledRejection from the readyCheck window");
+    assert.equal(controller.listeners().queue, 0, "torn down after the sync refresh failure");
+    harness.clock.advance(ATTACH_BACKOFF);
+    controller.reg.syncThrowRefresh = false; // next round succeeds
+    await settleReal();
+    assert.equal(controller.listeners().queue, 1, "re-attached after backoff");
+    harness.delivery.dispose();
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+  await settleReal();
+  assert.equal(unhandled.length, 0, "no late unhandledRejection after dispose");
+});
+
+// ---- Dispatch 51-A G1-03: a stale promote continuation must not pollute/block a newer round ----
+
+test("G1-03: a stale promote failure from a torn-down round does not block the new round's delivery", async () => {
+  let promoteGate;
+  const gate = new Promise((resolve) => { promoteGate = resolve; });
+  let promoteCalls = 0;
+  const records = [];
+  const harness = createHarness({
+    promote: async (agentId, messageId, behavior) => {
+      records.push({ agentId, messageId, behavior });
+      promoteCalls++;
+      if (promoteCalls === 1) { await gate; throw new Error("stale promote boom"); }
+      return { promoted: true };
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  // Generation 1: stuck item "a" -> promote #1 in flight (gated).
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(promoteCalls, 1, "promote #1 in flight");
+  // Tear generation 1 down and re-attach generation 2.
+  controller.emitTimeline({ agentId: "agent-1", event: { type: "error", error: "stream broke" } });
+  await flush();
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush();
+  assert.equal(controller.listeners().queue, 1, "generation 2 attached");
+  // Generation 2: a new stuck item "b" past grace.
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  controller.emitQueue({ held: false, items: [qItem("b", { seq: 2 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  // The stale promote #1 now fails BEFORE generation 2 attempts its interrupt.
+  promoteGate();
+  await flush();
+  controller.emitTimeline(toolGap("call-2"));
+  await flush();
+  const interrupts = records.filter((c) => c.behavior === "interrupt").map((c) => c.messageId);
+  assert.deepEqual(
+    interrupts,
+    ["a", "b"],
+    "the new round delivers b immediately; a stale-round retryTimer must not block it",
+  );
   harness.delivery.dispose();
 });
