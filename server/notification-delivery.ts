@@ -13,7 +13,6 @@ type PaseoAgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
 type PaseoAgentQueueState = Awaited<ReturnType<PaseoAgentHandle["queue"]["list"]>>;
 type PaseoAgentQueueItem = PaseoAgentQueueState["items"][number];
 type PaseoAgentTimelineEvent = Parameters<Parameters<PaseoAgentHandle["timeline"]["subscribe"]>[0]>[0];
-type PaseoAgentUpdate = Parameters<Parameters<PaseoAgentHandle["subscribe"]>[0]>[0];
 
 /**
  * Timely delivery of queued sub-session results to the cross-host controller (interrupt only).
@@ -382,20 +381,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     tryInterrupt(state);
   }
 
-  function onAgentUpdate(state: ControllerState, update: PaseoAgentUpdate): void {
-    if (state.disposed) return;
-    if (update.kind === "remove") {
-      untrack(state.agentId);
-      return;
-    }
-    state.running = update.agent.status === "running";
-    if (!state.running) {
-      perTurnCleanup(state);
-    } else {
-      evaluate(state);
-    }
-  }
-
   /** Tear down subscriptions and delivery timers; mark unattached so a re-attach can follow. */
   function teardownSubscriptions(state: ControllerState): void {
     state.attached = false;
@@ -491,10 +476,12 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       });
       registerCleanup(state, () => timelineSub());
       if (!state.attached) return;
-      registerCleanup(state, handle.subscribe((update) => {
-        if (state.attachGeneration === gen) onAgentUpdate(state, update);
-      }));
-      if (!state.attached) return;
+
+      // Dispatch 51-A G1-00: handle.subscribe() does NOT send a server subscription RPC — it only
+      // registers a local listener fed by paseo.agents.list({subscribe:{}}), which this plugin never
+      // calls, so onAgentUpdate would NEVER fire. state.running is therefore driven authoritatively by
+      // the agent.turn.before / agent.turn.after lifecycle hooks (and confirmed by refresh below);
+      // cleanup stays with agent.close.after / agent.archive.after. The dead subscription is removed.
 
       // Dispatch 47 (R1-1) + 51-A G1-02: establishment is confirmed by the REAL async answers, not by a
       // microtask. In the 0.22.0 client, ready rejection / refresh failure / queue onError arrive
@@ -512,9 +499,23 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
         if (state.attachGeneration === gen) onSubscriptionFailure(state, "timeline ready", error);
         return false;
       });
-      const refreshCheck = Promise.resolve().then(() => handle.refresh()).then(() => {
+      const refreshCheck = Promise.resolve().then(() => handle.refresh()).then((refetched) => {
         if (state.disposed || !state.attached || state.attachGeneration !== gen) return false;
-        state.running = handle.status === "running";
+        // G1-00: validate worker/child labels from the authoritative refresh and auto-untrack so a
+        // hot-reloaded worker/sub-session auto-registered at turn.before is never interrupted.
+        const labels = refetched?.agent?.labels ?? {};
+        const parentLabel = labels["paseo.parent-agent-id"];
+        if (
+          labels["orchestrator.role"] === "worker" ||
+          labels["dsh-orchestrator.role"] === "worker" ||
+          (typeof parentLabel === "string" && parentLabel.trim().length > 0)
+        ) {
+          untrack(state.agentId);
+          return false;
+        }
+        // Only CONFIRM running — never reset a turn.before-set true back to false on a transient idle
+        // (handle.subscribe never pushes, so the hooks are the authority; refresh may only raise it).
+        if (handle.status === "running") state.running = true;
         evaluate(state);
         return true;
       }, (error) => {
@@ -618,15 +619,33 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   hookRemovers.push(
     deps.addHook("agent.turn.before", async ({ agent }, context) => {
       deps.onControllerHook?.(context.paseo);
-      const state = controllers.get(agent.id);
-      if (state) attach(state);
+      let state = controllers.get(agent.id);
+      if (!state) {
+        // Dispatch 51-A G1-00: a plugin hot-reload clears the controllers Map; an old controller may
+        // enter turn.before WITHOUT an agent.open.before(reason=refresh) replay. Auto-register an
+        // eligible root session here (worker/sub-session labels are re-checked on attach's refresh).
+        if (!enabled() || agent.background || agent.parentAgentId) return;
+        trackController(agent.id, context.paseo);
+        state = controllers.get(agent.id);
+        if (!state) return;
+      }
+      // Authoritative lifecycle: a turn is starting NOW. handle.subscribe never pushes server updates,
+      // so the hook drives running (a lifecycle fact, independent of the delivery setting). Set running,
+      // attach (idempotent) and recompute deadlines immediately — regardless of whether this call just
+      // attached, so gap/force delivery never stalls. evaluate() itself gates delivery on enabled().
+      state.running = true;
+      attach(state);
+      evaluate(state);
     }),
   );
   hookRemovers.push(
     deps.addHook("agent.turn.after", async ({ agent }, context) => {
       deps.onControllerHook?.(context.paseo);
       const state = controllers.get(agent.id);
-      if (state) perTurnCleanup(state);
+      if (!state) return;
+      // Authoritative turn end: stop delivery and reset per-turn state (subscriptions stay attached).
+      state.running = false;
+      perTurnCleanup(state);
     }),
   );
   hookRemovers.push(

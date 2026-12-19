@@ -85,7 +85,7 @@ function makeMockAgent(agentId, promote) {
   const timelineListeners = new Set();
   const updateListeners = new Set();
   const counters = { queueSubscribe: 0, timelineSubscribe: 0 };
-  let snapshot = { id: agentId, provider: "antigravity", status: "idle" };
+  let snapshot = { id: agentId, provider: "antigravity", status: "idle", labels: {} };
   const handle = {
     id: agentId,
     get status() {
@@ -175,6 +175,15 @@ function makeMockAgent(agentId, promote) {
     emitUpdate: (update) => {
       for (const listener of [...updateListeners]) listener(update);
     },
+    // G1-00: handle.subscribe does NOT push server updates, so the module no longer subscribes to it;
+    // emitUpdate is inert. Tests drive running via agent.turn.before/turn.after hooks, and set the
+    // authoritative live status/labels here so attach's handle.refresh() observes them.
+    setLiveStatus: (status) => {
+      snapshot = { ...snapshot, status };
+    },
+    setLabels: (labels) => {
+      snapshot = { ...snapshot, labels };
+    },
     listeners: () => ({ queue: queueListeners.size, timeline: timelineListeners.size, update: updateListeners.size }),
   };
 }
@@ -245,9 +254,8 @@ async function runningController(harness, agentId) {
   harness.track(agentId);
   await flush();
   controller.reg.registered = true;
+  // G1-00: turn.before authoritatively sets running=true (handle.subscribe never pushes).
   await harness.fireHook("agent.turn.before", { agent: { id: agentId }, turnId: "t" });
-  await flush();
-  controller.emitUpdate({ kind: "upsert", agent: { id: agentId, provider: "antigravity", status: "running" } });
   await flush();
   return controller;
 }
@@ -412,7 +420,6 @@ test("attach failure tears down and re-attaches after the fixed backoff, then su
   harness.clock.advance(1);
   await flush();
   assert.equal(controller.listeners().queue, 1, "re-attached after the backoff");
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(GRACE);
@@ -467,12 +474,14 @@ test("turn end keeps subscriptions for the next turn", async () => {
   harness.delivery.dispose();
 });
 
-test("a non-controller turn.before does not attach", async () => {
+test("a background/child turn.before does not attach (G1-00 auto-register only covers eligible roots)", async () => {
   const harness = createHarness();
   await runningController(harness, "agent-1");
-  await harness.fireHook("agent.turn.before", { agent: { id: "other" }, turnId: "t" });
+  await harness.fireHook("agent.turn.before", { agent: { id: "other", background: true }, turnId: "t" });
+  await harness.fireHook("agent.turn.before", { agent: { id: "child", parentAgentId: "agent-1" }, turnId: "t" });
   await flush();
   assert.ok(!harness.refCalls.includes("other"));
+  assert.ok(!harness.refCalls.includes("child"));
   harness.delivery.dispose();
 });
 
@@ -691,7 +700,8 @@ test("idle controller is not intervened", async () => {
   controller.reg.registered = true;
   await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
   await flush();
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "idle" } });
+  // G1-00: running is driven by the lifecycle hooks, not handle.subscribe. Turn end => idle.
+  await harness.fireHook("agent.turn.after", { agent: { id: "agent-1" }, turnId: "t", outcome: { kind: "completed" } });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(200000);
@@ -979,7 +989,7 @@ test("settingsChanged: an idle controller keeps no delivery timers", async () =>
   controller.reg.registered = true;
   await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
   await flush();
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "idle" } });
+  await harness.fireHook("agent.turn.after", { agent: { id: "agent-1" }, turnId: "t", outcome: { kind: "completed" } });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.delivery.settingsChanged();
@@ -997,11 +1007,11 @@ test("a refresh open (immediateAttach) subscribes at once and delivers within th
   const harness = createHarness();
   const controller = harness.controller("agent-1");
   controller.reg.registered = true; // a refresh replays an already-registered session
+  controller.setLiveStatus("running"); // G1-00: refresh authoritatively confirms running
   harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true });
   await flush();
   assert.equal(controller.counters.queueSubscribe, 1, "refresh attaches without waiting for turn.before");
   assert.equal(controller.listeners().queue, 1);
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(GRACE);
@@ -1064,11 +1074,11 @@ test("a refresh open attaches a controller that is registered but not yet attach
   assert.equal(controller.counters.queueSubscribe, 0, "first open stays register-only");
   // The session is in fact registered and its turn already running when the refresh replay arrives.
   controller.reg.registered = true;
+  controller.setLiveStatus("running"); // G1-00: refresh authoritatively confirms running
   harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true });
   await flush();
   assert.equal(controller.counters.queueSubscribe, 1, "immediateAttach must attach the pending controller, not early-return");
   assert.equal(controller.listeners().queue, 1);
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(GRACE);
@@ -1282,9 +1292,8 @@ test("a synchronous queue.subscribe throw does not escape attach(); attached res
   await flush();
   // `attached` was reset to false: the retry could attach (a stuck `true` would have skipped it).
   assert.equal(controller.counters.queueSubscribe, 2, "exactly one re-attach after the backoff");
-  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 1 }, "fully attached after the retry");
+  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 0 }, "fully attached after the retry");
   assert.equal(harness.clock.pending(), 0, "the attach retry timer is consumed");
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(GRACE);
@@ -1298,6 +1307,7 @@ test("a synchronous throw during an immediateAttach open does not fail agent.ope
   const harness = createHarness();
   const controller = harness.controller("agent-1");
   controller.reg.registered = true; // a refresh replay targets an already-registered session
+  controller.setLiveStatus("running"); // G1-00: refresh authoritatively confirms running after recovery
   controller.reg.syncThrowQueue = 1;
   assert.doesNotThrow(
     () => harness.delivery.trackController("agent-1", harness.paseo, { immediateAttach: true }),
@@ -1310,8 +1320,7 @@ test("a synchronous throw during an immediateAttach open does not fail agent.ope
   harness.clock.advance(ATTACH_BACKOFF);
   await flush();
   assert.equal(controller.counters.queueSubscribe, 2, "the retry re-attached");
-  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 1 });
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 0 });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(GRACE);
@@ -1349,7 +1358,7 @@ test("a synchronous throw inside the attach-retry callback is contained and the 
   controller.reg.syncThrowQueue = 0;
   harness.clock.advance(ATTACH_BACKOFF);
   await flush();
-  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 1 }, "recovers once the host supports the queue again");
+  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 0 }, "recovers once the host supports the queue again");
   harness.delivery.dispose();
 });
 
@@ -1371,8 +1380,7 @@ test("a throw after a partial establishment releases the subscriptions that did 
   assert.ok(harness.clock.pending() > 0, "a re-attach is scheduled");
   harness.clock.advance(ATTACH_BACKOFF);
   await flush();
-  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 1 }, "exactly one attachment after recovery (no duplicate listener)");
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  assert.deepEqual(controller.listeners(), { queue: 1, timeline: 1, update: 0 }, "exactly one attachment after recovery (no duplicate listener)");
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(GRACE);
@@ -1526,7 +1534,6 @@ test("dispatch 47: a stale delayed refresh failure must not tear down a newer at
   assert.equal(controller.listeners().queue, 1, "the newer attach survives the stale rejection");
   assert.equal(errors.length, 1, "the stale rejection is not logged as a new failure");
   // Delivery still works on the surviving attach.
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
   controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
   await flush();
   harness.clock.advance(GRACE);
@@ -1595,8 +1602,7 @@ test("G1-03: a stale promote failure from a torn-down round does not block the n
   harness.clock.advance(ATTACH_BACKOFF);
   await flush();
   assert.equal(controller.listeners().queue, 1, "generation 2 attached");
-  // Generation 2: a new stuck item "b" past grace.
-  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  // Generation 2: a new stuck item "b" past grace (running already true from turn.before).
   controller.emitQueue({ held: false, items: [qItem("b", { seq: 2 })] });
   await flush();
   harness.clock.advance(GRACE);
@@ -1611,5 +1617,78 @@ test("G1-03: a stale promote failure from a torn-down round does not block the n
     ["a", "b"],
     "the new round delivers b immediately; a stale-round retryTimer must not block it",
   );
+  harness.delivery.dispose();
+});
+
+// ---- Dispatch 51-A G1-00: authoritative lifecycle hooks drive running (handle.subscribe never pushes) ----
+
+test("G1-00: turn.before/turn.after alone drive gap and 120s force insertion (no handle.subscribe pushes)", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  // No emitUpdate anywhere: only the lifecycle hooks drive running.
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "gap insertion driven by turn.before running");
+  controller.emitQueue({ held: false, items: [qItem("b", { seq: 2 })] });
+  await flush();
+  harness.clock.advance(120000);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a", "b"], "120s force insertion driven by hooks");
+  await harness.fireHook("agent.turn.after", { agent: { id: "agent-1" }, turnId: "t", outcome: { kind: "completed" } });
+  controller.emitQueue({ held: false, items: [qItem("c", { seq: 3 })] });
+  await flush();
+  harness.clock.advance(200000);
+  controller.emitTimeline(toolGap("call-2"));
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a", "b"], "turn.after stops further delivery");
+  harness.delivery.dispose();
+});
+
+test("G1-00: a hot-reloaded controller entering turn.before without open.before is auto-registered and delivers", async () => {
+  const harness = createHarness();
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = true;
+  // Hot reload: controllers Map is empty (no track / open.before replay). turn.before arrives directly.
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "auto-registered and attached at turn.before");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "queued notice delivered after hot-reload auto-register");
+  harness.delivery.dispose();
+});
+
+test("G1-00: worker/sub-session turn.before is never tracked or interrupted", async () => {
+  const harness = createHarness();
+  // Sub-session via parentAgentId: filtered at the turn.before pre-check.
+  const child = harness.controller("child-1");
+  child.reg.registered = true;
+  await harness.fireHook("agent.turn.before", { agent: { id: "child-1", background: false, parentAgentId: "root-1" }, turnId: "t" });
+  await flush();
+  assert.equal(child.counters.queueSubscribe, 0, "sub-session not attached");
+  assert.ok(!harness.refCalls.includes("child-1"), "sub-session never resolved");
+  // Worker via label (no parentAgentId): auto-registered then untracked on the refresh labels check.
+  const worker = harness.controller("worker-1");
+  worker.reg.registered = true;
+  worker.setLabels({ "orchestrator.role": "worker" });
+  await harness.fireHook("agent.turn.before", { agent: { id: "worker-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  worker.emitQueue({ held: false, items: [qItem("w", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(200000);
+  worker.emitTimeline({ agentId: "worker-1", event: { type: "timeline", item: { type: "tool_call", callId: "c", name: "pwsh", status: "completed", detail: { type: "shell", command: "x" }, error: null }, provider: "antigravity" } });
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "worker/sub-session never interrupted");
   harness.delivery.dispose();
 });
