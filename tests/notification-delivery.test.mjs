@@ -3,6 +3,12 @@ import { test } from "node:test";
 import { createNotificationDelivery } from "../server/notification-delivery.ts";
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+// Lets real macrotask timers (setTimeout-0 establishment failures) land, then drains microtasks.
+const settleReal = async () => {
+  for (let i = 0; i < 4; i++) await flush();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let i = 0; i < 4; i++) await flush();
+};
 const GRACE = 3000;
 const BACKOFF = 5000;
 const ATTACH_BACKOFF = 5000;
@@ -67,9 +73,14 @@ function qItem(id, opts = {}) {
  * `agentQueue(id)` → `assertAgentMessageQueueSupported()` throws before `store.subscribe`);
  * `reg.syncThrowTimeline` does the same for `timeline.subscribe` after the queue subscription
  * already succeeded (CH-R3-2).
+ * `reg.asyncFailSubscribe` forces N rounds of ASYNC establishment failure (dispatch 47): the
+ * queue subscription registers normally, but `timeline.ready` and `refresh()` reject on a real
+ * setTimeout(0) macrotask — the timing of a real RPC failure, which lands AFTER any microtask
+ * queued at the end of attach. `reg.refreshGate` ({ promise }) makes the NEXT refresh() return
+ * that externally controlled promise, so a test can land a stale rejection late.
  */
 function makeMockAgent(agentId, promote) {
-  const reg = { registered: false, failSubscribe: 0, syncThrowQueue: 0, syncThrowTimeline: 0 };
+  const reg = { registered: false, failSubscribe: 0, syncThrowQueue: 0, syncThrowTimeline: 0, asyncFailSubscribe: 0, asyncRound: false, refreshGate: null };
   const queueListeners = new Set();
   const timelineListeners = new Set();
   const updateListeners = new Set();
@@ -82,7 +93,15 @@ function makeMockAgent(agentId, promote) {
     },
     current: () => snapshot,
     refresh: async () => {
+      if (reg.refreshGate) {
+        const gate = reg.refreshGate;
+        reg.refreshGate = null;
+        return gate.promise;
+      }
       if (!reg.registered) throw new Error(`Unknown agent '${agentId}'`);
+      if (reg.asyncRound) {
+        return new Promise((_, reject) => setTimeout(() => reject(new Error(`Unknown agent '${agentId}'`)), 0));
+      }
       return { agent: snapshot };
     },
     queue: {
@@ -92,6 +111,9 @@ function makeMockAgent(agentId, promote) {
           reg.syncThrowQueue--;
           throw new Error("Update the host to view or manage an agent's message queue.");
         }
+        // Mark this attach round async-failing BEFORE timeline.subscribe/refresh run (attach order).
+        reg.asyncRound = reg.asyncFailSubscribe > 0;
+        if (reg.asyncRound) reg.asyncFailSubscribe--;
         if (!reg.registered || reg.failSubscribe > 0) {
           if (reg.failSubscribe > 0) reg.failSubscribe--;
           const error = new Error(`Unknown agent '${agentId}'`);
@@ -113,6 +135,13 @@ function makeMockAgent(agentId, promote) {
         }
         const unsubscribe = () => timelineListeners.delete(handler);
         unsubscribe.release = async () => unsubscribe();
+        if (reg.asyncRound) {
+          // Establishment fails on a macrotask, like a real RPC answer (dispatch 47).
+          const error = new Error(`Unknown agent '${agentId}'`);
+          const asyncUnsub = () => {};
+          asyncUnsub.ready = new Promise((_, reject) => setTimeout(() => reject(error), 0));
+          return asyncUnsub;
+        }
         if (!reg.registered || reg.failSubscribe > 0) {
           const error = new Error(`Unknown agent '${agentId}'`);
           unsubscribe.ready = Promise.reject(error);
@@ -1433,5 +1462,73 @@ test("onControllerHook tap fires on turn.before/turn.after/archive.after with th
   await harness.fireHook("agent.close.after", { agent: { id: "agent-1" } });
   await flush();
   assert.equal(calls.length, 3, "close.after does not tap");
+  harness.delivery.dispose();
+});
+
+// ---- Dispatch 47 §2 (R1-1): attach recovery must be confirmed by ASYNC establishment results ----
+
+test("dispatch 47: 25 async establishment failures log zero attach-recovered lines and throttle failures to 3", async () => {
+  const logs = [];
+  const errors = [];
+  const harness = createHarness({ log: (l) => logs.push(l), logError: (l) => errors.push(l) });
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  controller.reg.asyncFailSubscribe = 25; // rounds 1..25 fail on macrotask timers, round 26 succeeds
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await settleReal(); // failure 1 (streak 1 -> log 1)
+  for (let i = 0; i < 24; i++) {
+    harness.clock.advance(ATTACH_BACKOFF);
+    await settleReal(); // failures 2..25
+  }
+  assert.equal(errors.length, 3, "failure logs throttled to streak 1, 10 and 20");
+  assert.equal(
+    logs.filter((l) => l.includes("attach recovered")).length,
+    0,
+    "no spurious attach-recovered while every round fails asynchronously",
+  );
+  harness.clock.advance(ATTACH_BACKOFF);
+  await settleReal(); // round 26: ready AND refresh both resolve
+  assert.equal(controller.listeners().queue, 1, "eventually re-attached");
+  const recovered = logs.filter((l) => l.includes("attach recovered"));
+  assert.equal(recovered.length, 1, "exactly one recovery line after true establishment");
+  assert.match(recovered[0], /after 25 failure\(s\)/, "the recovery line reports the full streak");
+  harness.delivery.dispose();
+});
+
+test("dispatch 47: a stale delayed refresh failure must not tear down a newer attach", async () => {
+  const logs = [];
+  const errors = [];
+  const harness = createHarness({ log: (l) => logs.push(l), logError: (l) => errors.push(l) });
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = true;
+  let rejectStale;
+  const stale = new Promise((_, reject) => { rejectStale = reject; });
+  controller.reg.refreshGate = { promise: stale }; // generation 1's refresh stays pending
+  harness.track("agent-1");
+  await flush();
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  // A live timeline error tears generation 1 down and arms the fixed-backoff re-attach.
+  controller.emitTimeline({ agentId: "agent-1", event: { type: "error", error: "stream broke" } });
+  await flush();
+  assert.equal(errors.length, 1);
+  harness.clock.advance(ATTACH_BACKOFF);
+  await settleReal(); // generation 2 attaches successfully (the gate was consumed by gen 1)
+  assert.equal(controller.listeners().queue, 1, "generation 2 is attached");
+  // Generation 1's refresh rejection arrives AFTER generation 2 established.
+  rejectStale(new Error("stale refresh failure"));
+  await settleReal();
+  assert.equal(controller.listeners().queue, 1, "the newer attach survives the stale rejection");
+  assert.equal(errors.length, 1, "the stale rejection is not logged as a new failure");
+  // Delivery still works on the surviving attach.
+  controller.emitUpdate({ kind: "upsert", agent: { id: "agent-1", provider: "antigravity", status: "running" } });
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "the surviving attach still delivers");
   harness.delivery.dispose();
 });

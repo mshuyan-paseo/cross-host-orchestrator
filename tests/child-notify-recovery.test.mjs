@@ -913,3 +913,226 @@ test("finding 7: dedup storage save failure logs once per failure streak, not pe
   assert.match(saveErrors[0], /disk write failed/);
   h.recovery.dispose();
 });
+
+// ---- Dispatch 47 §1: an in-flight recovery must never swallow a newer episode (episodeSeq) ----
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+test("dispatch 47: an ok result from an in-flight recovery must not clear a newer episode scheduled during it", async () => {
+  const h = makeHarness({
+    children: [child("c1", { status: "running" })],
+    timelines: { c2: timeline(BASE + 7_500, "second outage result", "turn-2") },
+    mergeWindowSeconds: 5,
+  });
+  const remote = await h.local.hosts.client(REMOTE);
+  let listCalls = 0;
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  const originalList = remote.agents.list;
+  remote.agents.list = async (args) => {
+    listCalls++;
+    if (listCalls === 1) {
+      await gate;
+      // Snapshot of the FIRST outage: c2 does not exist yet.
+      return { entries: [{ agent: child("c1", { status: "running" }) }], pageInfo: { hasMore: false } };
+    }
+    return originalList(args);
+  };
+  await start(h);
+  h.clock.advance(1000);
+  const td1 = h.clock.now();
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // merge window fires; recovery #1 blocks on the gate
+  assert.equal(listCalls, 1, "recovery #1 is in flight");
+  assert.equal(h.sent.length, 0);
+  // Same host drops offline again and reconnects WHILE recovery #1 is in flight.
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.children.push(child("c2", { status: "idle", updatedAt: iso(BASE + 7_500) }));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 4000))); // re-arms the merge window for episode 2
+  releaseGate();
+  await settle(); // recovery #1 returns ok — its result belongs to the OLD episode
+  assert.equal(h.sent.length, 1, "recovery #1 delivered its own old-episode snapshot");
+  await fireRecovery(h); // episode 2's window must still fire
+  assert.equal(h.sent.length, 2, "the newer episode is not swallowed by the stale ok");
+  assert.match(h.sent[1].text, /c2/);
+  assert.match(h.sent[1].text, /second outage result/);
+  const summaries = h.logs.filter((l) => l.includes("[child-notify-recovery] host="));
+  assert.equal(summaries.length, 2, "both episodes ran a recovery");
+  assert.match(summaries[1], new RegExp(escapeRe(iso(td1))), "episode 2 keeps the earliest Td");
+  h.recovery.dispose();
+});
+
+test("dispatch 47: an ok result arriving while the host is still offline keeps pendingTd for the reconnect", async () => {
+  const h = makeHarness({ children: [], mergeWindowSeconds: 5 });
+  const remote = await h.local.hosts.client(REMOTE);
+  let listCalls = 0;
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  const originalList = remote.agents.list;
+  remote.agents.list = async (args) => {
+    listCalls++;
+    if (listCalls === 1) {
+      await gate;
+      return { entries: [], pageInfo: { hasMore: false } }; // first outage saw no children
+    }
+    return originalList(args);
+  };
+  await start(h);
+  h.clock.advance(1000);
+  const td1 = h.clock.now();
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // recovery #1 in flight (empty snapshot)
+  assert.equal(h.sent.length, 0);
+  // Host drops offline again and STAYS offline while recovery #1 finishes.
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.children.push(child("c1", { status: "running" }));
+  releaseGate();
+  await settle(); // recovery #1 ok — must NOT clear pendingTd
+  assert.equal(h.sent.length, 0);
+  // Reconnect with the SAME connectedAt: the connectedAt fallback cannot arm anything;
+  // only the preserved pendingTd can trigger the second recovery.
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1, "the preserved episode recovers after reconnect");
+  assert.match(h.sent[0].text, /c1/);
+  const summaries = h.logs.filter((l) => l.includes("[child-notify-recovery] host="));
+  assert.match(summaries.at(-1), new RegExp(escapeRe(iso(td1))), "the reconnect recovery keeps the earliest Td");
+  h.recovery.dispose();
+});
+
+test("dispatch 47: a stale failed result at the attempt cap must not give up a newer episode", async () => {
+  const h = makeHarness({ children: [child("c1", { status: "running" })], mergeWindowSeconds: 5 });
+  const remote = await h.local.hosts.client(REMOTE);
+  let listCalls = 0;
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  remote.agents.list = async () => {
+    listCalls++;
+    if (listCalls <= 3) throw new Error("simulated transient list failure");
+    if (listCalls === 4) {
+      await gate;
+      throw new Error("simulated transient list failure 4");
+    }
+    return { entries: [{ agent: child("c1", { status: "running" }) }], pageInfo: { hasMore: false } };
+  };
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // attempt 1 fails
+  h.clock.advance(15_000); await settle(); // attempt 2 fails
+  h.clock.advance(15_000); await settle(); // attempt 3 fails; retry #4 armed
+  assert.equal(h.sent.length, 0);
+  assert.ok(!h.errors.some((l) => l.includes("giving up")));
+  h.clock.advance(15_000); await settle(); // attempt 4 in flight (gated), attempts=3
+  assert.equal(listCalls, 4);
+  // New episode takes over while attempt 4 is in flight: offline, then the stale
+  // failure lands, then reconnect with the SAME connectedAt (no fallback rescue).
+  h.drive(directory("offline", null));
+  releaseGate();
+  await settle(); // attempt 4 fails — stale; must not consume/give up the new episode
+  assert.ok(!h.errors.some((l) => l.includes("giving up")), "the stale cap failure must not give up the new episode");
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1, "the newer episode still recovers");
+  assert.match(h.sent[0].text, /c1/);
+  h.recovery.dispose();
+});
+
+test("dispatch 47 anchor: a busy re-arm never overwrites a newer episode's merge timer", async () => {
+  // Regression anchor (passes before and after the fix): contention re-arms must be
+  // cancellable by a newer episode, and the newer episode must deliver exactly once.
+  const clock = createClock();
+  const sent = [];
+  const settings = {
+    ...DEFAULT_CROSS_HOST_SETTINGS,
+    childNotifyRecoveryEnabled: true,
+    childNotifyRecoveryMergeWindowSeconds: 5,
+    childNotifyRecoveryPollSeconds: 15,
+  };
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  const remoteFor = (children, slow) => ({
+    agents: {
+      list: async () => {
+        if (slow) await gate;
+        return { entries: children.map((agent) => ({ agent })), pageInfo: { hasMore: false } };
+      },
+      ref: () => ({ timeline: { refetch: async () => ({ entries: [] }) } }),
+    },
+    dispose: async () => {},
+  });
+  const remotes = {
+    "srv-slow": remoteFor([child("slow-c1", { status: "running" })], true),
+    "srv-fast": remoteFor([child("fast-c2", { status: "running" })], false),
+  };
+  const row = (serverId, label, status, connectedAt) => ({ ...hostRow(status, connectedAt), serverId, label });
+  const dirBoth = (status, connectedAt) => ({
+    self: { serverId: LOCAL, label: "cage" },
+    hosts: [row("srv-slow", "slow", status, connectedAt), row("srv-fast", "fast", status, connectedAt)],
+  });
+  // Phase 2: slow stays online (unchanged connectedAt); only fast flaps.
+  const dirFast = (fastStatus, fastConnectedAt) => ({
+    self: { serverId: LOCAL, label: "cage" },
+    hosts: [row("srv-slow", "slow", "online", iso(BASE + 2000)), row("srv-fast", "fast", fastStatus, fastConnectedAt)],
+  });
+  let currentDir = dirBoth("online", iso(BASE));
+  const local = {
+    hosts: {
+      list: async () => currentDir,
+      observe: () => ({ ready: new Promise(() => {}), subscribe: () => () => {}, release: async () => {} }),
+      client: async (serverId) => remotes[serverId],
+    },
+    agents: {
+      ref: (id) => ({
+        refresh: async () => ({ agent: { id, status: "idle", archivedAt: null } }),
+        send: async (text, options) => { sent.push({ parentId: id, text, options }); },
+      }),
+    },
+  };
+  const recovery = createChildNotifyRecovery({
+    getSettings: () => settings,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    storage: { load: async () => ({}), save: async () => {} },
+    log: () => {},
+    logError: () => {},
+  });
+  const drive = (dir) => { currentDir = dir; recovery.ingestDirectory(dir); };
+  recovery.attach(local);
+  await settle();
+  clock.advance(1000);
+  drive(dirBoth("offline", null));
+  clock.advance(1000);
+  drive(dirBoth("online", iso(BASE + 2000)));
+  clock.advance(5000); // slow grabs the lock; fast returns busy and re-arms 15s
+  await settle();
+  assert.equal(sent.length, 0, "slow holds the lock; fast is busy");
+  // A NEW fast episode supersedes the busy re-arm: offline, then online again.
+  drive(dirFast("offline", null));
+  clock.advance(1000);
+  drive(dirFast("online", iso(BASE + 8000)));
+  releaseGate();
+  await settle(); // slow delivers; fast's old busy timer was cancelled by scheduleRecovery
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /slow-c1/);
+  clock.advance(5000); // the NEW fast episode's merge window fires
+  await settle();
+  assert.equal(sent.length, 2, "fast delivers exactly once via the newer episode");
+  assert.match(sent[1].text, /fast-c2/);
+  clock.advance(30_000);
+  await settle();
+  assert.equal(sent.length, 2, "no duplicate delivery from a stale busy re-arm");
+  recovery.dispose();
+});
