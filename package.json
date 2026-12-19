@@ -19,5 +19,11 @@
     "react-test-renderer": "19.1.0",
     "typescript": "^5.9.3",
     "zod": "4.6.7"
+  },
+  "paseoGates": {
+    "sanitizers": [
+      "describeError",
+      "redactSecrets"
+    ]
   }
 }
