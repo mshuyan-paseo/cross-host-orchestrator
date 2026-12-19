@@ -7,6 +7,7 @@ import {
 import { buildCrossHostPrompt, shouldInjectCrossHostOrchestrator } from "./shared/prompt.ts";
 import { createListTargetProjectsTool } from "./server/target-projects-tool.ts";
 import { createNotificationDelivery } from "./server/notification-delivery.ts";
+import { createChildNotifyRecovery } from "./server/child-notify-recovery.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -30,12 +31,19 @@ export default function contribute(server: PluginServerContext) {
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
   });
 
+  const childNotifyRecovery = createChildNotifyRecovery({
+    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
+  });
+
   const unsubscribe = settings.subscribe((next) => {
     seenSubscribeUpdate = true;
     updateState(next);
     // CH-L2 (C6): saved settings apply immediately — recompute pending force deadlines / flush
     // already-due deliveries instead of waiting for the next queue/timeline event.
-    if (next.status === "ready") notificationDelivery.settingsChanged();
+    if (next.status === "ready") {
+      notificationDelivery.settingsChanged();
+      childNotifyRecovery.settingsChanged();
+    }
   });
 
   const readyPromise = settings.read().then(
@@ -53,6 +61,8 @@ export default function contribute(server: PluginServerContext) {
 
   const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     await readyPromise;
+    // Capture the plugin PaseoApi once to watch host recovery; independent of injection filtering.
+    childNotifyRecovery.attach(paseo);
     if (disposed || state.status !== "ready") return;
     if (!shouldInjectCrossHostOrchestrator(request, state.values)) return;
     // CH-D1: only a refresh replay of an already-registered session attaches immediately (covers
@@ -84,5 +94,6 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     removeHook();
     notificationDelivery.dispose();
+    childNotifyRecovery.dispose();
   };
 }

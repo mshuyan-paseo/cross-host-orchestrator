@@ -28,6 +28,9 @@ export const crossHostOrchestratorSettingsSchema = z.object({
   extraNotes: z.string().max(4000).default(""),
   notificationDeliveryEnabled: z.boolean().default(true),
   notificationForceWaitSeconds: z.number().int().min(10).max(3600).default(120),
+  childNotifyRecoveryEnabled: z.boolean().default(true),
+  childNotifyRecoveryMergeWindowSeconds: z.number().int().min(5).max(600).default(30),
+  childNotifyRecoveryPollSeconds: z.number().int().min(5).max(15).default(10),
 });
 
 export const crossHostOrchestratorSettings = defineSettings({
@@ -86,6 +89,16 @@ const FIELD_LABELS: Record<string, string> = {
   remotePrefix: "远端前缀",
   notificationDeliveryEnabled: "子会话结果及时投递",
   notificationForceWaitSeconds: "强制投递等待秒数",
+  childNotifyRecoveryEnabled: "中继恢复补发子会话通知",
+  childNotifyRecoveryMergeWindowSeconds: "重复合并窗口秒数",
+  childNotifyRecoveryPollSeconds: "主机状态轮询间隔秒数",
+};
+
+/** Integer-second fields with a min/max range, for precise validation messages. */
+const SECOND_RANGE_FIELDS: Record<string, { min: number; max: number }> = {
+  notificationForceWaitSeconds: { min: 10, max: 3600 },
+  childNotifyRecoveryMergeWindowSeconds: { min: 5, max: 600 },
+  childNotifyRecoveryPollSeconds: { min: 5, max: 15 },
 };
 
 interface DraftIssue {
@@ -102,14 +115,15 @@ interface DraftIssue {
 function describeIssue(issue: DraftIssue): string {
   const key = String(issue.path[issue.path.length - 1] ?? "");
   const label = FIELD_LABELS[key] ?? key;
-  if (key === "notificationForceWaitSeconds") {
+  const range = SECOND_RANGE_FIELDS[key];
+  if (range) {
     switch (issue.code) {
       case "too_small":
-        return `${label}不能小于 ${String(issue.minimum)} 秒`;
+        return `${label}不能小于 ${String(issue.minimum ?? range.min)} 秒`;
       case "too_big":
-        return `${label}不能大于 ${String(issue.maximum)} 秒`;
+        return `${label}不能大于 ${String(issue.maximum ?? range.max)} 秒`;
       default:
-        return `${label}必须是 ${String(issue.minimum ?? 10)}–${String(issue.maximum ?? 3600)} 的整数秒数`;
+        return `${label}必须是 ${String(range.min)}–${String(range.max)} 的整数秒数`;
     }
   }
   switch (issue.code) {

@@ -1,0 +1,514 @@
+import type { AgentToolContext } from "@getpaseo/plugin/server";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
+
+/**
+ * Relay-recovery child notification re-delivery (dispatch 39 / R15).
+ *
+ * Root cause being mitigated (report-38): a Paseo 0.22.0 durable remote-subscription watch can go
+ * silently deaf when its host link drops while the watch has no in-flight RPC, so a child's finish
+ * notification is never enqueued and the subscription is never cleaned on archive. This module does
+ * NOT touch Paseo internals or the durable subscription store. When a connected host recovers from
+ * an offline episode, it lists that host's child sessions whose parent lives on THIS daemon,
+ * classifies them, and delivers ONE aggregate message per local parent so the parent can act:
+ *   A completed during/after the outage  -> re-delivered completion notice (with last reply excerpt)
+ *   B still running                      -> parent rebuilds the subscription (unsubscribe+subscribe)
+ *   C archived                           -> parent unsubscribes (cleans residue)
+ *   D idle since before the outage       -> parent rebuilds the subscription
+ *
+ * Capability premises verified against @getpaseo/plugin + @getpaseo/client 0.22.0 (see report-39 §1):
+ *   - hosts.observe() / hosts.list() expose host status + connectedAt (event-driven, read-only).
+ *   - hosts.client(serverId).agents.list({filter:{labels,includeArchived,includeBackground}}) lists
+ *     remote children incl. archived; snapshot carries status/updatedAt/archivedAt/labels.
+ *   - agents.ref(id).send(text,{sourceAgentId,activeTurnBehavior}) delivers to a local parent; an
+ *     idle parent starts a new turn, a running parent queues. Carrying a child sourceAgentId makes
+ *     the item agent-sourced so the existing notification-delivery promotes it mid-turn.
+ *   - The plugin SDK exposes NO durable-subscription rebuild API, so B/C/D are instructions to the
+ *     parent, not performed here.
+ *
+ * No timed heartbeat wakes any session: the poll only reads the local hosts directory; the only
+ * wake is the intended recovery message to a parent that actually has affected children.
+ */
+
+type PaseoApiLike = AgentToolContext["paseo"];
+type HostDirectoryLike = Awaited<ReturnType<PaseoApiLike["hosts"]["list"]>>;
+type HostRowLike = HostDirectoryLike["hosts"][number];
+type AgentListResultLike = Awaited<ReturnType<PaseoApiLike["agents"]["list"]>>;
+type AgentEntryLike = AgentListResultLike["entries"][number];
+type AgentSnapshotLike = AgentEntryLike["agent"];
+type AgentHandleLike = ReturnType<PaseoApiLike["agents"]["ref"]>;
+type TimelineRefetchResultLike = Awaited<ReturnType<AgentHandleLike["timeline"]["refetch"]>>;
+type SendOptionsLike = NonNullable<Parameters<AgentHandleLike["send"]>[1]>;
+
+/** Parent-address label keys; mirrors @getpaseo/protocol/agent-labels (hardcoded to respect the SDK import boundary). */
+const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
+const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+
+const RECOVERY_MARKER = "[cross-host-orchestrator] 中继恢复补发";
+const LIST_PAGE_LIMIT = 200;
+const LIST_PAGE_CAP = 50;
+const REPLY_EXCERPT_LIMIT = 400;
+/** Dedup records older than this are pruned; the store is also capped. */
+const DEDUP_TTL_MS = 7 * 24 * 3600 * 1000;
+const DEDUP_MAX_ENTRIES = 2000;
+
+export type RecoveryCategory = "A" | "B" | "C" | "D";
+
+export interface ClassifiedChild {
+  id: string;
+  title: string | null;
+  status: string;
+  category: RecoveryCategory;
+  /** For A: the token identifying the completed turn (turnId or last-turn-end ISO). */
+  turnToken?: string;
+  /** For A: truncated last assistant reply, when readable. */
+  replyExcerpt?: string;
+}
+
+export interface ChildNotifyRecoveryDeps {
+  getSettings: () => CrossHostOrchestratorSettingsValues;
+  /** Injectable clock/timers for deterministic tests (same convention as notification-delivery). */
+  now?: () => number;
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  /** Dedup persistence; defaults to a JSON file under $PASEO_HOME/plugin-data. */
+  storage?: DedupStorage;
+  /** One stdout line per trigger; must not contain credentials. */
+  log?: (line: string) => void;
+}
+
+export interface DedupStorage {
+  load(): Promise<Record<string, number>>;
+  save(records: Record<string, number>): Promise<void>;
+}
+
+export interface ChildNotifyRecovery {
+  /** Idempotent: capture the plugin PaseoApi (from a hook context) and start watching. */
+  attach(paseo: PaseoApiLike): void;
+  settingsChanged(): void;
+  dispose(): void;
+  /** Exposed for tests: feed a host directory snapshot through the transition detector. */
+  ingestDirectory(directory: HostDirectoryLike): void;
+}
+
+interface HostWatch {
+  serverId: string;
+  label: string | null;
+  lastConnectedAt: string | null;
+  /** Earliest observed offline time (ms) of the current merged outage episode; null when none. */
+  pendingTd: number | null;
+  timer: unknown | null;
+  /** Observed online at least once since attach; gates out startup catch-up. */
+  seenOnline: boolean;
+}
+
+function defaultStorageFolder(): string {
+  return join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "plugin-data", "cross-host-orchestrator");
+}
+
+export function createFileDedupStorage(folder: string = defaultStorageFolder()): DedupStorage {
+  const file = join(folder, "child-notify-recovery.json");
+  return {
+    async load() {
+      try {
+        const parsed = JSON.parse(await readFile(file, "utf8")) as { records?: Record<string, number> };
+        return parsed && typeof parsed.records === "object" && parsed.records !== null ? parsed.records : {};
+      } catch {
+        return {};
+      }
+    },
+    async save(records) {
+      await mkdir(folder, { recursive: true });
+      const temporary = `${file}.${process.pid}.tmp`;
+      await writeFile(temporary, JSON.stringify({ version: 1, records }), "utf8");
+      await rename(temporary, file);
+    },
+  };
+}
+
+function parseMs(iso: string | null | undefined): number | null {
+  if (typeof iso !== "string" || iso.length === 0) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function excerpt(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length <= REPLY_EXCERPT_LIMIT ? trimmed : `${trimmed.slice(0, REPLY_EXCERPT_LIMIT)}…`;
+}
+
+/** Latest turn end (ms) + last assistant reply + turn token from a tail/wholeTurns timeline page. */
+function readLastTurn(page: TimelineRefetchResultLike): { endMs: number | null; reply: string | null; turnId: string | null } {
+  const entries = Array.isArray(page?.entries) ? page.entries : [];
+  let endMs: number | null = null;
+  let reply: string | null = null;
+  let turnId: string | null = null;
+  for (const entry of entries) {
+    const ms = parseMs((entry as { timestamp?: string }).timestamp);
+    if (ms !== null && (endMs === null || ms > endMs)) endMs = ms;
+    const item = (entry as { item?: { type?: string; text?: string } }).item;
+    if (item && item.type === "assistant_message" && typeof item.text === "string") reply = item.text;
+    const tid = (entry as { turnId?: string }).turnId;
+    if (typeof tid === "string" && tid.length > 0) turnId = tid;
+  }
+  return { endMs, reply, turnId };
+}
+
+export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildNotifyRecovery {
+  const now = deps.now ?? (() => Date.now());
+  const setTimer = deps.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
+  const clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const storage = deps.storage ?? createFileDedupStorage();
+  const log = deps.log ?? ((line) => process.stdout.write(`${line}\n`));
+
+  let paseo: PaseoApiLike | null = null;
+  let selfServerId: string | null = null;
+  let started = false;
+  let disposed = false;
+  let pollTimer: unknown | null = null;
+  let hostsSubscription: { release(): Promise<void> } | null = null;
+  let running = false;
+  const watches = new Map<string, HostWatch>();
+  let dedup: Record<string, number> = {};
+  let dedupLoaded = false;
+
+  const enabled = () => deps.getSettings().childNotifyRecoveryEnabled === true;
+  const mergeWindowMs = () => Math.max(1, deps.getSettings().childNotifyRecoveryMergeWindowSeconds) * 1000;
+  const pollMs = () => Math.max(1, deps.getSettings().childNotifyRecoveryPollSeconds) * 1000;
+
+  async function ensureDedupLoaded(): Promise<void> {
+    if (dedupLoaded) return;
+    dedup = await storage.load().catch(() => ({}));
+    dedupLoaded = true;
+  }
+
+  function pruneDedup(): void {
+    const cutoff = now() - DEDUP_TTL_MS;
+    const entries = Object.entries(dedup).filter(([, at]) => at >= cutoff);
+    entries.sort((a, b) => b[1] - a[1]);
+    dedup = Object.fromEntries(entries.slice(0, DEDUP_MAX_ENTRIES));
+  }
+
+  async function persistDedup(): Promise<void> {
+    pruneDedup();
+    await storage.save(dedup).catch(() => undefined);
+  }
+
+  function cancelRecoveryTimer(watch: HostWatch): void {
+    if (watch.timer !== null) {
+      clearTimer(watch.timer);
+      watch.timer = null;
+    }
+  }
+
+  function scheduleRecovery(watch: HostWatch, td: number): void {
+    cancelRecoveryTimer(watch);
+    watch.pendingTd = td;
+    watch.timer = setTimer(() => {
+      watch.timer = null;
+      const episodeTd = watch.pendingTd;
+      watch.pendingTd = null;
+      if (episodeTd !== null) void runRecovery(watch, episodeTd);
+    }, mergeWindowMs());
+  }
+
+  /** Transition detector shared by the observe stream and the poll safety net. */
+  function ingestDirectory(directory: HostDirectoryLike): void {
+    if (disposed || !enabled() || !directory) return;
+    if (typeof directory.self?.serverId === "string") selfServerId = directory.self.serverId;
+    const present = new Set<string>();
+    for (const row of directory.hosts ?? []) {
+      const serverId = row.serverId;
+      if (typeof serverId !== "string" || serverId.length === 0 || serverId === selfServerId) continue;
+      present.add(serverId);
+      let watch = watches.get(serverId);
+      if (!watch) {
+        watch = { serverId, label: row.label ?? null, lastConnectedAt: null, pendingTd: null, timer: null, seenOnline: false };
+        watches.set(serverId, watch);
+      }
+      watch.label = row.label ?? watch.label;
+      if (row.status === "online") {
+        const connectedAt = typeof row.connectedAt === "string" ? row.connectedAt : null;
+        if (watch.pendingTd !== null) {
+          // Recovering from a witnessed outage; (re)arm the merge window with the earliest offline time.
+          scheduleRecovery(watch, watch.pendingTd);
+        } else if (watch.seenOnline && watch.lastConnectedAt && connectedAt && connectedAt !== watch.lastConnectedAt) {
+          // Reconnected without a witnessed offline frame: fall back to the previous connectedAt as Td.
+          const td = parseMs(watch.lastConnectedAt);
+          if (td !== null) scheduleRecovery(watch, td);
+        }
+        watch.seenOnline = true;
+        if (connectedAt) watch.lastConnectedAt = connectedAt;
+      } else {
+        // Only arm an outage after we have seen the host online (no startup catch-up).
+        if (watch.seenOnline) {
+          if (watch.pendingTd === null) watch.pendingTd = now();
+          cancelRecoveryTimer(watch);
+        }
+      }
+    }
+    for (const [serverId, watch] of watches) {
+      if (!present.has(serverId)) {
+        cancelRecoveryTimer(watch);
+        watches.delete(serverId);
+      }
+    }
+  }
+
+  async function listChildren(remote: PaseoApiLike, localServerId: string): Promise<AgentSnapshotLike[]> {
+    const children: AgentSnapshotLike[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < LIST_PAGE_CAP; page++) {
+      const result = await remote.agents.list({
+        filter: {
+          labels: { [PARENT_SERVER_ID_LABEL]: localServerId },
+          includeArchived: true,
+          includeBackground: true,
+        },
+        page: { limit: LIST_PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+      });
+      for (const entry of result.entries ?? []) {
+        if (entry?.agent) children.push(entry.agent);
+      }
+      const next = result.pageInfo?.nextCursor;
+      if (!result.pageInfo?.hasMore || !next) break;
+      cursor = next;
+    }
+    return children;
+  }
+
+  async function classifyChild(remote: PaseoApiLike, child: AgentSnapshotLike, td: number): Promise<ClassifiedChild> {
+    const base = { id: child.id, title: child.title ?? null, status: child.status };
+    if (child.archivedAt) return { ...base, category: "C" };
+    if (child.status !== "idle") return { ...base, category: "B" };
+    const updatedMs = parseMs(child.updatedAt);
+    if (updatedMs !== null && updatedMs < td) return { ...base, category: "D" };
+    // Idle with activity at/after Td: read the latest turn to decide A vs D and grab the last reply.
+    try {
+      const page = await remote.agents.ref(child.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      const { endMs, reply, turnId } = readLastTurn(page);
+      const effectiveEnd = endMs ?? updatedMs;
+      if (effectiveEnd !== null && effectiveEnd >= td) {
+        return {
+          ...base,
+          category: "A",
+          turnToken: turnId ?? (effectiveEnd !== null ? new Date(effectiveEnd).toISOString() : child.updatedAt),
+          ...(reply ? { replyExcerpt: excerpt(reply) } : {}),
+        };
+      }
+      return { ...base, category: "D" };
+    } catch {
+      // Timeline unreadable: fall back to updatedAt as the turn-end proxy.
+      if (updatedMs !== null && updatedMs >= td) {
+        return { ...base, category: "A", turnToken: child.updatedAt };
+      }
+      return { ...base, category: "D" };
+    }
+  }
+
+  function buildMessage(hostLabel: string | null, serverId: string, td: number, children: ClassifiedChild[]): string {
+    const lines: string[] = [];
+    lines.push(RECOVERY_MARKER);
+    lines.push(`主机: ${hostLabel ?? serverId} (${serverId})`);
+    lines.push(`断线窗口: ${new Date(td).toISOString()} → ${new Date(now()).toISOString()}（合并窗口 ${deps.getSettings().childNotifyRecoveryMergeWindowSeconds}s）`);
+    lines.push("说明: 中继断线可能导致子会话完成通知丢失或订阅失效。如果你已收到某个子会话的正常完成通知，可忽略对应条目。");
+    const order: RecoveryCategory[] = ["A", "B", "C", "D"];
+    const labels: Record<RecoveryCategory, string> = {
+      A: "A 断线期间/之后已完成（补发完成通知）",
+      B: "B 仍在运行（订阅可能已失效）",
+      C: "C 已归档（清理残留订阅）",
+      D: "D 断线前已空闲、断线期间无新一轮（订阅可能已失效）",
+    };
+    for (const category of order) {
+      const group = children.filter((child) => child.category === category);
+      if (group.length === 0) continue;
+      lines.push("");
+      lines.push(`【${labels[category]}】`);
+      for (const child of group) {
+        lines.push(`- id=${child.id} 标题=${child.title ?? "(无)"} 状态=${child.status}`);
+        if (category === "A" && child.replyExcerpt) lines.push(`  最后回复摘要: ${child.replyExcerpt}`);
+      }
+      if (category === "A") lines.push("  → 以上为补发的完成通知，无需重复处理。");
+      if (category === "B" || category === "D") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent + subscribe_agent 重建订阅。");
+      if (category === "C") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent 清理残留订阅。");
+    }
+    return lines.join("\n");
+  }
+
+  async function deliverToParent(local: PaseoApiLike, parentId: string, serverId: string, td: number, children: ClassifiedChild[], hostLabel: string | null): Promise<boolean> {
+    // Prefer a non-archived child (A first) as the agent source so notification-delivery can promote
+    // the queued item mid-turn; an all-archived group falls back to a user-sourced message.
+    const nonArchived = children.filter((child) => child.category !== "C");
+    const representative = nonArchived.find((child) => child.category === "A") ?? nonArchived[0];
+    const options: SendOptionsLike = {
+      activeTurnBehavior: "queue",
+      messageId: `chnotify-recovery:${parentId}:${td}`,
+      ...(representative ? { sourceAgentId: representative.id, sourceAgentServerId: serverId } : {}),
+    };
+    const text = buildMessage(hostLabel, serverId, td, children);
+    await local.agents.ref(parentId).send(text, options);
+    return true;
+  }
+
+  async function runRecovery(watch: HostWatch, td: number): Promise<void> {
+    if (disposed || !enabled() || !paseo || running) return;
+    if (selfServerId === null) return;
+    running = true;
+    const local = paseo;
+    const localServerId = selfServerId;
+    let remote: PaseoApiLike | null = null;
+    const counts: Record<RecoveryCategory, number> = { A: 0, B: 0, C: 0, D: 0 };
+    let parentsNotified = 0;
+    try {
+      await ensureDedupLoaded();
+      remote = await local.hosts.client(watch.serverId);
+      const children = await listChildren(remote, localServerId);
+      const byParent = new Map<string, AgentSnapshotLike[]>();
+      for (const child of children) {
+        const parentId = child.labels?.[PARENT_AGENT_ID_LABEL];
+        if (typeof parentId !== "string" || parentId.length === 0) continue;
+        const list = byParent.get(parentId) ?? [];
+        list.push(child);
+        byParent.set(parentId, list);
+      }
+      for (const [parentId, group] of byParent) {
+        // Skip parents not on this host or already archived.
+        let parentSnapshot: AgentSnapshotLike | null = null;
+        try {
+          const refetched = await local.agents.ref(parentId).refresh();
+          parentSnapshot = refetched?.agent ?? null;
+        } catch {
+          parentSnapshot = null;
+        }
+        if (!parentSnapshot || parentSnapshot.archivedAt) continue;
+
+        const classified: ClassifiedChild[] = [];
+        for (const child of group) {
+          const info = await classifyChild(remote, child, td);
+          if (info.category === "A" && info.turnToken) {
+            const key = `${info.id}@${info.turnToken}`;
+            if (dedup[key] !== undefined) continue; // this turn's completion already re-delivered
+          }
+          classified.push(info);
+        }
+        if (classified.length === 0) continue;
+        for (const info of classified) counts[info.category] += 1;
+        try {
+          await deliverToParent(local, parentId, watch.serverId, td, classified, watch.label);
+          parentsNotified += 1;
+          for (const info of classified) {
+            if (info.category === "A" && info.turnToken) dedup[`${info.id}@${info.turnToken}`] = now();
+          }
+        } catch {
+          // Delivery failed (parent gone / host dropped): do not mark dedup so a later recovery retries.
+        }
+      }
+      await persistDedup();
+      log(
+        `[child-notify-recovery] host=${watch.label ?? watch.serverId} serverId=${watch.serverId} ` +
+          `window=${new Date(td).toISOString()}..${new Date(now()).toISOString()} ` +
+          `A=${counts.A} B=${counts.B} C=${counts.C} D=${counts.D} parentsNotified=${parentsNotified}`,
+      );
+    } catch {
+      // Host offline again or listing failed: the transition detector re-arms on the next recovery.
+    } finally {
+      if (remote) await remote.dispose().catch(() => undefined);
+      running = false;
+    }
+  }
+
+  function stopWatching(): void {
+    for (const watch of watches.values()) cancelRecoveryTimer(watch);
+    watches.clear();
+    if (pollTimer !== null) {
+      clearTimer(pollTimer);
+      pollTimer = null;
+    }
+    if (hostsSubscription) {
+      void hostsSubscription.release().catch(() => undefined);
+      hostsSubscription = null;
+    }
+  }
+
+  function armPoll(): void {
+    if (disposed || pollTimer !== null) return;
+    const tick = () => {
+      pollTimer = null;
+      if (disposed || !paseo) return;
+      void paseo.hosts
+        .list()
+        .then((directory) => ingestDirectory(directory))
+        .catch(() => undefined)
+        .finally(() => {
+          if (!disposed) pollTimer = setTimer(tick, pollMs());
+        });
+    };
+    pollTimer = setTimer(tick, pollMs());
+  }
+
+  function startWatching(): void {
+    if (!paseo || disposed) return;
+    // Event-driven accelerator; the poll below is the reliable backbone.
+    try {
+      const subscription = paseo.hosts.observe();
+      hostsSubscription = subscription;
+      void subscription.ready
+        .then((snapshot) => ingestDirectory(snapshot))
+        .catch(() => undefined);
+      subscription.subscribe({
+        snapshot: (snapshot) => ingestDirectory(snapshot),
+        update: (message) => {
+          const payload = (message as { type?: string; payload?: { directory?: HostDirectoryLike } }).payload;
+          if ((message as { type?: string }).type === "hosts.changed" && payload?.directory) {
+            ingestDirectory(payload.directory);
+          }
+        },
+        error: () => undefined,
+      });
+    } catch {
+      // observe unavailable: the poll backbone still detects transitions.
+    }
+    armPoll();
+  }
+
+  return {
+    attach(nextPaseo) {
+      if (disposed) return;
+      // Recovery needs the connected-hosts surface; a context without it (older host / test double)
+      // simply leaves the feature inactive instead of throwing.
+      if (!nextPaseo || typeof nextPaseo.hosts?.list !== "function") return;
+      if (!paseo) paseo = nextPaseo;
+      if (started) return;
+      started = true;
+      void paseo.hosts
+        .list()
+        .then((directory) => {
+          if (typeof directory.self?.serverId === "string") selfServerId = directory.self.serverId;
+          // Seed status without arming startup catch-up: ingest with seenOnline=false semantics.
+          ingestDirectory(directory);
+          startWatching();
+        })
+        .catch(() => {
+          startWatching();
+        });
+    },
+    settingsChanged() {
+      if (disposed) return;
+      if (!enabled()) {
+        for (const watch of watches.values()) {
+          cancelRecoveryTimer(watch);
+          watch.pendingTd = null;
+        }
+      }
+    },
+    dispose() {
+      disposed = true;
+      stopWatching();
+      started = false;
+      paseo = null;
+    },
+    ingestDirectory,
+  };
+}
