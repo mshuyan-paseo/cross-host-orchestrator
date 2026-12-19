@@ -609,10 +609,64 @@ test("finding 1: error child with unreadable timeline still redelivers via updat
   h.recovery.dispose();
 });
 
-test("finding 1: closed child at/after Td gets cleanup-only guidance, never rebuild-and-wait", async () => {
+// ---- Dispatch 44 rework (v0.6.4): closed is NOT terminal (resumable; daemon restart loads all
+// sessions as closed with updatedAt preserved). closed rides the same Td/timeline path as idle/error. ----
+
+test("rework v0.6.4: closed child with a turn ended after Td is redelivered as A with closed marker and excerpt", async () => {
   const td = BASE + 10_000;
   const h = makeHarness({
     children: [child("c-closed", { status: "closed", updatedAt: iso(td + 1000) })],
+    timelines: { "c-closed": timeline(td + 1000, "result before the host restart", "turn-closed") },
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1, "the closed child's last-turn result IS re-delivered");
+  const text = h.sent[0].text;
+  assert.match(text, /A 断线期间\/之后已完成/, "closed redelivery rides the A group");
+  assert.match(text, /c-closed/);
+  assert.match(text, /状态=closed（子会话已关闭）/, "closed marker on the entry");
+  assert.match(text, /子会话已关闭（可能因宿主重启或 provider 重载）/, "explains why it is closed");
+  assert.match(text, /以下是它最后一轮的结果/, "points at the last-turn result");
+  assert.match(text, /如果这一轮是被中断的、任务没有完成/, "interrupted-turn guidance");
+  assert.match(text, /send_agent_prompt 续派恢复（约 1 分钟后恢复运行）/, "resume guidance");
+  assert.match(text, /result before the host restart/, "last reply excerpt attached");
+  assert.match(text, /unsubscribe_agent \+ subscribe_agent 重建订阅/, "rebuild the subscription, not cleanup-only");
+  assert.doesNotMatch(text, /不会再产生完成通知/, "obsolete terminal wording must be gone");
+  assert.doesNotMatch(text, /E 已关闭/, "E category removed");
+  assert.doesNotMatch(text, /B 仍在运行/);
+  assert.match(recoveryLog(h), /A=1 B=0 C=0 D=0/);
+  h.recovery.dispose();
+});
+
+test("rework v0.6.4: closed child with updatedAt before Td is D, same handling as idle", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [child("c-closed-old", { status: "closed", updatedAt: iso(td - 5000) })],
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0].text, /D 断线前已空闲/);
+  assert.match(h.sent[0].text, /unsubscribe_agent \+ subscribe_agent 重建订阅/, "D rebuild guidance applies to closed too");
+  assert.doesNotMatch(h.sent[0].text, /E 已关闭/);
+  assert.match(recoveryLog(h), /A=0 B=0 C=0 D=1/);
+  h.recovery.dispose();
+});
+
+test("rework v0.6.4: closed child with unreadable timeline and updatedAt >= Td is A with closed marker", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [child("c-closed-noread", { status: "closed", updatedAt: iso(td + 1000) })],
+  });
+  const remote = await h.local.hosts.client("srv-remote");
+  remote.agents.ref = () => ({
+    timeline: { refetch: async () => { throw new Error("timeline unreadable after restart"); } },
   });
   await start(h);
   h.clock.advance(td - h.clock.now());
@@ -621,26 +675,39 @@ test("finding 1: closed child at/after Td gets cleanup-only guidance, never rebu
   await fireRecovery(h);
   assert.equal(h.sent.length, 1);
   const text = h.sent[0].text;
-  assert.match(text, /E 已关闭/, "closed children get their own group");
-  assert.match(text, /c-closed/);
-  assert.match(text, /unsubscribe_agent/, "cleanup instruction present");
-  assert.doesNotMatch(text, /重建订阅/, "must not instruct rebuild-and-wait for a closed child");
-  assert.doesNotMatch(text, /B 仍在运行/);
-  assert.match(recoveryLog(h), /E=1/);
+  assert.match(text, /A 断线期间\/之后已完成/);
+  assert.match(text, /状态=closed（子会话已关闭）/);
+  assert.match(text, /send_agent_prompt 续派恢复/, "resume guidance present even without an excerpt");
+  assert.doesNotMatch(text, /不会再产生完成通知/);
+  assert.match(recoveryLog(h), /A=1 B=0 C=0 D=0/);
   h.recovery.dispose();
 });
 
-test("finding 1: closed child before Td is ignored (mirrors the C archive gate)", async () => {
+test("rework v0.6.4: no recovery message ever claims a child will never notify again", async () => {
   const td = BASE + 10_000;
   const h = makeHarness({
-    children: [child("c-closed-old", { status: "closed", updatedAt: iso(td - 1000) })],
+    children: [
+      child("c-closed", { status: "closed", updatedAt: iso(td + 1000) }),
+      child("c-err", { status: "error", updatedAt: iso(td + 1000) }),
+      child("c-run", { status: "running", updatedAt: iso(td + 1000) }),
+      child("c-arch", { status: "idle", archivedAt: iso(td + 1000), updatedAt: iso(td + 1000) }),
+      child("c-idle-old", { status: "idle", updatedAt: iso(td - 5000) }),
+    ],
+    timelines: {
+      "c-closed": timeline(td + 1000, "closed result", "turn-closed"),
+      "c-err": timeline(td + 1000, "error last words", "turn-err"),
+    },
   });
   await start(h);
   h.clock.advance(td - h.clock.now());
   h.drive(directory("offline", null));
   h.drive(directory("online", iso(td + 1000)));
   await fireRecovery(h);
-  assert.equal(h.sent.length, 0, "a pre-outage close does not wake the parent");
+  assert.equal(h.sent.length, 1);
+  const text = h.sent[0].text;
+  assert.doesNotMatch(text, /不会再产生完成通知/, "obsolete terminal wording must never appear");
+  assert.doesNotMatch(text, /无需重建后等待/, "obsolete cleanup-only wording must never appear");
+  assert.doesNotMatch(text, /E 已关闭/, "E category removed");
   h.recovery.dispose();
 });
 
