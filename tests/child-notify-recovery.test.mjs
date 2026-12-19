@@ -100,7 +100,7 @@ function makeHarness(opts = {}) {
   const logs = [];
   const errors = [];
   const dedupStore = { records: opts.initialDedup ?? {} };
-  const storage = {
+  const storage = opts.storage ?? {
     load: async () => ({ ...dedupStore.records }),
     save: async (records) => {
       dedupStore.records = { ...records };
@@ -543,4 +543,309 @@ test("one message per parent aggregates multiple children", async () => {
   assert.match(p1.text, /c1/);
   assert.match(p1.text, /c2/);
   assert.doesNotMatch(p1.text, /c3/);
+});
+
+// ---- Dispatch 44 finding 1: error/closed children must not be labeled "still running" ----
+
+test("finding 1: error child with activity at/after Td is re-delivered as A with error wording and excerpt", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [child("c-err", { status: "error", updatedAt: iso(td + 1000) })],
+    timelines: { "c-err": timeline(td + 1000, "last words before the failure", "turn-err") },
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  const text = h.sent[0].text;
+  assert.match(text, /A 断线期间\/之后已完成/, "error redelivery rides the A group");
+  assert.match(text, /子会话已报错结束/, "wording says the child ended in error");
+  assert.match(text, /last words before the failure/, "last reply excerpt is attached");
+  assert.doesNotMatch(text, /B 仍在运行/, "an errored child is never 'still running'");
+  assert.match(recoveryLog(h), /A=1 B=0/);
+  h.recovery.dispose();
+});
+
+test("finding 1: error child whose failure pre-dates Td is D, not B", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [child("c-err-old", { status: "error", updatedAt: iso(td - 5000) })],
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0].text, /D 断线前已空闲/);
+  assert.doesNotMatch(h.sent[0].text, /B 仍在运行/);
+  h.recovery.dispose();
+});
+
+test("finding 1: error child with unreadable timeline still redelivers via updatedAt proxy", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [child("c-err-noread", { status: "error", updatedAt: iso(td + 1000) })],
+  });
+  // Make the timeline read throw for this child.
+  const originalClient = h.local.hosts.client;
+  h.local.hosts.client = async (serverId) => {
+    const remote = await originalClient(serverId);
+    remote.agents.ref = (id) => ({
+      timeline: { refetch: async () => { throw new Error("timeline unreadable"); } },
+    });
+    return remote;
+  };
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0].text, /子会话已报错结束/);
+  assert.match(recoveryLog(h), /A=1 B=0/);
+  h.recovery.dispose();
+});
+
+test("finding 1: closed child at/after Td gets cleanup-only guidance, never rebuild-and-wait", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [child("c-closed", { status: "closed", updatedAt: iso(td + 1000) })],
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  const text = h.sent[0].text;
+  assert.match(text, /E 已关闭/, "closed children get their own group");
+  assert.match(text, /c-closed/);
+  assert.match(text, /unsubscribe_agent/, "cleanup instruction present");
+  assert.doesNotMatch(text, /重建订阅/, "must not instruct rebuild-and-wait for a closed child");
+  assert.doesNotMatch(text, /B 仍在运行/);
+  assert.match(recoveryLog(h), /E=1/);
+  h.recovery.dispose();
+});
+
+test("finding 1: closed child before Td is ignored (mirrors the C archive gate)", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [child("c-closed-old", { status: "closed", updatedAt: iso(td - 1000) })],
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 0, "a pre-outage close does not wake the parent");
+  h.recovery.dispose();
+});
+
+test("finding 1: running and initializing remain B", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("c-run", { status: "running", updatedAt: iso(td + 1000) }),
+      child("c-init", { status: "initializing", updatedAt: iso(td + 1000) }),
+    ],
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0].text, /B 仍在运行/);
+  assert.match(recoveryLog(h), /B=2/);
+  h.recovery.dispose();
+});
+
+// ---- Dispatch 44 finding 2: lock contention must not consume attempts; total budget ----
+
+test("finding 2: a slow first recovery never starves the second host's episode (contention is not failure)", async () => {
+  const clock = createClock();
+  const sent = [];
+  const logs = [];
+  const errors = [];
+  const settings = {
+    ...DEFAULT_CROSS_HOST_SETTINGS,
+    childNotifyRecoveryEnabled: true,
+    childNotifyRecoveryMergeWindowSeconds: 5,
+    childNotifyRecoveryPollSeconds: 15,
+  };
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  let slowListCalls = 0;
+  const remoteFor = (children, slow) => ({
+    agents: {
+      list: async () => {
+        if (slow) { slowListCalls++; await gate; }
+        return { entries: children.map((agent) => ({ agent })), pageInfo: { hasMore: false } };
+      },
+      ref: () => ({ timeline: { refetch: async () => ({ entries: [] }) } }),
+    },
+    dispose: async () => {},
+  });
+  const remotes = {
+    "srv-slow": remoteFor([child("slow-c1", { status: "running" })], true),
+    "srv-fast": remoteFor([child("fast-c2", { status: "running" })], false),
+  };
+  const dirTwo = (status) => ({
+    self: { serverId: LOCAL, label: "cage" },
+    hosts: [
+      { ...hostRow(status, iso(BASE)), serverId: "srv-slow", label: "slow" },
+      { ...hostRow(status, iso(BASE)), serverId: "srv-fast", label: "fast" },
+    ],
+  });
+  const local = {
+    hosts: {
+      list: async () => dirTwo("online"),
+      observe: () => ({ ready: new Promise(() => {}), subscribe: () => () => {}, release: async () => {} }),
+      client: async (serverId) => remotes[serverId],
+    },
+    agents: {
+      ref: (id) => ({
+        refresh: async () => ({ agent: { id, status: "idle", archivedAt: null } }),
+        send: async (text, options) => { sent.push({ parentId: id, text, options }); },
+      }),
+    },
+  };
+  const recovery = createChildNotifyRecovery({
+    getSettings: () => settings,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    storage: { load: async () => ({}), save: async () => {} },
+    log: (line) => logs.push(line),
+    logError: (line) => errors.push(line),
+  });
+  recovery.attach(local);
+  await settle();
+  clock.advance(1000);
+  recovery.ingestDirectory(dirTwo("offline"));
+  clock.advance(1000);
+  recovery.ingestDirectory(dirTwo("online"));
+  // Merge window fires both; srv-slow (inserted first) grabs the global lock and blocks on the gate.
+  clock.advance(5000);
+  await settle();
+  assert.equal(slowListCalls, 1, "slow host recovery is in flight");
+  assert.equal(sent.length, 0);
+  // The fast host retries while the lock is held: 6 rounds exceed the 4-attempt cap.
+  for (let i = 0; i < 6; i++) {
+    clock.advance(15_000);
+    await settle();
+  }
+  assert.equal(sent.length, 0, "fast host still waiting for the lock");
+  assert.ok(!errors.some((l) => l.includes("giving up")), "contention must not consume attempts or give up");
+  releaseGate();
+  await settle();
+  assert.equal(sent.length, 1, "slow host delivered after its long recovery");
+  assert.match(sent[0].text, /slow-c1/);
+  clock.advance(15_000);
+  await settle();
+  assert.equal(sent.length, 2, "fast host delivered once the lock freed");
+  assert.match(sent[1].text, /fast-c2/);
+  recovery.dispose();
+});
+
+test("finding 2: a recovery exceeding the 120s budget fails once, logs, and retries to success", async () => {
+  const h = makeHarness({ children: [child("c1", { status: "running" })], mergeWindowSeconds: 5 });
+  let listCalls = 0;
+  const originalClient = h.local.hosts.client;
+  h.local.hosts.client = async (serverId) => {
+    const remote = await originalClient(serverId);
+    const originalList = remote.agents.list;
+    remote.agents.list = async (args) => {
+      listCalls++;
+      // First call simulates a 130s RPC by advancing the injected clock past the 120s budget.
+      if (listCalls === 1) h.clock.advance(130_000);
+      return originalList(args);
+    };
+    return remote;
+  };
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 0, "over-budget attempt delivers nothing");
+  assert.ok(h.errors.some((l) => l.includes("budget")), "budget exceedance is logged");
+  assert.ok(h.clock.pending() > 0, "a backoff retry is scheduled");
+  h.clock.advance(15_000);
+  await settle();
+  assert.equal(h.sent.length, 1, "the retry succeeds within budget");
+  assert.equal(listCalls, 2);
+  h.recovery.dispose();
+});
+
+// ---- Dispatch 44 finding 7: dedup storage failures must not be silent ----
+
+test("finding 7: dedup storage load failure logs one sanitized line; recovery still delivers", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [child("c1", { status: "idle", updatedAt: iso(td + 1000) })],
+    timelines: { c1: timeline(td + 1000, "the result", "turn-1") },
+    storage: {
+      load: async () => { throw new Error("disk read failed"); },
+      save: async () => {},
+    },
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1, "recovery works with an empty dedup set");
+  const loadErrors = h.errors.filter((l) => l.includes("dedup") && l.includes("load"));
+  assert.equal(loadErrors.length, 1, "first load failure logged exactly once");
+  assert.match(loadErrors[0], /disk read failed/);
+  assert.ok(!loadErrors[0].includes("disk read failed".repeat(2)), "sanitized single message");
+  h.recovery.dispose();
+});
+
+test("finding 7: dedup storage save failure logs once per failure streak, not per episode", async () => {
+  const td = BASE + 10_000;
+  let failSave = true;
+  const h = makeHarness({
+    children: [
+      child("c1", { status: "idle", updatedAt: iso(td + 1000) }),
+      child("c2", { status: "idle", updatedAt: iso(td + 1000) }),
+      child("c3", { status: "idle", updatedAt: iso(td + 1000) }),
+    ],
+    timelines: {
+      c1: timeline(td + 1000, "r1", "turn-1"),
+      c2: timeline(td + 1000, "r2", "turn-2"),
+      c3: timeline(td + 1000, "r3", "turn-3"),
+    },
+    storage: {
+      load: async () => ({}),
+      save: async () => { if (failSave) throw new Error("disk write failed"); },
+    },
+  });
+  await start(h);
+  const episode = async (connectedAt) => {
+    h.clock.advance(20_000);
+    h.drive(directory("offline", null));
+    h.drive(directory("online", iso(connectedAt)));
+    await fireRecovery(h);
+  };
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h); // episode 1: save fails -> line 1
+  assert.equal(h.sent.length, 1);
+  failSave = false;
+  await episode(td + 21_000); // episode 2: save succeeds -> streak reset
+  assert.equal(h.sent.length, 2);
+  failSave = true;
+  await episode(td + 41_000); // episode 3: save fails again -> line 2
+  assert.equal(h.sent.length, 3);
+  const saveErrors = h.errors.filter((l) => l.includes("dedup") && l.includes("save"));
+  assert.equal(saveErrors.length, 2, "one line per failure streak, not per episode");
+  assert.match(saveErrors[0], /disk write failed/);
+  h.recovery.dispose();
 });

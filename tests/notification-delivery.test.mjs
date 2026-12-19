@@ -187,6 +187,8 @@ function createHarness(opts = {}) {
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
     ...(opts.onControllerHook ? { onControllerHook: opts.onControllerHook } : {}),
+    ...(opts.log ? { log: opts.log } : {}),
+    ...(opts.logError ? { logError: opts.logError } : {}),
   });
   return {
     delivery,
@@ -223,6 +225,104 @@ function toolGap(callId = "call-1") {
 }
 
 const interrupts = (harness) => harness.promoteCalls.filter((c) => c.behavior === "interrupt");
+
+// ---- Dispatch 44 finding 3: failure/recovery logging (throttled, sanitized) ----
+
+test("finding 3: attach failures log one sanitized line per streak and a recovery line on success", async () => {
+  const logs = [];
+  const errors = [];
+  const harness = createHarness({ log: (l) => logs.push(l), logError: (l) => errors.push(l) });
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  controller.reg.failSubscribe = 3; // attach rounds 1..3 fail, round 4 succeeds
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  assert.equal(errors.length, 1, "first failure of the streak is logged");
+  assert.match(errors[0], /notification-delivery/);
+  assert.match(errors[0], /agent-1/);
+  assert.match(errors[0], /Unknown agent/);
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush(); // failure 2
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush(); // failure 3
+  assert.equal(errors.length, 1, "retries within the streak do not spam the log");
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush(); // success
+  assert.equal(controller.listeners().queue, 1, "re-attached");
+  assert.ok(logs.some((l) => l.includes("recovered") && l.includes("attach")), "recovery is logged once");
+  harness.delivery.dispose();
+});
+
+test("finding 3: persistent attach failures throttle to first + every 10th, then log recovery", async () => {
+  const logs = [];
+  const errors = [];
+  const harness = createHarness({ log: (l) => logs.push(l), logError: (l) => errors.push(l) });
+  const controller = harness.controller("agent-1");
+  harness.track("agent-1");
+  await flush();
+  controller.reg.registered = true;
+  controller.reg.failSubscribe = 25; // rounds 1..25 fail, round 26 succeeds
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1" }, turnId: "t" });
+  await flush();
+  for (let i = 0; i < 24; i++) {
+    harness.clock.advance(ATTACH_BACKOFF);
+    await flush();
+  }
+  assert.equal(errors.length, 3, "logged at streak 1, 10 and 20 only");
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush();
+  assert.equal(controller.listeners().queue, 1, "eventually re-attached");
+  assert.ok(logs.some((l) => l.includes("recovered")), "recovery logged after the long streak");
+  harness.delivery.dispose();
+});
+
+test("finding 3: promote failure logs a sanitized line; the successful retry logs recovery", async () => {
+  const logs = [];
+  const errors = [];
+  let calls = 0;
+  const harness = createHarness({
+    log: (l) => logs.push(l),
+    logError: (l) => errors.push(l),
+    promote: async (agentId, messageId, behavior) => {
+      calls++;
+      if (calls === 1) throw new Error("daemon timeout");
+      harness.promoteCalls.push({ agentId, messageId, behavior, at: harness.clock.now() });
+      return { promoted: true };
+    },
+  });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(GRACE);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(errors.length, 1, "promote failure logged once");
+  assert.match(errors[0], /promote/);
+  assert.match(errors[0], /daemon timeout/);
+  harness.clock.advance(BACKOFF);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "retry delivered");
+  assert.ok(logs.some((l) => l.includes("recovered") && l.includes("promote")), "promote recovery logged");
+  harness.delivery.dispose();
+});
+
+test("finding 3: timeline subscription error logs and the re-attach recovery logs", async () => {
+  const logs = [];
+  const errors = [];
+  const harness = createHarness({ log: (l) => logs.push(l), logError: (l) => errors.push(l) });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitTimeline({ agentId: "agent-1", event: { type: "error", error: "stream broke" } });
+  await flush();
+  assert.equal(errors.length, 1, "subscription failure logged");
+  assert.match(errors[0], /stream broke/);
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush();
+  assert.equal(controller.listeners().queue, 1, "re-attached after the backoff");
+  assert.ok(logs.some((l) => l.includes("recovered")), "recovery logged");
+  harness.delivery.dispose();
+});
 
 // ---- Subscription lifecycle (REWORK-4) ----
 
