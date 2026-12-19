@@ -1422,3 +1422,38 @@ test("G1-10: reaching the child-list page cap logs a sanitized incomplete-listin
   assert.ok(h.errors.some((l) => l.includes("page cap") || l.includes("incomplete")), "truncation is surfaced as a warning");
   h.recovery.dispose();
 });
+
+// ---- Dispatch 65-A R2-G1-01: armPoll single-flight (no duplicate poll chain on re-entrant settingsChanged) ----
+
+test("R2-G1-01: a settings save during an in-flight hosts.list never doubles the poll chain", async () => {
+  const h = makeHarness({ children: [], pollSeconds: 10, mergeWindowSeconds: 5 });
+  let listCalls = 0;
+  let releaseGate = null;
+  const originalList = h.local.hosts.list;
+  h.local.hosts.list = async () => {
+    listCalls++;
+    if (listCalls === 2) {
+      // The first poll tick's hosts.list stays in flight until the test releases it (a real RPC
+      // round-trip; the 0.22.0 hosts.list is async, so the tick's pollTimer is null while it runs).
+      return new Promise((resolve) => { releaseGate = () => resolve(directory("online", iso(BASE))); });
+    }
+    return originalList();
+  };
+  await start(h); // attach initial hosts.list = call 1; armPoll schedules the first tick
+  assert.equal(h.clock.pending(), 1, "one poll timer armed after attach");
+  h.clock.advance(10_000); // first tick fires; its hosts.list (call 2) is gated in flight
+  await settle();
+  assert.equal(listCalls, 2);
+  assert.equal(h.clock.pending(), 0, "poll timer is null while the list RPC is in flight");
+  // A routine settings save (feature stays enabled) lands while the list is in flight.
+  h.recovery.settingsChanged();
+  releaseGate();
+  await settle();
+  assert.equal(h.clock.pending(), 1, "single-flight: exactly one poll timer after the in-flight list settles");
+  const before = listCalls;
+  h.clock.advance(10_000);
+  await settle();
+  assert.equal(listCalls - before, 1, "one hosts.list per poll round (no duplicated chain)");
+  assert.equal(h.clock.pending(), 1, "still a single poll chain");
+  h.recovery.dispose();
+});

@@ -708,12 +708,18 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   }
 
   let pollListFailing = false;
+  // Dispatch 65-A R2-G1-01: single-flight poll. While a hosts.list RPC is in flight the poll timer
+  // is null, so a re-entrant armPoll (any settings save / disable→enable lands here) must NOT arm a
+  // second timer; the in-flight tick's finally re-arms exactly one. Without this guard each save
+  // during the RPC window stacked another perpetual poll chain (duplicated read-only hosts.list).
+  let pollInFlight = false;
   function armPoll(): void {
     // Dispatch 51-A G1-09: a disabled feature does no background hosts.list polling (zero idle RPC).
-    if (disposed || pollTimer !== null || !enabled()) return;
+    if (disposed || pollTimer !== null || pollInFlight || !enabled()) return;
     const tick = () => {
       pollTimer = null;
       if (disposed || !paseo || !enabled()) return;
+      pollInFlight = true;
       void paseo.hosts
         .list()
         .then((directory) => {
@@ -728,7 +734,12 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
           }
         })
         .finally(() => {
-          if (!disposed && enabled()) pollTimer = setTimer(tick, pollMs());
+          pollInFlight = false;
+          if (!disposed && enabled()) {
+            // Defensive: never leave more than one poll timer armed even if a path armed during flight.
+            if (pollTimer !== null) clearTimer(pollTimer);
+            pollTimer = setTimer(tick, pollMs());
+          }
         });
     };
     pollTimer = setTimer(tick, pollMs());

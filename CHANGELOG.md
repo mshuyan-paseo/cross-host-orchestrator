@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Dispatch 65-A R2-G1-01 (C5): `armPoll` is now single-flight. A settings save / disable→enable landing while a `hosts.list` poll RPC is in flight no longer arms a second perpetual poll chain (the in-flight tick's `finally` re-arms exactly one timer; a defensive clear guarantees at most one). Fixes the duplicated read-only polling introduced by the G1-09 re-arm.
+- Dispatch 65-A R2-G1-02 (C5): `agent.turn.before` auto-registers an eligible root session regardless of the delivery switch (registration/running/attach are lifecycle facts; delivery stays gated by `enabled()` inside evaluate/tryInterrupt). A hot-reloaded controller with delivery off now resumes immediately on a mid-turn off→on save via `settingsChanged`, instead of waiting for the next turn. Worker/sub-session protection unchanged.
+- Tests: R2-G1-01 (in-flight settings save never doubles the poll chain) and R2-G1-02 (hot-reload off→on mid-turn forces past-due delivery without a new turn), both 20× stable. Full suite 320 pass; typecheck 0.
+
+## v0.6.6
+
+- Dispatch 51-A root-cause fixes (G1): recovery redelivery messageId is now absolutely unique per delivery (`parent:serverId:Td:episode:random`), defeating the daemon's permanent fingerprint-receipt dedup conflict (`agent_request_key_conflict`) that previously dropped updated aggregate notices (G1-01); a single parent's transient delivery failure triggers a bounded retry that redelivers only the failed parent, with incremental dedup persistence (G1-04/G1-08); attach establishment checks never reject and refresh runs in a microtask, closing the unhandledRejection window (G1-02); promote continuations carry a generation guard so a stale round cannot pollute a newer one (G1-03); disabled recovery stops background polling and the cross-disable-window Td semantics are documented (G1-09); the child-list page cap logs a sanitized incomplete warning (G1-10); corrupt config sync errors are sanitized (G1-11); a shared `server/sanitize.ts` redacts before capping (item 8).
+- Dispatch 51-A G1-00 (online must-fix): running state is driven by the authoritative `agent.turn.before`/`agent.turn.after` lifecycle hooks (the former `handle.subscribe` never pushed server updates); hot-reloaded controllers auto-register at turn.before; refresh only confirms running and untracks worker/sub-sessions. Fixes queued notices not inserting for ~10 minutes.
+- R20: added REQUIREMENTS.md original-needs archive (6 active REQs).
+- Gates: synced check-requirements gate, exact ASAR pickle reader, redacted local-daemon-connection (dispatch 53).
+
 ## v0.6.5
 
 - 修复（派单 47-X §1）：in-flight 恢复吞掉新 episode 的竞态。HostWatch 新增单调递增 episodeSeq，在新断线、episode 挂起期间再次掉线/消失、合并窗口（重）武装、开关停用各边界推进；attemptRecovery 入口捕获代号，返回后若 episode 已更替则整体丢弃旧结果（ok/busy/failed 一律不清 pendingTd、不动 attempts、不覆盖新 episode 的定时器），新 episode 由自己的合并窗口定时器驱动。

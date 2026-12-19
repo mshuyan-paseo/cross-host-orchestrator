@@ -13,7 +13,7 @@
 - 验收场景与真实宿主契约：
   1. 真实 Paseo 0.22.0 中 `handle.subscribe()` 只注册本地监听、不发服务端订阅 RPC（`@getpaseo/client/dist/index.js:83-90,564-572`，仅由 `agents.list({subscribe})` 喂送），故运行态必须由权威生命周期钩子 `agent.turn.before`/`agent.turn.after` 驱动；`handle.queue.subscribe` 与 `handle.timeline.subscribe` 才是真实服务端订阅（见 Dimension 0 核验）。
   2. 工具间隙到达且排队项超过宽限期 → 立即 interrupt 插入；无间隙时在 enqueuedAt + 等待秒数强制插入；turn.after 后立即停止投递。
-  3. 热重载后老主控会话直接进入 turn.before（无 open.before refresh）→ 自动补登记并及时投递；background/parentAgentId 非空或 worker 标签的会话绝不被追踪或打断。
+  3. 热重载后老主控会话直接进入 turn.before（无 open.before refresh）→ 自动补登记并及时投递；补登记不依赖投递开关（登记/running/attach 是生命周期事实，投递仍由 enabled 门控），投递禁用期热重载后中途启用即时恢复、无需等待下一轮；background/parentAgentId 非空或 worker 标签的会话绝不被追踪或打断。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/notification-delivery.test.mjs` :: `G1-00: turn.before/turn.after alone drive gap and 120s force insertion`
@@ -38,6 +38,7 @@
   - `tests/child-notify-recovery.test.mjs` :: `finding 1: error child with activity at/after Td is re-delivered as A`
   - `tests/child-notify-recovery.test.mjs` :: `G1-04: retry redelivers only the failed parent, never the already-succeeded one`
   - `tests/child-notify-recovery.test.mjs` :: `flap merge: several offline/online within the window produce one recovery`
+  - `tests/child-notify-recovery.test.mjs` :: `R2-G1-01: a settings save during an in-flight hosts.list never doubles the poll chain`
 
 ### REQ-03：跨主机选址项目优先、杂项兜底、严禁系统/临时目录
 - 状态：`active`
@@ -86,12 +87,13 @@
 - 原始需求：插件设置由唯一 schema 校验，非法值给出友好错误，保存后无需重启即时生效（含投递等待秒数变更立即重算强制 deadline）。
 - 验收场景与真实宿主契约：
   1. 非法/越界/重复 serverId 等被 schema 拒绝并映射回原始行索引；空行过滤不误判。
-  2. 投递开关 off→on 立即按最新等待秒数重算 deadline，已过期立即强制插入；禁用立即清除 pending 定时器。
+  2. 投递开关 off→on 立即按最新等待秒数重算 deadline，已过期立即强制插入（含热重载后投递禁用期登记的主控会话，中途启用无需等待下一轮）；禁用立即清除 pending 定时器。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/settings.test.mjs` :: `settings reject invalid values`
   - `tests/settings.test.mjs` :: `validateCrossHostSettingsDraft rejects duplicate serverId`
   - `tests/notification-delivery.test.mjs` :: `settingsChanged: off→on recomputes the deadline and forces delivery when already past due`
+  - `tests/notification-delivery.test.mjs` :: `R2-G1-02: hot-reload with delivery off still registers at turn.before`
 
 ## 非目标与显式取舍
 
@@ -102,3 +104,4 @@
 ## 需求变更记录
 
 - `2026-12-20`：建档。REQ-01 纳入线上必修 G1-00（钩子驱动 running、热重载补登记、worker/子会话保护，commit 05ac241）；REQ-02 纳入 G1-01/04/08（唯一 messageId、单父重试、增量持久化，commit ce17631）；REQ-04 纳入 G1-11（损坏脱敏）；REQ-06 纳入设置即时生效。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md。
+- `2026-12-20`：派单 65-A 根治 R2-G1-01（armPoll 在途单飞，设置保存/开关切换不再叠加轮询链；REQ-02 绑定新增）、R2-G1-02（turn.before 无条件登记合格根会话，投递禁用期热重载后中途启用即时恢复；REQ-01 场景 3、REQ-06 场景 2 与绑定更新）、R2-G1-07（CHANGELOG 补齐 v0.6.6 并新增 Unreleased）。新增 R2-G1-01/02 回归（20× 稳定）。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。

@@ -624,7 +624,11 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
         // Dispatch 51-A G1-00: a plugin hot-reload clears the controllers Map; an old controller may
         // enter turn.before WITHOUT an agent.open.before(reason=refresh) replay. Auto-register an
         // eligible root session here (worker/sub-session labels are re-checked on attach's refresh).
-        if (!enabled() || agent.background || agent.parentAgentId) return;
+        // Dispatch 65-A R2-G1-02: registration is a LIFECYCLE fact, independent of the delivery
+        // switch — running/attach happen even while delivery is off, so a mid-turn off→on save
+        // resumes via settingsChanged immediately instead of waiting for the next turn. Delivery
+        // itself stays gated by enabled() inside evaluate/tryInterrupt.
+        if (agent.background || agent.parentAgentId) return;
         trackController(agent.id, context.paseo);
         state = controllers.get(agent.id);
         if (!state) return;

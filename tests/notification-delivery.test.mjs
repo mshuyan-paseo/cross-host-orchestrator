@@ -1692,3 +1692,28 @@ test("G1-00: worker/sub-session turn.before is never tracked or interrupted", as
   assert.equal(harness.promoteCalls.length, 0, "worker/sub-session never interrupted");
   harness.delivery.dispose();
 });
+
+// ---- Dispatch 65-A R2-G1-02: turn.before registers eligible roots regardless of the delivery switch ----
+
+test("R2-G1-02: hot-reload with delivery off still registers at turn.before; mid-turn off→on forces past-due delivery without a new turn", async () => {
+  const harness = createHarness({ settings: { notificationDeliveryEnabled: false } });
+  const controller = harness.controller("agent-1");
+  controller.reg.registered = true;
+  // Hot reload: controllers Map empty; turn.before arrives directly while delivery is OFF.
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  assert.equal(controller.counters.queueSubscribe, 1, "eligible root registered+attached at turn.before even while delivery is off");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  harness.clock.advance(150000); // past the 120s force deadline while delivery was off
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "delivery off never promotes");
+  // User enables delivery mid-turn and saves; no second turn.before arrives.
+  harness.values.notificationDeliveryEnabled = true;
+  harness.delivery.settingsChanged();
+  await flush();
+  harness.clock.advance(0); // recomputed deadline already reached → immediate interrupt
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "off→on mid-turn forces the past-due queued notice without a new turn");
+  harness.delivery.dispose();
+});
