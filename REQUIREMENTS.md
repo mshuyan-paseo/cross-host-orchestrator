@@ -14,6 +14,7 @@
   1. 真实 Paseo 0.22.0 中 `handle.subscribe()` 只注册本地监听、不发服务端订阅 RPC（`@getpaseo/client/dist/index.js:83-90,564-572`，仅由 `agents.list({subscribe})` 喂送），故运行态必须由权威生命周期钩子 `agent.turn.before`/`agent.turn.after` 驱动；`handle.queue.subscribe` 与 `handle.timeline.subscribe` 才是真实服务端订阅（见 Dimension 0 核验）。
   2. 工具间隙到达且排队项超过宽限期 → 立即 interrupt 插入；无间隙时在 enqueuedAt + 等待秒数强制插入；turn.after 后立即停止投递。
   3. 热重载后老主控会话直接进入 turn.before（无 open.before refresh）→ 自动补登记并及时投递；补登记不依赖投递开关（登记/running/attach 是生命周期事实，投递仍由 enabled 门控），投递禁用期热重载后中途启用即时恢复、无需等待下一轮；background/parentAgentId 非空或 worker 标签的会话绝不被追踪或打断。
+  4. 身份确认门控（派单 100-B G1-07）：attach 在同一连接上先发 queue.subscribe 后发 refresh，队列快照正常先于 refresh 应答到达；`verifiedRoot` 仅在 refresh 成功且确认非 worker/非子会话后置位，置位前强制超时路径（armForceTimer）与工具间隙路径（tryInterrupt）一律不得发出 promote("interrupt")。最坏时序对抗：refresh 挂起期间推送已超宽限期的 queued 快照并触发工具结束事件——worker/子会话 0 次 promote 且 refresh 返回后安全 untrack；真实根主控先暂缓、refresh 确认根身份后立即投递；settingsChanged 重算与订阅失败重连同样受门控（重连重置 verifiedRoot 重新验证）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/notification-delivery.test.mjs` :: `G1-00: turn.before/turn.after alone drive gap and 120s force insertion`
@@ -21,6 +22,12 @@
   - `tests/notification-delivery.test.mjs` :: `G1-00: worker/sub-session turn.before is never tracked or interrupted`
   - `tests/notification-delivery.test.mjs` :: `after grace, delivery waits for a tool gap`
   - `tests/notification-delivery.test.mjs` :: `with no gap, force delivery fires at enqueuedAt + wait seconds`
+  - `tests/notification-delivery.test.mjs` :: `G1-07: worker queue snapshot before refresh + tool gap never promotes (worst-case timing)`
+  - `tests/notification-delivery.test.mjs` :: `G1-07: worker queue snapshot before refresh + expired force deadline never promotes`
+  - `tests/notification-delivery.test.mjs` :: `G1-07: cross-host sub-session (parent label only) snapshot before refresh never promotes`
+  - `tests/notification-delivery.test.mjs` :: `G1-07: true root defers delivery until refresh confirms identity, then delivers the past-due item`
+  - `tests/notification-delivery.test.mjs` :: `G1-07: settingsChanged during pending refresh cannot force delivery before identity confirmation`
+  - `tests/notification-delivery.test.mjs` :: `G1-07: re-attach after subscription failure re-gates delivery until refresh re-confirms identity`
 
 ### REQ-02：中继断线恢复后补发丢失的子会话完成/报错通知
 - 状态：`active`
@@ -125,3 +132,4 @@
 - `2026-12-20`：派单 76-A 根治 R23（2026-12-20 用户实机截图：公司-pc 升级重启重连后，3 个早已完工关闭的历史主控被假完成通知唤醒）。REQ-02 增补「纯 D 类绝不投递/唤醒、纯 C 类仅提醒活跃或等待中父会话」原始需求、验收场景 1 改写与场景 4/5、5 条回归绑定；既有 6 处测试按新契约同步更新（4 处旧契约断言改写 + 2 处夹具/刺激源调整，逐条依据见 artifacts/goal-zero/fix-76A/report.md）。SDK 精确对齐 0.22.1（四台主机均已升级）。恢复测试 54 用例先红后绿、20 连跑 0 失败。
 - `2026-12-20`：R26 派单 82-B1 补齐真实浏览器 E2E（REQ-06 新增验收场景 3 与 5 条 verify:ui 绑定）：忠实 0.22.1 PageLayout 壳体 + useSettings 宿主文档契约替身（loading→ready、schema 校验、revision 乐观并发、saving 窗口），真实点击/键盘输入驱动行级错误映射、保存禁用态、投递开关即时生效与增删行布局。依据 artifacts/goal-zero/r26-test-audit/report.md §二 G4 与 dispatch-82b1-r26-ui-e2e-batch1.md。
 - `2026-12-20`：派单 89-A 根治 R3-G1-01/02（R3 复查）。R3-G1-01：shared/settings.ts 跨禁用窗口 Td 注释陈旧 D 类语义「rebuild subscription」更正为「log-only, never delivered」，与 child-notify-recovery.ts 单一口径（76-A 漏同步）。R3-G1-02：恢复开关关闭时合并窗口/轮询的任意非法/越界值由唯一验证权威统一修复（CH-L3 契约，上次有效持久值优先否则 schema 默认），清理 client/settings.tsx 仅判 Number.isFinite 的局部回退；REQ-06 新增验收场景 4 与 3 条绑定（单测 + verify:ui 真实点击）。先红后绿：旧代码 4 条修复单测 + 浏览器用例红（保存被禁用输入阻断），修复后全绿。依据 artifacts/goal-zero/r3-audit-G1.md 与 dispatch-89a-r3-fix-g1.md。
+- `2026-12-20`：派单 100-B 根治 G1-07（必修，audit-98-g1 §3）并同步 G1-08 措辞/模块名与 >=0.22.0 底线。REQ-01 新增验收场景 4（verifiedRoot 身份门控 + 最坏时序对抗）与 6 条先红后绿绑定：旧代码上 queue 快照先于 refresh 到达时 worker/子会话被误发 promote（6 红），修复后身份确认前 0 次 promote、根主控确认后立即投递（全绿）。G1-08：target-projects-tool 工具描述/注释/空结果 warning 与 OVERVIEW 现时态段更新为「projectless 自 0.22.0 落地、按客户端能力 opt-in、插件 SDK 连接上游边界」口径（测试断言同步）；notification-delivery 宿主模块名 agent/finish-subscriptions → agent-subscriptions。清单 requirements.paseo 升至 >=0.22.0；门禁模板经 sync-gates --apply 同步（check-log-sanitize 覆盖 process.write、release 强制 managed-install、release-selftest 负向用例）。依据 artifacts/optimize-check-97/audit-98-g1.md 与 paseo-island/dispatch-100b-cho-reporter.md。

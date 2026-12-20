@@ -1,5 +1,11 @@
 # Changelog
 
+### Unreleased
+
+- 派单 100-B（仅推 dev，不发版）：G1-07 必修根治——notification-delivery 新增 `verifiedRoot` 身份门控。attach 在同一连接上先发 queue.subscribe 后发 refresh，队列快照正常先于 refresh 应答到达；此前 worker/子会话在身份确认前即可被强制超时（delay=0）或工具间隙路径误发 promote("interrupt")。现 `verifiedRoot` 仅在 refresh 成功且确认非 worker/非子会话后置位并立即重算投递；armForceTimer 与 tryInterrupt 同受门控，settingsChanged 重算、热重载补登记、订阅失败重连（teardown 重置标志重新验证）全部收口。最坏时序对抗先红后绿：refresh 挂起期间推送超宽限期 queued 快照 + 工具结束事件，旧代码 6 条新用例红（worker/子会话误发 promote），修复后 0 次 promote、refresh 确认根身份后立即投递，全套 340 单测 + 16 UI 结构 + 7 真实浏览器 verify:ui 全绿。
+- G1-08 措辞/模块名同步：target-projects-tool 工具描述、注释与空结果 warning 及 OVERVIEW 现时态段更新为「无项目工作区自 Paseo 0.22.0 落地、按客户端能力 opt-in、插件 SDK 连接未声明（上游边界）」口径（测试断言同步）；notification-delivery 宿主模块名 `agent/finish-subscriptions` → `agent-subscriptions`（0.22.1 漂移，steer 入队行为不变）。
+- 清单 `requirements.paseo` 升至 `>=0.22.0`；门禁模板经 sync-gates --apply 同步（check-log-sanitize 覆盖 process.stdout/stderr.write、release 强制 check-host-compile --managed-install、release-selftest 失败阻断负向用例）。REQUIREMENTS REQ-01 新增验收场景 4 与 6 条绑定。
+
 ## v0.6.9（2026-12-20）
 
 - 派单 89-A（R3 集中根治，仅推 dev 不发版）：R3-G1-01 更正 `shared/settings.ts` 跨禁用窗口 Td 注释的陈旧 D 类语义（`rebuild subscription` → `log-only, never delivered`，与 `child-notify-recovery.ts` 单一口径，76-A 漏同步）。R3-G1-02 恢复开关关闭时合并窗口/轮询的任意非法/越界值由唯一验证权威 `validateCrossHostSettingsDraft` 统一修复（CH-L3 契约：上次有效持久值优先，否则 schema 默认 30/10），清理 `client/settings.tsx` 仅判 `Number.isFinite` 的局部回退逻辑；保存「关闭」不再被已禁用输入阻断。先红后绿：旧代码 4 条修复单测 + 1 条 verify:ui 浏览器用例红，修复后全绿；REQUIREMENTS REQ-06 新增验收场景 4 与 3 条绑定。

@@ -1717,3 +1717,170 @@ test("R2-G1-02: hot-reload with delivery off still registers at turn.before; mid
   assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "off→on mid-turn forces the past-due queued notice without a new turn");
   harness.delivery.dispose();
 });
+
+// ---- Dispatch 100-B G1-07: worst-case timing — the queue snapshot arrives BEFORE refresh confirms identity ----
+//
+// Host contract (audit 98-G1 §1.1/§3, verified against the real 0.22.1 host): attach sends
+// queue.subscribe → timeline.subscribe → (microtask) refresh on the SAME connection, so the queue
+// snapshot normally lands BEFORE the refresh answer. agent.turn.before carries no labels
+// (PluginHookAgent), so a worker / cross-host sub-session auto-registered at turn.before can only
+// be untracked by the refresh label re-check. Until that confirmation, NO promote("interrupt")
+// may leave the plugin — neither via the onTimeline tool-gap path nor via the onQueue force timer.
+// These tests hold refresh() pending on an external gate (reg.refreshGate), push an already-stuck
+// queued snapshot and a terminal tool call FIRST, and only then let refresh answer.
+
+test("G1-07: worker queue snapshot before refresh + tool gap never promotes (worst-case timing)", async () => {
+  const harness = createHarness();
+  const worker = harness.controller("worker-1");
+  worker.reg.registered = true;
+  worker.setLabels({ "orchestrator.role": "worker" });
+  let resolveRefresh;
+  const gate = new Promise((resolve) => { resolveRefresh = resolve; });
+  worker.reg.refreshGate = { promise: gate }; // refresh stays pending while the snapshot arrives
+  await harness.fireHook("agent.turn.before", { agent: { id: "worker-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  assert.equal(worker.counters.queueSubscribe, 1, "attached while refresh is still pending");
+  harness.clock.advance(GRACE);
+  worker.emitQueue({ held: false, items: [qItem("w", { seq: 1 })] }); // snapshot BEFORE the refresh answer
+  await flush();
+  worker.emitTimeline({ agentId: "worker-1", event: { type: "timeline", item: { type: "tool_call", callId: "c1", name: "pwsh", status: "completed", detail: { type: "shell", command: "x" }, error: null }, provider: "antigravity" } });
+  await flush();
+  assert.equal(interrupts(harness).length, 0, "tool-gap path must not promote before identity is verified");
+  harness.clock.advance(200000); // past the force deadline as well
+  await flush();
+  assert.equal(interrupts(harness).length, 0, "force-timer path must not promote before identity is verified");
+  resolveRefresh({ agent: { labels: { "orchestrator.role": "worker" }, status: "running" } });
+  await flush();
+  assert.equal(worker.listeners().queue, 0, "refresh confirms worker -> safely untracked");
+  assert.equal(harness.promoteCalls.length, 0, "zero promote across the whole worst-case window");
+  harness.delivery.dispose();
+});
+
+test("G1-07: worker queue snapshot before refresh + expired force deadline never promotes", async () => {
+  const harness = createHarness();
+  const worker = harness.controller("worker-1");
+  worker.reg.registered = true;
+  worker.setLabels({ "dsh-orchestrator.role": "worker" });
+  let resolveRefresh;
+  const gate = new Promise((resolve) => { resolveRefresh = resolve; });
+  worker.reg.refreshGate = { promise: gate };
+  await harness.fireHook("agent.turn.before", { agent: { id: "worker-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  harness.clock.advance(GRACE);
+  worker.emitQueue({ held: false, items: [qItem("w", { seq: 1 })] });
+  await flush();
+  // No tool gap at all: only the force deadline could fire. The item is already past grace, so
+  // the old code arms a force timer that fires inside this advance — before refresh answers.
+  harness.clock.advance(200000);
+  await flush();
+  assert.equal(interrupts(harness).length, 0, "force deadline must not fire before identity is verified");
+  resolveRefresh({ agent: { labels: { "dsh-orchestrator.role": "worker" }, status: "running" } });
+  await flush();
+  assert.equal(worker.listeners().queue, 0, "worker untracked after the refresh label re-check");
+  assert.equal(harness.promoteCalls.length, 0, "zero promote across the whole worst-case window");
+  harness.delivery.dispose();
+});
+
+test("G1-07: cross-host sub-session (parent label only) snapshot before refresh never promotes", async () => {
+  const harness = createHarness();
+  const child = harness.controller("child-1");
+  child.reg.registered = true;
+  // The hook payload has NO parentAgentId (parent lives on another host); only the refresh
+  // labels re-check can reveal the paseo.parent-agent-id label.
+  child.setLabels({ "paseo.parent-agent-id": "root-on-other-host" });
+  let resolveRefresh;
+  const gate = new Promise((resolve) => { resolveRefresh = resolve; });
+  child.reg.refreshGate = { promise: gate };
+  await harness.fireHook("agent.turn.before", { agent: { id: "child-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  harness.clock.advance(GRACE);
+  child.emitQueue({ held: false, items: [qItem("c", { seq: 1 })] });
+  await flush();
+  child.emitTimeline({ agentId: "child-1", event: { type: "timeline", item: { type: "tool_call", callId: "c1", name: "pwsh", status: "completed", detail: { type: "shell", command: "x" }, error: null }, provider: "antigravity" } });
+  await flush();
+  harness.clock.advance(200000);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "sub-session never interrupted before identity verification");
+  resolveRefresh({ agent: { labels: { "paseo.parent-agent-id": "root-on-other-host" }, status: "running" } });
+  await flush();
+  assert.equal(child.listeners().queue, 0, "refresh confirms parent label -> untracked");
+  harness.delivery.dispose();
+});
+
+test("G1-07: true root defers delivery until refresh confirms identity, then delivers the past-due item", async () => {
+  const harness = createHarness();
+  const root = harness.controller("agent-1");
+  root.reg.registered = true;
+  root.setLiveStatus("running");
+  let resolveRefresh;
+  const gate = new Promise((resolve) => { resolveRefresh = resolve; });
+  root.reg.refreshGate = { promise: gate };
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  harness.clock.advance(200000); // item enqueued at epoch 0 is stuck AND past the force deadline
+  root.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  root.emitTimeline(toolGap());
+  await flush();
+  assert.equal(interrupts(harness).length, 0, "even a true root waits for the refresh identity confirmation");
+  resolveRefresh({ agent: { labels: {}, status: "running" } });
+  await flush(); // verifiedRoot -> evaluate -> force deadline already past -> delay 0
+  harness.clock.advance(0);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "delivered immediately after identity confirmation");
+  harness.delivery.dispose();
+});
+
+test("G1-07: settingsChanged during pending refresh cannot force delivery before identity confirmation", async () => {
+  const harness = createHarness();
+  const root = harness.controller("agent-1");
+  root.reg.registered = true;
+  root.setLiveStatus("running");
+  let resolveRefresh;
+  const gate = new Promise((resolve) => { resolveRefresh = resolve; });
+  root.reg.refreshGate = { promise: gate };
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  harness.clock.advance(200000);
+  root.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.delivery.settingsChanged(); // settings save recomputes the force deadline mid-verification
+  harness.clock.advance(0);
+  await flush();
+  assert.equal(interrupts(harness).length, 0, "settings recompute is gated by verifiedRoot too");
+  resolveRefresh({ agent: { labels: {}, status: "running" } });
+  await flush();
+  harness.clock.advance(0);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "after confirmation the past-due item delivers");
+  harness.delivery.dispose();
+});
+
+test("G1-07: re-attach after subscription failure re-gates delivery until refresh re-confirms identity", async () => {
+  const harness = createHarness();
+  const root = harness.controller("agent-1");
+  root.reg.registered = true;
+  root.setLiveStatus("running");
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush(); // generation 1 refresh resolves -> identity verified
+  root.emitTimeline({ agentId: "agent-1", event: { type: "error", error: "stream broke" } });
+  await flush(); // teardown: the reconnect must re-verify, not inherit the old confirmation
+  let resolveRefresh;
+  const gate = new Promise((resolve) => { resolveRefresh = resolve; });
+  root.reg.refreshGate = { promise: gate };
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush();
+  assert.equal(root.counters.queueSubscribe, 2, "re-attached with refresh pending");
+  harness.clock.advance(200000);
+  root.emitQueue({ held: false, items: [qItem("b", { seq: 2 })] });
+  await flush();
+  root.emitTimeline(toolGap("call-2"));
+  await flush();
+  assert.equal(interrupts(harness).length, 0, "reconnect must re-verify identity before delivering");
+  resolveRefresh({ agent: { labels: {}, status: "running" } });
+  await flush();
+  harness.clock.advance(0);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["b"], "delivers after re-confirmation");
+  harness.delivery.dispose();
+});

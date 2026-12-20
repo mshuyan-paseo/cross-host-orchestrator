@@ -18,12 +18,13 @@ type PaseoAgentTimelineEvent = Parameters<Parameters<PaseoAgentHandle["timeline"
  * Timely delivery of queued sub-session results to the cross-host controller (interrupt only).
  *
  * Host behavior references below are stable module + function descriptions verified against
- * @getpaseo/server 0.21.5 (A2). Internal line numbers are deliberately NOT cited: they drift
+ * @getpaseo/server 0.22.1 (A2; re-verified by audit 98-G1 §1.1). Internal line numbers are deliberately NOT cited: they drift
  * across releases, while the module/function names and the described behavior stay authoritative.
  *
  * Paseo already steers finish notifications into a running turn when the executor supports it:
  * a finish report is enqueued with `activeTurnBehavior: "steer"`
- * (server `agent/finish-subscriptions` module, finish-notification enqueue), and when the recipient
+ * (server `agent-subscriptions` module, finish-notification enqueue; renamed from
+ * `agent/finish-subscriptions` before 0.22.1, steer enqueue behavior unchanged), and when the recipient
  * is running but cannot steer, that steer is downgraded to a plain queue with `urgency=null`
  * (server `agent/agent-messages/delivery` module, steer→queue downgrade via `clearUrgency`). So an
  * agent-sourced item that is STILL queued while the controller runs is exactly one the executor
@@ -120,6 +121,15 @@ interface ControllerState {
   handle: PaseoAgentHandle | null;
   attached: boolean;
   running: boolean;
+  /**
+   * G1-07 (dispatch 100-B): true ONLY after attach()'s refreshCheck confirmed from the
+   * authoritative refresh that this session is neither a worker nor a sub-session. attach sends
+   * queue.subscribe before refresh on the same connection, so the queue snapshot normally arrives
+   * BEFORE the identity answer; until this flag is set, neither the onQueue force-timer path nor
+   * the onTimeline tool-gap path may emit promote("interrupt"). New registrations start false and
+   * every teardown/reconnect resets it: identity is re-verified on each attach round.
+   */
+  verifiedRoot: boolean;
   items: PaseoAgentQueueItem[];
   inFlight: { messageId: string } | null;
   attemptedInterrupt: Set<string>;
@@ -257,7 +267,10 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     // Unattached controllers have no live queue view; an in-flight promote or a retry backoff
     // re-evaluates when it settles (doPromote / retry callback), so arming here would either
     // fire into a torn-down state or re-fire at delay 0 in a tight loop while busy.
-    if (state.disposed || !enabled() || !state.running || !state.attached || busy(state)) return;
+    // G1-07: before refresh confirms the root identity, no force deadline may even be armed —
+    // an expired queued candidate would otherwise fire a delay-0 interrupt at a worker/sub-session
+    // whose refresh answer has not landed yet.
+    if (state.disposed || !enabled() || !state.running || !state.attached || !state.verifiedRoot || busy(state)) return;
     const target = targetCandidate(state);
     // Only UNATTEMPTED candidates decide the deadline: an already-promoted item that still sits
     // in the local snapshot must not pull the force deadline forward (early fire), and the
@@ -291,7 +304,9 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   }
 
   function tryInterrupt(state: ControllerState): boolean {
-    if (state.disposed || !state.attached || !enabled() || !state.running || busy(state)) return false;
+    // G1-07: the tool-gap path (onTimeline) and every retry/force callback funnel through here;
+    // none may promote before the refresh identity confirmation (verifiedRoot).
+    if (state.disposed || !state.attached || !state.verifiedRoot || !enabled() || !state.running || busy(state)) return false;
     const cands = candidates(state);
     const stuckExists = cands.some((item) => !state.attemptedInterrupt.has(item.id) && isStuck(state, item, now()));
     if (!stuckExists) return false;
@@ -385,6 +400,8 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   function teardownSubscriptions(state: ControllerState): void {
     state.attached = false;
     state.handle = null;
+    // G1-07: a reconnect must re-verify identity; never inherit the previous round's confirmation.
+    state.verifiedRoot = false;
     // Dispatch 47: invalidate every async callback still pending for the torn-down round.
     state.attachGeneration += 1;
     // Dispatch 51-A G1-03: also invalidate any in-flight promote continuation of this round.
@@ -516,6 +533,10 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
         // Only CONFIRM running — never reset a turn.before-set true back to false on a transient idle
         // (handle.subscribe never pushes, so the hooks are the authority; refresh may only raise it).
         if (handle.status === "running") state.running = true;
+        // G1-07: identity confirmed (non-worker / non-sub-session). Open the delivery gate and
+        // recompute immediately so a past-due candidate delivers right after confirmation instead
+        // of waiting for the next queue/timeline event.
+        state.verifiedRoot = true;
         evaluate(state);
         return true;
       }, (error) => {
@@ -579,6 +600,7 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       handle: null,
       attached: false,
       running: false,
+      verifiedRoot: false,
       items: [],
       inFlight: null,
       attemptedInterrupt: new Set(),
