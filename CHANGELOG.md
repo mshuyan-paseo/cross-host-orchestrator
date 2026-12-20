@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.7（2026-12-20）
 
 - Dispatch 65-A R2-G1-01 (C5): `armPoll` is now single-flight. A settings save / disable→enable landing while a `hosts.list` poll RPC is in flight no longer arms a second perpetual poll chain (the in-flight tick's `finally` re-arms exactly one timer; a defensive clear guarantees at most one). Fixes the duplicated read-only polling introduced by the G1-09 re-arm.
 - Dispatch 65-A R2-G1-02 (C5): `agent.turn.before` auto-registers an eligible root session regardless of the delivery switch (registration/running/attach are lifecycle facts; delivery stays gated by `enabled()` inside evaluate/tryInterrupt). A hot-reloaded controller with delivery off now resumes immediately on a mid-turn off→on save via `settingsChanged`, instead of waiting for the next turn. Worker/sub-session protection unchanged.
