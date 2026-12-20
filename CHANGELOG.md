@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 派单 89-A（R3 集中根治，仅推 dev 不发版）：R3-G1-01 更正 `shared/settings.ts` 跨禁用窗口 Td 注释的陈旧 D 类语义（`rebuild subscription` → `log-only, never delivered`，与 `child-notify-recovery.ts` 单一口径，76-A 漏同步）。R3-G1-02 恢复开关关闭时合并窗口/轮询的任意非法/越界值由唯一验证权威 `validateCrossHostSettingsDraft` 统一修复（CH-L3 契约：上次有效持久值优先，否则 schema 默认 30/10），清理 `client/settings.tsx` 仅判 `Number.isFinite` 的局部回退逻辑；保存「关闭」不再被已禁用输入阻断。先红后绿：旧代码 4 条修复单测 + 1 条 verify:ui 浏览器用例红，修复后全绿；REQUIREMENTS REQ-06 新增验收场景 4 与 3 条绑定。
 - R26 派单 82-B1：新增 `verify:ui` 真实浏览器 E2E 门禁（`tests/ui-browser/`，playwright-core + react-dom 仅 devDependencies，`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`，回退系统 Edge 无头，`CA_BROWSER_CHANNEL` 可覆盖），串入 `npm test`。在忠实 Paseo 0.22.1 `PageLayout` 壳体与 `useSettings` 宿主设置文档契约替身（loading→ready、schema 校验、单调 revision 乐观并发、可见 saving 窗口）中真实渲染设置屏：越界等待秒数/重复 serverId 保存 → 行级错误映射回原始行且像素高度>0、保存行提示未保存原因、数据不落盘；保存中按钮 `aria-disabled` 真实可断言；投递开关 off→on 真实点击保存即时生效（等待秒数输入随开关禁用/启用）；增删目标主机行真实点击无塌陷、空白行保存被过滤且 revision 水合后离开草稿；设置屏 0 嵌套 ScrollView。6 用例全绿，未发现产品缺陷（两处测试预期按真实行为修正：保存行 hint 优先显示 general 错误文案；空白行保存成功后被水合移除）。
 
 ## v0.6.8（2026-12-20）

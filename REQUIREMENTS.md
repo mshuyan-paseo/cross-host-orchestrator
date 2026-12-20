@@ -96,6 +96,7 @@
   1. 非法/越界/重复 serverId 等被 schema 拒绝并映射回原始行索引；空行过滤不误判。
   2. 投递开关 off→on 立即按最新等待秒数重算 deadline，已过期立即强制插入（含热重载后投递禁用期登记的主控会话，中途启用无需等待下一轮）；禁用立即清除 pending 定时器。
   3. 真实浏览器忠实 PageLayout 壳体内：越界等待秒数/重复 serverId 点击保存 → 行级错误文案映射回原始行且像素高度>0、保存行提示未保存原因、数据不落盘；保存中按钮 aria-disabled 可断言；投递开关 off→on 真实点击保存即时生效；增删目标主机行真实点击无塌陷（空白行保存被过滤、revision 水合后离开草稿）。
+  4. 恢复开关关闭时，合并窗口/轮询输入的任意非法/越界值（含空白 NaN 与如 999/99 的越界有限值）由唯一验证权威 validateCrossHostSettingsDraft 自动修复（上次有效持久值优先，否则 schema 默认 30/10），保存「关闭」绝不被已禁用输入阻断（与投递等待 CH-L3 同一契约）；开启时仍严格校验。真实浏览器：恢复开着输入 999/99 → 关闭恢复 → 点击保存成功、持久值为上次合法值、禁用输入无错误文案。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/settings.test.mjs` :: `settings reject invalid values`
@@ -107,6 +108,9 @@
   - `tests/ui-browser/verify-ui.mjs` :: `delivery switch off→on real click saves and takes effect immediately`
   - `tests/ui-browser/verify-ui.mjs` :: `save button disabled state is assertable via aria-disabled while saving`
   - `tests/ui-browser/verify-ui.mjs` :: `add and remove target host rows with real clicks keeps layout intact`
+  - `tests/settings-validation-extra.test.mjs` :: `89-A: disabled recovery with out-of-range window/poll saves safely with the schema defaults`
+  - `tests/settings-validation-extra.test.mjs` :: `89-A: disabled recovery keeps the last valid persisted window/poll when the inputs are invalid`
+  - `tests/ui-browser/verify-ui.mjs` :: `recovery switch off with out-of-range inputs saves and keeps the last valid values`
 
 ## 非目标与显式取舍
 
@@ -120,3 +124,4 @@
 - `2026-12-20`：派单 65-A 根治 R2-G1-01（armPoll 在途单飞，设置保存/开关切换不再叠加轮询链；REQ-02 绑定新增）、R2-G1-02（turn.before 无条件登记合格根会话，投递禁用期热重载后中途启用即时恢复；REQ-01 场景 3、REQ-06 场景 2 与绑定更新）、R2-G1-07（CHANGELOG 补齐 v0.6.6 并新增 Unreleased）。新增 R2-G1-01/02 回归（20× 稳定）。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。
 - `2026-12-20`：派单 76-A 根治 R23（2026-12-20 用户实机截图：公司-pc 升级重启重连后，3 个早已完工关闭的历史主控被假完成通知唤醒）。REQ-02 增补「纯 D 类绝不投递/唤醒、纯 C 类仅提醒活跃或等待中父会话」原始需求、验收场景 1 改写与场景 4/5、5 条回归绑定；既有 6 处测试按新契约同步更新（4 处旧契约断言改写 + 2 处夹具/刺激源调整，逐条依据见 artifacts/goal-zero/fix-76A/report.md）。SDK 精确对齐 0.22.1（四台主机均已升级）。恢复测试 54 用例先红后绿、20 连跑 0 失败。
 - `2026-12-20`：R26 派单 82-B1 补齐真实浏览器 E2E（REQ-06 新增验收场景 3 与 5 条 verify:ui 绑定）：忠实 0.22.1 PageLayout 壳体 + useSettings 宿主文档契约替身（loading→ready、schema 校验、revision 乐观并发、saving 窗口），真实点击/键盘输入驱动行级错误映射、保存禁用态、投递开关即时生效与增删行布局。依据 artifacts/goal-zero/r26-test-audit/report.md §二 G4 与 dispatch-82b1-r26-ui-e2e-batch1.md。
+- `2026-12-20`：派单 89-A 根治 R3-G1-01/02（R3 复查）。R3-G1-01：shared/settings.ts 跨禁用窗口 Td 注释陈旧 D 类语义「rebuild subscription」更正为「log-only, never delivered」，与 child-notify-recovery.ts 单一口径（76-A 漏同步）。R3-G1-02：恢复开关关闭时合并窗口/轮询的任意非法/越界值由唯一验证权威统一修复（CH-L3 契约，上次有效持久值优先否则 schema 默认），清理 client/settings.tsx 仅判 Number.isFinite 的局部回退；REQ-06 新增验收场景 4 与 3 条绑定（单测 + verify:ui 真实点击）。先红后绿：旧代码 4 条修复单测 + 浏览器用例红（保存被禁用输入阻断），修复后全绿。依据 artifacts/goal-zero/r3-audit-G1.md 与 dispatch-89a-r3-fix-g1.md。

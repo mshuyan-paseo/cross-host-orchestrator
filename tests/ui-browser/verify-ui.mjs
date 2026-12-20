@@ -168,6 +168,32 @@ test('delivery switch off→on real click saves and takes effect immediately', a
   assert.deepEqual(await fx(() => window.__toastErrors), []);
 });
 
+test('recovery switch off with out-of-range inputs saves and keeps the last valid values', async () => {
+  await resetAndMount();
+  const recovery = page.getByRole('switch', { name: '启用中继恢复补发子会话通知' });
+  const windowInput = page.locator('input[data-settings-input="重复合并窗口秒数"]');
+  const pollInput = page.locator('input[data-settings-input="主机状态轮询间隔秒数"]');
+  // While recovery is ON, type out-of-range values into both inputs.
+  await windowInput.fill('999');
+  await pollInput.fill('99');
+  // Turn recovery OFF: the inputs disable, and saving "off" must NOT be blocked
+  // by the now-disabled out-of-range inputs (89-A R3-G1-02, same CH-L3 contract).
+  await recovery.click();
+  assert.equal(await recovery.getAttribute('aria-checked'), 'false');
+  assert.equal(await windowInput.isDisabled(), true, 'recovery off disables the window input');
+  assert.equal(await pollInput.isDisabled(), true, 'recovery off disables the poll input');
+  await saveButton().click();
+  await page.waitForFunction(() => window.__toastShows.some((t) => t.message === '已保存，立即生效。'));
+  const state = await persisted();
+  assert.equal(state.values.childNotifyRecoveryEnabled, false);
+  // The invalid inputs are repaired to the last valid persisted values (the schema
+  // defaults 30/10 here, since nothing else was ever saved).
+  assert.equal(state.values.childNotifyRecoveryMergeWindowSeconds, 30);
+  assert.equal(state.values.childNotifyRecoveryPollSeconds, 10);
+  assert.deepEqual(await fx(() => window.__toastErrors), []);
+  assert.equal(await rowByLabel('重复合并窗口秒数').getByRole('alert').count(), 0, 'no error rides on the disabled input');
+});
+
 test('add and remove target host rows with real clicks keeps layout intact', async () => {
   await resetAndMount();
   assert.equal(await hostCards().count(), 0);

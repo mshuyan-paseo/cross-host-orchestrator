@@ -125,16 +125,12 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     notificationDeliveryEnabled,
     notificationForceWaitSeconds: forceWaitText.trim() === "" ? Number.NaN : Number(forceWaitText),
     childNotifyRecoveryEnabled,
-    // When recovery is off, a blank/invalid window or poll input falls back to the schema default so
-    // saving "off" never blocks on the disabled inputs (same spirit as CH-L3 for the delivery wait).
-    childNotifyRecoveryMergeWindowSeconds: (() => {
-      const value = recoveryMergeWindowText.trim() === "" ? Number.NaN : Number(recoveryMergeWindowText);
-      return Number.isFinite(value) ? value : childNotifyRecoveryEnabled ? Number.NaN : 30;
-    })(),
-    childNotifyRecoveryPollSeconds: (() => {
-      const value = recoveryPollText.trim() === "" ? Number.NaN : Number(recoveryPollText);
-      return Number.isFinite(value) ? value : childNotifyRecoveryEnabled ? Number.NaN : 10;
-    })(),
+    // 89-A R3-G1-02: the draft carries the raw input (blank → NaN). The single validation
+    // authority validateCrossHostSettingsDraft repairs ANY invalid/out-of-range value when
+    // recovery is off (CH-L3 contract: last valid persisted value wins, else schema default),
+    // so there is no local fallback logic here that could disagree with the schema.
+    childNotifyRecoveryMergeWindowSeconds: recoveryMergeWindowText.trim() === "" ? Number.NaN : Number(recoveryMergeWindowText),
+    childNotifyRecoveryPollSeconds: recoveryPollText.trim() === "" ? Number.NaN : Number(recoveryPollText),
   }), [
     enabled,
     controllerLabel,
@@ -188,6 +184,8 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     // the last valid persisted value (or the 120s default) is kept instead.
     const result = validateCrossHostSettingsDraft(draft, {
       fallbackForceWaitSeconds: settings.values.notificationForceWaitSeconds,
+      fallbackRecoveryMergeWindowSeconds: settings.values.childNotifyRecoveryMergeWindowSeconds,
+      fallbackRecoveryPollSeconds: settings.values.childNotifyRecoveryPollSeconds,
     });
     if (result.errors) {
       setErrors(result.errors);
