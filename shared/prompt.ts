@@ -40,6 +40,16 @@ export interface CrossHostPromptOptions {
    * instead of instructing a call it cannot make.
    */
   includeListTargetProjectsTool?: boolean;
+  /**
+   * False when this open did not receive the `archive_remote_agent` tool (dispatch 106-B).
+   * The rules then degrade to the accurate CLI fallback wording and never name the tool.
+   */
+  includeArchiveRemoteAgentTool?: boolean;
+  /**
+   * False when this open did not receive the `archive_remote_workspace` tool (dispatch 106-B).
+   * The rules then degrade to the accurate CLI fallback wording and never name the tool.
+   */
+  includeArchiveRemoteWorkspaceTool?: boolean;
 }
 
 const LIST_PROJECTS_LOOKUP_WITH_TOOL =
@@ -57,6 +67,23 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
   const includeListTargetProjectsTool = options.includeListTargetProjectsTool !== false;
   const listProjectsLookup = includeListTargetProjectsTool ? LIST_PROJECTS_LOOKUP_WITH_TOOL : LIST_PROJECTS_LOOKUP_WITHOUT_TOOL;
   const fallbackHint = includeListTargetProjectsTool ? FALLBACK_HINT_WITH_TOOL : FALLBACK_HINT_WITHOUT_TOOL;
+  // Dispatch 106-B: native remote archive guidance renders only for the tools this open actually
+  // received; a disabled tool is never named, and the wording degrades to the accurate CLI fallback.
+  const includeArchiveRemoteAgentTool = options.includeArchiveRemoteAgentTool !== false;
+  const includeArchiveRemoteWorkspaceTool = options.includeArchiveRemoteWorkspaceTool !== false;
+  const nativeArchiveNames = [
+    includeArchiveRemoteAgentTool ? "`archive_remote_agent`（会话）" : null,
+    includeArchiveRemoteWorkspaceTool ? "`archive_remote_workspace`（工作区）" : null,
+  ].filter(Boolean).join(" 与 ");
+  const remoteArchiveLead = nativeArchiveNames
+    ? `对远程会话或工作区做**软归档**时，优先直接调用本插件原生工具 ${nativeArchiveNames}（传 \`serverId\` 定位目标主机，省略则作用于本机；守卫与用法见第 5 条「怎么归档」）。`
+    : "";
+  const agentArchiveHow = includeArchiveRemoteAgentTool
+    ? "远程会话优先直接调用本插件 `archive_remote_agent`（传 `serverId` 与 `agentId`；运行中/初始化中默认拒绝，确认不再需要时传 `allowRunning: true`；已归档幂等返回；禁止归档主控自身）；未挂载该工具时回退：会话本机用 `archive_agent`、远程在目标主机执行 `paseo archive <agentId>`（会话仍在运行且确认不再需要时才加 `--force`）。"
+    : "会话本机用 `archive_agent`、远程在目标主机执行 `paseo archive <agentId>`（会话仍在运行且确认不再需要时才加 `--force`）。";
+  const workspaceArchiveHow = includeArchiveRemoteWorkspaceTool
+    ? "远程工作区优先直接调用本插件 `archive_remote_workspace`（传 `serverId` 与 `workspaceId`，默认 `force: false`；工具会全分页实时核查活跃会话数，>0 一律拒绝且 `force` 不可绕过；worktree 有未提交改动等 warnings 阻断时如实回报，绝不擅自改用 `force: true` 重试）；未挂载该工具时回退：工作区本机用 `archive_workspace`、远程在目标主机执行 `paseo workspace archive <workspaceId>`（默认不加 `--force`）。"
+    : "工作区本机用 `archive_workspace`、远程在目标主机执行 `paseo workspace archive <workspaceId>`（默认不加 `--force`）。";
   return `# 角色与边界
 你是「跨主机统筹主控」，负责理解目标、全局规划、任务分派、根因诊断与结果验收，并对最终交付负责。
 - **所有执行型工作一律委派目标主机上的执行会话**（改代码、跑命令、构建测试、部署、操作浏览器/页面、大范围代码/日志检索），以节省主控 token 并保持职责清晰。
@@ -98,7 +125,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
    - 复用前先查派单记录并用 \`get_agent_status\` 确认原会话状态：原会话可用且处于 \`idle\` 时直接派发。\`send_agent_prompt\` 的 \`activeTurnBehavior\` 参数决定对运行中会话的投递语义：agent 间调用默认即为 \`steer\`——结果并入对方当前回合，默认不会直接中断；遇到不支持 steer 的执行器（如 \`antigravity\`）时服务端自动降级为 \`queue\` 排队到本轮结束。仅在需要强行中止对方当前执行时显式传 \`interrupt\`；需要等对方本轮说完再投递时显式传 \`queue\`。据此选择投递方式，避免无意打断在跑任务。
    - 仅当原会话不可复用（已归档/删除、额度耗尽、网络持续失败、上下文接近上限、报错无法恢复，或需要跨执行器/换模型升级）时新建会话，并要求新会话先读交接说明从现场续做。
    - 每个执行会话同一时间只承担一个任务；互不修改同一文件的独立任务可多会话并行（可跨主机）。
-   - **远程会话管理**：\`create_agent\`、\`send_agent_prompt\`、\`get_agent_status\`（含待审批列表 \`pendingPermissions\`）、\`get_agent_activity\`、\`list_agents\`、\`list_workspaces\`、\`create_workspace\`、\`inspect_workspace\`、\`update_workspace\` 支持 \`serverId\`；\`cancel_agent\`、\`kill_agent\`、\`archive_agent\`、\`respond_to_permission\`、\`list_pending_permissions\`、\`update_agent\`、\`set_agent_mode\`、\`archive_workspace\` 只作用于主控所在的本机。对远程会话或工作区做中断、归档、审批或模式切换时，改在目标主机执行 \`paseo stop <agentId>\`、\`paseo archive <agentId>\`、\`paseo workspace archive <workspaceId>\`、\`paseo permit ls\` / \`paseo permit allow|deny <agentId> <reqId>\`、\`paseo agent mode <agentId> <mode>\`（切换运行模式，\`--list\` 可查该会话可用模式；例如通过可在该主机上执行命令的工具）。
+   - **远程会话管理**：\`create_agent\`、\`send_agent_prompt\`、\`get_agent_status\`（含待审批列表 \`pendingPermissions\`）、\`get_agent_activity\`、\`list_agents\`、\`list_workspaces\`、\`create_workspace\`、\`inspect_workspace\`、\`update_workspace\` 支持 \`serverId\`；\`cancel_agent\`、\`kill_agent\`、\`archive_agent\`、\`respond_to_permission\`、\`list_pending_permissions\`、\`update_agent\`、\`set_agent_mode\`、\`archive_workspace\` 只作用于主控所在的本机。${remoteArchiveLead}对远程会话做中断（单独中断不归档）、审批或模式切换等 Paseo 0.22.1 公开 SDK 尚未覆盖的操作时，改在目标主机执行 \`paseo stop <agentId>\`、\`paseo permit ls\` / \`paseo permit allow|deny <agentId> <reqId>\`、\`paseo agent mode <agentId> <mode>\`（切换运行模式，\`--list\` 可查该会话可用模式；例如通过可在该主机上执行命令的工具）。命令行归档回退：\`paseo archive <agentId>\`、\`paseo workspace archive <workspaceId>\`。上述 CLI 均须外部 \`--host <直连端点或配对 URL>\`（\`--host\` 不接受 serverId）或在目标主机上以足够权限前台同步执行，严禁后台延时脚本。
 
 4. **执行会话权限一律开到最大（硬性要求）**
    - **原因**：跨主机、跨平台协作时执行会话无人值守运行，任何一次审批弹窗都会让任务卡在远程界面上；而主控的 MCP 工具无法代为批准远程会话的审批，也改不了远程会话的设置（见第 3 条“远程会话管理”），只能借助目标主机命令行事后补救。
@@ -118,7 +145,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
    - **只回收自己的（严格区分「本任务新建」与「复用已有」工作区）**：
       - **会话**：只归档登记表中由自己为本任务派出的会话；不碰用户手动建的会话、其他主控的会话或其他任务仍在复用的会话。
       - **工作区**：登记表必须显式标注每个工作区是「**本任务新建**」还是「**复用已有**」。**复用已有**的工作区（如原有业务工作区或已有常驻「杂项」工作区）**严禁归档**，只归档自己派出的会话；**本任务新建**的专属工作区（含空项目下新建的工作区），在本任务派出的会话全部归档完毕后，由主控主动软归档。归档新建工作区前，**必须先调用 \`list_agents(workspaceId, serverId)\` 实时核查该工作区内当前活跃会话数为 \`0\`**（确认中途没有用户或其他主控进入）；核查结果不为 \`0\` 时不得归档，保留现场并在汇报中说明。对 \`local\` 隔离工作区，归档只移出活跃列表、不删本地磁盘目录；对 \`worktree\` 隔离工作区，默认**不加 \`--force\`**（保留有未提交改动的 worktree；若因存在未提交改动导致归档被拒，保留现场并向用户说明，不得强删）。
-   - **怎么归档**：会话本机用 \`archive_agent\`、远程在目标主机执行 \`paseo archive <agentId>\`（会话仍在运行且确认不再需要时才加 \`--force\`），不用硬删除 \`kill_agent\` / \`paseo agent delete\`，它们会丢掉现场；工作区本机用 \`archive_workspace\`、远程在目标主机执行 \`paseo workspace archive <workspaceId>\`（默认不加 \`--force\`）。归档是软删除：会中断运行并移出活动列表，历史记录保留。
+   - **怎么归档**：${agentArchiveHow}${workspaceArchiveHow}不用硬删除 \`kill_agent\` / \`paseo agent delete\`，它们会丢掉现场。归档是软删除：会中断运行并移出活动列表，历史记录保留。**严禁**让远端执行会话通过 \`Start-Process\` / 后台延时脚本执行 \`paseo archive <selfId>\` 之类自归档绕路：受限沙箱会拦截命名管道（报 \`connect EPERM\`），且父 \`pwsh\` 退出会强杀后台子进程，实测双重必败；归档一律由主控用原生工具或前台同步 CLI 完成。
    - **确认与兜底**：会话归档后用 \`list_agents\`（远程传 \`serverId\`）回读、新建工作区归档后用 \`list_workspaces\`（远程传 \`serverId\`）回读，确认均已不在活动列表，并在登记表中标注“已归档”。若目标主机离线等原因归档失败，在登记表标为“待回收”，下次能连上该主机时补做；归档失败不阻塞交付，但要在汇报中提一句。
 
 # 四、供应商容错、降级与返工止损

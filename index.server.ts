@@ -6,6 +6,7 @@ import {
 } from "./shared/settings.ts";
 import { buildCrossHostPrompt, shouldInjectCrossHostOrchestrator } from "./shared/prompt.ts";
 import { createListTargetProjectsTool } from "./server/target-projects-tool.ts";
+import { createArchiveRemoteAgentTool, createArchiveRemoteWorkspaceTool } from "./server/remote-archive-tools.ts";
 import { createNotificationDelivery } from "./server/notification-delivery.ts";
 import { createChildNotifyRecovery } from "./server/child-notify-recovery.ts";
 
@@ -25,6 +26,10 @@ export default function contribute(server: PluginServerContext) {
   const listTargetProjectsTool = createListTargetProjectsTool({
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
   });
+
+  // Dispatch 106-B: native cross-host soft archive through the public SDK; no settings needed.
+  const archiveRemoteAgentTool = createArchiveRemoteAgentTool();
+  const archiveRemoteWorkspaceTool = createArchiveRemoteWorkspaceTool();
 
   const childNotifyRecovery = createChildNotifyRecovery({
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
@@ -80,22 +85,34 @@ export default function contribute(server: PluginServerContext) {
     // exactly as REWORK-4 requires — subscribing at first open fails with "Unknown agent".
     notificationDelivery.trackController(request.agentId, paseo, { immediateAttach: request.reason === "refresh" });
     const disabled = new Set(request.capabilities?.disabledTools ?? []);
-    const canAttachTool = (request.capabilities?.tools ?? true) && !disabled.has(listTargetProjectsTool.name);
+    const toolsEnabled = request.capabilities?.tools ?? true;
+    const canAttachListTool = toolsEnabled && !disabled.has(listTargetProjectsTool.name);
+    const canAttachArchiveAgentTool = toolsEnabled && !disabled.has(archiveRemoteAgentTool.name);
+    const canAttachArchiveWorkspaceTool = toolsEnabled && !disabled.has(archiveRemoteWorkspaceTool.name);
     const canAppendPrompt = request.capabilities?.appendSystemPrompt ?? true;
     // The core rules are the point of this plugin, so they stay attached even without the tool; the
-    // rendered rules then avoid pointing at a `list_target_projects` call this open cannot make.
-    if (!canAttachTool && !canAppendPrompt) return;
+    // rendered rules then avoid pointing at any plugin tool call this open cannot make.
+    if (!canAttachListTool && !canAttachArchiveAgentTool && !canAttachArchiveWorkspaceTool && !canAppendPrompt) return;
+    const attachedTools = [
+      ...(canAttachListTool ? [listTargetProjectsTool] : []),
+      ...(canAttachArchiveAgentTool ? [archiveRemoteAgentTool] : []),
+      ...(canAttachArchiveWorkspaceTool ? [archiveRemoteWorkspaceTool] : []),
+    ];
     return {
       ...request,
       ...(canAppendPrompt
         ? {
             appendSystemPrompt: [
               ...(request.appendSystemPrompt ?? []),
-              buildCrossHostPrompt(state.values, { includeListTargetProjectsTool: canAttachTool }),
+              buildCrossHostPrompt(state.values, {
+                includeListTargetProjectsTool: canAttachListTool,
+                includeArchiveRemoteAgentTool: canAttachArchiveAgentTool,
+                includeArchiveRemoteWorkspaceTool: canAttachArchiveWorkspaceTool,
+              }),
             ],
           }
         : {}),
-      ...(canAttachTool ? { tools: [...(request.tools ?? []), listTargetProjectsTool] } : {}),
+      ...(attachedTools.length > 0 ? { tools: [...(request.tools ?? []), ...attachedTools] } : {}),
     };
   });
 

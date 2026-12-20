@@ -1,7 +1,7 @@
 # 跨主机统筹主控 — 原始需求档案
 
 - 插件 ID：`cross-host-orchestrator`
-- 最后更新：`2026-12-20`
+- 最后更新：`2026-12-21`
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -119,11 +119,50 @@
   - `tests/settings-validation-extra.test.mjs` :: `89-A: disabled recovery keeps the last valid persisted window/poll when the inputs are invalid`
   - `tests/ui-browser/verify-ui.mjs` :: `recovery switch off with out-of-range inputs saves and keeps the last valid values`
 
+### REQ-07：原生跨主机软归档会话与工作区（按 serverId，淘汰后台延时自归档绕路）
+- 状态：`active`
+- 来源：用户原始需求（2026-12-20 交接 `tmp/host-capabilities-20261220/handoff-remote-archive-to-plugin-session.md`：在插件层补齐按 serverId 远端归档能力，淘汰「后台延时自杀」绕路）与派单 106-B（`paseo-island/dispatch-106b-r35-cho-remote-archive.md`）；根因为 2026-12-20 家-pc 实测双重必败（受限沙箱拦截命名管道报 connect EPERM + 父 pwsh 退出强杀后台子进程）。
+- 原始需求：跨主机主控应能按 serverId 原生软归档远端主机上的执行会话与本任务新建的专属工作区（仅软删除、绝不硬删，历史记录保留）；归档工作区前必须实时核查活跃会话数为 0，绝不强删有未提交改动的 worktree；淘汰让远端执行会话通过 Start-Process 后台延时脚本自归档的脆弱绕路，并同步更新主控提示词契约（挂载时优先原生工具、禁用时平滑降级、绝不指引未挂载工具）。
+- 验收场景与真实宿主契约：
+  1. SDK 公开契约（Paseo 0.22.1，已逐行核实 node_modules 类型）：`context.paseo.hosts.client(serverId): Promise<PaseoApi>`；`agents.ref(agentId).refresh(): Promise<PaseoAgentRefetchResult | null>` 与 `agents.ref(agentId).archive(): Promise<{ archivedAt: string }>`（服务端自动取消在途回合）；`agents.list({ filter: { workspaceId, includeArchived: false, includeBackground: true }, page: { limit: 200, cursor } })`；`workspaces.ref(workspaceId).refresh(): Promise<PaseoWorkspace | null>` 与 `workspaces.archive(workspaceId, { force }): Promise<PaseoWorkspaceArchiveResult>`（archivedAt/error/warnings）。`cancelAgent` 仅在底层 DaemonClientCore、不在公开 PaseoApi，插件绝不绕公开 SDK 调用。
+  2. `archive_remote_agent`：禁止自归档主控自身（isSelf 且 agentId 等于调用方，fail-closed 且先于任何目标请求）；refresh 返回 null 报清晰中文错误；archivedAt 非空幂等返回 alreadyArchived；running/initializing 默认拒绝并提示 allowRunning: true，显式放行后归档并回报 previousStatus；成功返回 ok/archivedAt/serverId/hostLabel/agentId。
+  3. `archive_remote_workspace`：先全分页遍历活跃会话（游标判重、页上限 1000、共享 deadline），任何分页截断/重复游标/超时/请求报错一律 fail-closed 放弃归档；活跃数 > 0 强制拒绝并附 id/title/status 清单，force 任何取值均不可绕过；refresh 返回 null 或已归档清晰回报；archive 返回 archivedAt === null 时 isError 并附完整结构化 warnings/error，严禁擅自重试 force: true；force: true 仅在调用方显式传入时透传并回报 forced。
+  4. 两工具默认单次整调用总预算 25_000ms（严格低于宿主 30s RPC 上限），接入 context.signal 取消即止，finally 释放 remoteApi（含迟到连接恰好一次释放）；主机未登记/离线清晰中文报错；错误文本经统一 sanitizeErrorText 出口（邮箱/Bearer/URL 凭据/密钥键值/长令牌，先脱敏后限长 200）。
+  5. 挂载与提示词：agent.open.before 按 capabilities.tools 与 disabledTools 独立判定三个工具可用性，只附加未被禁用的工具，并向 buildCrossHostPrompt 传三个 include 开关；挂载时第三节第 3/5 条优先指引原生工具，禁用时平滑降级为准确 CLI 说明、绝不指引未挂载工具；全部渲染禁止 Start-Process/后台延时自归档（简述 connect EPERM 与父 pwsh 强杀根因）；保留公开 SDK 尚未覆盖的 paseo stop（单独中断不归档）/paseo permit/paseo agent mode 准确说明，注明 --host 不接受 serverId、须外部直连或前台同步执行。
+  6. `list_target_projects` 零回归：抽离共享模块后既有行为、45s 预算、预算内部分结果与 signal 语义不变（既有全部测试保持绿）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/remote-archive-agent.test.mjs` :: `self archive of an idle agent soft-archives and reports previousStatus`
+  - `tests/remote-archive-agent.test.mjs` :: `remote archive uses the remote API and disposes it exactly once`
+  - `tests/remote-archive-agent.test.mjs` :: `an already archived agent returns idempotently without calling archive again`
+  - `tests/remote-archive-agent.test.mjs` :: `a running agent is refused by default and names allowRunning`
+  - `tests/remote-archive-agent.test.mjs` :: `allowRunning true archives a running agent and reports previousStatus running`
+  - `tests/remote-archive-agent.test.mjs` :: `self-archiving the calling controller is refused fail-closed`
+  - `tests/remote-archive-agent.test.mjs` :: `a missing agent (refresh null) reports a clear Chinese error`
+  - `tests/remote-archive-agent.test.mjs` :: `a stalled refresh is given up within the budget and the remote client is released`
+  - `tests/remote-archive-agent.test.mjs` :: `cancellation during refresh returns at once and disposes the remote client once`
+  - `tests/remote-archive-agent.test.mjs` :: `refresh and archive failures are sanitized before reaching the caller`
+  - `tests/remote-archive-workspace.test.mjs` :: `zero active sessions archives locally with force false by default`
+  - `tests/remote-archive-workspace.test.mjs` :: `force true cannot bypass the active-session refusal`
+  - `tests/remote-archive-workspace.test.mjs` :: `an active session on the second page is still found and refused`
+  - `tests/remote-archive-workspace.test.mjs` :: `a repeated cursor fails closed instead of archiving blind`
+  - `tests/remote-archive-workspace.test.mjs` :: `a stalled page times out fail-closed within the budget`
+  - `tests/remote-archive-workspace.test.mjs` :: `worktree warnings block the archive and are reported in full without a force retry`
+  - `tests/remote-archive-workspace.test.mjs` :: `force true is passed through explicitly when the caller opts in`
+  - `tests/remote-archive-workspace.test.mjs` :: `an already archived workspace is reported idempotently`
+  - `tests/target-host-client.test.mjs` :: `resolveTargetHost opens the remote client once and release disposes it exactly once`
+  - `tests/target-host-client.test.mjs` :: `sanitizeErrorText redacts emails, Bearer, URL credentials, key=value secrets and long tokens`
+  - `tests/remote-archive-prompt.test.mjs` :: `default rules prefer the native remote archive tools in sections three and five`
+  - `tests/remote-archive-prompt.test.mjs` :: `disabling both archive tools degrades to the CLI wording without naming them`
+  - `tests/remote-archive-prompt.test.mjs` :: `every rendering forbids Start-Process delayed self-archiving with the root cause`
+  - `tests/server-hook.test.mjs` :: `W5: disabledTools blocks each remote archive tool independently`
+
 ## 非目标与显式取舍
 
 - 不修改 Paseo 本体、不直接操作内部持久订阅库：插件侧以公开 hosts/agents API 与自有标记消息补偿断线丢失通知，B/C 类为对父会话的指令而非插件代操作（D 类自派单 76-A 起仅日志计数、绝不投递；用户已决定，OVERVIEW.md/child-notify-recovery.ts 顶部）。
 - 无项目工作区（projectless_workspaces）能力声明上游尚未向插件 SDK 开放：工具描述与空结果 warnings 如实注明边界，不自建第二客户端绕行（用户已接受的平台边界）。
 - 不用心跳唤醒会话：恢复轮询只读本机 hosts 目录，唯一唤醒是确有受影响子会话时给父会话的补发消息。
+- 不绕公开 SDK：`cancelAgent` 仅在底层 DaemonClientCore、不在公开 PaseoApi，插件不调用；远端单独中断（不归档）、审批与模式切换保留准确 CLI 说明（外部 --host 直连端点或配对 URL，或在目标主机具权限前台同步执行），不自建第二客户端绕行。
 
 ## 需求变更记录
 
@@ -133,3 +172,4 @@
 - `2026-12-20`：R26 派单 82-B1 补齐真实浏览器 E2E（REQ-06 新增验收场景 3 与 5 条 verify:ui 绑定）：忠实 0.22.1 PageLayout 壳体 + useSettings 宿主文档契约替身（loading→ready、schema 校验、revision 乐观并发、saving 窗口），真实点击/键盘输入驱动行级错误映射、保存禁用态、投递开关即时生效与增删行布局。依据 artifacts/goal-zero/r26-test-audit/report.md §二 G4 与 dispatch-82b1-r26-ui-e2e-batch1.md。
 - `2026-12-20`：派单 89-A 根治 R3-G1-01/02（R3 复查）。R3-G1-01：shared/settings.ts 跨禁用窗口 Td 注释陈旧 D 类语义「rebuild subscription」更正为「log-only, never delivered」，与 child-notify-recovery.ts 单一口径（76-A 漏同步）。R3-G1-02：恢复开关关闭时合并窗口/轮询的任意非法/越界值由唯一验证权威统一修复（CH-L3 契约，上次有效持久值优先否则 schema 默认），清理 client/settings.tsx 仅判 Number.isFinite 的局部回退；REQ-06 新增验收场景 4 与 3 条绑定（单测 + verify:ui 真实点击）。先红后绿：旧代码 4 条修复单测 + 浏览器用例红（保存被禁用输入阻断），修复后全绿。依据 artifacts/goal-zero/r3-audit-G1.md 与 dispatch-89a-r3-fix-g1.md。
 - `2026-12-20`：派单 100-B 根治 G1-07（必修，audit-98-g1 §3）并同步 G1-08 措辞/模块名与 >=0.22.0 底线。REQ-01 新增验收场景 4（verifiedRoot 身份门控 + 最坏时序对抗）与 6 条先红后绿绑定：旧代码上 queue 快照先于 refresh 到达时 worker/子会话被误发 promote（6 红），修复后身份确认前 0 次 promote、根主控确认后立即投递（全绿）。G1-08：target-projects-tool 工具描述/注释/空结果 warning 与 OVERVIEW 现时态段更新为「projectless 自 0.22.0 落地、按客户端能力 opt-in、插件 SDK 连接上游边界」口径（测试断言同步）；notification-delivery 宿主模块名 agent/finish-subscriptions → agent-subscriptions。清单 requirements.paseo 升至 >=0.22.0；门禁模板经 sync-gates --apply 同步（check-log-sanitize 覆盖 process.write、release 强制 managed-install、release-selftest 负向用例）。依据 artifacts/optimize-check-97/audit-98-g1.md 与 paseo-island/dispatch-100b-cho-reporter.md。
+- `2026-12-21`：派单 106-B（R35，仅推 dev 不发版）新增 REQ-07 原生跨主机软归档。抽离 server/target-host-client.ts（QueryDeadline/QueryCancelled/QueryDeadlineExceeded、firstNonBlank、主机目录核验与 remoteApi 获取/恰好一次释放、retryHintFor/cancelledResult），list_target_projects 行为与 45s 预算零回归；新增 server/remote-archive-tools.ts 的 archive_remote_agent / archive_remote_workspace（25s 单预算、signal 取消即止、自归档/运行中拒绝、已归档幂等、工作区全分页活跃核查 fail-closed、force 不可绕过活跃拒绝、warnings 阻断不自动 force）；server/sanitize.ts 新增统一 sanitizeErrorText 出口（邮箱+凭据脱敏后限长 200，describeError/redactSecrets 日志契约不变）并声明进 paseoGates.sanitizers；index.server.ts 按 capabilities 独立挂载三工具并传三个 include 开关；shared/prompt.ts 第三节第 3/5 条挂载时优先原生工具、禁用时平滑降级，全部渲染禁止 Start-Process 后台延时自归档并保留 stop/permit/mode 准确 CLI 说明。先红后绿：基线 1b8d06d4 生产源码零改动跑出 353 用例 337 绿 16 红（红基线落盘 artifacts/wave5/r35-cho/red-baseline.txt），实现后 408 单测全绿。tests/server-hook.test.mjs 7 处工具挂载数量断言按派单 106-B 新契约同步（默认 1→3 工具、独立禁用语义，属契约更新而非削弱断言）。依据 paseo-island/dispatch-106b-r35-cho-remote-archive.md 与 tmp/host-capabilities-20261220/handoff-remote-archive-to-plugin-session.md。

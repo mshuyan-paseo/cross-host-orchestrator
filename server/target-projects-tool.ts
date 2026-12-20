@@ -1,13 +1,18 @@
 import { defineAgentTool, type AgentToolContext, type AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
+import {
+  QueryDeadline,
+  QueryCancelled,
+  QueryDeadlineExceeded,
+  firstNonBlank,
+  resolveTargetHost,
+  cancelledResult,
+  retryHintFor,
+  type PaseoApiLike,
+} from "./target-host-client.ts";
+import { sanitizeErrorText } from "./sanitize.ts";
 
-/**
- * The Paseo API surface, derived from the plugin SDK's own tool context type so this
- * module never imports `@getpaseo/client` (a transitive dependency) directly.
- */
-type PaseoApiLike = AgentToolContext["paseo"];
-type HostDirectoryLike = Awaited<ReturnType<PaseoApiLike["hosts"]["list"]>>;
 type ProjectEntryLike = Awaited<ReturnType<PaseoApiLike["projects"]["list"]>>["projects"][number];
 type SdkWorkspaceEntryLike = Awaited<ReturnType<PaseoApiLike["workspaces"]["list"]>>["entries"][number];
 /**
@@ -75,14 +80,6 @@ function normalizePath(value: string): string {
   const unified = value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   const windowsShaped = /^[A-Za-z]:(\/|$)/.test(unified) || unified.startsWith("//");
   return windowsShaped ? unified.toLowerCase() : unified;
-}
-
-/** Picks the first non-blank string; `??` alone would keep an empty custom name/title/label. */
-function firstNonBlank(...values: (string | null | undefined)[]): string {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim().length > 0) return value;
-  }
-  return "";
 }
 
 function projectDisplayName(project: ProjectEntryLike): string {
@@ -157,102 +154,13 @@ async function listAllActiveWorkspaces(api: PaseoApiLike, deadline: QueryDeadlin
   return { entries, warning: `工作区列表超过 ${workspacePageCap} 页仍未结束，已停止翻页，列表可能不完整。` };
 }
 
-/** A request that had not answered when the call's budget ran out. */
-class QueryDeadlineExceeded extends Error {
-  constructor(timeoutMs: number) {
-    super(`the query exceeded its ${timeoutMs} ms budget`);
-    this.name = "QueryDeadlineExceeded";
-  }
-}
-
-/** The host cancelled the turn/session (A1): stop at once, never spend the rest of the budget. */
-class QueryCancelled extends Error {
-  constructor() {
-    super("the query was cancelled by the host");
-    this.name = "QueryCancelled";
-  }
-}
-
 /**
- * One deadline for every request of a tool call. A request that has not answered when the
- * deadline passes is given up at that moment, whatever the other requests are doing. A request
- * still outstanding once the caller has moved on has its eventual rejection handled here, so
- * it cannot surface later as an unhandled rejection.
- *
- * A1: the official `context.signal` abort channel is wired into the same wait set — an abort
- * rejects every in-flight wait with `QueryCancelled` at once, so a cancelled turn never keeps
- * waiting out the 45-second budget against a remote host whose result the host will discard.
- * The budget itself stays: signal and deadline are complementary (Arch-1 C1), and a slow but
- * live link still returns partial results inside the budget.
+ * What a caller is told when a step of the query had not finished when the budget ran out.
+ * The shared wording authority lives in target-host-client.ts (dispatch 106-B); this wrapper
+ * keeps the list_target_projects retry hint byte-identical to the pre-extraction contract.
  */
-class QueryDeadline {
-  readonly timeoutMs: number;
-  #timer: ReturnType<typeof setTimeout>;
-  #expired = false;
-  #cancelled = false;
-  #waiting = new Set<(error: Error) => void>();
-  #signal: AbortSignal | undefined;
-  readonly #onAbort = () => {
-    this.#cancelled = true;
-    const error = new QueryCancelled();
-    for (const reject of this.#waiting) reject(error);
-    this.#waiting.clear();
-  };
-
-  constructor(timeoutMs: number, signal?: AbortSignal) {
-    this.timeoutMs = timeoutMs;
-    this.#timer = setTimeout(() => {
-      this.#expired = true;
-      const error = new QueryDeadlineExceeded(timeoutMs);
-      for (const reject of this.#waiting) reject(error);
-      this.#waiting.clear();
-    }, timeoutMs);
-    // The budget only limits the call; it must not keep the daemon's process alive.
-    this.#timer.unref();
-    this.#signal = signal;
-    if (signal) {
-      if (signal.aborted) this.#cancelled = true;
-      else signal.addEventListener("abort", this.#onAbort, { once: true });
-    }
-  }
-
-  /** Settles with the request, or rejects with `QueryDeadlineExceeded` once the budget is spent. */
-  race<T>(request: Promise<T>): Promise<T> {
-    if (this.#cancelled) {
-      void request.then(undefined, () => {});
-      return Promise.reject(new QueryCancelled());
-    }
-    if (this.#expired) {
-      void request.then(undefined, () => {});
-      return Promise.reject(new QueryDeadlineExceeded(this.timeoutMs));
-    }
-    return new Promise<T>((resolve, reject) => {
-      this.#waiting.add(reject);
-      request.then(
-        (value) => { this.#waiting.delete(reject); resolve(value); },
-        (error) => { this.#waiting.delete(reject); reject(error); },
-      );
-    });
-  }
-
-  dispose(): void {
-    clearTimeout(this.#timer);
-    this.#waiting.clear();
-    this.#signal?.removeEventListener("abort", this.#onAbort);
-  }
-}
-
-/** What the caller is told when the host cancelled the turn/session mid-query (A1). */
-function cancelledResult(): AgentToolResult {
-  return {
-    isError: true,
-    text: "查询已被宿主取消（回合取消、会话关闭或插件停用），已停止向目标主机继续请求并释放远端连接。",
-  };
-}
-
-/** What a caller is told when a step of the query had not finished when the budget ran out. */
 function retryHint(timeoutMs: number): string {
-  return `请先调用 list_hosts 核对目标主机是否在线，链路恢复后重试 list_target_projects（本次时间预算 ${timeoutMs} 毫秒）。`;
+  return retryHintFor("list_target_projects", timeoutMs);
 }
 
 function computeRecommendedFallback(
@@ -364,72 +272,17 @@ async function queryTarget(
   background: { paging: Promise<WorkspacePageList> | null },
 ): Promise<AgentToolResult> {
   const { timeoutMs } = deadline;
-  if (context.signal?.aborted) throw new QueryCancelled();
-  let directory: HostDirectoryLike;
-  try {
-    directory = await deadline.race(context.paseo.hosts.list());
-  } catch (err) {
-    if (err instanceof QueryCancelled) throw err;
-    if (err instanceof QueryDeadlineExceeded) {
-      return { isError: true, text: `读取本机主机目录在 ${timeoutMs} 毫秒内未返回，已停止等待。${retryHint(timeoutMs)}` };
-    }
-    return {
-      isError: true,
-      text: `读取主机目录失败：${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
-  if (context.signal?.aborted) throw new QueryCancelled();
-  const selfServerId = directory.self.serverId;
-  const requestedServerId = input.serverId?.trim() ?? "";
-  const isSelf = requestedServerId === "" || requestedServerId === selfServerId;
-
-  let resolvedServerId: string;
-  let hostLabel: string;
-  let targetApi: PaseoApiLike;
-  let remoteApi: PaseoApiLike | null = null;
-
-  if (isSelf) {
-    resolvedServerId = selfServerId;
-    hostLabel = firstNonBlank(directory.self.label, selfServerId);
-    targetApi = context.paseo;
-  } else {
-    const host = directory.hosts.find((item) => item.serverId === requestedServerId);
-    if (!host) {
-      return {
-        isError: true,
-        text: `目标主机 "${requestedServerId}" 未在本机主机目录中登记。请先调用 list_hosts 核对在线主机与已登记的 serverId，不要猜测目录。`,
-      };
-    }
-    if (!host.enabled || host.status !== "online") {
-      return {
-        isError: true,
-        text: `目标主机 "${firstNonBlank(host.label, requestedServerId)}" (${requestedServerId}) 当前不可用：enabled=${host.enabled}，status=${host.status}。请等待主机恢复在线或向用户确认，不要猜测目录。`,
-      };
-    }
-    resolvedServerId = requestedServerId;
-    hostLabel = firstNonBlank(host.label, requestedServerId);
-    // The client joins `remoteApi` only once it has arrived inside the budget. One that
-    // answers after the deadline is released as soon as it does, and is never released twice.
-    const pendingClient = context.paseo.hosts.client(requestedServerId);
-    try {
-      remoteApi = await deadline.race(pendingClient);
-    } catch (err) {
-      if (err instanceof QueryDeadlineExceeded || err instanceof QueryCancelled) {
-        void pendingClient.then((client) => client.dispose()).catch(() => {});
-        if (err instanceof QueryCancelled) throw err;
-        return {
-          isError: true,
-          text: `连接目标主机 "${hostLabel}" (${requestedServerId}) 在 ${timeoutMs} 毫秒内未建立，已停止等待。${retryHint(timeoutMs)}`,
-        };
-      }
-      return {
-        isError: true,
-        text: `连接目标主机 "${hostLabel}" (${requestedServerId}) 失败：${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-    targetApi = remoteApi;
-  }
+  // Dispatch 106-B: host-directory validation, remote-client acquisition and exactly-once
+  // release are the shared authority in target-host-client.ts, used identically by the
+  // native remote archive tools. The 45s budget and partial-result semantics stay here.
+  const outcome = await resolveTargetHost({
+    serverId: input.serverId,
+    context,
+    deadline,
+    retryHint: retryHint(timeoutMs),
+  });
+  if (!outcome.ok) return outcome.result;
+  const { isSelf, resolvedServerId, hostLabel, targetApi, release } = outcome.connection;
 
   if (context.signal?.aborted) throw new QueryCancelled();
   try {
@@ -502,7 +355,7 @@ async function queryTarget(
     }));
 
     const configuredFallbackDir =
-      resolvedServerId === selfServerId
+      isSelf
         ? settings.controllerFallbackProjectDir
         : (settings.targetHosts.find((host) => host.serverId === resolvedServerId)?.fallbackProjectDir ?? "");
 
@@ -515,7 +368,7 @@ async function queryTarget(
     const payload = {
       serverId: resolvedServerId,
       hostLabel,
-      isSelf: resolvedServerId === selfServerId,
+      isSelf,
       projects,
       projectlessWorkspaces,
       recommendedFallback: computeRecommendedFallback(projectsResult.projects, configuredFallbackDir),
@@ -532,11 +385,9 @@ async function queryTarget(
     abort.aborted = true;
     return {
       isError: true,
-      text: `查询目标主机 "${hostLabel}" (${resolvedServerId}) 的项目失败：${err instanceof Error ? err.message : String(err)}`,
+      text: `查询目标主机 "${hostLabel}" (${resolvedServerId}) 的项目失败：${sanitizeErrorText(err)}`,
     };
   } finally {
-    if (remoteApi) {
-      await remoteApi.dispose();
-    }
+    await release();
   }
 }

@@ -26,7 +26,8 @@
   "paseoGates": {
     "sanitizers": [
       "describeError",
-      "redactSecrets"
+      "redactSecrets",
+      "sanitizeErrorText"
     ]
   }
 }
