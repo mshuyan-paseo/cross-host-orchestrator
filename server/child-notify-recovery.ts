@@ -19,8 +19,16 @@ import { describeError } from "./sanitize.ts";
  *     (also covers children that ERRORED during/after the outage: the lost error notice is
  *      re-delivered with the last reply excerpt and explicit "子会话已报错结束" wording)
  *   B still running/initializing         -> parent rebuilds the subscription (unsubscribe+subscribe)
- *   C archived                           -> parent unsubscribes (cleans residue)
- *   D idle since before the outage       -> parent rebuilds the subscription
+ *   C archived during/after the outage   -> parent unsubscribes (cleans residue); a C-only batch
+ *     is delivered ONLY when the parent is running or waiting (waitingOn > 0)
+ *   D idle since before the outage       -> LOG-ONLY counter; never delivered, never wakes a parent
+ *
+ * Dispatch 76-A (R23, 2026-12-20 user screenshot): every relay reconnect used to deliver D-class
+ * children (and C-only residue) to long-finished CLOSED historical parents, waking them for a
+ * fake finish notification. Zero activity during the outage cannot lose a completion notice, and
+ * reusing such a child later via send_agent_prompt re-establishes its subscription automatically,
+ * so D is counted for diagnostics but never delivered; C-only residue only reminds a parent that
+ * is actually active or waiting. A/B keep their full original semantics.
  *
  * closed is NOT terminal (dispatch 44 rework, verified against 0.22.0 agent-manager.js): closed
  * sessions are resumable (send_agent_prompt resumes them), and retiring a provider closes all its
@@ -34,15 +42,16 @@ import { describeError } from "./sanitize.ts";
  * under ANY of those statuses (the closed marker and resume guidance appear when the list
  * actually shows closed); otherwise -> D. Only running/initializing are B.
  *
- * Capability premises verified against @getpaseo/plugin + @getpaseo/client 0.22.0 (see report-39 §1):
+ * Capability premises verified against @getpaseo/plugin + @getpaseo/client 0.22.0 (see report-39 §1),
+ * re-verified unchanged at 0.22.1 (dispatch 76-A; AgentSnapshotPayload still carries status + waitingOn):
  *   - hosts.observe() / hosts.list() expose host status + connectedAt (event-driven, read-only).
  *   - hosts.client(serverId).agents.list({filter:{labels,includeArchived,includeBackground}}) lists
  *     remote children incl. archived; snapshot carries status/updatedAt/archivedAt/labels.
  *   - agents.ref(id).send(text,{sourceAgentId,activeTurnBehavior}) delivers to a local parent; an
  *     idle parent starts a new turn, a running parent queues. Carrying a child sourceAgentId makes
  *     the item agent-sourced so the existing notification-delivery promotes it mid-turn.
- *   - The plugin SDK exposes NO durable-subscription rebuild API, so B/C/D are instructions to the
- *     parent, not performed here.
+ *   - The plugin SDK exposes NO durable-subscription rebuild API, so B/C are instructions to the
+ *     parent, not performed here (D is log-only since dispatch 76-A).
  *
  * No timed heartbeat wakes any session: the poll only reads the local hosts directory; the only
  * wake is the intended recovery message to a parent that actually has affected children.
@@ -529,12 +538,13 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
     lines.push(`主机: ${hostLabel ?? serverId} (${serverId})`);
     lines.push(`断线窗口: ${new Date(td).toISOString()} → ${new Date(now()).toISOString()}（合并窗口 ${deps.getSettings().childNotifyRecoveryMergeWindowSeconds}s）`);
     lines.push("说明: 中继断线可能导致子会话完成通知丢失或订阅失效。如果你已收到某个子会话的正常完成通知，可忽略对应条目。");
-    const order: RecoveryCategory[] = ["A", "B", "C", "D"];
-    const labels: Record<RecoveryCategory, string> = {
+    // Dispatch 76-A (R23): D is intentionally absent — a D entry must never appear in any
+    // recovery message (callers filter it out; the renderer has no D section to fall back on).
+    const order: ("A" | "B" | "C")[] = ["A", "B", "C"];
+    const labels: Record<"A" | "B" | "C", string> = {
       A: "A 断线期间/之后已完成或已报错（补发完成/报错通知）",
       B: "B 仍在运行（订阅可能已失效）",
       C: "C 已归档（清理残留订阅）",
-      D: "D 断线前已空闲、断线期间无新一轮（订阅可能已失效）",
     };
     for (const category of order) {
       const group = children.filter((child) => child.category === category);
@@ -551,7 +561,7 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         if (category === "A" && child.replyExcerpt) lines.push(`  最后回复摘要: ${child.replyExcerpt}`);
       }
       if (category === "A") lines.push("  → 以上为补发的完成/报错通知，无需重复处理。");
-      if (category === "B" || category === "D") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent + subscribe_agent 重建订阅。");
+      if (category === "B") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent + subscribe_agent 重建订阅。");
       if (category === "C") lines.push("  → 请对上述每个子会话执行 unsubscribe_agent 清理残留订阅。");
     }
     return lines.join("\n");
@@ -640,11 +650,36 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         }
         if (classified.length === 0) continue;
         for (const info of classified) counts[info.category] += 1;
+        // Dispatch 76-A (R23): D-class children had zero activity during the outage, so no
+        // completion notice could have been lost; delivering them only woke long-finished
+        // historical parents on every reconnect. D stays in the log counters but is NEVER
+        // delivered — reusing such a child later via send_agent_prompt re-subscribes automatically.
+        const deliverable = classified.filter((info) => info.category !== "D");
+        if (deliverable.length === 0) {
+          log(
+            `[child-notify-recovery] skip delivery host=${watch.label ?? watch.serverId} serverId=${watch.serverId} ` +
+              `parent=${parentId} reason=pure-D D=${classified.length} (log-only; never wakes a parent)`,
+          );
+          continue;
+        }
+        // Dispatch 76-A (R23): a C-only batch (residual archived subscriptions; no lost completion,
+        // no running child) may only remind a parent that is actually active or waiting. Waking a
+        // closed / idle-with-no-wait historical parent would fabricate a finish notification.
+        const hasAOrB = deliverable.some((info) => info.category === "A" || info.category === "B");
+        const parentActiveOrWaiting = parentSnapshot.status === "running" || (parentSnapshot.waitingOn ?? 0) > 0;
+        if (!hasAOrB && !parentActiveOrWaiting) {
+          log(
+            `[child-notify-recovery] skip delivery host=${watch.label ?? watch.serverId} serverId=${watch.serverId} ` +
+              `parent=${parentId} reason=C-only parentStatus=${parentSnapshot.status} waitingOn=${parentSnapshot.waitingOn ?? 0} ` +
+              `C=${deliverable.length} (parent not active/waiting; log-only)`,
+          );
+          continue;
+        }
         try {
-          await deliverToParent(local, parentId, watch.serverId, td, watch.episodeSeq, classified, watch.label);
+          await deliverToParent(local, parentId, watch.serverId, td, watch.episodeSeq, deliverable, watch.label);
           parentsNotified += 1;
           if (watch.episodeSeq === ep) watch.deliveredParents.add(parentId);
-          for (const info of classified) {
+          for (const info of deliverable) {
             if (info.category === "A" && info.turnToken) dedup[`${info.id}@${info.turnToken}`] = now();
           }
           // Dispatch 51-A G1-08: persist incrementally so a later failure / budget overrun / restart

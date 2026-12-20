@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Dispatch 76-A (R23, 2026-12-20 user screenshot) root-cause fix: relay reconnects no longer wake long-finished historical parents. D-class children (idle/closed/error before Td, zero outage activity) stay in the recovery log counters but are NEVER delivered and never trigger a parent wake; the D section and its "rebuild subscription" guidance are removed from every recovery message. A C-only batch (post-outage archived residue, no A/B) is delivered only when the parent is running or waiting (`waitingOn > 0`); closed / idle-no-wait parents are skipped with a log line. A/B keep their full original semantics (incremental dedup persistence, per-parent bounded retry, closed/error summaries and resume guidance). No whitelist, no timestamp threshold.
+- SDK alignment: `@getpaseo/plugin` pinned to exact `0.22.1` (transitive `@getpaseo/client`/`protocol`/`relay` also 0.22.1), matching all four hosts' Paseo 0.22.1; `package-lock.json` refreshed, no `zod-aot` introduced.
+- Tests: 8 new dispatch 76-A regressions (pure-D matrix, C-only wake gate, C+D, A+D / B+D / A+C aggregates), red-then-green; 5 existing assertions updated to the new contract (D presence in mixed message, three pure-D delivery assertions, C-only default delivery parent, save-streak stimulus). `tests/child-notify-recovery.test.mjs` 54 pass, 20 consecutive runs 0 failures; full suite 328 unit + 16 UI-structure pass; typecheck 0 errors.
+
 ## v0.6.7（2026-12-20）
 
 - Dispatch 65-A R2-G1-01 (C5): `armPoll` is now single-flight. A settings save / disable→enable landing while a `hosts.list` poll RPC is in flight no longer arms a second perpetual poll chain (the in-flight tick's `finally` re-arms exactly one timer; a defensive clear guarantees at most one). Fixes the duplicated read-only polling introduced by the G1-09 re-arm.

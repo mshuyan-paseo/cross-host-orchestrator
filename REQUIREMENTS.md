@@ -24,12 +24,14 @@
 
 ### REQ-02：中继断线恢复后补发丢失的子会话完成/报错通知
 - 状态：`active`
-- 来源：历史提交与文档还原（OVERVIEW.md「中继恢复补发」段、CHANGELOG v0.6.3/v0.6.4/v0.6.5，待用户核对）；唯一 messageId 与重试根治为用户原始指令（派单 51-A G1-01/04/08，artifacts/goal-zero/r1-audit-G1.md）。
-- 原始需求：目标主机从中继断线恢复后，断线期间可能丢失的子会话完成/报错通知应被补发给本机父会话，使父会话不必手动排查就能拿到结果；closed（宿主重启/provider 重载）与 error 子会话的最后一轮结果也要补发并可续派恢复；反复抖动、在途恢复期间再次掉线、多台主机同毫秒断线都不能丢通知或重复打扰。
+- 来源：历史提交与文档还原（OVERVIEW.md「中继恢复补发」段、CHANGELOG v0.6.3/v0.6.4/v0.6.5，待用户核对）；唯一 messageId 与重试根治为用户原始指令（派单 51-A G1-01/04/08，artifacts/goal-zero/r1-audit-G1.md）；绝不因纯 D 类或无等待历史父会话的纯 C 类误唤醒历史父会话为用户原始需求（2026-12-20 用户实机截图反馈，登记 R23，派单 76-A）。
+- 原始需求：目标主机从中继断线恢复后，断线期间可能丢失的子会话完成/报错通知应被补发给本机父会话，使父会话不必手动排查就能拿到结果；closed（宿主重启/provider 重载）与 error 子会话的最后一轮结果也要补发并可续派恢复；反复抖动、在途恢复期间再次掉线、多台主机同毫秒断线都不能丢通知或重复打扰。绝不能因断线前已空闲/关闭、断线期间零活动的子会话（纯 D 类），或父会话早已关闭/无等待的纯 C 类残留订阅，在每次重连时误唤醒早已完工的历史父会话、触发假完成通知。
 - 验收场景与真实宿主契约：
-  1. closed/error 子会话最后一轮在断线时刻 Td 之后结束 → 按 A 类补发最后回复摘要（closed 附续派恢复指导）；Td 之前结束归 D 仅重建订阅。
+  1. closed/error 子会话最后一轮在断线时刻 Td 之后结束 → 按 A 类补发最后回复摘要（closed 附续派恢复指导）；Td 之前结束归 D：仅日志计数，绝不投递、绝不唤醒父会话（断线期间零活动不可能丢完成通知；未来复用子会话时 send_agent_prompt 自动建立订阅）。
   2. 在途恢复期间再次掉线保留最早 Td，新 episode 不被旧在途结果吞掉；补发 messageId 跨主机/跨 episode/跨重试绝对唯一，真实 daemon 0.22.0 的 fingerprint 持久回执判重（`agent_request_key_conflict`）不会拒收更新后的聚合消息。
   3. 单父瞬时投递失败有界重试且只重发失败父；父已归档/消失不无效重试；A 类去重标记增量持久化，重启不重复补发。
+  4. 纯 D 类（子会话 idle/closed，父会话 closed/idle/running 任意组合）0 次投递，日志仍记 `D=N parentsNotified=0`；A+D/B+D 混合正常投递，但消息体只含 A/B，绝不夹带 D 类段落与「重建 D 订阅」指引。
+  5. 纯 C 类（断线后归档残留、无 A/B）仅当父会话 `status==="running"` 或 `waitingOn>0` 时投递 unsubscribe_agent 清理提醒；父会话 closed 或非运行且 waitingOn=0 时跳过不唤醒（仅日志记录计数与跳过）；A+C 混合且父会话 closed 仍正常投递 A（附带 C）。真实宿主契约：0.22.1 `AgentSnapshotPayload` 携带 status 枚举与可选 waitingOn（@getpaseo/protocol messages.d.ts AgentSnapshotPayloadSchema，0.22.0→0.22.1 未变）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/child-notify-recovery.test.mjs` :: `G1-01: re-drop after an in-flight delivery redelivers newly completed children`
@@ -39,6 +41,11 @@
   - `tests/child-notify-recovery.test.mjs` :: `G1-04: retry redelivers only the failed parent, never the already-succeeded one`
   - `tests/child-notify-recovery.test.mjs` :: `flap merge: several offline/online within the window produce one recovery`
   - `tests/child-notify-recovery.test.mjs` :: `R2-G1-01: a settings save during an in-flight hosts.list never doubles the poll chain`
+  - `tests/child-notify-recovery.test.mjs` :: `76-A S1: pure D never wakes any parent`
+  - `tests/child-notify-recovery.test.mjs` :: `76-A S2: pure C with closed or idle-no-wait parent is skipped`
+  - `tests/child-notify-recovery.test.mjs` :: `76-A S3: pure C reminds a running or waiting parent`
+  - `tests/child-notify-recovery.test.mjs` :: `76-A S4: A+D aggregate delivers A only`
+  - `tests/child-notify-recovery.test.mjs` :: `76-A S5: A+C with closed parent delivers A`
 
 ### REQ-03：跨主机选址项目优先、杂项兜底、严禁系统/临时目录
 - 状态：`active`
@@ -97,7 +104,7 @@
 
 ## 非目标与显式取舍
 
-- 不修改 Paseo 本体、不直接操作内部持久订阅库：插件侧以公开 hosts/agents API 与自有标记消息补偿断线丢失通知，B/C/D 类为对父会话的指令而非插件代操作（用户已决定，OVERVIEW.md/child-notify-recovery.ts 顶部）。
+- 不修改 Paseo 本体、不直接操作内部持久订阅库：插件侧以公开 hosts/agents API 与自有标记消息补偿断线丢失通知，B/C 类为对父会话的指令而非插件代操作（D 类自派单 76-A 起仅日志计数、绝不投递；用户已决定，OVERVIEW.md/child-notify-recovery.ts 顶部）。
 - 无项目工作区（projectless_workspaces）能力声明上游尚未向插件 SDK 开放：工具描述与空结果 warnings 如实注明边界，不自建第二客户端绕行（用户已接受的平台边界）。
 - 不用心跳唤醒会话：恢复轮询只读本机 hosts 目录，唯一唤醒是确有受影响子会话时给父会话的补发消息。
 
@@ -105,3 +112,4 @@
 
 - `2026-12-20`：建档。REQ-01 纳入线上必修 G1-00（钩子驱动 running、热重载补登记、worker/子会话保护，commit 05ac241）；REQ-02 纳入 G1-01/04/08（唯一 messageId、单父重试、增量持久化，commit ce17631）；REQ-04 纳入 G1-11（损坏脱敏）；REQ-06 纳入设置即时生效。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md。
 - `2026-12-20`：派单 65-A 根治 R2-G1-01（armPoll 在途单飞，设置保存/开关切换不再叠加轮询链；REQ-02 绑定新增）、R2-G1-02（turn.before 无条件登记合格根会话，投递禁用期热重载后中途启用即时恢复；REQ-01 场景 3、REQ-06 场景 2 与绑定更新）、R2-G1-07（CHANGELOG 补齐 v0.6.6 并新增 Unreleased）。新增 R2-G1-01/02 回归（20× 稳定）。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。
+- `2026-12-20`：派单 76-A 根治 R23（2026-12-20 用户实机截图：公司-pc 升级重启重连后，3 个早已完工关闭的历史主控被假完成通知唤醒）。REQ-02 增补「纯 D 类绝不投递/唤醒、纯 C 类仅提醒活跃或等待中父会话」原始需求、验收场景 1 改写与场景 4/5、5 条回归绑定；既有 5 处旧契约断言按新契约同步更新（逐条依据见 artifacts/goal-zero/fix-76A/report.md）。SDK 精确对齐 0.22.1（四台主机均已升级）。恢复测试 54 用例先红后绿、20 连跑 0 失败。

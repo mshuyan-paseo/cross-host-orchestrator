@@ -375,15 +375,18 @@ test("classification boundaries: exactly at Td is A; latest of several later tur
   assert.match(text, /finished right at Td/);
   assert.match(text, /multi-turn/);
   assert.match(text, /latest of several turns/);
-  assert.match(text, /before-td/);
+  // Dispatch 76-A (R23): the D-class child (idle before Td) is log-only — it must never ride
+  // along in the recovery message (old contract asserted its presence; zero outage activity
+  // cannot lose a completion notice, so waking the parent about it is a false alarm).
+  assert.doesNotMatch(text, /before-td/, "D-class entry is never included in the message");
   assert.match(text, /running/);
   assert.match(text, /archived/);
-  // A group carries the completion excerpt; B/D rebuild; C unsubscribe.
+  // A group carries the completion excerpt; B rebuild; C unsubscribe; D is log-only.
   assert.match(text, /A 断线期间\/之后已完成/);
   assert.match(text, /B 仍在运行/);
   assert.match(text, /C 已归档/);
-  assert.match(text, /D 断线前已空闲/);
-  assert.match(recoveryLog(h), /A=2 B=1 C=1 D=1/);
+  assert.doesNotMatch(text, /D 断线前已空闲/, "no D section in any recovery message");
+  assert.match(recoveryLog(h), /A=2 B=1 C=1 D=1 parentsNotified=1/, "D stays in the log counters");
 });
 
 test("idle with updatedAt >= Td but last turn ended before Td is D, not A", async () => {
@@ -397,9 +400,10 @@ test("idle with updatedAt >= Td but last turn ended before Td is D, not A", asyn
   h.drive(directory("offline", null));
   h.drive(directory("online", iso(td + 1000)));
   await fireRecovery(h);
-  assert.equal(h.sent.length, 1);
-  assert.match(h.sent[0].text, /D 断线前已空闲/);
-  assert.match(recoveryLog(h), /A=0 B=0 C=0 D=1/);
+  // Dispatch 76-A (R23): pure D never delivers (old contract asserted one D message).
+  assert.equal(h.sent.length, 0, "pure D does not wake the parent");
+  assert.ok(h.logs.some((l) => l.includes("reason=pure-D")), "the skip is logged");
+  assert.match(recoveryLog(h), /A=0 B=0 C=0 D=1 parentsNotified=0/);
 });
 
 test("C category is filtered by Td: earlier archives ignored, at/after Td kept", async () => {
@@ -410,6 +414,10 @@ test("C category is filtered by Td: earlier archives ignored, at/after Td kept",
       child("arch-at", { status: "idle", archivedAt: iso(td), updatedAt: iso(td) }),
       child("arch-after", { status: "idle", archivedAt: iso(td + 2000), updatedAt: iso(td + 2000) }),
     ],
+    // Dispatch 76-A (R23): a C-only batch now only reminds an active/waiting parent. This test's
+    // subject is the Td filter, so the parent is given waitingOn=1 to stay deliverable under the
+    // new contract (the old default idle parent with no wait would now be skipped).
+    parents: { "parent-1": { id: "parent-1", status: "idle", waitingOn: 1, archivedAt: null } },
   });
   await start(h);
   h.clock.advance(td - h.clock.now());
@@ -612,9 +620,10 @@ test("finding 1: error child whose failure pre-dates Td is D, not B", async () =
   h.drive(directory("offline", null));
   h.drive(directory("online", iso(td + 1000)));
   await fireRecovery(h);
-  assert.equal(h.sent.length, 1);
-  assert.match(h.sent[0].text, /D 断线前已空闲/);
-  assert.doesNotMatch(h.sent[0].text, /B 仍在运行/);
+  // Dispatch 76-A (R23): an error whose failure pre-dates Td is still classified D (never B),
+  // but D is now log-only — the old contract asserted one D message here.
+  assert.equal(h.sent.length, 0, "pre-Td error is D and D never wakes the parent");
+  assert.match(recoveryLog(h), /A=0 B=0 C=0 D=1 parentsNotified=0/);
   h.recovery.dispose();
 });
 
@@ -686,11 +695,11 @@ test("rework v0.6.4: closed child with updatedAt before Td is D, same handling a
   h.drive(directory("offline", null));
   h.drive(directory("online", iso(td + 1000)));
   await fireRecovery(h);
-  assert.equal(h.sent.length, 1);
-  assert.match(h.sent[0].text, /D 断线前已空闲/);
-  assert.match(h.sent[0].text, /unsubscribe_agent \+ subscribe_agent 重建订阅/, "D rebuild guidance applies to closed too");
-  assert.doesNotMatch(h.sent[0].text, /E 已关闭/);
-  assert.match(recoveryLog(h), /A=0 B=0 C=0 D=1/);
+  // Dispatch 76-A (R23): closed-before-Td is still D (same handling as idle), but D is now
+  // log-only with no rebuild guidance — the old contract asserted one D message here.
+  assert.equal(h.sent.length, 0, "pre-Td closed child is D and D never wakes the parent");
+  assert.ok(h.logs.some((l) => l.includes("reason=pure-D")), "the skip is logged");
+  assert.match(recoveryLog(h), /A=0 B=0 C=0 D=1 parentsNotified=0/);
   h.recovery.dispose();
 });
 
@@ -910,17 +919,16 @@ test("finding 7: dedup storage load failure logs one sanitized line; recovery st
 test("finding 7: dedup storage save failure logs once per failure streak, not per episode", async () => {
   const td = BASE + 10_000;
   let failSave = true;
+  // Dispatch 76-A (R23): the later episodes have a later Td, so the original idle children fell
+  // to D there and only stayed deliverable under the OLD "pure D must deliver" contract. The
+  // subject here is the save-failure log streak, so the stimulus is now B-class (running) children,
+  // which remain deliverable in every episode under the new contract; all log assertions unchanged.
   const h = makeHarness({
     children: [
-      child("c1", { status: "idle", updatedAt: iso(td + 1000) }),
-      child("c2", { status: "idle", updatedAt: iso(td + 1000) }),
-      child("c3", { status: "idle", updatedAt: iso(td + 1000) }),
+      child("c1", { status: "running", updatedAt: iso(td + 1000) }),
+      child("c2", { status: "running", updatedAt: iso(td + 1000) }),
+      child("c3", { status: "running", updatedAt: iso(td + 1000) }),
     ],
-    timelines: {
-      c1: timeline(td + 1000, "r1", "turn-1"),
-      c2: timeline(td + 1000, "r2", "turn-2"),
-      c3: timeline(td + 1000, "r3", "turn-3"),
-    },
     storage: {
       load: async () => ({}),
       save: async () => { if (failSave) throw new Error("disk write failed"); },
@@ -1455,5 +1463,198 @@ test("R2-G1-01: a settings save during an in-flight hosts.list never doubles the
   await settle();
   assert.equal(listCalls - before, 1, "one hosts.list per poll round (no duplicated chain)");
   assert.equal(h.clock.pending(), 1, "still a single poll chain");
+  h.recovery.dispose();
+});
+
+// ---- Dispatch 76-A (R23, 2026-12-20 user screenshot): never wake stale historical parents ----
+// Root cause: every relay reconnect classified pre-outage idle/closed children as D and delivered
+// them to long-finished closed parents, fabricating finish notifications. New contract: D is
+// counted in logs but never delivered; a C-only batch only reminds an active/waiting parent;
+// A/B keep their full original semantics.
+
+test("76-A S1: pure D never wakes any parent (idle/closed child x closed/idle/running parent), D still counted", async () => {
+  for (const childStatus of ["idle", "closed"]) {
+    for (const parentStatus of ["closed", "idle", "running"]) {
+      const td = BASE + 10_000;
+      const h = makeHarness({
+        children: [child("c-d", { status: childStatus, updatedAt: iso(td - 5000) })],
+        parents: { "parent-1": { id: "parent-1", status: parentStatus, archivedAt: null } },
+      });
+      await start(h);
+      h.clock.advance(td - h.clock.now());
+      h.drive(directory("offline", null));
+      h.drive(directory("online", iso(td + 1000)));
+      await fireRecovery(h);
+      assert.equal(h.sent.length, 0, `child=${childStatus} parent=${parentStatus}: pure D must not deliver`);
+      assert.match(recoveryLog(h), /A=0 B=0 C=0 D=1 parentsNotified=0/, "D stays in the log counters");
+      assert.ok(h.logs.some((l) => l.includes("reason=pure-D")), "the skip is logged");
+      h.recovery.dispose();
+    }
+  }
+});
+
+test("76-A S1: several pure-D children keep the D=N counter with zero delivery", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("c-d1", { status: "idle", updatedAt: iso(td - 5000) }),
+      child("c-d2", { status: "closed", updatedAt: iso(td - 8000) }),
+    ],
+    parentStatus: "closed",
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 0);
+  assert.match(recoveryLog(h), /A=0 B=0 C=0 D=2 parentsNotified=0/);
+  h.recovery.dispose();
+});
+
+test("76-A S2: pure C with closed or idle-no-wait parent is skipped (log only)", async () => {
+  const cases = [
+    { id: "parent-1", status: "closed", archivedAt: null },
+    { id: "parent-1", status: "idle", archivedAt: null },
+    { id: "parent-1", status: "idle", waitingOn: 0, archivedAt: null },
+  ];
+  for (const parent of cases) {
+    const td = BASE + 10_000;
+    const h = makeHarness({
+      children: [child("c-arch", { status: "idle", archivedAt: iso(td + 1000), updatedAt: iso(td + 1000) })],
+      parents: { "parent-1": parent },
+    });
+    await start(h);
+    h.clock.advance(td - h.clock.now());
+    h.drive(directory("offline", null));
+    h.drive(directory("online", iso(td + 1000)));
+    await fireRecovery(h);
+    assert.equal(h.sent.length, 0, `parent=${parent.status} waitingOn=${parent.waitingOn ?? 0}: C-only must not wake`);
+    assert.match(recoveryLog(h), /A=0 B=0 C=1 D=0 parentsNotified=0/, "C stays in the log counters");
+    assert.ok(h.logs.some((l) => l.includes("reason=C-only")), "the skip is logged");
+    h.recovery.dispose();
+  }
+});
+
+test("76-A S2: a C+D batch without A/B is still C-only for the wake gate", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("c-arch", { status: "idle", archivedAt: iso(td + 1000), updatedAt: iso(td + 1000) }),
+      child("c-d", { status: "idle", updatedAt: iso(td - 5000) }),
+    ],
+    parentStatus: "idle",
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 0, "D does not turn a C-only batch into a deliverable one");
+  assert.match(recoveryLog(h), /A=0 B=0 C=1 D=1 parentsNotified=0/);
+  assert.ok(h.logs.some((l) => l.includes("reason=C-only")), "the skip is logged");
+  h.recovery.dispose();
+});
+
+test("76-A S3: pure C reminds a running or waiting parent with unsubscribe guidance", async () => {
+  const cases = [
+    { id: "parent-1", status: "running", archivedAt: null },
+    { id: "parent-1", status: "idle", waitingOn: 2, archivedAt: null },
+  ];
+  for (const parent of cases) {
+    const td = BASE + 10_000;
+    const h = makeHarness({
+      children: [child("c-arch", { status: "idle", archivedAt: iso(td + 1000), updatedAt: iso(td + 1000) })],
+      parents: { "parent-1": parent },
+    });
+    await start(h);
+    h.clock.advance(td - h.clock.now());
+    h.drive(directory("offline", null));
+    h.drive(directory("online", iso(td + 1000)));
+    await fireRecovery(h);
+    assert.equal(h.sent.length, 1, `parent=${parent.status} waitingOn=${parent.waitingOn ?? 0}: C-only reminds`);
+    assert.match(h.sent[0].text, /C 已归档/);
+    assert.match(h.sent[0].text, /c-arch/);
+    assert.match(h.sent[0].text, /unsubscribe_agent 清理残留订阅/);
+    assert.doesNotMatch(h.sent[0].text, /unsubscribe_agent \+ subscribe_agent/, "cleanup only, no rebuild guidance");
+    assert.match(recoveryLog(h), /A=0 B=0 C=1 D=0 parentsNotified=1/);
+    h.recovery.dispose();
+  }
+});
+
+test("76-A S4: A+D aggregate delivers A only — no D entry, no D section (closed parent still gets A)", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("c-a", { status: "idle", updatedAt: iso(td + 1000) }),
+      child("c-d", { status: "idle", updatedAt: iso(td - 5000) }),
+    ],
+    timelines: { "c-a": timeline(td + 1000, "the result", "turn-a") },
+    parentStatus: "closed",
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1, "A keeps its full semantics even for a closed parent");
+  const text = h.sent[0].text;
+  assert.match(text, /c-a/);
+  assert.match(text, /A 断线期间\/之后已完成/);
+  assert.match(text, /the result/);
+  assert.doesNotMatch(text, /c-d/, "D entry never rides along");
+  assert.doesNotMatch(text, /D 断线前已空闲/, "no D section");
+  assert.match(recoveryLog(h), /A=1 B=0 C=0 D=1 parentsNotified=1/);
+  h.recovery.dispose();
+});
+
+test("76-A S4: B+D aggregate delivers B only — rebuild guidance stays for B, never for D", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("c-b", { status: "running", updatedAt: iso(td + 1000) }),
+      child("c-d", { status: "closed", updatedAt: iso(td - 5000) }),
+    ],
+    parentStatus: "idle",
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1);
+  const text = h.sent[0].text;
+  assert.match(text, /c-b/);
+  assert.match(text, /B 仍在运行/);
+  assert.match(text, /unsubscribe_agent \+ subscribe_agent 重建订阅/, "B keeps its rebuild guidance");
+  assert.doesNotMatch(text, /c-d/, "D entry never rides along");
+  assert.doesNotMatch(text, /D 断线前已空闲/, "no D section");
+  assert.match(recoveryLog(h), /A=0 B=1 C=0 D=1 parentsNotified=1/);
+  h.recovery.dispose();
+});
+
+test("76-A S5: A+C with closed parent delivers A with the C cleanup attached", async () => {
+  const td = BASE + 10_000;
+  const h = makeHarness({
+    children: [
+      child("c-a", { status: "idle", updatedAt: iso(td + 1000) }),
+      child("c-arch", { status: "idle", archivedAt: iso(td + 1000), updatedAt: iso(td + 1000) }),
+    ],
+    timelines: { "c-a": timeline(td + 1000, "the result", "turn-a") },
+    parentStatus: "closed",
+  });
+  await start(h);
+  h.clock.advance(td - h.clock.now());
+  h.drive(directory("offline", null));
+  h.drive(directory("online", iso(td + 1000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 1, "A+C is deliverable regardless of parent state");
+  const text = h.sent[0].text;
+  assert.match(text, /c-a/);
+  assert.match(text, /A 断线期间\/之后已完成/);
+  assert.match(text, /c-arch/);
+  assert.match(text, /C 已归档/);
+  assert.match(text, /unsubscribe_agent 清理残留订阅/);
+  assert.match(recoveryLog(h), /A=1 B=0 C=1 D=0 parentsNotified=1/);
   h.recovery.dispose();
 });
