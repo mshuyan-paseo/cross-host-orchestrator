@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- R26 派单 82-B1：新增 `verify:ui` 真实浏览器 E2E 门禁（`tests/ui-browser/`，playwright-core + react-dom 仅 devDependencies，`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`，回退系统 Edge 无头，`CA_BROWSER_CHANNEL` 可覆盖），串入 `npm test`。在忠实 Paseo 0.22.1 `PageLayout` 壳体与 `useSettings` 宿主设置文档契约替身（loading→ready、schema 校验、单调 revision 乐观并发、可见 saving 窗口）中真实渲染设置屏：越界等待秒数/重复 serverId 保存 → 行级错误映射回原始行且像素高度>0、保存行提示未保存原因、数据不落盘；保存中按钮 `aria-disabled` 真实可断言；投递开关 off→on 真实点击保存即时生效（等待秒数输入随开关禁用/启用）；增删目标主机行真实点击无塌陷、空白行保存被过滤且 revision 水合后离开草稿；设置屏 0 嵌套 ScrollView。6 用例全绿，未发现产品缺陷（两处测试预期按真实行为修正：保存行 hint 优先显示 general 错误文案；空白行保存成功后被水合移除）。
+
 ## v0.6.8（2026-12-20）
 
 - Dispatch 76-A (R23, 2026-12-20 user screenshot) root-cause fix: relay reconnects no longer wake long-finished historical parents. D-class children (idle/closed/error before Td, zero outage activity) stay in the recovery log counters but are NEVER delivered and never trigger a parent wake; the D section and its "rebuild subscription" guidance are removed from every recovery message. A C-only batch (post-outage archived residue, no A/B) is delivered only when the parent is running or waiting (`waitingOn > 0`); closed / idle-no-wait parents are skipped with a log line. A/B keep their full original semantics (incremental dedup persistence, per-parent bounded retry, closed/error summaries and resume guidance). No whitelist, no timestamp threshold.

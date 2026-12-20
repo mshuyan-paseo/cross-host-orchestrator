@@ -95,12 +95,18 @@
 - 验收场景与真实宿主契约：
   1. 非法/越界/重复 serverId 等被 schema 拒绝并映射回原始行索引；空行过滤不误判。
   2. 投递开关 off→on 立即按最新等待秒数重算 deadline，已过期立即强制插入（含热重载后投递禁用期登记的主控会话，中途启用无需等待下一轮）；禁用立即清除 pending 定时器。
+  3. 真实浏览器忠实 PageLayout 壳体内：越界等待秒数/重复 serverId 点击保存 → 行级错误文案映射回原始行且像素高度>0、保存行提示未保存原因、数据不落盘；保存中按钮 aria-disabled 可断言；投递开关 off→on 真实点击保存即时生效；增删目标主机行真实点击无塌陷（空白行保存被过滤、revision 水合后离开草稿）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/settings.test.mjs` :: `settings reject invalid values`
   - `tests/settings.test.mjs` :: `validateCrossHostSettingsDraft rejects duplicate serverId`
   - `tests/notification-delivery.test.mjs` :: `settingsChanged: off→on recomputes the deadline and forces delivery when already past due`
   - `tests/notification-delivery.test.mjs` :: `R2-G1-02: hot-reload with delivery off still registers at turn.before`
+  - `tests/ui-browser/verify-ui.mjs` :: `out-of-range wait seconds map a visible row-level error back to the original row`
+  - `tests/ui-browser/verify-ui.mjs` :: `duplicate serverId errors map to the second host row and block saving`
+  - `tests/ui-browser/verify-ui.mjs` :: `delivery switch off→on real click saves and takes effect immediately`
+  - `tests/ui-browser/verify-ui.mjs` :: `save button disabled state is assertable via aria-disabled while saving`
+  - `tests/ui-browser/verify-ui.mjs` :: `add and remove target host rows with real clicks keeps layout intact`
 
 ## 非目标与显式取舍
 
@@ -113,3 +119,4 @@
 - `2026-12-20`：建档。REQ-01 纳入线上必修 G1-00（钩子驱动 running、热重载补登记、worker/子会话保护，commit 05ac241）；REQ-02 纳入 G1-01/04/08（唯一 messageId、单父重试、增量持久化，commit ce17631）；REQ-04 纳入 G1-11（损坏脱敏）；REQ-06 纳入设置即时生效。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md。
 - `2026-12-20`：派单 65-A 根治 R2-G1-01（armPoll 在途单飞，设置保存/开关切换不再叠加轮询链；REQ-02 绑定新增）、R2-G1-02（turn.before 无条件登记合格根会话，投递禁用期热重载后中途启用即时恢复；REQ-01 场景 3、REQ-06 场景 2 与绑定更新）、R2-G1-07（CHANGELOG 补齐 v0.6.6 并新增 Unreleased）。新增 R2-G1-01/02 回归（20× 稳定）。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。
 - `2026-12-20`：派单 76-A 根治 R23（2026-12-20 用户实机截图：公司-pc 升级重启重连后，3 个早已完工关闭的历史主控被假完成通知唤醒）。REQ-02 增补「纯 D 类绝不投递/唤醒、纯 C 类仅提醒活跃或等待中父会话」原始需求、验收场景 1 改写与场景 4/5、5 条回归绑定；既有 6 处测试按新契约同步更新（4 处旧契约断言改写 + 2 处夹具/刺激源调整，逐条依据见 artifacts/goal-zero/fix-76A/report.md）。SDK 精确对齐 0.22.1（四台主机均已升级）。恢复测试 54 用例先红后绿、20 连跑 0 失败。
+- `2026-12-20`：R26 派单 82-B1 补齐真实浏览器 E2E（REQ-06 新增验收场景 3 与 5 条 verify:ui 绑定）：忠实 0.22.1 PageLayout 壳体 + useSettings 宿主文档契约替身（loading→ready、schema 校验、revision 乐观并发、saving 窗口），真实点击/键盘输入驱动行级错误映射、保存禁用态、投递开关即时生效与增删行布局。依据 artifacts/goal-zero/r26-test-audit/report.md §二 G4 与 dispatch-82b1-r26-ui-e2e-batch1.md。

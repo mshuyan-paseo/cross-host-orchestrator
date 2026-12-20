@@ -1,0 +1,403 @@
+/**
+ * Faithful browser host doubles for the cross-host-orchestrator verify:ui gate
+ * (dispatch 82-B1, R26 G4). Aliased by esbuild over `react-native`,
+ * `@getpaseo/plugin`, `@getpaseo/plugin/client` and `@getpaseo/plugin/client/ui`
+ * so the REAL settings screen renders into a real DOM with a real layout engine.
+ *
+ * PROVENANCE (Paseo 0.22.1 desktop web bundle, read-only probe 2026-12-20):
+ *  - PageLayout (module 2033): container {flex:1, surface0}; ScrollView {flex:1},
+ *    contentContainerStyle ONLY {paddingBottom} (no flexGrow); content View
+ *    {padding:16, paddingTop:24, width:'100%', maxWidth:720, alignSelf:'center'}
+ *    — auto height; the host owns scrolling.
+ *  - SettingsCard (module 779): {surface1, borderRadius:8, borderWidth:1, border,
+ *    overflow:hidden}; Children.toArray over DIRECT children, one wrapper View
+ *    per child, rowBorder {borderTopWidth:1} on all but the first.
+ *  - SettingsRow (modules 779/782/783): card-mode baseRow {row, center,
+ *    space-between, paddingVertical:16, paddingHorizontal:16, minHeight:52
+ *    (pointer)} + adaptiveRow {flexWrap:wrap, columnGap:12, rowGap:12}; lead
+ *    {row, center, gap:12, flexGrow:999, flexShrink:1, minWidth:0,
+ *    flexBasis:hinted?120:100}; labelColumn {flexGrow:1, flexShrink:1,
+ *    minWidth:0}; title {foreground, 14}; hint {foregroundMuted, 12, marginTop:4};
+ *    error {statusDanger, 12, marginTop:4, role=alert}; control slot
+ *    {flexGrow:0, flexShrink:1, minWidth:0, maxWidth:'100%'}; SettingsInput uses
+ *    controlLayout 'fill' {flexGrow:1, flexBasis:240} + FormTextInput
+ *    {minHeight:32, paddingHorizontal:12, borderRadius:8, borderWidth:1, 14}.
+ *  - SettingsAction = SettingsRow + Button outline {row, center, gap:8,
+ *    borderRadius:9999, borderWidth:1, borderAccent, transparent, minHeight:32,
+ *    paddingHorizontal:16, text 14/500, disabled opacity .5}; the host Pressable
+ *    maps accessibilityState.disabled to aria-disabled.
+ *  - SettingsSwitch = SettingsRow + RN Switch (pointer track 34x20, thumb 16);
+ *    SettingsSelect = SettingsRow + DropdownTrigger (aria-label
+ *    `${label}: ${selectedLabel}`) + DropdownMenuContent items.
+ *  - Theme scale: spacing {1:4,2:8,3:12,4:16,6:24}, fontSize {sm:12,base:14},
+ *    borderRadius {lg:8,xl:12,full:9999}, opacity {50:.5}; light colors
+ *    surface0 #ffffff / surface1 #fafafa / surface2 #f4f4f5 / foreground #1a1a1e
+ *    / foregroundMuted #71717a / accent #20744A / destructive #b04138.
+ *  - RN Web numeric lineHeight is px (module 976) — the Text double converts.
+ *
+ * useSettings models the host settings-document contract: async loading → ready,
+ * schema-validated values, monotonic string revisions, optimistic-concurrency
+ * save(values, revision) → false on conflict, a visible `saving` window, reset
+ * to schema defaults and reload. The screen's hydratedRevision remount keys and
+ * saving-disabled controls therefore behave exactly as on the real host.
+ */
+import React, {
+  Children, createContext, forwardRef, isValidElement, useContext, useMemo, useState, useSyncExternalStore,
+} from 'react';
+
+export const lightTheme = {
+  colors: {
+    surface0: '#ffffff', surface1: '#fafafa', surface2: '#f4f4f5', surface3: '#e4e4e7',
+    foreground: '#1a1a1e', foregroundMuted: '#71717a', border: '#e4e4e7',
+    borderAccent: '#a1a1aa', accent: '#20744A', accentForeground: '#ffffff',
+    statusDanger: '#b04138', statusSuccess: '#20744A', statusWarning: '#d4a44a',
+  },
+  fontSize: { sm: 12, base: 14, lg: 16, xl: 18 },
+};
+export const ThemeContext = createContext(lightTheme);
+export const CompactContext = createContext(false);
+
+const DROP_PROPS = new Set([
+  'shadowColor', 'shadowOffset', 'shadowOpacity', 'shadowRadius', 'elevation',
+  'includeFontPadding', 'textAlignVertical', 'resizeMode', 'objectFit',
+  'placeholderTextColor', 'selectionColor', 'underlineColorAndroid',
+]);
+const EXPAND = {
+  paddingHorizontal: ['paddingLeft', 'paddingRight'],
+  paddingVertical: ['paddingTop', 'paddingBottom'],
+  marginHorizontal: ['marginLeft', 'marginRight'],
+  marginVertical: ['marginTop', 'marginBottom'],
+};
+export function flat(style) {
+  if (Array.isArray(style)) return Object.assign({}, ...style.map(flat));
+  if (typeof style === 'function') return flat(style({ pressed: false, hovered: false, focused: false }));
+  return style && typeof style === 'object' ? style : {};
+}
+export function toCss(style) {
+  const src = flat(style);
+  const out = {};
+  for (const [key, value] of Object.entries(src)) {
+    if (value == null || DROP_PROPS.has(key)) continue;
+    if (EXPAND[key]) { for (const k of EXPAND[key]) out[k] = value; continue; }
+    if (key === 'lineHeight' && typeof value === 'number') { out.lineHeight = `${value}px`; continue; }
+    if (key === 'fontWeight' && typeof value === 'number') { out.fontWeight = String(value); continue; }
+    out[key] = value;
+  }
+  return out;
+}
+function domExtras(rest) {
+  const out = {};
+  for (const [key, value] of Object.entries(rest)) {
+    if (key.startsWith('data-') || key.startsWith('aria-') || key === 'id' || key === 'title') out[key] = value;
+  }
+  return out;
+}
+
+const VIEW_BASE = {
+  alignItems: 'stretch', border: '0 solid black', boxSizing: 'border-box',
+  display: 'flex', flexBasis: 'auto', flexDirection: 'column', flexShrink: 0,
+  margin: 0, minHeight: 0, minWidth: 0, padding: 0, position: 'relative', zIndex: 0,
+};
+export const View = forwardRef(function View({ children, style, testID, accessibilityLabel, accessibilityRole, accessibilityState, ...rest }, ref) {
+  return (
+    <div ref={ref} data-testid={testID} aria-label={accessibilityLabel} role={accessibilityRole}
+      aria-disabled={accessibilityState?.disabled || undefined}
+      style={{ ...VIEW_BASE, ...toCss(style) }} {...domExtras(rest)}>{children}</div>
+  );
+});
+export function Text({ children, style, numberOfLines, accessibilityRole, accessibilityLabel, testID, ...rest }) {
+  const clamp = numberOfLines ? {
+    display: '-webkit-box', WebkitLineClamp: numberOfLines, WebkitBoxOrient: 'vertical', overflow: 'hidden',
+  } : {};
+  return (
+    <span data-testid={testID} role={accessibilityRole} aria-label={accessibilityLabel}
+      style={{ boxSizing: 'border-box', margin: 0, padding: 0, whiteSpace: 'pre-wrap', overflowWrap: 'break-word', ...clamp, ...toCss(style) }} {...domExtras(rest)}>{children}</span>
+  );
+}
+export function Pressable({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID, hitSlop, ...rest }) {
+  const state = accessibilityState ?? {};
+  const isDisabled = Boolean(disabled || state.disabled);
+  return (
+    <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} data-testid={testID}
+      aria-disabled={isDisabled || undefined}
+      aria-checked={accessibilityRole === 'checkbox' || accessibilityRole === 'radio' || accessibilityRole === 'switch' ? Boolean(state.checked) : undefined}
+      aria-selected={accessibilityRole === 'tab' ? Boolean(state.selected) : undefined}
+      aria-expanded={state.expanded}
+      onClick={isDisabled ? undefined : onPress}
+      style={{ ...VIEW_BASE, cursor: isDisabled ? 'default' : 'pointer', ...toCss(style) }} {...domExtras(rest)}>{children}</div>
+  );
+}
+export function ScrollView({ children, style, contentContainerStyle, testID, ...rest }) {
+  return (
+    <div data-scrollview="true" data-testid={testID}
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', position: 'relative', ...toCss(style) }} {...domExtras(rest)}>
+      <div data-scrollview-content="true" style={{ display: 'flex', flexDirection: 'column', ...toCss(contentContainerStyle) }}>{children}</div>
+    </div>
+  );
+}
+export const Platform = { OS: 'web', Version: 'test' };
+
+export const defineRpc = (contract) => contract;
+export const defineSettings = (definition) => definition;
+export const defineSubscription = (contract) => contract;
+
+// ---------------------------------------------------------------------------
+// host Settings* doubles (0.22.1 geometry provenance above)
+// ---------------------------------------------------------------------------
+export function SettingsCard({ children, testID }) {
+  const theme = useContext(ThemeContext);
+  return (
+    <View testID={testID} data-settings-card="true" style={{
+      backgroundColor: theme.colors.surface1, borderRadius: 8, borderWidth: 1,
+      borderColor: theme.colors.border, overflow: 'hidden',
+    }}>
+      {Children.toArray(children).map((child, index) => (
+        <View key={isValidElement(child) ? child.key : index} data-card-slot="true"
+          style={index ? { borderTopWidth: 1, borderTopColor: theme.colors.border } : undefined}>{child}</View>
+      ))}
+    </View>
+  );
+}
+export function SettingsSection({ title, info, trailing, children, testID }) {
+  const theme = useContext(ThemeContext);
+  return (
+    <View testID={testID} data-settings-section="true" style={{ marginBottom: 24 }}>
+      <View style={{ alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginBottom: 12, marginLeft: 4 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{title}</Text>
+        {info != null ? <Text data-section-info="true" style={{ color: theme.colors.foregroundMuted, fontSize: 12, maxWidth: 280 }}>{info}</Text> : null}
+        {trailing != null ? <View style={{ height: 0, justifyContent: 'center', flexShrink: 1 }}>{trailing}</View> : null}
+      </View>
+      {children}
+    </View>
+  );
+}
+export const SettingsGroup = SettingsSection;
+
+export function SettingsRow({ label, hint, error, children, testID, leading, controlLayout, errorTestID }) {
+  const theme = useContext(ThemeContext);
+  const compact = useContext(CompactContext);
+  const hinted = Boolean(hint || error);
+  return (
+    <View testID={testID} data-row-label={label} style={{
+      flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+      paddingVertical: 16, paddingHorizontal: 16, minHeight: compact ? 58 : 52,
+      flexWrap: 'wrap', columnGap: 12, rowGap: 12,
+    }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flexGrow: 999, flexShrink: 1, minWidth: 0, flexBasis: hinted ? 120 : 100 }}>
+        {leading ? <View style={{ flexShrink: 0, alignItems: 'center', justifyContent: 'center' }}>{leading}</View> : null}
+        <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
+          {label ? <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{label}</Text> : null}
+          {hint ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 4 }}>{hint}</Text> : null}
+          {error ? <Text accessibilityRole="alert" testID={errorTestID} style={{ color: theme.colors.statusDanger, fontSize: 12, marginTop: 4 }}>{error}</Text> : null}
+        </View>
+      </View>
+      {children ? (
+        <View style={controlLayout === 'fill'
+          ? { flexGrow: 1, flexShrink: 1, flexBasis: 240, minWidth: 0, maxWidth: '100%' }
+          : { flexGrow: 0, flexShrink: 1, minWidth: 0, maxWidth: '100%' }}>{children}</View>
+      ) : null}
+    </View>
+  );
+}
+function HostButton({ children, onPress, disabled }) {
+  const theme = useContext(ThemeContext);
+  const compact = useContext(CompactContext);
+  return (
+    <Pressable accessibilityRole="button" accessibilityState={{ disabled: Boolean(disabled) }}
+      disabled={disabled} onPress={onPress} style={{
+        flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
+        borderRadius: 9999, borderWidth: 1, borderColor: theme.colors.borderAccent,
+        backgroundColor: 'transparent', minHeight: 32, paddingHorizontal: compact ? 24 : 16,
+        opacity: disabled ? 0.5 : 1,
+      }}>
+      <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: '500' }}>{children}</Text>
+    </Pressable>
+  );
+}
+export function SettingsAction({ actionLabel, onPress, disabled, ...row }) {
+  return <SettingsRow {...row}><HostButton onPress={onPress} disabled={disabled}>{actionLabel}</HostButton></SettingsRow>;
+}
+export function SettingsSwitch({ value, onValueChange, disabled, ...row }) {
+  const theme = useContext(ThemeContext);
+  return (
+    <SettingsRow {...row}>
+      <Pressable accessibilityRole="switch" accessibilityLabel={row.label}
+        accessibilityState={{ checked: Boolean(value), disabled: Boolean(disabled) }}
+        disabled={disabled} onPress={() => onValueChange(!value)} style={{
+          width: 34, height: 20, borderRadius: 9999, flexShrink: 0,
+          backgroundColor: value ? theme.colors.accent : theme.colors.surface3,
+          alignItems: value ? 'flex-end' : 'flex-start', justifyContent: 'center',
+          opacity: disabled ? 0.5 : 1, padding: 2,
+        }}>
+        <View style={{ width: 16, height: 16, borderRadius: 9999, backgroundColor: '#ffffff' }} />
+      </Pressable>
+    </SettingsRow>
+  );
+}
+export function SettingsSelect({ value, options, onValueChange, disabled, ...row }) {
+  const theme = useContext(ThemeContext);
+  const [open, setOpen] = useState(false);
+  const selectedLabel = options.find((option) => option.value === value)?.label ?? value;
+  return (
+    <SettingsRow {...row}>
+      <View style={{ alignItems: 'flex-end' }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={`${row.label}: ${selectedLabel}`}
+          accessibilityState={{ disabled: Boolean(disabled), expanded: open }} disabled={disabled}
+          onPress={() => setOpen((old) => !old)} style={{
+            flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 32,
+            paddingHorizontal: 12, borderRadius: 9999, borderWidth: 1,
+            borderColor: theme.colors.borderAccent, opacity: disabled ? 0.5 : 1,
+          }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 14 }}>{selectedLabel}</Text>
+        </Pressable>
+        {open && !disabled ? (
+          <View style={{ borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, borderRadius: 8, marginTop: 4 }}>
+            {options.map((option) => (
+              <Pressable key={option.value} accessibilityRole="menuitem" accessibilityLabel={option.label}
+                onPress={() => { setOpen(false); onValueChange(option.value); }} style={{
+                  paddingHorizontal: 12, paddingVertical: 8,
+                  backgroundColor: option.value === value ? theme.colors.surface2 : 'transparent',
+                }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{option.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+      </View>
+    </SettingsRow>
+  );
+}
+export const SettingsInput = forwardRef(function SettingsInput({ initialValue, onChangeText, placeholder, disabled, secureTextEntry, ...row }, ref) {
+  const theme = useContext(ThemeContext);
+  React.useImperativeHandle(ref, () => ({ focus() {}, blur() {}, getText: () => '', replaceText() {} }), []);
+  return (
+    <SettingsRow {...row} controlLayout="fill">
+      <input type={secureTextEntry ? 'password' : 'text'} aria-label={row.label} data-settings-input={row.label}
+        defaultValue={initialValue ?? ''} placeholder={placeholder} disabled={Boolean(disabled)}
+        onChange={(event) => onChangeText(event.target.value)}
+        style={{
+          boxSizing: 'border-box', width: '100%', minHeight: 32, paddingHorizontal: 12,
+          borderRadius: 8, borderWidth: 1, borderColor: row.error ? theme.colors.statusDanger : theme.colors.border,
+          backgroundColor: theme.colors.surface0, color: theme.colors.foreground, fontSize: 14,
+          opacity: disabled ? 0.5 : 1, font: 'inherit',
+        }} />
+    </SettingsRow>
+  );
+});
+export function Icon({ name, size = 16, color }) {
+  return <span data-icon={name} style={{ display: 'inline-block', width: size, height: size, flexShrink: 0, boxSizing: 'border-box', border: `1px solid ${color ?? 'currentColor'}`, borderRadius: 2 }} />;
+}
+const toastApi = {
+  show(message, options) { window.__toastShows.push({ message, variant: options?.variant ?? 'default' }); },
+  error(message) { window.__toastErrors.push(message); },
+};
+export function useToast() { return toastApi; }
+export async function copyText(text) { window.__copied = text; }
+
+// ---------------------------------------------------------------------------
+// PageLayout shell — faithful 0.22.1 settings-detail container (module 2033)
+// ---------------------------------------------------------------------------
+export function PageLayout({ title, testID, children, width = 'default' }) {
+  const theme = useContext(ThemeContext);
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      <View data-page-header="true" style={{ height: 48, flexShrink: 0, justifyContent: 'center', paddingHorizontal: 16, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: '500' }}>{title}</Text>
+      </View>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 0 }} testID={testID}>
+        <View style={{ padding: 16, paddingTop: 24, width: '100%', maxWidth: width === 'wide' ? 1080 : 720, alignSelf: 'center' }}>
+          {children}
+        </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// useSettings — faithful host settings-document store
+// ---------------------------------------------------------------------------
+const settingsStores = new Map();
+const SAVE_DELAY_MS = 150;
+function storeFor(def) {
+  let store = settingsStores.get(def.id);
+  if (store) return store;
+  const listeners = new Set();
+  let snapshot = { status: 'loading', values: null, revision: '0', saving: false, saveError: null };
+  const emit = () => { for (const listener of [...listeners]) listener(); };
+  store = {
+    def,
+    getSnapshot: () => snapshot,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    current: () => snapshot,
+    async save(values, expectedRevision) {
+      snapshot = { ...snapshot, saving: true }; emit();
+      await new Promise((resolve) => setTimeout(resolve, SAVE_DELAY_MS));
+      if (expectedRevision !== snapshot.revision) {
+        snapshot = { ...snapshot, saving: false }; emit();
+        return false;
+      }
+      const parsed = def.schema.safeParse(values);
+      if (!parsed.success) {
+        snapshot = { ...snapshot, saving: false, saveError: '设置校验失败，请检查输入。' }; emit();
+        return false;
+      }
+      snapshot = {
+        status: 'ready', values: parsed.data,
+        revision: String(Number(snapshot.revision) + 1), saving: false, saveError: null,
+      };
+      emit();
+      return true;
+    },
+    async reset() {
+      snapshot = {
+        status: 'ready', values: def.schema.parse({}),
+        revision: String(Number(snapshot.revision) + 1), saving: false, saveError: null,
+      };
+      emit();
+      return true;
+    },
+    async reload() { emit(); },
+  };
+  settingsStores.set(def.id, store);
+  // The host reads the persisted document asynchronously after mount.
+  setTimeout(() => {
+    snapshot = { status: 'ready', values: def.schema.parse({}), revision: '1', saving: false, saveError: null };
+    emit();
+  }, 0);
+  return store;
+}
+export function useSettings(def) {
+  const store = storeFor(def);
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  return useMemo(() => ({
+    status: snapshot.status,
+    values: snapshot.values,
+    revision: snapshot.revision,
+    saving: snapshot.saving,
+    saveError: snapshot.saveError,
+    save: (values, revision) => store.save(values, revision),
+    reset: () => store.reset(),
+    reload: () => store.reload(),
+  }), [snapshot, store]);
+}
+
+// ---------------------------------------------------------------------------
+// fixture controls
+// ---------------------------------------------------------------------------
+export const controls = window.fixture = {
+  stores: settingsStores,
+  saveDelayMs: SAVE_DELAY_MS,
+  persisted() {
+    const store = settingsStores.get('config');
+    return store ? store.current() : null;
+  },
+  reset() {
+    settingsStores.clear();
+    window.__toastShows.length = 0;
+    window.__toastErrors.length = 0;
+    window.__copied = null;
+  },
+};
+window.__toastShows = [];
+window.__toastErrors = [];
+window.__copied = null;
