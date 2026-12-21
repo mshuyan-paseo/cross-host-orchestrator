@@ -10,7 +10,7 @@ import {
   retryHintFor,
   type PaseoApiLike,
 } from "./target-host-client.ts";
-import { sanitizeErrorText } from "./sanitize.ts";
+import { sanitizeArchiveWarning, sanitizeErrorText } from "./sanitize.ts";
 
 /**
  * Native cross-host soft-archive tools (dispatch 106-B).
@@ -312,19 +312,24 @@ export function createArchiveRemoteWorkspaceTool({ timeoutMs = defaultArchiveTim
           // Blocked (warnings) or failed (error): report the FULL structured result and
           // never retry with force on our own — forcing past uncommitted worktree changes
           // is a user decision, not a tool decision.
+          // Dispatch 109-B (F1): structuredContent is a host-facing exit too — error and
+          // every warning string go through the same redaction authority as the text exit
+          // BEFORE they reach the payload; code/plugin/numeric/boolean structure stays intact.
+          const safeError = outcome.error ? sanitizeErrorText(outcome.error) : outcome.error;
+          const safeWarnings = (outcome.warnings ?? []).map(sanitizeArchiveWarning);
           const payload = {
             ok: false,
             serverId: resolvedServerId,
             hostLabel,
             workspaceId: input.workspaceId,
             archivedAt: null,
-            error: outcome.error,
-            warnings: outcome.warnings ?? [],
+            error: safeError,
+            warnings: safeWarnings,
             forced,
           };
           const detail = outcome.error
-            ? sanitizeErrorText(outcome.error)
-            : `存在 ${outcome.warnings?.length ?? 0} 条阻断警告（详见 structuredContent.warnings）`;
+            ? safeError
+            : `存在 ${safeWarnings.length} 条阻断警告（详见 structuredContent.warnings）`;
           return {
             isError: true,
             text: `归档工作区 "${input.workspaceId}" 未执行：${detail}。严禁自动改用 force: true 重试；如确需强制归档，须向用户说明风险并由用户显式决定。`,

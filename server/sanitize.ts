@@ -54,3 +54,42 @@ export function sanitizeErrorText(error: unknown): string {
   const redacted = redactSecrets(redactEmails(message));
   return redacted.length > 200 ? `${redacted.slice(0, 200)}…` : redacted;
 }
+
+/**
+ * Dispatch 109-B (F1): structured archive warnings are a host-facing exit too.
+ * The host's `workspaces.archive` blocked/failed result carries free-form `error`
+ * and `warnings[].message` / `params` strings that may embed upstream failure text
+ * (check errors, plugin messages, git stderr with credential-bearing URLs, emails).
+ * `structuredContent` reaches the controller LLM context and the timeline/recorder,
+ * so every string must pass the SAME redaction authority as the text exit before it
+ * is returned. Non-sensitive structure fields (code, plugin, numbers, booleans) are
+ * preserved verbatim so the caller keeps the full actionable blocking structure.
+ */
+
+/** Bounded recursion depth for pathological nesting; cycles are cut with a marker. */
+const WARNING_VALUE_MAX_DEPTH = 4;
+
+function sanitizeWarningValue(value: unknown, depth: number, seen: WeakSet<object>): unknown {
+  if (typeof value === "string") {
+    const redacted = redactSecrets(redactEmails(value));
+    return redacted.length > 200 ? `${redacted.slice(0, 200)}…` : redacted;
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return "[circular]";
+  if (depth >= WARNING_VALUE_MAX_DEPTH) return "[truncated]";
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeWarningValue(item, depth + 1, seen));
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = sanitizeWarningValue(item, depth + 1, seen);
+  }
+  return out;
+}
+
+/** One structured archive warning with every string redacted; structure fields intact. */
+export function sanitizeArchiveWarning<T extends { message?: unknown; params?: unknown }>(warning: T): T {
+  const out = { ...warning } as T & { message?: unknown; params?: unknown };
+  if (typeof warning.message === "string") out.message = sanitizeErrorText(warning.message);
+  if (warning.params !== undefined) out.params = sanitizeWarningValue(warning.params, 0, new WeakSet());
+  return out;
+}

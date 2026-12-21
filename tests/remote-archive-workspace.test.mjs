@@ -333,15 +333,81 @@ test("an already archived workspace is reported idempotently", async () => {
   assert.equal(local.state.archiveCalls.length, 0);
 });
 
-test("an archive error string is reported sanitized with the structured result", async () => {
+// Dispatch 109-B (F1): the structured result is a host-facing exit too — error AND warnings
+// (message plus every params string, nested included) must be redacted before they reach
+// structuredContent, while code/plugin/numeric/boolean structure fields stay intact.
+const LEAK_VALUES = ["SECRETVALUE123", "user@example.com", "sk-live-ABCDEF1234567890", "pass123"];
+
+function assertNoLeak(text, label) {
+  for (const leak of LEAK_VALUES) {
+    assert.ok(!String(text).includes(leak), `${label} must not leak ${leak}`);
+  }
+}
+
+test("an archive error string is sanitized in BOTH the text and the structured result", async () => {
   const local = makeApi({
-    archiveImpl: async () => ({ requestId: "r", workspaceId: "ws-target", archivedAt: null, error: "archive denied password=SECRETVALUE123", warnings: [] }),
+    archiveImpl: async () => ({
+      requestId: "r", workspaceId: "ws-target", archivedAt: null,
+      error: "archive denied password=SECRETVALUE123 user@example.com Bearer sk-live-ABCDEF1234567890 https://user:pass123@host.example/ws",
+      warnings: [],
+    }),
   });
   const { context } = makeContext({ local });
   const result = await makeTool().execute({ workspaceId: "ws-target" }, context);
   assert.equal(result.isError, true);
-  assert.equal(result.structuredContent.error, "archive denied password=SECRETVALUE123", "the structured result keeps the full server error");
-  assert.ok(!result.text.includes("SECRETVALUE123"), "the human-readable text is sanitized");
+  assertNoLeak(result.text, "text");
+  assertNoLeak(result.structuredContent.error, "structuredContent.error");
+  assert.equal(result.structuredContent.ok, false);
+  assert.equal(result.structuredContent.archivedAt, null);
+  assert.equal(result.structuredContent.forced, false);
+});
+
+test("blocking warnings are sanitized in structuredContent while structure fields stay intact", async () => {
+  const warnings = [{
+    code: "worktree.uncommitted_changes",
+    message: "check failed token=SECRETVALUE123 user@example.com",
+    params: {
+      files: 3,
+      slug: "repo-ws",
+      nested: { note: "Bearer sk-live-ABCDEF1234567890", arr: ["password=SECRETVALUE123", 42, true] },
+    },
+    plugin: { id: "p1", name: "guard-plugin" },
+  }];
+  const local = makeApi({
+    archiveImpl: async () => ({ requestId: "r", workspaceId: "ws-target", archivedAt: null, error: null, warnings }),
+  });
+  const { context } = makeContext({ local });
+  const result = await makeTool().execute({ workspaceId: "ws-target" }, context);
+  assert.equal(result.isError, true);
+  assertNoLeak(result.text, "text");
+  const safe = result.structuredContent.warnings;
+  assert.equal(safe.length, 1);
+  assertNoLeak(safe[0].message, "warnings[0].message");
+  assertNoLeak(safe[0].params.nested.note, "warnings[0].params.nested.note");
+  assertNoLeak(safe[0].params.nested.arr[0], "warnings[0].params.nested.arr[0]");
+  assertNoLeak(JSON.stringify(result.structuredContent), "whole structuredContent");
+  // Structure fields are preserved verbatim: code, plugin, numbers, booleans, non-sensitive strings.
+  assert.equal(safe[0].code, "worktree.uncommitted_changes");
+  assert.deepEqual(safe[0].plugin, { id: "p1", name: "guard-plugin" });
+  assert.equal(safe[0].params.files, 3);
+  assert.equal(safe[0].params.slug, "repo-ws");
+  assert.equal(safe[0].params.nested.arr[1], 42);
+  assert.equal(safe[0].params.nested.arr[2], true);
+  assert.equal(result.structuredContent.forced, false);
+});
+
+test("a cyclic params object never crashes the sanitizer or the tool exit", async () => {
+  const cyclic = { note: "password=SECRETVALUE123" };
+  cyclic.self = cyclic;
+  const warnings = [{ code: "check_failed", message: "ok", params: cyclic }];
+  const local = makeApi({
+    archiveImpl: async () => ({ requestId: "r", workspaceId: "ws-target", archivedAt: null, error: null, warnings }),
+  });
+  const { context } = makeContext({ local });
+  const result = await makeTool().execute({ workspaceId: "ws-target" }, context);
+  assert.equal(result.isError, true);
+  assertNoLeak(JSON.stringify(result.structuredContent ?? {}), "structuredContent with cyclic params");
+  assertNoLeak(result.text, "text with cyclic params");
 });
 
 // ---- budget, cancellation and release ----

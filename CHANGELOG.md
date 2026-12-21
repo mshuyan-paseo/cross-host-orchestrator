@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### 派单 109-B（F1 根治，仅推 dev 不发版）：原生归档结构化结果全出口脱敏
+
+- `archive_remote_workspace` 阻断/失败的结构化结果亦是宿主面向出口：`payload.error` 经 `sanitizeErrorText`，`warnings` 经新增 `sanitizeArchiveWarning` 递归脱敏（message 同口径；params 任意字符串与嵌套数组/对象字符串值经 redactSecrets+redactEmails 后限长 200，有界深度 4 层 + 循环引用保护），code/plugin/数值/布尔等非敏感结构字段完整保留；文本 detail 复用同一脱敏值。彻底消除 structuredContent 绕过脱敏契约的出口（宿主 blocked/failed 的 error 与 warnings 可携带上游 check 失败原文、git stderr、邮箱与凭据键值对，结构化结果进入主控 LLM 上下文与时间线/recorder 持久化）。
+- 修正 `tests/remote-archive-workspace.test.mjs` 原「structuredContent.error 保留凭据原文」失真断言为文本+结构化双出口脱敏强断言，新增 warnings params 嵌套脱敏与循环引用防护回归；先红后绿（旧代码 3 红，证据 artifacts/wave6/fix-109b/red-baseline.txt，不入 Git）。
+- REQUIREMENTS REQ-07 措辞与测试绑定同步；共享母版 repos.mjs 白名单补 sanitizeErrorText（F3），sync-gates --check 恢复 10/10 aligned。
+
 ### v0.6.10（2026-12-20）
 
 - 派单 100-B（仅推 dev，不发版）：G1-07 必修根治——notification-delivery 新增 `verifiedRoot` 身份门控。attach 在同一连接上先发 queue.subscribe 后发 refresh，队列快照正常先于 refresh 应答到达；此前 worker/子会话在身份确认前即可被强制超时（delay=0）或工具间隙路径误发 promote("interrupt")。现 `verifiedRoot` 仅在 refresh 成功且确认非 worker/非子会话后置位并立即重算投递；armForceTimer 与 tryInterrupt 同受门控，settingsChanged 重算、热重载补登记、订阅失败重连（teardown 重置标志重新验证）全部收口。最坏时序对抗先红后绿：refresh 挂起期间推送超宽限期 queued 快照 + 工具结束事件，旧代码 6 条新用例红（worker/子会话误发 promote），修复后 0 次 promote、refresh 确认根身份后立即投递，全套 340 单测 + 16 UI 结构 + 7 真实浏览器 verify:ui 全绿。
