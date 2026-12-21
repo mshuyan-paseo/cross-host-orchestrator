@@ -322,6 +322,7 @@ function storeFor(def) {
   let store = settingsStores.get(def.id);
   if (store) return store;
   const listeners = new Set();
+  let resetResult = true;
   let snapshot = { status: 'loading', values: null, revision: '0', saving: false, saveError: null };
   const emit = () => { for (const listener of [...listeners]) listener(); };
   store = {
@@ -349,6 +350,7 @@ function storeFor(def) {
       return true;
     },
     async reset() {
+      if (!resetResult) return false;
       snapshot = {
         status: 'ready', values: def.schema.parse({}),
         revision: String(Number(snapshot.revision) + 1), saving: false, saveError: null,
@@ -356,6 +358,7 @@ function storeFor(def) {
       emit();
       return true;
     },
+    setResetResult(ok) { resetResult = Boolean(ok); },
     async reload() { emit(); },
   };
   settingsStores.set(def.id, store);
@@ -390,6 +393,10 @@ export const controls = window.fixture = {
   persisted() {
     const store = settingsStores.get('config');
     return store ? store.current() : null;
+  },
+  setResetResult(ok) {
+    const store = settingsStores.get('config');
+    if (store) store.setResetResult(ok);
   },
   reset() {
     settingsStores.clear();

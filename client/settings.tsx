@@ -48,6 +48,40 @@ function emptyMapping(): MappingRow {
   return { localPrefix: "", remoteHostLabel: "", remotePrefix: "", key: nextKey++ };
 }
 
+interface KeyedSettingsErrors {
+  general?: CrossHostSettingsDraftErrors["general"];
+  targetHosts: Map<number, Partial<Record<keyof TargetHost, string>>>;
+  pathMappings: Map<number, Partial<Record<keyof PathMapping, string>>>;
+}
+
+function toKeyedErrors(
+  raw: CrossHostSettingsDraftErrors,
+  targetHosts: readonly HostRow[],
+  pathMappings: readonly MappingRow[],
+): KeyedSettingsErrors {
+  const hostMap = new Map<number, Partial<Record<keyof TargetHost, string>>>();
+  for (const err of raw.targetHosts ?? []) {
+    const key = targetHosts[err.index]?.key;
+    if (key === undefined) continue;
+    hostMap.set(key, { ...hostMap.get(key), [err.field]: err.message });
+  }
+  const mappingMap = new Map<number, Partial<Record<keyof PathMapping, string>>>();
+  for (const err of raw.pathMappings ?? []) {
+    const key = pathMappings[err.index]?.key;
+    if (key === undefined) continue;
+    mappingMap.set(key, { ...mappingMap.get(key), [err.field]: err.message });
+  }
+  return {
+    ...(raw.general?.length ? { general: raw.general } : {}),
+    targetHosts: hostMap,
+    pathMappings: mappingMap,
+  };
+}
+
+function hasAnyKeyedError(next: KeyedSettingsErrors): boolean {
+  return Boolean(next.general?.length || next.targetHosts.size > 0 || next.pathMappings.size > 0);
+}
+
 export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const settings = useSettings(crossHostOrchestratorSettings);
   const toast = useToast();
@@ -65,7 +99,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const [childNotifyRecoveryEnabled, setChildNotifyRecoveryEnabled] = useState(true);
   const [recoveryMergeWindowText, setRecoveryMergeWindowText] = useState("30");
   const [recoveryPollText, setRecoveryPollText] = useState("10");
-  const [errors, setErrors] = useState<CrossHostSettingsDraftErrors | null>(null);
+  const [errors, setErrors] = useState<KeyedSettingsErrors | null>(null);
   const [notice, setNotice] = useState("");
   // The revision whose values have actually been hydrated into the draft state. SettingsInput is
   // uncontrolled (initialValue only applies at mount), so keying it by the raw `revision` would
@@ -172,7 +206,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           <SettingsRow label="暂时无法读取设置" hint="读取失败期间，插件不会注入系统提示词。" />
           <SettingsAction label="重新读取" actionLabel="重试" onPress={() => { void settings.reload(); }} />
           {settings.status === "invalid" && (
-            <SettingsAction label="恢复默认设置" hint="清空所有设置并恢复默认值" actionLabel="恢复默认" onPress={() => { void settings.reset(); }} />
+            <SettingsAction label="恢复默认设置" hint="清空所有设置并恢复默认值" actionLabel="恢复默认" onPress={() => { void reset(); }} />
           )}
         </SettingsCard>
       </SettingsSection>
@@ -188,7 +222,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       fallbackRecoveryPollSeconds: settings.values.childNotifyRecoveryPollSeconds,
     });
     if (result.errors) {
-      setErrors(result.errors);
+      setErrors(toKeyedErrors(result.errors, targetHosts, pathMappings));
       setNotice("有设置项需要修改，未保存。");
       return;
     }
@@ -207,7 +241,12 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const reset = async () => {
     setNotice("");
     setErrors(null);
-    await settings.reset();
+    const ok = await settings.reset();
+    if (ok) {
+      toast.show("已恢复默认设置。", { variant: "success" });
+    } else {
+      toast.error("未恢复默认：设置已在别处修改，请重新读取后再试。");
+    }
   };
 
   const updateHost = (key: number, field: keyof TargetHost, value: string) => {
@@ -226,11 +265,31 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     setPathMappings((current) => current.map((row) => (row.key === key ? { ...row, [field]: value } : row)));
   };
 
-  const hostErrorAt = (index: number, field: keyof TargetHost) =>
-    errors?.targetHosts?.find((e) => e.index === index && e.field === field)?.message ?? null;
+  const hostErrorFor = (key: number, field: keyof TargetHost) =>
+    errors?.targetHosts.get(key)?.[field] ?? null;
 
-  const mappingErrorAt = (index: number, field: keyof PathMapping) =>
-    errors?.pathMappings?.find((e) => e.index === index && e.field === field)?.message ?? null;
+  const mappingErrorFor = (key: number, field: keyof PathMapping) =>
+    errors?.pathMappings.get(key)?.[field] ?? null;
+
+  const removeHostError = (key: number) => {
+    setErrors((current) => {
+      if (!current || !current.targetHosts.has(key)) return current;
+      const targetHostsMap = new Map(current.targetHosts);
+      targetHostsMap.delete(key);
+      const next: KeyedSettingsErrors = { ...current, targetHosts: targetHostsMap };
+      return hasAnyKeyedError(next) ? next : null;
+    });
+  };
+
+  const removeMappingError = (key: number) => {
+    setErrors((current) => {
+      if (!current || !current.pathMappings.has(key)) return current;
+      const pathMappingsMap = new Map(current.pathMappings);
+      pathMappingsMap.delete(key);
+      const next: KeyedSettingsErrors = { ...current, pathMappings: pathMappingsMap };
+      return hasAnyKeyedError(next) ? next : null;
+    });
+  };
 
   const generalErrorText = errors?.general?.length ? errors.general.map((e) => e.message).join(`；`) : null;
 
@@ -348,13 +407,13 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           disabled={settings.saving || targetHosts.length >= 20}
         />
       </SettingsCard>
-      {targetHosts.map((host, index) => (
+      {targetHosts.map((host) => (
         <SettingsCard key={host.key}>
           <SettingsInput
             label="名称"
             placeholder="例如：node-01 / srv_xxx"
             initialValue={host.label}
-            error={hostErrorAt(index, "label")}
+            error={hostErrorFor(host.key, "label")}
             onChangeText={(text) => updateHost(host.key, "label", text)}
             disabled={settings.saving}
           />
@@ -362,7 +421,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
             label="serverId"
             placeholder="例如：srv_xxx"
             initialValue={host.serverId}
-            error={hostErrorAt(index, "serverId")}
+            error={hostErrorFor(host.key, "serverId")}
             onChangeText={(text) => updateHost(host.key, "serverId", text)}
             disabled={settings.saving}
           />
@@ -403,6 +462,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
             actionLabel="删除"
             onPress={() => {
               setNotice("");
+              removeHostError(host.key);
               setTargetHosts((current) => current.filter((item) => item.key !== host.key));
             }}
             disabled={settings.saving}
@@ -425,13 +485,13 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           disabled={settings.saving || pathMappings.length >= 20}
         />
       </SettingsCard>
-      {pathMappings.map((mapping, index) => (
+      {pathMappings.map((mapping) => (
         <SettingsCard key={mapping.key}>
           <SettingsInput
             label="本机前缀"
             placeholder="例如：E:\\ai-workspace\\"
             initialValue={mapping.localPrefix}
-            error={mappingErrorAt(index, "localPrefix")}
+            error={mappingErrorFor(mapping.key, "localPrefix")}
             onChangeText={(text) => updateMapping(mapping.key, "localPrefix", text)}
             disabled={settings.saving}
           />
@@ -439,7 +499,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
             label="目标主机标签"
             placeholder="例如：node-01 / srv_xxx"
             initialValue={mapping.remoteHostLabel}
-            error={mappingErrorAt(index, "remoteHostLabel")}
+            error={mappingErrorFor(mapping.key, "remoteHostLabel")}
             onChangeText={(text) => updateMapping(mapping.key, "remoteHostLabel", text)}
             disabled={settings.saving}
           />
@@ -447,7 +507,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
             label="远端前缀"
             placeholder="例如：/mnt/host-e/ai-workspace/"
             initialValue={mapping.remotePrefix}
-            error={mappingErrorAt(index, "remotePrefix")}
+            error={mappingErrorFor(mapping.key, "remotePrefix")}
             onChangeText={(text) => updateMapping(mapping.key, "remotePrefix", text)}
             disabled={settings.saving}
           />
@@ -456,6 +516,7 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
             actionLabel="删除"
             onPress={() => {
               setNotice("");
+              removeMappingError(mapping.key);
               setPathMappings((current) => current.filter((item) => item.key !== mapping.key));
             }}
             disabled={settings.saving}

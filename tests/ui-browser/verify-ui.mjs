@@ -232,3 +232,56 @@ test('save button disabled state is assertable via aria-disabled while saving', 
   await page.waitForFunction(() => document.querySelector('[data-row-label="保存设置"] [role="button"]')?.getAttribute('aria-disabled') !== 'true');
   assert.equal(await button.textContent(), '保存');
 });
+
+test('G1-CHO-05: deleting an invalid target host row clears its error and leaves the remaining valid row with zero alerts', async () => {
+  await resetAndMount();
+  await actionButton('添加目标主机', '添加').click();
+  await actionButton('添加目标主机', '添加').click();
+  const first = hostCards().nth(0);
+  const second = hostCards().nth(1);
+  // Row 0 is invalid (label filled, serverId empty); row 1 is completely valid.
+  await first.locator('input[data-settings-input="名称"]').fill('bad-host');
+  await second.locator('input[data-settings-input="名称"]').fill('good-host');
+  await second.locator('input[data-settings-input="serverId"]').fill('srv_good');
+  await saveButton().click();
+  await first.locator('[data-row-label="serverId"]').getByRole('alert').waitFor({ state: 'visible' });
+  assert.equal(await second.getByRole('alert').count(), 0);
+  // Delete the invalid row 0: the surviving valid row MUST carry zero alerts.
+  await first.locator('[data-row-label="删除这台主机"]').getByRole('button', { name: '删除', exact: true }).click();
+  assert.equal(await hostCards().count(), 1);
+  assert.equal(await hostCards().nth(0).locator('input[data-settings-input="serverId"]').inputValue(), 'srv_good');
+  assert.equal(await hostCards().nth(0).getByRole('alert').count(), 0, 'valid row must not inherit the deleted row error');
+});
+
+test('G1-CHO-05: deleting an invalid path mapping row clears its error and leaves the remaining valid row with zero alerts', async () => {
+  await resetAndMount();
+  const mappingCards = () => page.locator('[data-settings-card]').filter({ has: page.locator('[data-row-label="删除这条映射"]') });
+  await actionButton('添加路径映射', '添加').click();
+  await actionButton('添加路径映射', '添加').click();
+  const first = mappingCards().nth(0);
+  const second = mappingCards().nth(1);
+  // Row 0 is invalid (half-filled mapping); row 1 is completely valid.
+  await first.locator('input[data-settings-input="本机前缀"]').fill('E:\\bad\\');
+  await second.locator('input[data-settings-input="本机前缀"]').fill('E:\\good\\');
+  await second.locator('input[data-settings-input="目标主机标签"]').fill('win-worker');
+  await second.locator('input[data-settings-input="远端前缀"]').fill('/mnt/good/');
+  await saveButton().click();
+  await first.getByRole('alert').first().waitFor({ state: 'visible' });
+  assert.equal(await second.getByRole('alert').count(), 0);
+  await first.locator('[data-row-label="删除这条映射"]').getByRole('button', { name: '删除', exact: true }).click();
+  assert.equal(await mappingCards().count(), 1);
+  assert.equal(await mappingCards().nth(0).locator('input[data-settings-input="本机前缀"]').inputValue(), 'E:\\good\\');
+  assert.equal(await mappingCards().nth(0).getByRole('alert').count(), 0, 'valid mapping row must not inherit the deleted row error');
+});
+
+test('G1-CHO-05: reset() returning false shows conflict error toast and true shows success toast', async () => {
+  await resetAndMount();
+  await fx(() => window.fixture.setResetResult(false));
+  await actionButton('恢复默认设置', '恢复默认').click();
+  await page.waitForFunction(() => window.__toastErrors.length === 1);
+  assert.match((await fx(() => window.__toastErrors))[0], /未恢复默认|别处修改/);
+  assert.deepEqual(await fx(() => window.__toastShows), []);
+  await fx(() => window.fixture.setResetResult(true));
+  await actionButton('恢复默认设置', '恢复默认').click();
+  await page.waitForFunction(() => window.__toastShows.some((t) => t.message.includes('已恢复默认')));
+});

@@ -221,6 +221,27 @@ test("resolveTargetHost opens the remote client once and release disposes it exa
   }
 });
 
+test("G1-CHO-03: release swallows remoteApi.dispose() rejection and stays idempotent", async () => {
+  let calls = 0;
+  const failingRemote = {
+    dispose: async () => {
+      calls += 1;
+      throw new Error("dispose AggregateError on dead route");
+    },
+  };
+  const context = makeContext({ client: async () => failingRemote });
+  const deadline = new QueryDeadline(1_000);
+  try {
+    const outcome = await resolveTargetHost({ serverId: "srv-remote", context, deadline, retryHint: "hint" });
+    assert.equal(outcome.ok, true);
+    await outcome.connection.release();
+    await outcome.connection.release();
+    assert.equal(calls, 1);
+  } finally {
+    deadline.dispose();
+  }
+});
+
 test("resolveTargetHost sanitizes a host directory failure", async () => {
   const context = makeContext({ hostsListImpl: async () => { throw new Error("directory boom token=SECRETVALUE123"); } });
   const deadline = new QueryDeadline(1_000);

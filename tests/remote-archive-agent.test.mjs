@@ -229,6 +229,21 @@ test("a remote agent sharing the controller id is not blocked by the self guard"
   assert.equal(remote.state.disposed, 1);
 });
 
+test("G1-CHO-03: a remote dispose() rejection never overwrites a successful agent archive result", async () => {
+  const local = makeApi();
+  const remote = makeApi();
+  remote.api.dispose = async () => {
+    remote.state.disposed += 1;
+    throw new Error("route closed during dispose");
+  };
+  const { context } = makeContext({ local, hosts: onlineHosts(), remotes: { "srv-remote": remote } });
+  const result = await makeTool().execute({ serverId: "srv-remote", agentId: "agent-target" }, context);
+  assert.equal(result.isError, undefined, "successful archive must not be rewritten as isError");
+  assert.equal(result.structuredContent.ok, true);
+  assert.equal(remote.state.archiveCalls, 1);
+  assert.equal(remote.state.disposed, 1);
+});
+
 test("a missing agent (refresh null) reports a clear Chinese error", async () => {
   const local = makeApi({ refreshImpl: async () => null });
   const { context } = makeContext({ local });

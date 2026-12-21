@@ -16,7 +16,7 @@ import { sanitizeArchiveWarning, sanitizeErrorText } from "./sanitize.ts";
  * Native cross-host soft-archive tools (dispatch 106-B).
  *
  * Paseo's built-in MCP `archive_agent` / `archive_workspace` only act on the local host.
- * The public Paseo 0.22.1 SDK (`context.paseo.hosts.client(serverId)`) DOES expose
+ * The public Paseo 0.22.2 SDK (`context.paseo.hosts.client(serverId)`) DOES expose
  * `agents.ref(id).refresh()/archive()` and `workspaces.ref(id).refresh()` /
  * `workspaces.archive(id, { force })`, so these tools archive remote sessions/workspaces
  * natively — replacing the measured double-failure workaround where a remote executor
@@ -46,7 +46,7 @@ type AgentRefetchLike = Awaited<ReturnType<AgentHandleLike["refresh"]>>;
 type AgentListEntryLike = Awaited<ReturnType<PaseoApiLike["agents"]["list"]>>["entries"][number];
 type WorkspaceHandleLike = ReturnType<PaseoApiLike["workspaces"]["ref"]>;
 /**
- * The 0.22.1 workspace descriptor does not type `archivedAt` (archived workspaces are
+ * The 0.22.2 workspace descriptor does not type `archivedAt` (archived workspaces are
  * excluded from listings server-side); the optional widening keeps tolerating a descriptor
  * that carries it as parsing defense, preserving every other field's SDK shape.
  */

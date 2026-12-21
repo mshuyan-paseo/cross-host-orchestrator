@@ -18,7 +18,7 @@ type PaseoAgentTimelineEvent = Parameters<Parameters<PaseoAgentHandle["timeline"
  * Timely delivery of queued sub-session results to the cross-host controller (interrupt only).
  *
  * Host behavior references below are stable module + function descriptions verified against
- * @getpaseo/server 0.22.1 (A2; re-verified by audit 98-G1 §1.1). Internal line numbers are deliberately NOT cited: they drift
+ * @getpaseo/server 0.22.2 (A2; re-verified by audit 117-G1). Internal line numbers are deliberately NOT cited: they drift
  * across releases, while the module/function names and the described behavior stay authoritative.
  *
  * Paseo already steers finish notifications into a running turn when the executor supports it:
@@ -518,9 +518,15 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       });
       const refreshCheck = Promise.resolve().then(() => handle.refresh()).then((refetched) => {
         if (state.disposed || !state.attached || state.attachGeneration !== gen) return false;
+        // G1-CHO-04: fail closed when refresh returns null or omits the agent snapshot;
+        // never mark verifiedRoot = true without authoritative labels.
+        if (!refetched?.agent) {
+          onSubscriptionFailure(state, "refresh empty agent", new Error("refresh returned no agent snapshot"));
+          return false;
+        }
         // G1-00: validate worker/child labels from the authoritative refresh and auto-untrack so a
         // hot-reloaded worker/sub-session auto-registered at turn.before is never interrupted.
-        const labels = refetched?.agent?.labels ?? {};
+        const labels = refetched.agent.labels ?? {};
         const parentLabel = labels["paseo.parent-agent-id"];
         if (
           labels["orchestrator.role"] === "worker" ||

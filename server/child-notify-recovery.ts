@@ -43,7 +43,7 @@ import { describeError } from "./sanitize.ts";
  * actually shows closed); otherwise -> D. Only running/initializing are B.
  *
  * Capability premises verified against @getpaseo/plugin + @getpaseo/client 0.22.0 (see report-39 §1),
- * re-verified unchanged at 0.22.1 (dispatch 76-A; AgentSnapshotPayload still carries status + waitingOn):
+ * re-verified unchanged at 0.22.2 (audit 117-G1; AgentSnapshotPayload still carries status + waitingOn):
  *   - hosts.observe() / hosts.list() expose host status + connectedAt (event-driven, read-only).
  *   - hosts.client(serverId).agents.list({filter:{labels,includeArchived,includeBackground}}) lists
  *     remote children incl. archived; snapshot carries status/updatedAt/archivedAt/labels.

@@ -21,7 +21,7 @@ type SdkWorkspaceEntryLike = Awaited<ReturnType<PaseoApiLike["workspaces"]["list
  * capability-gated opt-in: the daemon only sends projectless entries to clients that advertise
  * `projectless_workspaces` (host COMPAT v0.22.0). The plugin SDK connection does not declare that
  * capability (upstream boundary), so listings through it normally contain project-owned entries
- * only. SDK 0.22.1 already types projectId/projectRootPath as nullable; the widening below keeps
+ * only. SDK 0.22.2 already types projectId/projectRootPath as nullable; the widening below keeps
  * tolerating an omitted/null project descriptor as parsing defense while preserving every other
  * field's SDK shape. Older hosts keep satisfying this type unchanged.
  */
@@ -291,7 +291,7 @@ async function queryTarget(
     // workspaces.list() IS paginated (page.limit defaults to 200 server-side and the
     // response carries pageInfo.nextCursor/hasMore), so follow the cursor to collect
     // every active workspace instead of silently dropping the tail. The fetch filter
-    // has no includeArchived flag in @getpaseo/client 0.21.5; archived workspaces are
+    // has no includeArchived flag in @getpaseo/client 0.22.2; archived workspaces are
     // already excluded server-side, and archiving ones are skipped below.
     // A request that fails outright still fails the call at once; only a request that
     // has not answered when the budget runs out is handled as "not collected".

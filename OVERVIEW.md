@@ -1,10 +1,5 @@
 跨主机统筹主控插件为 Paseo 主控主机提供跨主机任务调度与会话管理能力。
 
-### Unreleased
-
-- 派单 109-B（F1 根治，仅推 dev 不发版）：原生归档结构化结果全出口脱敏——`archive_remote_workspace` 阻断/失败时 `structuredContent.error` 经 `sanitizeErrorText`、`warnings` 经新增 `sanitizeArchiveWarning` 递归脱敏（message 同口径；params 任意字符串与嵌套数组/对象字符串值经 redactSecrets+redactEmails 后限长 200，有界深度 4 层 + 循环引用保护），code/plugin/数值/布尔等非敏感结构字段完整保留；文本 detail 复用同一脱敏值。彻底消除 structuredContent 绕过脱敏契约的出口（宿主 blocked/failed 的 error 与 warnings 可携带上游 check 失败原文、git stderr、邮箱与凭据键值对，结构化结果进入主控上下文与时间线持久化）。修正原「structuredContent.error 保留凭据原文」失真断言为全出口脱敏强断言，新增 warnings params 嵌套脱敏与循环引用防护回归（先红后绿，证据 artifacts/wave6/fix-109b/red-baseline.txt，不入 Git）。共享母版 repos.mjs 白名单同步 sanitizeErrorText，sync-gates --check 恢复 10/10。
-- 派单 106-B（R35，仅推 dev 不发版）：新增原生跨主机软归档工具 `archive_remote_agent` / `archive_remote_workspace`，基于 Paseo 0.22.1 公开 SDK（`context.paseo.hosts.client(serverId)` → `agents.ref().refresh()/archive()`、`workspaces.ref().refresh()` / `workspaces.archive()`），淘汰「远端执行会话通过 Start-Process 后台延时脚本自归档」的实测双重必败绕路（受限沙箱拦截命名管道报 connect EPERM + 父 pwsh 退出强杀后台子进程）。安全守卫：禁止主控自归档、运行中/初始化中默认拒绝（allowRunning: true 显式放行）、已归档幂等；工作区归档前全分页核查活跃会话，活跃数 > 0 一律拒绝且 force 不可绕过，任何分页截断/重复游标/超时/报错 fail-closed 放弃归档，worktree 未提交改动等 warnings 阻断时如实回报完整结构化结果、绝不自动 force 重试。两工具共享单次 25 秒总预算（严格低于宿主 30 秒 RPC 上限），消费官方 context.signal 取消即止，远端连接恰好一次释放。抽离 server/target-host-client.ts 共享主机连接与单预算模块（list_target_projects 零回归），新增统一 sanitizeErrorText 错误脱敏限长出口（邮箱/Bearer/URL 凭据/密钥键值/长令牌）。提示词第三节第 3/5 条挂载时优先原生工具、禁用时平滑降级为准确 CLI 回退说明，绝不指引未挂载工具；保留公开 SDK 尚未覆盖的 paseo stop（单独中断不归档）/paseo permit/paseo agent mode 准确说明（--host 不接受 serverId，须外部直连或前台同步执行）。
-
 - 注入条件：仅在主控主机上、用户交互的根会话打开时注入统筹规则；后台任务、历史会话、派生子会话以及被标记为 worker 的会话均不注入。
 - 模型无关：注入不区分执行器/模型，Claude、内置 Antigravity（antigravity）及其他模型均生效；统筹规则优先 DSH（dsh-managed），备选为 Paseo 内置 antigravity 执行器，且降级到 antigravity 时硬性锁定 Orchestrator (Neon)（模型 ID gemini-pro-orchestrator-neon，provider 串 antigravity/gemini-pro-orchestrator-neon）（R8-V2）：与当前主控会话使用什么执行器或模型无关，不注入任何会话上下文；降级前须核实目标主机 paseo provider models antigravity --json（本机可用 list_models）包含 gemini-pro-orchestrator-neon；目标主机不存在该模型、或额度耗尽/需人工验证/不可用时立即停手由用户指定替代模型，严禁自行改选。
 - 子会话结果及时投递：主控回合运行中时，插件把排队的子会话完成/报错/需审批通知尽快送入主控。支持插入（steer）的执行器直接并入当前回合；不支持的执行器（如内置 antigravity）在最近一个工具调用间隙打断当前回合，排队超过「强制投递等待秒数」（默认 120 秒）则不论位置立即打断。候选为 agent 来源的排队消息，以及本插件「中继恢复补发」自有标记（messageId 前缀 chnotify-recovery:）的排队项；不触碰其他用户手动排队、held 或正在投递的项。投递前先经 attach 的 refresh 确认根会话身份（verifiedRoot）：队列快照可能先于 refresh 应答到达，身份确认前强制超时与工具间隙两条路径一律不打断，worker/子会话确认后安全移除，真实根主控确认后立即投递；订阅失败重连会重新验证身份。同一主控同一时刻最多一个在途提升，回合结束/会话关闭/归档/插件停用时清理订阅与计时器。可在设置中关闭该能力或调整等待秒数。
@@ -13,7 +8,7 @@
 - 原生跨主机软归档：注入 archive_remote_agent / archive_remote_workspace 工具，按 serverId 软归档本机或指定在线远端主机上的执行会话与本任务新建的专属工作区（仅软删除、绝不硬删，历史记录保留）。会话归档禁止主控自归档、运行中/初始化中默认拒绝（确认不再需要时传 allowRunning: true）、已归档幂等返回；工作区归档前全分页实时核查活跃会话数，活跃数 > 0 一律拒绝且 force 不可绕过，任何分页截断/重复游标/超时/报错 fail-closed 放弃归档，worktree 未提交改动等 warnings 阻断时绝不自动 force 重试。两工具共享单次 25 秒总预算（严格低于宿主 30 秒 RPC 上限），消费官方 context.signal 取消即止，远端连接恰好一次释放；错误文本与结构化 warnings/error 全出口经统一脱敏限长（sanitizeErrorText + sanitizeArchiveWarning 递归 params 字符串脱敏，绝不回显原始凭据/邮箱，code/plugin/数值等结构字段完整保留）。工具被禁用时提示词平滑降级为准确 CLI 回退说明，全部渲染禁止 Start-Process/后台延时自归档绕路。
 - 本机配置：通过 Settings > Plugins > 跨主机主控维护目标执行主机清单、共享目录路径映射、本机路径汇报规范开关及补充约定；配置项超长或半填时给出逐项中文提示。
 - 路径协同：共享目录映射设置与 ctrl-click-explorer 插件的 Linux 路径映射相互配合，点击 Linux 路径时可在 Windows 宿主机正确打开对应文件。
-- SDK 版本：devDependency 精确锁定 @getpaseo/plugin 0.22.1，与四台主机已升级的 Paseo 0.22.1 对齐（传递 @getpaseo/client、@getpaseo/protocol、@getpaseo/relay 同为 0.22.1，lockfile 不引入 zod-aot）。清单要求 Paseo >=0.22.0（projectless 能力 opt-in 与 0.22.x 宿主契约底线）。
+- SDK 版本：devDependency 精确锁定 @getpaseo/plugin 0.22.2，与开发/发版主机已升级的 Paseo 0.22.2 对齐（传递 @getpaseo/client、@getpaseo/protocol、@getpaseo/relay 同为 0.22.2，lockfile 不引入 zod-aot）。清单要求 Paseo >=0.22.0（projectless 能力 opt-in 与 0.22.x 宿主契约底线，兼容仍处于 0.22.1 的主机）。
 
 2026-12-15（0.5.6）：选址工具补齐只读列表完整性。若某个活跃工作区的 projectId 指向已不在项目列表中的项目（例如项目已移除、工作区仍保留旧 id），该工作区不再被静默省略，而是连同 orphanProjectId 一并汇总在 projectlessWorkspaces 中，提醒主控该主机存在未登记项目的遗留工作区。
 

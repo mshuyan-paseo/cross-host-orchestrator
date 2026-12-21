@@ -702,3 +702,17 @@ test("A-P1-1: a non-empty listing carries no capability warning", async () => {
   assert.equal(result.isError, undefined);
   assert.equal("warnings" in result.structuredContent, false);
 });
+
+test("G1-CHO-03: a remote dispose() rejection never escapes list_target_projects after a successful query", async () => {
+  const local = makeApi();
+  const remote = makeApi({ projects: [project()], workspaces: [workspace()] });
+  remote.api.dispose = async () => {
+    remote.state.disposed += 1;
+    throw new Error("route closed during dispose");
+  };
+  const { context } = makeContext({ local, hosts: [hostEntry()], remotes: { "srv-remote": remote } });
+  const result = await makeTool(makeSettings()).execute({ serverId: "srv-remote" }, context);
+  assert.equal(result.isError, undefined);
+  assert.equal(result.structuredContent.projects.length, 1);
+  assert.equal(remote.state.disposed, 1);
+});

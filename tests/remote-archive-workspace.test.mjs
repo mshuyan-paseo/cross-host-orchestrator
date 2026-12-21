@@ -410,6 +410,21 @@ test("a cyclic params object never crashes the sanitizer or the tool exit", asyn
   assertNoLeak(result.text, "text with cyclic params");
 });
 
+test("G1-CHO-03: a remote dispose() rejection never overwrites a successful workspace archive result", async () => {
+  const local = makeApi();
+  const remote = makeApi({ agents: [] });
+  remote.api.dispose = async () => {
+    remote.state.disposed += 1;
+    throw new Error("route closed during dispose");
+  };
+  const { context } = makeContext({ local, hosts: onlineHosts(), remotes: { "srv-remote": remote } });
+  const result = await makeTool().execute({ serverId: "srv-remote", workspaceId: "ws-target" }, context);
+  assert.equal(result.isError, undefined, "successful workspace archive must not be rewritten as isError");
+  assert.equal(result.structuredContent.ok, true);
+  assert.equal(remote.state.archiveCalls.length, 1);
+  assert.equal(remote.state.disposed, 1);
+});
+
 // ---- budget, cancellation and release ----
 
 test("a pre-canceled signal does no work", async () => {

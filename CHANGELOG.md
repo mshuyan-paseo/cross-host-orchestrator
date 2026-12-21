@@ -1,12 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### 派单 120-A（0.22.2 全量自检根治）
+
+- `G1-CHO-01`：SDK `@getpaseo/plugin` 精确升级至 `0.22.2` 并同步 `package-lock.json`（传递依赖同为 `0.22.2`，不引入 `zod-aot`）；`requirements.paseo` 保持 `>=0.22.0`。
+- `G1-CHO-02`：补齐 `v0.7.0` 中遗漏的 `106-B`（原生跨主机软归档工具）记录并移除「仅推 dev 不发版」措辞；彻底移除 `OVERVIEW.md` 残留 `### Unreleased` 段以收口单一版本历史源至 `CHANGELOG.md`；更新 `paseo-plugin.json` 简介补充原生软归档能力；刷新 5 处现时态版本字面量至 `0.22.2`。
+- `G1-CHO-03`：`server/target-host-client.ts` `release()` 对 `remoteApi.dispose()` 改为 `.catch(() => {})`，防止覆写已成功归档结果或从 `list_target_projects` 逃逸未捕获异常。
+- `G1-CHO-04`：`server/notification-delivery.ts` 在 `handle.refresh()` 返回 `null` 或缺 `agent` 快照时 fail-closed，严禁置位 `verifiedRoot = true`。
+- `G1-CHO-05`：`client/settings.tsx` 将主机/路径映射行级错误改为按稳定 `row.key` 索引并在删除行时清理对应错误，防止红字错位；`reset()` 校验 `Promise<boolean>` 返回值并弹出成功/冲突 toast（`invalid` 状态复用同一逻辑）。
+
 ## v0.7.0（2026-12-21）
 
-### 派单 109-B（F1 根治，仅推 dev 不发版）：原生归档结构化结果全出口脱敏
+### 派单 109-B（F1 根治）：原生归档结构化结果全出口脱敏
 
 - `archive_remote_workspace` 阻断/失败的结构化结果亦是宿主面向出口：`payload.error` 经 `sanitizeErrorText`，`warnings` 经新增 `sanitizeArchiveWarning` 递归脱敏（message 同口径；params 任意字符串与嵌套数组/对象字符串值经 redactSecrets+redactEmails 后限长 200，有界深度 4 层 + 循环引用保护），code/plugin/数值/布尔等非敏感结构字段完整保留；文本 detail 复用同一脱敏值。彻底消除 structuredContent 绕过脱敏契约的出口（宿主 blocked/failed 的 error 与 warnings 可携带上游 check 失败原文、git stderr、邮箱与凭据键值对，结构化结果进入主控 LLM 上下文与时间线/recorder 持久化）。
 - 修正 `tests/remote-archive-workspace.test.mjs` 原「structuredContent.error 保留凭据原文」失真断言为文本+结构化双出口脱敏强断言，新增 warnings params 嵌套脱敏与循环引用防护回归；先红后绿（旧代码 3 红，证据 artifacts/wave6/fix-109b/red-baseline.txt，不入 Git）。
 - REQUIREMENTS REQ-07 措辞与测试绑定同步；共享母版 repos.mjs 白名单补 sanitizeErrorText（F3），sync-gates --check 恢复 10/10 aligned。
+
+### 派单 106-B（R35）：原生跨主机软归档工具 `archive_remote_agent` / `archive_remote_workspace`
+
+- 基于 Paseo `0.22.x` 公开 SDK（`context.paseo.hosts.client(serverId)` → `agents.ref().refresh()/archive()`、`workspaces.ref().refresh()` / `workspaces.archive()`）新增原生跨主机软归档工具，淘汰「远端执行会话通过 `Start-Process` 后台延时脚本自归档」的实测双重必败绕路（受限沙箱拦截命名管道报 `connect EPERM` + 父 `pwsh` 退出强杀后台子进程）。
+- 安全守卫：禁止主控自归档、运行中/初始化中默认拒绝（`allowRunning: true` 显式放行）、已归档幂等；工作区归档前全分页核查活跃会话，活跃数 > 0 一律拒绝且 `force` 不可绕过，任何分页截断/重复游标/超时/报错 fail-closed 放弃归档，`worktree` 未提交改动等 `warnings` 阻断时不自动 `force` 重试。
+- 两工具共享单次 25 秒总预算（严格低于宿主 30 秒 RPC 上限），消费官方 `context.signal` 取消即止，远端连接恰好一次释放；抽离 `server/target-host-client.ts` 共享主机连接与单预算模块（`list_target_projects` 零回归），新增统一 `sanitizeErrorText` 错误脱敏限长出口。
+- 提示词第三节第 3/5 条挂载时优先原生工具、禁用时平滑降级为准确 CLI 回退说明，绝不指引未挂载工具；保留公开 SDK 尚未覆盖的 `paseo stop`（单独中断不归档）/`paseo permit`/`paseo agent mode` 准确说明。
 
 ### v0.6.10（2026-12-20）
 

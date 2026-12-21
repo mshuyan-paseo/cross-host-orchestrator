@@ -80,7 +80,7 @@ function qItem(id, opts = {}) {
  * that externally controlled promise, so a test can land a stale rejection late.
  */
 function makeMockAgent(agentId, promote) {
-  const reg = { registered: false, failSubscribe: 0, syncThrowQueue: 0, syncThrowTimeline: 0, asyncFailSubscribe: 0, asyncRound: false, refreshGate: null, syncThrowRefresh: false };
+  const reg = { registered: false, failSubscribe: 0, syncThrowQueue: 0, syncThrowTimeline: 0, asyncFailSubscribe: 0, asyncRound: false, refreshGate: null, syncThrowRefresh: false, nullRefresh: false };
   const queueListeners = new Set();
   const timelineListeners = new Set();
   const updateListeners = new Set();
@@ -101,6 +101,7 @@ function makeMockAgent(agentId, promote) {
         return gate.promise;
       }
       if (reg.syncThrowRefresh) throw new Error("sync refresh boom");
+      if (reg.nullRefresh) return Promise.resolve(null);
       if (!reg.registered) return Promise.reject(new Error(`Unknown agent '${agentId}'`));
       if (reg.asyncRound) {
         return new Promise((_, reject) => setTimeout(() => reject(new Error(`Unknown agent '${agentId}'`)), 0));
@@ -1882,5 +1883,56 @@ test("G1-07: re-attach after subscription failure re-gates delivery until refres
   harness.clock.advance(0);
   await flush();
   assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["b"], "delivers after re-confirmation");
+  harness.delivery.dispose();
+});
+
+test("G1-CHO-04: handle.refresh() returning null fails closed (never sets verifiedRoot or promotes on tool gap / force deadline)", async () => {
+  const harness = createHarness();
+  const suspect = harness.controller("suspect-1");
+  suspect.reg.registered = true;
+  suspect.reg.nullRefresh = true;
+  let resolveRefresh;
+  const gate = new Promise((resolve) => { resolveRefresh = resolve; });
+  suspect.reg.refreshGate = { promise: gate };
+  await harness.fireHook("agent.turn.before", { agent: { id: "suspect-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  harness.clock.advance(GRACE);
+  suspect.emitQueue({ held: false, items: [qItem("q1", { seq: 1 })] });
+  await flush();
+  resolveRefresh(null);
+  await flush();
+  suspect.emitTimeline(toolGap("c1"));
+  await flush();
+  harness.clock.advance(200000);
+  await flush();
+  assert.equal(interrupts(harness).length, 0, "null refresh must never open verifiedRoot or promote");
+  assert.equal(suspect.listeners().queue, 0, "null refresh must tear down subscriptions and retry fail-closed");
+  harness.delivery.dispose();
+});
+
+test("G1-CHO-04: handle.refresh() returning { agent: null } fails closed and recovers once a later refresh returns a valid root snapshot", async () => {
+  const harness = createHarness();
+  const root = harness.controller("agent-1");
+  root.reg.registered = true;
+  root.setLiveStatus("running");
+  let resolveRefresh;
+  const gate = new Promise((resolve) => { resolveRefresh = resolve; });
+  root.reg.refreshGate = { promise: gate };
+  await harness.fireHook("agent.turn.before", { agent: { id: "agent-1", background: false, parentAgentId: null }, turnId: "t" });
+  await flush();
+  resolveRefresh({ agent: null });
+  await flush();
+  assert.equal(root.listeners().queue, 0, "missing agent snapshot must tear down fail-closed");
+  assert.equal(interrupts(harness).length, 0);
+  // Fixed backoff triggers a re-attach whose default refresh returns a valid root snapshot.
+  harness.clock.advance(ATTACH_BACKOFF);
+  await flush();
+  assert.equal(root.counters.queueSubscribe, 2, "re-attaches after backoff");
+  harness.clock.advance(200000);
+  root.emitQueue({ held: false, items: [qItem("a", { seq: 1 })] });
+  await flush();
+  harness.clock.advance(0);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "delivers once refresh returns a real root snapshot");
   harness.delivery.dispose();
 });

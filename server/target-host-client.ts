@@ -246,7 +246,7 @@ export async function resolveTargetHost({ serverId, context, deadline, retryHint
       release: async () => {
         if (released) return;
         released = true;
-        await remoteApi.dispose();
+        await remoteApi.dispose().catch(() => {});
       },
     },
   };
