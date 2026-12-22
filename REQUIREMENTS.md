@@ -54,12 +54,15 @@
 - 验收场景与真实宿主契约：
   1. `list_target_projects` 完整分页列出目标主机全部已登记项目（含空项目）与活跃工作区，排除 internal/archiving；远端客户端用后恰好一次释放。
   2. 配置兜底目录优先并按目标主机路径风格归一化匹配；无配置兜底时按已登记「杂项」项目名/路径尾匹配；查询超预算返回部分结果与 warning，signal 取消立即停翻页。
+  3. **获取后取消角落恰好一次释放（CHO-R1，派单 140-B）**：abort 落在 `resolveTargetHost` 已获取远端客户端之后的微任务窗（连接刚建立即取消）时，取消检查必须位于释放保护的 try 块内，连接恰好释放一次、取消文案不变为普通失败、取消后零项目/分页请求；与 `remote-archive-tools.ts` `runArchiveCall` 的内层 try/finally 对称（同角落时序测试锁定）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/target-projects-tool.test.mjs` :: `self query lists all registered projects including empty ones`
   - `tests/target-projects-tool.test.mjs` :: `configured controller fallback wins and matches registered project with normalized path`
   - `tests/target-projects-tool.test.mjs` :: `without configured fallback, registered misc project is matched by custom name`
   - `tests/list-target-projects-deadline.test.mjs` :: `a workspace listing that stalls between pages returns the pages already collected`
+  - `tests/fix140b-cho.test.mjs` :: `CHO-R1: cancellation landing right after the remote client is acquired still releases it exactly once`
+  - `tests/fix140b-cho.test.mjs` :: `CHO-R1 symmetry: the archive tool releases exactly once for the same post-acquisition cancel corner`
 
 ### REQ-04：协作提示词同步到 daemon 配置（备份、幂等、损坏 fail-closed、脱敏）
 - 状态：`active`
@@ -169,6 +172,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`：派单 140-B（R46 终审立项根治 CHO-R1，基线 dev `ac2aae7` / v0.7.1，仅推 dev 不发版、不改版本号、不打 tag）。`server/target-projects-tool.ts` 获取后取消检查移入释放连接的 try/finally 保护块：原检查在 try 之外，abort 恰落在远端客户端获取后的微任务窗时抛错跳过 release，遗留一个远端观察客户端至插件 dispose；修后任何时序恰好一次释放。`resolveTargetHost` 全部调用方对称性核对：`remote-archive-tools.ts` `runArchiveCall` 获取后立即进内层 try/finally，无缺口（源码核对 + 同角落确定性时序测试锁定）。新增 `tests/fix140b-cho.test.mjs` 2 条（客户门控先 resolve、abort 作为下一微任务注入的确定性时序；主用例旧代码红 dispose 0≠1，对称用例绿）。修后全量 361 单测 + 16 UI 结构 + 10 真实浏览器 verify:ui 全绿。REQ-03 新增验收 3 与 2 条绑定；CHANGELOG Unreleased 与 OVERVIEW 选址工具段同步。出口表核对：无自有 RPC、工具错误出口统一脱敏、运行时零本地 fs 操作、功能路径字段按规则保留，无主目录泄漏面（依据见 fix-140b 报告）。证据 `artifacts/self-check-133/fix-140b/`（不入 Git）。
 - `2026-12-22`：派单 137-B（R46 集中根治 S7/S1 + C1，audit-136-z1 立项，基线 dev `51dd0fc` / v0.7.1，仅推 dev 不发版）。S7：删除 `notification-delivery.ts` `onControllerHook` 死代码（deps+三处 tap，无生产消费者）与仅测该钩子的测试/夹具转发，清理 `sanitize.ts`/`notification-delivery.ts` 现时态引用已删补发模块注释；保留 `isRecoveryMessage`/`RECOVERY_MESSAGE_PREFIX` 过渡兼容与及时投递核心零变化。S1：`verify-ui.mjs` after() 移植 SW-01 有界收尾（5s 帽+SIGKILL+closeAllConnections+故障隔离），最坏时序探针旧无界 HANG 红→新有界 ~5s 绿。C1：`requirements.paseo` >=0.22.2（REQ-02 退役依赖 0.22.2 原生恢复补发）。新增 `tests/retirement-teardown-contract.test.mjs` 契约锁（3 红→绿）并绑定 REQ-01。OVERVIEW/CHANGELOG 同步。全门禁绿 + sync-gates --check 0 违规。证据 `artifacts/self-check-133/fix-137b/`（不入 Git）。
 - `2026-12-22`：派单 134-D 阶段 B（退役 REQ-02「中继恢复补发」，仅推 dev 不发版）。阶段 A 隔离实测（真实 0.22.2 中继 DO + 双 daemon + TCP 断线代理 + 真实 subscribe_agent）证实宿主原生覆盖全部场景，0.22.0 红基线复现失聪；阶段 B 补测 S-Prestart/S-long 通过。先红后绿删除 `server/child-notify-recovery.ts` 与 `tests/child-notify-recovery.test.mjs`、`index.server.ts` 补发接线（createChildNotifyRecovery/onControllerHook/agent.create.after/settingsChanged/dispose）、`shared/settings.ts` 与 `client/settings.tsx` 三个设置项及其校验/修复/回退；旧设置残留三键由 schema 剥离、加载保存不报错且其余值不丢（settings.test.mjs 134-D 用例）。「及时投递」行为零变化（notification-delivery 仅内联同值 RECOVERY_MESSAGE_PREFIX 常量以 sever 对已删模块的依赖，候选过滤与全部测试不变）；主控提示词第九节第 3 条补 closed 子会话 `send_agent_prompt` 续派一句并加渲染测试。REQ-02 标 retired 附退役依据（含 S-C2-activeChild 差异接受理由与 bound_to_parent 副作用）。红基线 `artifacts/self-check-133/retire-134d/red-baseline-134d-b.log`（单测 4 红 + 浏览器 1 红，恰为新增 5 条）。
 - `2026-12-22`：派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：先红后绿修复 `G2-CHO-01` — `server/child-notify-recovery.ts` `runRecovery` 区分父 `refresh()` 抛错（瞬时 RPC 故障：置 `hadRetryableDeliveryFailure`、按连续失败节流记日志、跳过本轮触发既有 4 次 / 15s 退避重试次轮补发）与返回 null（父缺失/已归档：跳过不重试），根治恢复期瞬时 RPC 故障窄窗口下子会话完成补发被静默永久丢弃。REQ-02 新增验收场景 6 与 2 条测试绑定（含 null 锚用例）；测试替身新增 `failRefreshOnce` 瞬时抛错注入；CHANGELOG.md 顶部新增 Unreleased。红基线留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`（418 用例 417 绿 1 红，恰为新增瞬时抛错用例）。

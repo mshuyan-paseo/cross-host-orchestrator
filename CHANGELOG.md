@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 派单 140-B（R46 终审立项根治 CHO-R1，仅推 dev 不发版）
+
+- CHO-R1（先红后绿）：`server/target-projects-tool.ts` 的获取后取消检查（`if (context.signal?.aborted) throw new QueryCancelled()`）原位于释放连接的 try/finally **之外**：abort 恰好落在 `resolveTargetHost` 已获取远端客户端之后的微任务窗时，抛错跳过 `finally { await release(); }`，遗留一个远端观察客户端直到插件 dispose。现把该检查移入 try 保护块内，任何时序下连接恰好释放一次；与 `remote-archive-tools.ts` `runArchiveCall` 的内层 try/finally 对称（后者获取后立即进 try，无此缺口，经源码核对与同角落时序测试锁定）。
+- 新增 `tests/fix140b-cho.test.mjs` 2 条确定性时序用例：客户门控先 resolve、abort 作为下一个微任务注入（无睡眠、无概率竞态）——主用例断言取消文案不变、取消后零项目/分页请求、远端客户端恰好一次释放；对称防护用例对 `archive_remote_workspace` 锁定同角落契约。先红后绿：旧代码主用例红（dispose 0≠1）/对称用例绿 → 修后 2/2，全量 361 单测 + 16 UI 结构 + 10 真实浏览器 verify:ui 全绿。
+- 出口表核对（派单第 7 条）：本仓无自有 RPC 注册（设置走宿主 registerSettings，校验文案固定）；三个智能体工具错误出口统一 `sanitizeErrorText`/`sanitizeArchiveWarning`（邮箱+凭据、先脱敏后限长 200），错误源为远端 SDK RPC 错误，插件运行时零本地 fs/os/path 操作（grep 核实），无本机主目录路径泄漏面；成功 payload 的 rootPath/cwd/projectId 等为选址/归档操作的功能字段，按统一做法第 3 条不脱敏。不为凑改动而改。
+- REQUIREMENTS REQ-03 新增验收 3 与 2 条绑定；OVERVIEW 选址工具段现时态同步。证据 `artifacts/self-check-133/fix-140b/`（不入 Git）。
+
 ### 派单 137-B（R46 集中根治 S7/S1 + C1，仅推 dev 不发版）
 
 - S7 退役完整性：删除 `server/notification-delivery.ts` 的 `onControllerHook` 死代码（deps 接口 + turn.before/turn.after/archive.after 三处 tap，无生产消费者）与 `tests/notification-delivery.test.mjs` 仅测该钩子的用例及夹具转发；清理 `server/sanitize.ts` 与 `notification-delivery.ts` 现时态引用已删补发模块的注释。**保留** `isRecoveryMessage`/`RECOVERY_MESSAGE_PREFIX` 过渡兼容（升级窗口内已排队补发消息）与及时投递核心逻辑零变化。

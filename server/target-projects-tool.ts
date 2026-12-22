@@ -284,8 +284,13 @@ async function queryTarget(
   if (!outcome.ok) return outcome.result;
   const { isSelf, resolvedServerId, hostLabel, targetApi, release } = outcome.connection;
 
-  if (context.signal?.aborted) throw new QueryCancelled();
   try {
+    // CHO-R1 (dispatch 140-B): the post-acquisition cancellation check lives INSIDE the
+    // try/finally that releases the connection. An abort landing right after resolveTargetHost
+    // acquired the client (the microtask window before this check) used to throw past the
+    // release finally and leak one remote observer client until plugin dispose. Symmetric with
+    // remote-archive-tools.ts runArchiveCall, whose inner try starts right after acquisition.
+    if (context.signal?.aborted) throw new QueryCancelled();
     // projects.list() returns every registered project in one response (the wire
     // ProjectListRequest has no page/cursor, so there is nothing to paginate).
     // workspaces.list() IS paginated (page.limit defaults to 200 server-side and the
