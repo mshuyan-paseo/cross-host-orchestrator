@@ -1,8 +1,8 @@
 /**
  * Shared error-text sanitization for plugin logs (dispatch 51-A item 8).
  *
- * One pure, zero-dependency authority used by both child-notify-recovery and notification-delivery
- * so every sanitized stderr/stdout line follows the SAME redaction + length-cap contract:
+ * One pure, zero-dependency authority used by notification-delivery (the retired relay-recovery
+ * module no longer exists) so every sanitized stderr/stdout line follows the SAME redaction + length-cap contract:
  * redact credentials BEFORE truncating to 200 characters, so a secret straddling the slice boundary
  * can never leak a partial token. Mirrors the archived-session-cleanup `sanitizeAuditError` rule set
  * (Bearer, URL-embedded credentials, credential key=value pairs, long secret-like runs).

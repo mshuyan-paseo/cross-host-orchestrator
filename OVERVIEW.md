@@ -8,7 +8,7 @@
 - 原生跨主机软归档：注入 archive_remote_agent / archive_remote_workspace 工具，按 serverId 软归档本机或指定在线远端主机上的执行会话与本任务新建的专属工作区（仅软删除、绝不硬删，历史记录保留）。会话归档禁止主控自归档、运行中/初始化中默认拒绝（确认不再需要时传 allowRunning: true）、已归档幂等返回；工作区归档前全分页实时核查活跃会话数，活跃数 > 0 一律拒绝且 force 不可绕过，任何分页截断/重复游标/超时/报错 fail-closed 放弃归档，worktree 未提交改动等 warnings 阻断时绝不自动 force 重试。两工具共享单次 25 秒总预算（严格低于宿主 30 秒 RPC 上限），消费官方 context.signal 取消即止，远端连接恰好一次释放；错误文本与结构化 warnings/error 全出口经统一脱敏限长（sanitizeErrorText + sanitizeArchiveWarning 递归 params 字符串脱敏，绝不回显原始凭据/邮箱，code/plugin/数值等结构字段完整保留）。工具被禁用时提示词平滑降级为准确 CLI 回退说明，全部渲染禁止 Start-Process/后台延时自归档绕路。
 - 本机配置：通过 Settings > Plugins > 跨主机主控维护目标执行主机清单、共享目录路径映射、本机路径汇报规范开关及补充约定；配置项超长或半填时给出逐项中文提示。
 - 路径协同：共享目录映射设置与 ctrl-click-explorer 插件的 Linux 路径映射相互配合，点击 Linux 路径时可在 Windows 宿主机正确打开对应文件。
-- SDK 版本：devDependency 精确锁定 @getpaseo/plugin 0.22.2，与开发/发版主机已升级的 Paseo 0.22.2 对齐（传递 @getpaseo/client、@getpaseo/protocol、@getpaseo/relay 同为 0.22.2，lockfile 不引入 zod-aot）。清单要求 Paseo >=0.22.0（projectless 能力 opt-in 与 0.22.x 宿主契约底线，兼容仍处于 0.22.1 的主机）。
+- SDK 版本：devDependency 精确锁定 @getpaseo/plugin 0.22.2，与开发/发版主机已升级的 Paseo 0.22.2 对齐（传递 @getpaseo/client、@getpaseo/protocol、@getpaseo/relay 同为 0.22.2，lockfile 不引入 zod-aot）。清单要求 Paseo >=0.22.2（派单 137-B C1：REQ-02 退役后依赖 0.22.2 宿主原生恢复补发，旧宿主加载会静默丢通知，故随四机统一 0.22.2 抬升底线；projectless 能力 opt-in 与 0.22.x 宿主契约底线亦满足）。
 
 2026-12-15（0.5.6）：选址工具补齐只读列表完整性。若某个活跃工作区的 projectId 指向已不在项目列表中的项目（例如项目已移除、工作区仍保留旧 id），该工作区不再被静默省略，而是连同 orphanProjectId 一并汇总在 projectlessWorkspaces 中，提醒主控该主机存在未登记项目的遗留工作区。
 

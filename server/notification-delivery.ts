@@ -2,8 +2,8 @@ import type { AgentToolContext, PluginLifecycleRegistration } from "@getpaseo/pl
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
 import { describeError } from "./sanitize.ts";
 
-// 派单 134-D：child-notify-recovery 已退役，不再产生该前缀的消息。此常量原从该模块导入，
-// 现内联同值保留，使及时投递的候选过滤逻辑与全部既有测试零变化（行为完全一致）。
+// 派单 134-D：原 relay-recovery 补发模块已退役（宿主 0.22.2 原生恢复补发），不再产生该前缀的新消息。
+// 此常量原从该模块导入，现内联同值保留，使升级窗口内已排队补发消息的候选过滤与全部既有测试零变化。
 const RECOVERY_MESSAGE_PREFIX = "chnotify-recovery:";
 
 // Derive the Paseo API surface from the plugin SDK's own tool context type so this module never
@@ -86,12 +86,6 @@ export interface NotificationDeliveryDeps {
   now?: () => number;
   setTimer?: (callback: () => void, ms: number) => TimerHandle;
   clearTimer?: (handle: TimerHandle) => void;
-  /**
-   * Tap invoked with the hook's PaseoApi whenever a controller lifecycle hook fires. Lets another
-   * module (child-notify-recovery) ride these SAME hook registrations instead of adding a second
-   * handler for the same hook name. Optional; no-op when absent.
-   */
-  onControllerHook?: (paseo: PaseoApi) => void;
   /** Sanitized stdout line for recovery notices; must not contain credentials. */
   log?: (line: string) => void;
   /** Sanitized stderr line for attach/promote/subscription failures; throttled by failure streak. */
@@ -166,9 +160,11 @@ function isAgentSource(item: PaseoAgentQueueItem): boolean {
 }
 
 /**
- * A relay-recovery message from this plugin's child-notify-recovery module. It is user-sourced (no
- * impersonated child agent) but carries the plugin-owned messageId prefix, so it is the ONLY kind of
- * user-sourced item we promote. The queued item's `id` is the sent messageId (daemon enqueueMessage).
+ * Transitional compatibility (REQ-02 retired, dispatch 134-D): recovery messages queued BEFORE the
+ * retirement carry the plugin-owned messageId prefix. The retired relay-recovery module is deleted and
+ * Paseo 0.22.2 native subscription recovery now owns re-delivery, but during the upgrade window such
+ * pre-queued items may still arrive. They are user-sourced (no impersonated child agent) and are the
+ * ONLY kind of user-sourced item we promote. The queued item's `id` is the sent messageId (daemon enqueueMessage).
  */
 function isRecoveryMessage(item: PaseoAgentQueueItem): boolean {
   return typeof item.id === "string" && item.id.startsWith(RECOVERY_MESSAGE_PREFIX);
@@ -649,7 +645,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
 
   hookRemovers.push(
     deps.addHook("agent.turn.before", async ({ agent }, context) => {
-      deps.onControllerHook?.(context.paseo);
       let state = controllers.get(agent.id);
       if (!state) {
         // Dispatch 51-A G1-00: a plugin hot-reload clears the controllers Map; an old controller may
@@ -675,7 +670,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   );
   hookRemovers.push(
     deps.addHook("agent.turn.after", async ({ agent }, context) => {
-      deps.onControllerHook?.(context.paseo);
       const state = controllers.get(agent.id);
       if (!state) return;
       // Authoritative turn end: stop delivery and reset per-turn state (subscriptions stay attached).
@@ -690,7 +684,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   );
   hookRemovers.push(
     deps.addHook("agent.archive.after", async ({ agent }, context) => {
-      deps.onControllerHook?.(context.paseo);
       untrack(agent.id);
     }),
   );

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 派单 137-B（R46 集中根治 S7/S1 + C1，仅推 dev 不发版）
+
+- S7 退役完整性：删除 `server/notification-delivery.ts` 的 `onControllerHook` 死代码（deps 接口 + turn.before/turn.after/archive.after 三处 tap，无生产消费者）与 `tests/notification-delivery.test.mjs` 仅测该钩子的用例及夹具转发；清理 `server/sanitize.ts` 与 `notification-delivery.ts` 现时态引用已删补发模块的注释。**保留** `isRecoveryMessage`/`RECOVERY_MESSAGE_PREFIX` 过渡兼容（升级窗口内已排队补发消息）与及时投递核心逻辑零变化。
+- S1 浏览器有界收尾：`tests/ui-browser/verify-ui.mjs` after() 移植 session-workbench SW-01 模式（5s 有限超时 + SIGKILL 兜底 + `closeAllConnections` + try/catch 故障隔离），负载下 close 永不 settle / keep-alive 不回调不再使门禁 worker 永久挂起。最坏时序探针：旧无界 HANG（红）→ 新有界 ~5s 确定性退出（绿）。
+- C1：`requirements.paseo` >=0.22.0 → >=0.22.2（REQ-02 退役依赖 0.22.2 原生恢复补发）；OVERVIEW 现时态同步；sync-gates --apply 同步门禁。
+- 新增 `tests/retirement-teardown-contract.test.mjs` 契约锁（S7/S1 先红后绿）。全门禁绿：typecheck/build:check/host-compile --managed-install/npm test（单测+16 结构+10 verify:ui）/check-requirements/check-docs/check-log-sanitize/sync-gates --check 0 违规。证据 `artifacts/self-check-133/fix-137b/`（不入 Git）。
+
 ### 派单 134-D（退役 REQ-02「中继恢复补发」，仅推 dev 不发版）
 
 - 退役依据：Paseo 0.22.2 宿主已原生根治远程订阅断线静默死亡（观察客户端 `subscribeConnectionStatus` surfaced `DAEMON_CONNECTION_LOST`，`runWatch` 保留 `wasActive` 退避重开并对账补发）。派单 134-D 阶段 A 隔离实测（真实 0.22.2 中继 DO + 父/子双 daemon + 可控 TCP 断线代理 + 真实 `subscribe_agent` 持久订阅，零插件）13 场景全部符合预期，0.22.0 红基线复现失聪；阶段 B 补测 S-Prestart（P 重启期间子完成）与 S-long（≥90s 长断线）通过，合计 15 场景。证据：`artifacts/self-check-133/retire-134d/report-134d-phaseA.md`、`report-134d-phaseB.md`。

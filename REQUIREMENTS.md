@@ -30,6 +30,9 @@
   - `tests/notification-delivery.test.mjs` :: `G1-07: re-attach after subscription failure re-gates delivery until refresh re-confirms identity`
   - `tests/notification-delivery.test.mjs` :: `G1-CHO-04: handle.refresh() returning null fails closed (never sets verifiedRoot or promotes on tool gap / force deadline)`
   - `tests/notification-delivery.test.mjs` :: `G1-CHO-04: handle.refresh() returning { agent: null } fails closed and recovers once a later refresh returns a valid root snapshot`
+  - `tests/retirement-teardown-contract.test.mjs` :: `S7: onControllerHook 死代码清除（deps/三处 tap/仅测该钩子的测试）`
+  - `tests/retirement-teardown-contract.test.mjs` :: `S7: child-notify-recovery 现时态注释清除（sanitize/delivery），保留过渡兼容过滤`
+  - `tests/retirement-teardown-contract.test.mjs` :: `S1: verify-ui after() 移植 SW-01 有界收尾（5s 帽+SIGKILL+closeAllConnections+故障隔离）`
 
 ### REQ-02：中继断线恢复后补发丢失的子会话完成/报错通知
 - 状态：`retired`
@@ -166,6 +169,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`：派单 137-B（R46 集中根治 S7/S1 + C1，audit-136-z1 立项，基线 dev `51dd0fc` / v0.7.1，仅推 dev 不发版）。S7：删除 `notification-delivery.ts` `onControllerHook` 死代码（deps+三处 tap，无生产消费者）与仅测该钩子的测试/夹具转发，清理 `sanitize.ts`/`notification-delivery.ts` 现时态引用已删补发模块注释；保留 `isRecoveryMessage`/`RECOVERY_MESSAGE_PREFIX` 过渡兼容与及时投递核心零变化。S1：`verify-ui.mjs` after() 移植 SW-01 有界收尾（5s 帽+SIGKILL+closeAllConnections+故障隔离），最坏时序探针旧无界 HANG 红→新有界 ~5s 绿。C1：`requirements.paseo` >=0.22.2（REQ-02 退役依赖 0.22.2 原生恢复补发）。新增 `tests/retirement-teardown-contract.test.mjs` 契约锁（3 红→绿）并绑定 REQ-01。OVERVIEW/CHANGELOG 同步。全门禁绿 + sync-gates --check 0 违规。证据 `artifacts/self-check-133/fix-137b/`（不入 Git）。
 - `2026-12-22`：派单 134-D 阶段 B（退役 REQ-02「中继恢复补发」，仅推 dev 不发版）。阶段 A 隔离实测（真实 0.22.2 中继 DO + 双 daemon + TCP 断线代理 + 真实 subscribe_agent）证实宿主原生覆盖全部场景，0.22.0 红基线复现失聪；阶段 B 补测 S-Prestart/S-long 通过。先红后绿删除 `server/child-notify-recovery.ts` 与 `tests/child-notify-recovery.test.mjs`、`index.server.ts` 补发接线（createChildNotifyRecovery/onControllerHook/agent.create.after/settingsChanged/dispose）、`shared/settings.ts` 与 `client/settings.tsx` 三个设置项及其校验/修复/回退；旧设置残留三键由 schema 剥离、加载保存不报错且其余值不丢（settings.test.mjs 134-D 用例）。「及时投递」行为零变化（notification-delivery 仅内联同值 RECOVERY_MESSAGE_PREFIX 常量以 sever 对已删模块的依赖，候选过滤与全部测试不变）；主控提示词第九节第 3 条补 closed 子会话 `send_agent_prompt` 续派一句并加渲染测试。REQ-02 标 retired 附退役依据（含 S-C2-activeChild 差异接受理由与 bound_to_parent 副作用）。红基线 `artifacts/self-check-133/retire-134d/red-baseline-134d-b.log`（单测 4 红 + 浏览器 1 红，恰为新增 5 条）。
 - `2026-12-22`：派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：先红后绿修复 `G2-CHO-01` — `server/child-notify-recovery.ts` `runRecovery` 区分父 `refresh()` 抛错（瞬时 RPC 故障：置 `hadRetryableDeliveryFailure`、按连续失败节流记日志、跳过本轮触发既有 4 次 / 15s 退避重试次轮补发）与返回 null（父缺失/已归档：跳过不重试），根治恢复期瞬时 RPC 故障窄窗口下子会话完成补发被静默永久丢弃。REQ-02 新增验收场景 6 与 2 条测试绑定（含 null 锚用例）；测试替身新增 `failRefreshOnce` 瞬时抛错注入；CHANGELOG.md 顶部新增 Unreleased。红基线留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`（418 用例 417 绿 1 红，恰为新增瞬时抛错用例）。
 - `2026-12-20`：建档。REQ-01 纳入线上必修 G1-00（钩子驱动 running、热重载补登记、worker/子会话保护，commit 05ac241）；REQ-02 纳入 G1-01/04/08（唯一 messageId、单父重试、增量持久化，commit ce17631）；REQ-04 纳入 G1-11（损坏脱敏）；REQ-06 纳入设置即时生效。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md。

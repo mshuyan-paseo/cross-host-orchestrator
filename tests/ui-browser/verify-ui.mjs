@@ -15,10 +15,12 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
+import { homedir } from 'node:os';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
+import { describeError } from '../../server/sanitize.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const hostFile = join(repoRoot, 'tests', 'ui-browser', 'browser-host.jsx');
@@ -47,8 +49,40 @@ page.on('console', (message) => { if (message.type() === 'error') consoleErrors.
 await page.goto(`http://127.0.0.1:${server.address().port}`);
 
 after(async () => {
-  await browser.close();
-  await new Promise((resolvePromise) => server.close(resolvePromise));
+  // S1（派单 137-B，移植 session-workbench SW-01）：有界、故障隔离收尾。browser/server close 的瞬时
+  // 竞态（负载下 close 永不 settle / keep-alive 使 server.close 不回调）绝不把门禁 worker 永久挂起，
+  // 也绝不吞掉主流程失败。每步 5s 有限超时 + try/catch，失败仅记脱敏诊断。
+  const teardownNotes = [];
+  const closeWithTimeout = async (label, fn, { ms = 5000, onTimeout } = {}) => {
+    let timer;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => { timer = setTimeout(() => { timedOut = true; reject(new Error(`${label} timed out after ${ms}ms`)); }, ms); }),
+      ]);
+    } catch (err) {
+      if (timedOut && onTimeout) { try { onTimeout(); } catch { /* best-effort */ } }
+      const detail = String(err instanceof Error ? err.message : err).split(homedir()).join('~');
+      teardownNotes.push(`${label}: ${describeError(detail)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const killBrowser = () => browser.process()?.kill('SIGKILL');
+  await closeWithTimeout('browser.close', async () => {
+    try {
+      await browser.close();
+    } catch (err) {
+      try { killBrowser(); } catch { /* 进程可能已退出 */ }
+      throw err;
+    }
+  }, { onTimeout: killBrowser });
+  server.closeAllConnections?.();
+  await closeWithTimeout('server.close', () => new Promise((resolvePromise, reject) => server.close((err) => (err ? reject(err) : resolvePromise()))));
+  if (teardownNotes.length > 0) {
+    console.warn(`verify:ui teardown diagnostics (main result unaffected): ${teardownNotes.join(' | ').slice(0, 300)}`);
+  }
 });
 
 const fx = (fn, arg) => page.evaluate(fn, arg);
