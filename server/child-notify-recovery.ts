@@ -259,6 +259,8 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
   /** First-failure-of-streak flags for dedup storage logging (reset on success). */
   let dedupLoadFailedLogged = false;
   let dedupSaveFailedLogged = false;
+  /** G2-CHO-01 (dispatch 134-A): first-failure-of-streak flag for parent refresh RPC logging (reset on any successful refresh). */
+  let parentRefreshFailedLogged = false;
 
   const enabled = () => deps.getSettings().childNotifyRecoveryEnabled === true;
   const mergeWindowMs = () => Math.max(1, deps.getSettings().childNotifyRecoveryMergeWindowSeconds) * 1000;
@@ -632,8 +634,20 @@ export function createChildNotifyRecovery(deps: ChildNotifyRecoveryDeps): ChildN
         try {
           const refetched = await local.agents.ref(parentId).refresh();
           parentSnapshot = refetched?.agent ?? null;
-        } catch {
-          parentSnapshot = null;
+          parentRefreshFailedLogged = false;
+        } catch (error) {
+          // G2-CHO-01 (dispatch 134-A): a throwing refresh is a transient RPC fault, NOT a missing
+          // parent (that is the null path below). Mark the round retryable so the bounded backoff
+          // (4 attempts / 15s) re-delivers the pending completion instead of silently dropping it
+          // with the episode; log once per failure streak (same pattern as dedup storage failures).
+          hadRetryableDeliveryFailure = true;
+          if (!parentRefreshFailedLogged) {
+            parentRefreshFailedLogged = true;
+            logError(
+              `[child-notify-recovery] parent refresh failed host=${watch.serverId} parent=${parentId}: ${describeError(error)}; will retry`,
+            );
+          }
+          continue;
         }
         if (!parentSnapshot || parentSnapshot.archivedAt) continue;
 

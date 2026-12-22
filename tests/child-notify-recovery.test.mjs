@@ -123,6 +123,9 @@ function makeHarness(opts = {}) {
   const daemon = createDaemonSend();
   // opts.failSendOnce: a Set of parentIds whose FIRST send throws a transient error (then succeeds).
   const failSendOnce = new Set(opts.failSendOnce ?? []);
+  // opts.failRefreshOnce: a Set of parentIds whose FIRST refresh throws a transient RPC error
+  // (then succeeds) — dispatch 134-A G2-CHO-01 worst-case timing injection.
+  const failRefreshOnce = new Set(opts.failRefreshOnce ?? []);
   const refreshCalls = [];
   const dedupStore = { records: opts.initialDedup ?? {} };
   const storage = opts.storage ?? {
@@ -169,6 +172,10 @@ function makeHarness(opts = {}) {
       ref: (id) => ({
         refresh: async () => {
           refreshCalls.push(id);
+          if (failRefreshOnce.has(id)) {
+            failRefreshOnce.delete(id);
+            throw new Error("simulated transient refresh RPC failure");
+          }
           return parents[id] ? { agent: parents[id] } : null;
         },
         send: async (text, options) => {
@@ -1384,6 +1391,51 @@ test("G1-04/G1-08: A-class dedup marks are persisted incrementally even when the
   h.clock.advance(15_000); await settle(); // retry redelivers p-bad
   assert.equal(h.sent.length, 2);
   assert.equal(h.sent[1].parentId, "p-bad");
+  h.recovery.dispose();
+});
+
+// ---- Dispatch 134-A G2-CHO-01: a throwing parent refresh is transient, not a missing parent ----
+// audit-133-g2 §5: runRecovery used to fold a refresh RPC throw into the same null path as a
+// genuinely missing/archived parent and skip it WITHOUT setting hadRetryableDeliveryFailure, so
+// the episode returned ok, pendingTd was cleared and the child's completion re-delivery was lost
+// forever. A throw must mark the round retryable (bounded 4-attempt / 15s backoff) and log.
+
+test("G2-CHO-01: parent refresh throwing transiently marks the round retryable and the next attempt redelivers", async () => {
+  const h = makeHarness({
+    children: [child("c1", { status: "running" })],
+    failRefreshOnce: ["parent-1"],
+    mergeWindowSeconds: 5,
+  });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h); // attempt 1: the parent's refresh RPC throws (transient fault)
+  assert.equal(h.sent.length, 0, "first round cannot deliver while the parent state is unknown");
+  assert.ok(h.errors.some((l) => l.includes("parent refresh failed")), "transient refresh failure is logged, not silent");
+  h.clock.advance(15_000); await settle(); // bounded backoff retry
+  assert.equal(h.sent.length, 1, "retry delivers the completion that would otherwise be silently lost");
+  assert.match(h.sent[0].text, /c1/);
+  h.recovery.dispose();
+});
+
+test("G2-CHO-01: refresh returning null (parent truly gone) still skips without arming a retry", async () => {
+  const h = makeHarness({
+    children: [child("c1", { status: "running", parent: "parent-gone" })],
+    parents: {}, // parent-gone absent -> refresh returns null (NOT a throw)
+    mergeWindowSeconds: 5,
+  });
+  await start(h);
+  h.clock.advance(1000);
+  h.drive(directory("offline", null));
+  h.clock.advance(1000);
+  h.drive(directory("online", iso(BASE + 2000)));
+  await fireRecovery(h);
+  assert.equal(h.sent.length, 0, "missing parent is skipped");
+  assert.ok(!h.errors.some((l) => l.includes("parent refresh failed")), "null is not a transient failure");
+  h.clock.advance(60_000); await settle(); // well past any backoff
+  assert.equal(h.sent.length, 0, "no futile retry for a truly missing parent");
   h.recovery.dispose();
 });
 

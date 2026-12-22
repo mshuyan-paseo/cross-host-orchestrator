@@ -1,7 +1,7 @@
 # 跨主机统筹主控 — 原始需求档案
 
 - 插件 ID：`cross-host-orchestrator`
-- 最后更新：`2026-12-21`
+- 最后更新：`2026-12-22`
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -41,6 +41,7 @@
   3. 单父瞬时投递失败有界重试且只重发失败父；父已归档/消失不无效重试；A 类去重标记增量持久化，重启不重复补发。
   4. 纯 D 类（子会话 idle/closed，父会话 closed/idle/running 任意组合）0 次投递，日志仍记 `D=N parentsNotified=0`；A+D/B+D 混合正常投递，但消息体只含 A/B，绝不夹带 D 类段落与「重建 D 订阅」指引。
   5. 纯 C 类（断线后归档残留、无 A/B）仅当父会话 `status==="running"` 或 `waitingOn>0` 时投递 unsubscribe_agent 清理提醒；父会话 closed 或非运行且 waitingOn=0 时跳过不唤醒（仅日志记录计数与跳过）；A+C 混合且父会话 closed 仍正常投递 A（附带 C）。真实宿主契约：0.22.2 `AgentSnapshotPayload` 携带 status 枚举与可选 waitingOn（@getpaseo/protocol messages.d.ts AgentSnapshotPayloadSchema，0.22.0→0.22.2 未变）。
+  6. 父 refresh RPC 瞬时抛错与父缺失严格区分（派单 134-A G2-CHO-01）：`local.agents.ref(parentId).refresh()` 抛错视为瞬时故障，置 `hadRetryableDeliveryFailure=true`、按连续失败节流记日志（首条、成功重置），跳过本轮以触发既有 4 次 / 15s 退避重试并在次轮完成补发；返回 null（父缺失/已归档）仍跳过且不重试，绝不静默丢弃 pendingTd。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/child-notify-recovery.test.mjs` :: `G1-01: re-drop after an in-flight delivery redelivers newly completed children`
@@ -55,6 +56,8 @@
   - `tests/child-notify-recovery.test.mjs` :: `76-A S3: pure C reminds a running or waiting parent`
   - `tests/child-notify-recovery.test.mjs` :: `76-A S4: A+D aggregate delivers A only`
   - `tests/child-notify-recovery.test.mjs` :: `76-A S5: A+C with closed parent delivers A`
+  - `tests/child-notify-recovery.test.mjs` :: `G2-CHO-01: parent refresh throwing transiently marks the round retryable and the next attempt redelivers`
+  - `tests/child-notify-recovery.test.mjs` :: `G2-CHO-01: refresh returning null (parent truly gone) still skips without arming a retry`
 
 ### REQ-03：跨主机选址项目优先、杂项兜底、严禁系统/临时目录
 - 状态：`active`
@@ -178,6 +181,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`：派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：先红后绿修复 `G2-CHO-01` — `server/child-notify-recovery.ts` `runRecovery` 区分父 `refresh()` 抛错（瞬时 RPC 故障：置 `hadRetryableDeliveryFailure`、按连续失败节流记日志、跳过本轮触发既有 4 次 / 15s 退避重试次轮补发）与返回 null（父缺失/已归档：跳过不重试），根治恢复期瞬时 RPC 故障窄窗口下子会话完成补发被静默永久丢弃。REQ-02 新增验收场景 6 与 2 条测试绑定（含 null 锚用例）；测试替身新增 `failRefreshOnce` 瞬时抛错注入；CHANGELOG.md 顶部新增 Unreleased。红基线留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`（418 用例 417 绿 1 红，恰为新增瞬时抛错用例）。
 - `2026-12-20`：建档。REQ-01 纳入线上必修 G1-00（钩子驱动 running、热重载补登记、worker/子会话保护，commit 05ac241）；REQ-02 纳入 G1-01/04/08（唯一 messageId、单父重试、增量持久化，commit ce17631）；REQ-04 纳入 G1-11（损坏脱敏）；REQ-06 纳入设置即时生效。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md。
 - `2026-12-20`：派单 65-A 根治 R2-G1-01（armPoll 在途单飞，设置保存/开关切换不再叠加轮询链；REQ-02 绑定新增）、R2-G1-02（turn.before 无条件登记合格根会话，投递禁用期热重载后中途启用即时恢复；REQ-01 场景 3、REQ-06 场景 2 与绑定更新）、R2-G1-07（CHANGELOG 补齐 v0.6.6 并新增 Unreleased）。新增 R2-G1-01/02 回归（20× 稳定）。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。
 - `2026-12-20`：派单 76-A 根治 R23（2026-12-20 用户实机截图：公司-pc 升级重启重连后，3 个早已完工关闭的历史主控被假完成通知唤醒）。REQ-02 增补「纯 D 类绝不投递/唤醒、纯 C 类仅提醒活跃或等待中父会话」原始需求、验收场景 1 改写与场景 4/5、5 条回归绑定；既有 6 处测试按新契约同步更新（4 处旧契约断言改写 + 2 处夹具/刺激源调整，逐条依据见 artifacts/goal-zero/fix-76A/report.md）。SDK 精确对齐 0.22.1（四台主机均已升级）。恢复测试 54 用例先红后绿、20 连跑 0 失败。

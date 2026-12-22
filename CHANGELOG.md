@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### 派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）
+
+- `G2-CHO-01`：`server/child-notify-recovery.ts` `runRecovery` 不再把父 `local.agents.ref(parentId).refresh()` 的 RPC 抛错归一为 null（父缺失）静默跳过：抛错是瞬时故障，置 `hadRetryableDeliveryFailure = true` 并按连续失败节流记日志（首条、任一 refresh 成功重置），跳过本轮以触发既有 4 次 / 15s 退避重试，次轮完成子会话完成补发；返回 null（父真缺失/已归档）仍跳过且不重试。根治恢复期瞬时 RPC 故障窄窗口下补发被永久丢失（REQ-02 补偿目的落空）。
+- 回归：`tests/child-notify-recovery.test.mjs` 新增 2 条先红后绿用例（首轮抛错置 retryable 且次轮补发；null 锚用例不触发无效重试），测试替身新增 `failRefreshOnce` 瞬时抛错注入。REQUIREMENTS REQ-02 验收场景 6 与绑定同步。
+
 ## v0.7.1（2026-12-21）
 
 ### 派单 120-A（0.22.2 全量自检根治）
