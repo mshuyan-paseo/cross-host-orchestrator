@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 派单 143-B（CHO02/CHO04：R51 提示词契约补全，仅推 dev 不发版）
+
+- R51（派单 141，基线提交 `e1c2944`）主控提示词调度 DSH 的完整口径：固定使用目标主机实时目录 `dsh-managed` 条目中的 DeepSeek 系列（只认独立 deepseek 族标识、大小写不敏感，有多个版本时取最新，不得写死带日期的模型名），AI 只决定推理等级、不再自行选择或改选模型，用户当次明确指定其他模型时除外；统一推理等级口径（范围明确的只读检索/机械修改用 low 或 high；方案已定的实现/写测/常规排障用 high；根因不明的疑难/并发与状态机/架构决策/高风险评审用 max；拿不准用 high）；DSH 不可用/无可用 DeepSeek/该 DeepSeek 全部供应商耗尽时降级 Antigravity，并硬性锁定标准 Neon 模型 `Gemini Neon`（`gemini-4-neon`，provider 串 `antigravity/gemini-4-neon`），不再使用旧混合模型；供应商故障只在同一 DeepSeek 模型内换供应商，该模型全部供应商耗尽不再尝试 DSH 池内其他模型；返工升级只提高推理等级，已是最高档仍不达标由主控重审方案或按现有规则评估 Antigravity；第五/六节执行器策略、派单字段与理由同步。
+- 实际改动文件（与 `git show --name-only e1c2944` 一致）：`OVERVIEW.md`、`REQUIREMENTS.md`、`shared/prompt.ts`、`tests/prompt-render.test.mjs`、`tests/server-hook.test.mjs`。
+- 派单 143-B（2026-12-23）补全与文档修正：① CHO02——DSH 推理等级改为必须按目标主机该模型实时声明的 `thinkingOptions` 显式传 `thinkingOptionId`，不得省略或传 `auto`（本插件创建的 dsh-managed 是手动会话，省略/auto 会取最高档而非 high）；模型未声明想要的档位时取实时目录最接近的已声明档；拿不准传 `high`；删除旧“省略时默认 high”措辞。② CHO03——取最新 DeepSeek 的规则改为与 dsh `shared/suppliers.ts:12-54` `compareDeepSeekModelNames` 完全一致：整个模型名大小写不敏感，连续数字段/非数字段交替分词逐段比较（数字段去前导零按数值，非数字段按字典序，段序列更长者更大，全部相同后原始文本决胜），降序取最大；共同样例经 dsh 只读真实实现逐对核对（`pro-1017` 先于 `flash-1214`、`v4.10` 先于 `v4.9`、`-01017` 与 `-1017` 数值相等后确定性文本决胜、`-1214` 先于 `-1017`、`notdeepseek` 不误报）。③ CHO04——补本 R51 条目，并修正 `OVERVIEW.md` 的 R51 改动文件清单与提交状态（`e1c2944` 已在 `dev`，含 `tests/server-hook.test.mjs`）。
+- 新增 `tests/deepseek-order.test.mjs`（CHO02/CHO03 提示词与参考比较器共同样例、全序/边界），更新 `tests/prompt-render.test.mjs` R51 口径与断言；`dsh-orchestrator` 只读未改。
+
 ### 派单 140-B（R46 终审立项根治 CHO-R1，仅推 dev 不发版）
 
 - CHO-R1（先红后绿）：`server/target-projects-tool.ts` 的获取后取消检查（`if (context.signal?.aborted) throw new QueryCancelled()`）原位于释放连接的 try/finally **之外**：abort 恰好落在 `resolveTargetHost` 已获取远端客户端之后的微任务窗时，抛错跳过 `finally { await release(); }`，遗留一个远端观察客户端直到插件 dispose。现把该检查移入 try 保护块内，任何时序下连接恰好释放一次；与 `remote-archive-tools.ts` `runArchiveCall` 的内层 try/finally 对称（后者获取后立即进 try，无此缺口，经源码核对与同角落时序测试锁定）。

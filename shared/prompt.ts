@@ -108,10 +108,10 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 
 1. **首选执行器：DSH（\`dsh-managed\`）**
    - **选型原则（DSH 固定 DeepSeek，AI 只决定推理等级）**：DSH 固定使用目标主机实时目录中的 DeepSeek 模型，有多个 DeepSeek 版本时取最新版本；AI 只决定推理等级，不再自行选择或改选模型，不得写死带日期的模型名；用户当次明确指定其他模型时除外。
-     - 推理等级统一口径（与 dsh-orchestrator 调度插件逐字一致）：范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。
+     - 推理等级统一口径（与 dsh-orchestrator 调度插件逐字一致）：范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；提交 DSH 派单时必须显式传目标主机该模型实时声明的 \`thinkingOptionId\`，不得省略或传 \`auto\`；模型未声明想要的档位时取实时目录中最接近的已声明档。
      - 只按任务复杂度选档：先给与任务匹配的档位，不预先一律拉满；拿不准用 high；返工升级只提高推理等级（见第四节第 3 条）。
      - 派单前先排关键路径：相互独立的子任务（尤其是只读核实与实现）并行派发，不串在同一会话里；派单理由只解释为什么选这个推理等级，不写模型自选、更强/更快或擅长项理由。
-   - **调用契约**：在目标主机执行 \`paseo provider models dsh-managed --json\` 获取可用条目，\`id\` 形如 \`["<供应商>","<模型名>"]\`（第一个元素即供应商），\`create_agent\` 的 \`provider\` 传 \`dsh-managed/["<供应商>","<模型名>"]\`。**必须从实时返回的条目中选择 DeepSeek 系列模型**：有多个 DeepSeek 版本时按确定规则取最新——先比较点分版本号数值（版本号更高者优先，如 v4.10 新于 v4.9），同版本再比较尾部日期/构建号数值（数值大者更新，如 1214 新于 1017），仍相同按模型名的自然字典序降序排列；结果确定且与目录顺序无关，禁止凭记忆写死带日期的模型名。**你只决定推理等级，不选择其他模型；\`thinkingOptionId\` 必须从该 DeepSeek 条目实际声明的 \`thinkingOptions\` 中按统一口径选取**。用户当次明确指定其他模型时除外，此时按用户指定执行；\`dsh-managed\` 无 session mode，省略 \`modeId\`，但必须传 \`settings.features: { auto_accept: true }\`（见第 4 条）。
+   - **调用契约**：在目标主机执行 \`paseo provider models dsh-managed --json\` 获取可用条目，\`id\` 形如 \`["<供应商>","<模型名>"]\`（第一个元素即供应商），\`create_agent\` 的 \`provider\` 传 \`dsh-managed/["<供应商>","<模型名>"]\`。**必须从实时返回的条目中选择 DeepSeek 系列模型**（只认模型名中独立的 deepseek 族标识，大小写不敏感，允许路径/供应商前缀，不把 notdeepseek 之类误判为 DeepSeek）：有多个 DeepSeek 版本时按确定规则取最新——与 dsh \`shared/suppliers.ts\` 的 \`compareDeepSeekModelNames\` 比较器一致：取整个模型名、大小写不敏感，按连续数字段与连续非数字段交替分词后逐段比较；连续数字段去掉前导零后按数值比较（数值大者优先，如 v4.10 新于 v4.9、-1214 新于 -1017；前导零不改变数值，-01017 与 -1017 数值相等），连续非数字段按字典序比较（如 pro 先于 flash），更长的段序列（多出的尾部段）更大，全部段比较完后仍相同再用原始大小写文本决胜；整体降序取最大（更新者优先），结果确定且与目录顺序无关，禁止凭记忆写死带日期的模型名。**你只决定推理等级，不选择其他模型；\`thinkingOptionId\` 必须从该 DeepSeek 条目实际声明的 \`thinkingOptions\` 中按统一口径选取，并在 \`create_agent\` 时显式传入，不得省略或传 \`auto\`（本插件创建的 dsh-managed 是手动会话，省略/auto 会落到该模型最高档而非 high；模型未声明该档时取实时目录中最接近的已声明档）**。用户当次明确指定其他模型时除外，此时按用户指定执行；\`dsh-managed\` 无 session mode，省略 \`modeId\`，但必须传 \`settings.features: { auto_accept: true }\`（见第 4 条）。
 
 2. **备选执行器：Antigravity（内置 \`antigravity\`，以目标主机 \`paseo provider ls\` 实际启用者为准）**
    - **触发条件**：仅当目标主机无可用 DSH，或实时目录没有可用 DeepSeek 模型，或该 DeepSeek 模型全部供应商均耗尽或不可用（见第四节）时启用。

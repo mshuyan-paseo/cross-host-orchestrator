@@ -13,7 +13,7 @@ const baseValues = crossHostOrchestratorSettingsSchema.parse({
 
 // 派单 141 / R51：与 dsh-orchestrator shared/settings.ts SCHEDULING_THINKING_POLICY 逐字一致。
 const R51_THINKING_POLICY_CLAUSE =
-  "范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。";
+  "范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；提交 DSH 派单时必须显式传目标主机该模型实时声明的 `thinkingOptionId`，不得省略或传 `auto`；模型未声明想要的档位时取实时目录中最接近的已声明档。";
 
 test("prompt contains all ten sections and role boundary", () => {
   const prompt = buildCrossHostPrompt(baseValues);
@@ -509,8 +509,12 @@ test("R51: section three fixes DSH to the live DeepSeek model and lets AI decide
   assert.ok(section.includes("AI 只决定推理等级"), "AI only chooses reasoning level");
   assert.ok(section.includes("不得写死带日期的模型名"), "must not hardcode dated model names");
   assert.ok(section.includes("按确定规则取最新"), "must state a deterministic latest-version rule");
-  assert.ok(section.includes("版本号更高者优先"), "dotted version comparison must be stated");
-  assert.ok(section.includes("同版本再比较尾部日期/构建号"), "date/build suffix tie-break must be stated");
+  assert.ok(section.includes("连续数字段去掉前导零后按数值比较（数值大者优先"), "natural numeric version comparison must be stated");
+  assert.ok(section.includes("连续数字段与连续非数字段交替分词"), "natural numeric/text tokenization must be stated");
+  assert.ok(section.includes("连续数字段去掉前导零后按数值比较"), "leading-zero numeric comparison must be stated");
+  assert.ok(section.includes("连续非数字段按字典序比较"), "text segment lexicographic order must be stated");
+  assert.ok(section.includes("更长的段序列（多出的尾部段）更大"), "longer token sequence must be larger");
+  assert.ok(section.includes("全部段比较完后仍相同再用原始大小写文本决胜"), "deterministic case-only tie-break must be stated");
   assert.ok(section.includes("与目录顺序无关"), "selection must be order-independent");
   assert.ok(section.includes("必须从该 DeepSeek 条目实际声明的 `thinkingOptions` 中"), "thinking options remain bound to actual model metadata");
   for (const stale of [

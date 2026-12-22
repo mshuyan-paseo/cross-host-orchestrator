@@ -1,7 +1,7 @@
 # 跨主机统筹主控 — 原始需求档案
 
 - 插件 ID：`cross-host-orchestrator`
-- 最后更新：`2026-12-22`（派单 141 / R51：CHO 主控提示词固定 DSH 使用实时目录 DeepSeek，AI 只选推理等级）
+- 最后更新：`2026-12-23`（派单 143-B：CHO02 推理等级必须显式传实时声明档、CHO03 DeepSeek 排序规则与 dsh `compareDeepSeekModelNames` 一致、CHO04 补 CHANGELOG R51 条目并修正 OVERVIEW 改动清单）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -164,12 +164,13 @@
   - `tests/server-hook.test.mjs` :: `W5: disabledTools blocks each remote archive tool independently`
 
 ### REQ-08：DSH 固定 DeepSeek、AI 只选推理等级；Antigravity 降级硬性锁定 Gemini Neon（派单 141 / R51，含追加要求）
+> **2026-12-23 派单 143-B（CHO02/CHO03/CHO04）**：CHO02 主控调度 DSH 必须按目标主机该模型实时声明显式传 `thinkingOptionId`，不得省略或传 `auto`，拿不准传 `high`，模型未声明该档时取实时目录最接近的已声明档；不再出现“省略时默认 high”。CHO03 “取最新 DeepSeek”规则与 dsh `shared/suppliers.ts:12-54` `compareDeepSeekModelNames` 完全一致（本仓 `tests/deepseek-order.test.mjs` 参考实现与 dsh 只读真实实现用共同样例逐对核对，含 `pro-1017`/`flash-1214`、`v4.10`/`v4.9`、前导零、`notdeepseek` 边界）。CHO04 在本仓 `CHANGELOG.md` 补 R51 条目并校正 `OVERVIEW.md` 改动清单与提交状态。
 - 状态：`active`
 - 来源：用户原始要求（派单 141，R51，2026-12-22）：跨主机协同插件（CHO）与 DSH 智能调度插件（dsh）调度 DSH 时统一使用 DeepSeek；推理等级由 AI 根据任务自行决定；AI 不再自行选择模型。用户追加要求：DSH 不可用时仍保留降级 Antigravity，但不再使用混合模型 `Orchestrator (Neon)`（`gemini-pro-orchestrator-neon`），改为硬性锁定标准 Neon 模型 `Gemini Neon`（模型 ID：`gemini-4-neon`）。主控已在 cage 与公司-pc 实时核实目标模型声明 `thinkingOptionIds: ["low","medium","high","xhigh"]`、`defaultThinkingOptionId: "high"`。本仓仅修改主控提示词 `shared/prompt.ts` 及其渲染/注入断言。
 - 原始需求：CHO 主控在提示词中调度 DSH 时，固定使用目标主机实时模型目录里的 DeepSeek 模型（有多个时取最新版本），AI 只根据任务复杂度选择推理等级，不再自行选择模型；提示词分级口径与 dsh 仓库一致；用户当次明确指定其他模型时除外。DSH 不可用时仍按既有触发条件降级 Antigravity，但硬性锁定标准 Neon 模型 `Gemini Neon`（模型 ID：`gemini-4-neon`），严禁自行改选其他 Antigravity 模型（含混合/编排器类等其他 Neon 变体），并按该模型实际声明的 `thinkingOptions` 以与 DSH 相同的任务复杂度原则选档。
 - 验收场景与真实宿主契约：
-  1. 第三节固定 DSH 使用目标主机实时目录 `dsh-managed` 条目中的 DeepSeek 系列：多个版本按确定规则取最新（先比点分版本号数值，版本号更高者优先；同版本再比较尾部日期/构建号数值，较大者更新；仍相同按模型名自然字典序降序；结果与目录顺序无关），不得写死带日期的模型名，不凭记忆猜模型；`thinkingOptionId` 必须来自该 DeepSeek 条目实际声明的 `thinkingOptions`；AI 只决定推理等级，不自行选择或改选模型；用户当次明确指定其他模型时除外并按其指定执行。
-  2. 推理等级口径与 dsh `SCHEDULING_THINKING_POLICY` 逐字一致并渲染进核心规则/完整提示词：范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。两仓测试各有一条断言锁定该文本，防口径漂移。
+  1. 第三节固定 DSH 使用目标主机实时目录 `dsh-managed` 条目中的 DeepSeek 系列：多个版本按确定规则取最新，与 dsh `shared/suppliers.ts` 的 `compareDeepSeekModelNames` 比较器一致：取整个模型名、大小写不敏感，连续数字段/连续非数字段交替分词逐段比较；数字段去前导零后按数值（数值大者优先，前导零不改变数值），非数字段按字典序（变体文本段先于尾部数字决胜），段序列更长者更大，全部相同后用原始文本确定性决胜；整体降序取最大，结果与目录顺序无关；只认独立 deepseek 族标识，不误报 `notdeepseek`，不得写死带日期的模型名，不凭记忆猜模型；`thinkingOptionId` 必须来自该 DeepSeek 条目实际声明的 `thinkingOptions`，并在 `create_agent` 时显式传入，不得省略或传 `auto`（本插件创建的 dsh-managed 是手动会话，省略/auto 会落到该模型最高档而非 high；模型未声明该档时取实时目录中最接近的已声明档），拿不准传 `high`；AI 只决定推理等级，不自行选择或改选模型；用户当次明确指定其他模型时除外并按其指定执行。
+  2. 推理等级口径与 dsh `SCHEDULING_THINKING_POLICY` 逐字一致并渲染进核心规则/完整提示词：范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；提交 DSH 派单时必须显式传目标主机该模型实时声明的 `thinkingOptionId`，不得省略或传 `auto`；模型未声明想要的档位时取实时目录中最接近的已声明档。旧“省略时默认 high”措辞已按派单 143-B（2026-12-23，CHO02，依据 audit-142 与 dsh 真实执行路径）删除；两仓测试锁定统一分级口径文本。
   3. 第四节供应商故障：同一 DeepSeek 模型换其他可用供应商（本机原地切换、远程新建同模型会话读交接续做）；该 DeepSeek 模型全部供应商 403/熔断/不可用时删除“先尝试 DSH 池内其他模型”，仅在无可用 DeepSeek 或全部供应商耗尽/不可用时按现有规则降级 Antigravity；降级目标改硬性锁定标准 `Gemini Neon`（`gemini-4-neon`），见第 6–8 条，停止汇报规则保留；网络类瞬时错误仍先原会话重试一次，本地 `update_agent`/CLI `paseo agent update` 不能远程切换模型的工具契约保留。
   4. 第四节第 3 条返工升级只提高推理等级、不更换 DSH 模型；已是该 DeepSeek 模型实际声明的最高档仍不达标或无进展时，由主控重审方案是否本身有缺陷并汇报，或按现有规则评估切换备选 Antigravity；不再出现“升级到更强 DSH 模型/DSH 最强档位”旧说法。
   5. 第五节执行器策略同步为优先 DSH 按第三节固定使用实时目录 DeepSeek 并按统一推理等级口径选档、无可用 DeepSeek 或该模型全部供应商不可用时才改 Antigravity（递归硬性锁定标准 `antigravity/gemini-4-neon`（`Gemini Neon`），仅按其实际声明 `thinkingOptions` 选档，为空不传）；第六节派单仍写明执行器、实际模型与推理等级，但理由只解释为什么选该推理等级，不写模型自选、更强/更快或擅长项理由；执行会话登记表同步记录推理等级。
@@ -182,6 +183,14 @@
   - `tests/prompt-render.test.mjs` :: `R51: section three fixes DSH to the live DeepSeek model and lets AI decide only the reasoning level`
   - `tests/prompt-render.test.mjs` :: `R51: section four fails over only among suppliers of the same DeepSeek model and escalates reasoning only`
   - `tests/prompt-render.test.mjs` :: `R51: sections five and six propagate fixed DeepSeek, reasoning-only rework and reasoning-only dispatch rationale`
+  - `tests/deepseek-order.test.mjs` :: `CHO02 提示词：显式传实时声明的 thinkingOptionId、禁止省略或 auto、拿不准 high；旧省略默认 high 措辞已清除`
+  - `tests/deepseek-order.test.mjs` :: `CHO03 提示词文本：规则明确大小写不敏感自然分段、数字按数值、非数字按字典序、降序取最大、变体文本段先于尾部数字`
+  - `tests/deepseek-order.test.mjs` :: `CHO03 共同样例：pro-1017 > flash-1214（变体文本段先于尾部数字决胜）`
+  - `tests/deepseek-order.test.mjs` :: `CHO03 共同样例：v4.10 > v4.9（连续数字按数值而非字典序）`
+  - `tests/deepseek-order.test.mjs` :: `CHO03 共同样例：前导零按数值相等，仅规范化后相同才由原始文本确定性决胜`
+  - `tests/deepseek-order.test.mjs` :: `CHO03 共同样例：尾部日期/构建号 -1214 > -1017；大小写不敏感但确定性不依赖目录顺序`
+  - `tests/deepseek-order.test.mjs` :: `CHO03 比较器对任意字符串构成确定性全序（空串/纯数字/前缀/大小写/长尾）`
+  - `tests/deepseek-order.test.mjs` :: `CHO03 边界：DeepSeek 族判定不误报 notdeepseek，允许版本/路径/供应商前缀与大小写`
   - `tests/prompt-render.test.mjs` :: `fallback executor is builtin antigravity, not a legacy forms variant`
   - `tests/prompt-render.test.mjs` :: `R51: every rendering locks standard Gemini Neon (gemini-4-neon) and never mentions the retired hybrid model`
   - `tests/prompt-render.test.mjs` :: `R51: section three hard-locks standard Gemini Neon and grades reasoning from actually declared thinkingOptions`
