@@ -349,7 +349,8 @@ test("sanitizeErrorText redacts emails, Bearer, URL credentials, key=value secre
 test("sanitizeErrorText caps at 200 chars after redaction and keeps clean short messages", () => {
   const long = "word ".repeat(60);
   const out = sanitizeErrorText(new Error(long));
-  assert.ok(out.length <= 201, "bounded to 200 chars + ellipsis");
+  assert.ok(out.length <= 200, "bounded to strictly <= 200 chars with the ellipsis counted inside");
+  assert.ok(out.endsWith("…"));
   assert.equal(sanitizeErrorText("disk write failed"), "disk write failed");
   assert.equal(sanitizeErrorText(new Error("simulated transient list failure")), "simulated transient list failure");
   assert.equal(sanitizeErrorText(42), "42");

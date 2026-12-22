@@ -5,7 +5,8 @@ import { describeError, redactSecrets } from "../server/sanitize.ts";
 test("redactSecrets strips Bearer tokens", () => {
   const out = redactSecrets("upstream rejected Authorization: Bearer sk-live-ABCDEF1234567890abcdef");
   assert.ok(!out.includes("sk-live-ABCDEF1234567890abcdef"));
-  assert.match(out, /Bearer <REDACTED>/);
+  // Dispatch 144-H: shared strong key/value semantics mask the Authorization value and token.
+  assert.match(out, /Authorization: <REDACTED> <REDACTED>/);
 });
 
 test("redactSecrets strips URL-embedded credentials but keeps the host", () => {
@@ -37,7 +38,8 @@ test("describeError redacts BEFORE the 200-char cap so a boundary-straddling sec
   const secret = "sk-live-BOUNDARYSECRET1234567890abcdef";
   const message = `${prefix} Bearer ${secret} tail`;
   const out = describeError(new Error(message));
-  assert.ok(out.length <= 201, "bounded to 200 chars + ellipsis");
+  assert.ok(out.length <= 200, "bounded to strictly <= 200 chars with the ellipsis counted inside");
+  assert.ok(out.endsWith("…"));
   assert.ok(!out.includes("BOUNDARYSECRET"), "no partial secret leaks across the boundary");
   assert.ok(!out.includes(secret));
 });

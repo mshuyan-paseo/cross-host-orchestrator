@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 派单 144-M（CHO01：诊断脱敏接入舰队共享模块，仅推 dev 不发版）
+
+- CHO01 根治：`server/sanitize.ts` 删除仓库自带的路径/凭据/邮箱正则，改为委托舰队唯一共享脱敏模块 `shared/private-text-redaction.ts`（经 `sync-gates --apply --repos cross-host-orchestrator` 同步，模板 SHA-256 与 `fix-144/shared-ready.md` 一致）。全部字符串出口统一共享全漏斗：`describeError`、`redactSecrets`、`redactEmails`（兼容别名）、`sanitizeErrorText`、`sanitizeArchiveWarning` 的 message 与递归 params 字符串；mode `all` 遮罩全部绝对路径（POSIX cage/Linux `/home`、`/Users`、`/opt`、`/srv`、`/var`、`/tmp`、`file:/…`、撇号/空格路径、Windows 盘符/UNC）、凭据与邮箱，保留占位 `<REDACTED>`、`<REDACTED_EMAIL>`、`[路径已隐藏]`；`sanitizeArchiveWarning` 保留递归深度 4（`[truncated]`）、环引用 `[circular]`、非字符串结构字段与功能字段透传。
+- 截断契约收紧：共享模块先脱敏后截断且 `…` 计入上限，所有受限出口严格 ≤200 字（原 `slice(0,200)+…` 的 201 字输出不再出现）；归档失败、主机离线/目录读取失败、worktree 有未提交改动等提示脱敏后仍保留可读原因。功能字段 `rootPath`、`cwd`、`projectId`/`workspaceId`、`agentId`、`serverId`/`hostLabel`、`archivedAt`、`previousStatus`、`code`/`plugin` 等原样返回，供主控定位工作区与归档会话。不改提示词、归档守卫与投递逻辑；`notification-delivery` 失败日志节流与格式保持不变。
+- 测试：新增 `tests/cho01-redaction-adoption.test.mjs` 6 条（Windows/POSIX 路径四出口、archive warning 嵌套/深度/占位、严格 200 截断与跨边界秘密、cage/Linux POSIX 全形态、功能字段锁定、真实工具出口离线/归档失败/未提交改动原因保留）；`tests/sanitize.test.mjs` 按共享强语义更新 Authorization 占位期望并将 `describeError` 上限断言收紧为 ≤200；`tests/target-host-client.test.mjs` `sanitizeErrorText` 上限断言收紧 ≤200。先红后绿：旧代码上 CHO01 新回归 5 红 1 绿（功能字段锁为防倒退基线）、`check-log-sanitize` 三项泄漏红；修复后见 `artifacts/self-check-133/fix-144/report-144-h.md`（证据不入 Git）。
+
 ### 派单 143-B（CHO02/CHO04：R51 提示词契约补全，仅推 dev 不发版）
 
 - R51（派单 141，基线提交 `e1c2944`）主控提示词调度 DSH 的完整口径：固定使用目标主机实时目录 `dsh-managed` 条目中的 DeepSeek 系列（只认独立 deepseek 族标识、大小写不敏感，有多个版本时取最新，不得写死带日期的模型名），AI 只决定推理等级、不再自行选择或改选模型，用户当次明确指定其他模型时除外；统一推理等级口径（范围明确的只读检索/机械修改用 low 或 high；方案已定的实现/写测/常规排障用 high；根因不明的疑难/并发与状态机/架构决策/高风险评审用 max；拿不准用 high）；DSH 不可用/无可用 DeepSeek/该 DeepSeek 全部供应商耗尽时降级 Antigravity，并硬性锁定标准 Neon 模型 `Gemini Neon`（`gemini-4-neon`，provider 串 `antigravity/gemini-4-neon`），不再使用旧混合模型；供应商故障只在同一 DeepSeek 模型内换供应商，该模型全部供应商耗尽不再尝试 DSH 池内其他模型；返工升级只提高推理等级，已是最高档仍不达标由主控重审方案或按现有规则评估 Antigravity；第五/六节执行器策略、派单字段与理由同步。
