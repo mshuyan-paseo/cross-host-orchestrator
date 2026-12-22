@@ -542,7 +542,7 @@ test("W5: with both capabilities off nothing is attached, but the controller is 
   assert.equal(counters.timelineSubscribe, 1);
 });
 
-// --- R8-V2: the hook injects the fixed Neon lock for every controller provider ---
+// --- R51: the hook injects the fixed standard Gemini Neon lock for every controller provider ---
 
 test("R8-V2: every controller provider injects the identical fixed Neon lock without a session context block", async () => {
   const { server, hooks } = createMockServer();
@@ -564,12 +564,17 @@ test("R8-V2: every controller provider injects the identical fixed Neon lock wit
     assert.doesNotMatch(injected, /# 当前主控会话上下文/);
     assert.ok(!injected.includes(`agent-r8v2-${provider}`), "no session identity is injected");
     assert.match(injected, /角色与边界/);
-    // The fixed Neon lock travels with the injected rules regardless of the controller provider.
-    assert.ok(injected.includes("固定只允许使用 `Orchestrator (Neon)`（模型 ID：`gemini-pro-orchestrator-neon`）"), "section three lock");
-    assert.ok(injected.includes("`provider` 固定传 `antigravity/gemini-pro-orchestrator-neon`"), "call contract lock");
+    // The fixed standard Gemini Neon lock travels with the injected rules regardless of the controller provider.
+    assert.ok(injected.includes("固定只允许使用 `Gemini Neon`（模型 ID：`gemini-4-neon`）"), "section three lock");
+    assert.ok(injected.includes("`provider` 固定传 `antigravity/gemini-4-neon`"), "call contract lock");
     assert.ok(injected.includes("与当前主控会话使用什么执行器或模型无关"), "session independence");
-    assert.ok(injected.includes("固定切换至目标主机上的 `antigravity/gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）"), "section four lock");
-    assert.ok(injected.includes("固定只允许使用 `antigravity/gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）"), "section five lock");
+    assert.ok(injected.includes("固定切换至目标主机上的 `antigravity/gemini-4-neon`（`Gemini Neon`）"), "section four lock");
+    assert.ok(injected.includes("固定只允许使用 `antigravity/gemini-4-neon`（`Gemini Neon`）"), "section five lock");
+    assert.ok(injected.includes('modeId: "full-access"'), "full-access mode stays explicit");
+    assert.ok(injected.includes("根因未明的疑难排障/并发状态机/架构决策/高风险评审用 `xhigh`"), "injected fallback grades reasoning from declared thinkingOptions");
+    assert.ok(injected.includes("若该模型 `thinkingOptions` 为空则不传"), "empty thinkingOptions must omit thinkingOptionId");
+    assert.ok(!injected.includes("gemini-pro-orchestrator-neon"), "retired hybrid model id must not be injected");
+    assert.ok(!injected.includes("Orchestrator (Neon)"), "retired hybrid display name must not be injected");
     injections.push(injected);
   }
   assert.ok(injections.every((text) => text === injections[0]), "the injected rules are provider-independent");
@@ -590,7 +595,8 @@ test("R8-V2: a legacy fixture without agentId injects the fixed Neon lock withou
   assert.ok(result.appendSystemPrompt.length > 0);
   assert.doesNotMatch(result.appendSystemPrompt[0], /# 当前主控会话上下文/);
   assert.match(result.appendSystemPrompt[0], /角色与边界/);
-  assert.ok(result.appendSystemPrompt[0].includes("antigravity/gemini-pro-orchestrator-neon"));
+  assert.ok(result.appendSystemPrompt[0].includes("antigravity/gemini-4-neon"));
+  assert.ok(!result.appendSystemPrompt[0].includes("gemini-pro-orchestrator-neon"));
 });
 
 test("R8-V2: a whitespace agentId injects the fixed Neon lock without a session context block", async () => {
@@ -608,7 +614,8 @@ test("R8-V2: a whitespace agentId injects the fixed Neon lock without a session 
   const result = await hook.handler({ request }, { paseo: {} });
   assert.ok(result.appendSystemPrompt.length > 0);
   assert.doesNotMatch(result.appendSystemPrompt[0], /# 当前主控会话上下文/);
-  assert.ok(result.appendSystemPrompt[0].includes("antigravity/gemini-pro-orchestrator-neon"));
+  assert.ok(result.appendSystemPrompt[0].includes("antigravity/gemini-4-neon"));
+  assert.ok(!result.appendSystemPrompt[0].includes("gemini-pro-orchestrator-neon"));
 });
 
 // ---- Dispatch 106-B: each remote archive tool is gated independently by capabilities ----

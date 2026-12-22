@@ -11,6 +11,10 @@ const baseValues = crossHostOrchestratorSettingsSchema.parse({
   enforceLocalReportPaths: true,
 });
 
+// 派单 141 / R51：与 dsh-orchestrator shared/settings.ts SCHEDULING_THINKING_POLICY 逐字一致。
+const R51_THINKING_POLICY_CLAUSE =
+  "范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。";
+
 test("prompt contains all ten sections and role boundary", () => {
   const prompt = buildCrossHostPrompt(baseValues);
   assert.match(prompt, /# 角色与边界/);
@@ -132,7 +136,7 @@ test("core rules still contain no hardcoded environment instance values", () => 
 test("fallback executor is builtin antigravity, not a legacy forms variant", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
   assert.ok(section.includes("内置 `antigravity`"), "fallback must name builtin antigravity");
-  assert.ok(section.includes("antigravity/gemini-pro-orchestrator-neon"), "R8-V2: create_agent contract must lock antigravity/gemini-pro-orchestrator-neon");
+  assert.ok(section.includes("antigravity/gemini-4-neon"), "R51: create_agent contract must lock standard antigravity/gemini-4-neon");
   assert.ok(section.includes("以目标主机 `paseo provider ls` 实际启用者为准"), "must defer to target host provider ls");
   assert.doesNotMatch(ORCHESTRATOR_CORE_RULES, /antigravity-/);
 });
@@ -482,7 +486,89 @@ test("section eight item 3 echoes the waiting rule for staged deliveries pausing
   assert.ok(injected.includes("不要一直挂着 `in_progress`"), "the injected prompt must forbid lingering in_progress");
 });
 
-// --- R8-V2: Antigravity fallback is hard-locked to Orchestrator (Neon) ------
+// --- R51 / dispatch 141: DSH is fixed to DeepSeek, AI only picks reasoning level ------
+
+test("R51: reasoning-level wording matches the DSH canonical policy verbatim", () => {
+  const rendered = [
+    ORCHESTRATOR_CORE_RULES,
+    buildCrossHostPrompt(baseValues),
+    buildCrossHostPrompt(baseValues, { includeListTargetProjectsTool: false }),
+  ];
+  for (const text of rendered) {
+    assert.ok(text.includes(R51_THINKING_POLICY_CLAUSE), "canonical reasoning-level policy must be present verbatim");
+  }
+  const sectionThree = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  assert.ok(sectionThree.includes(R51_THINKING_POLICY_CLAUSE), "section three grading口径 must stay in sync with dsh");
+});
+
+test("R51: section three fixes DSH to the live DeepSeek model and lets AI decide only the reasoning level", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  assert.ok(section.includes("DSH 固定使用目标主机实时目录中的 DeepSeek 模型"), "must lock DeepSeek");
+  assert.ok(section.includes("有多个 DeepSeek 版本时取最新版本"), "must pick latest when multiple DeepSeek versions exist");
+  assert.ok(section.includes("用户当次明确指定其他模型时除外"), "must keep the explicit per-dispatch user exception");
+  assert.ok(section.includes("AI 只决定推理等级"), "AI only chooses reasoning level");
+  assert.ok(section.includes("不得写死带日期的模型名"), "must not hardcode dated model names");
+  assert.ok(section.includes("按确定规则取最新"), "must state a deterministic latest-version rule");
+  assert.ok(section.includes("版本号更高者优先"), "dotted version comparison must be stated");
+  assert.ok(section.includes("同版本再比较尾部日期/构建号"), "date/build suffix tie-break must be stated");
+  assert.ok(section.includes("与目录顺序无关"), "selection must be order-independent");
+  assert.ok(section.includes("必须从该 DeepSeek 条目实际声明的 `thinkingOptions` 中"), "thinking options remain bound to actual model metadata");
+  for (const stale of [
+    "选综合能力最强的模型",
+    "主力模型配",
+    "响应更快的模型配",
+    "按任务难度/性价比挑选",
+    "综合评估任务难度",
+    "不同模型支持的 `thinkingOptions` 不同",
+    "选型理由",
+  ]) {
+    if (stale === "按任务难度/性价比挑选") {
+      // Antigravity's Neon lock still forbids task-difficulty/value selection for that fallback.
+      assert.ok(section.includes("或按任务难度/性价比挑选其他 Antigravity 模型"), "Neon lock wording stays intact");
+      continue;
+    }
+    assert.ok(!section.includes(stale), `stale DSH model-choice wording must be gone: ${stale}`);
+  }
+  const datedModel = /\bdeepseek-[a-z0-9.-]*\d{4}\b/i;
+  assert.doesNotMatch(section, datedModel, "no hardcoded dated DeepSeek model name");
+});
+
+test("R51: section four fails over only among suppliers of the same DeepSeek model and escalates reasoning only", () => {
+  const section = ORCHESTRATOR_CORE_RULES.split("# 四、")[1].split("# 五、")[0];
+  assert.ok(section.includes("同一 DeepSeek 模型换供应商"), "provider failure keeps the same DeepSeek model and swaps supplier");
+  assert.ok(section.includes("全部供应商均"), "all-supplier failure is the Antigravity trigger");
+  assert.ok(section.includes("不再尝试 DSH 池内其他模型"), "must not retry other models in the DSH pool");
+  assert.ok(section.includes("固定切换至目标主机上的 `antigravity/gemini-4-neon`（`Gemini Neon`）"), "existing Antigravity fallback now locks standard Gemini Neon");
+  assert.ok(section.includes("**返工止损与升级**"), "rework heading stays item 3");
+  assert.ok(section.includes("返工升级只提高推理等级，不更换 DSH 模型"), "rework may only raise the reasoning level");
+  assert.ok(section.includes("若已是最高档仍不达标或无进展"), "highest-level still failing escalates to controller review / Antigravity evaluation");
+  assert.ok(section.includes("由主控重审方案是否本身有缺陷"), "main controller must review the approach");
+  assert.ok(section.includes("按现有规则评估切换备选 Antigravity"), "existing Antigravity evaluation stays available");
+  for (const stale of [
+    "先尝试 DSH 池内",
+    "其他能满足任务质量要求的可用模型",
+    "升级到更强 DSH 模型",
+    "DSH 最强档位",
+    "换模型升级",
+  ]) {
+    assert.ok(!section.includes(stale), `stale retry/model-upgrade wording must be gone: ${stale}`);
+  }
+});
+
+test("R51: sections five and six propagate fixed DeepSeek, reasoning-only rework and reasoning-only dispatch rationale", () => {
+  const sectionFive = ORCHESTRATOR_CORE_RULES.split("# 五、")[1].split("# 六、")[0];
+  assert.ok(sectionFive.includes("优先 DSH 按第三节第 1 条固定使用实时目录 DeepSeek 并按统一推理等级口径选档"), "section five inherits fixed DeepSeek + reasoning-only grading");
+  assert.ok(sectionFive.includes("无可用 DeepSeek 或该模型全部供应商不可用时改备选 Antigravity"), "section five fallback only when DeepSeek is unavailable");
+  assert.ok(sectionFive.includes("不得自行改选其他 Antigravity 模型"), "Neon lock propagates to derived layers");
+  const sectionSix = ORCHESTRATOR_CORE_RULES.split("# 六、")[1].split("# 七、")[0];
+  assert.ok(sectionSix.includes("所选执行器、模型与推理等级"), "dispatch still states executor, model and reasoning level");
+  assert.ok(sectionSix.includes("理由只解释为什么选该等级"), "dispatch rationale only explains the reasoning level");
+  assert.ok(sectionSix.includes("不写模型自选、更强/更快或擅长项理由"), "dispatch rationale must not explain self-selected/stronger/faster models");
+  assert.ok(sectionSix.includes("DSH 固定 DeepSeek"), "section six restates the fixed DSH model");
+  assert.ok(!sectionSix.includes("以及一句选型理由"), "old generic model-selection rationale is gone");
+});
+
+// --- R51: Antigravity fallback is hard-locked to standard Gemini Neon (gemini-4-neon) ------
 
 test("R8-V2: old free-choice and session-following wording is gone from core rules and every rendered prompt", () => {
   const oldWording = [
@@ -507,41 +593,75 @@ test("R8-V2: old free-choice and session-following wording is gone from core rul
   }
 });
 
-test("R8-V2: section three hard-locks Orchestrator (Neon) independent of the controller session", () => {
+test("R51: every rendering locks standard Gemini Neon (gemini-4-neon) and never mentions the retired hybrid model", () => {
+  const rendered = [
+    ORCHESTRATOR_CORE_RULES,
+    buildCrossHostPrompt(baseValues),
+    buildCrossHostPrompt(baseValues, { includeListTargetProjectsTool: false }),
+    buildCrossHostPrompt(baseValues, { includeArchiveRemoteAgentTool: false, includeArchiveRemoteWorkspaceTool: false }),
+  ];
+  for (const text of rendered) {
+    assert.ok(text.includes("Gemini Neon"), "standard Neon display name is locked");
+    assert.ok(text.includes("gemini-4-neon"), "standard Neon model id is locked");
+    assert.ok(text.includes("antigravity/gemini-4-neon"), "provider string uses standard Neon");
+    assert.ok(!text.includes("gemini-pro-orchestrator-neon"), "retired hybrid model id must never appear in rendered prompts");
+    assert.ok(!text.includes("Orchestrator (Neon)"), "retired hybrid display name must never appear in rendered prompts");
+    assert.doesNotMatch(text, /gemini-pro-orchestrator/i, "no leftover hybrid orchestrator identifier");
+  }
+});
+
+test("R51: section three hard-locks standard Gemini Neon and grades reasoning from actually declared thinkingOptions", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
-  assert.ok(section.includes("选型原则（硬性锁定 `Orchestrator (Neon)`）"), "the selection principle must name the locked model");
-  assert.ok(section.includes("固定只允许使用 `Orchestrator (Neon)`（模型 ID：`gemini-pro-orchestrator-neon`）"), "the lock must name display name and model id");
+  assert.ok(section.includes("选型原则（硬性锁定 `Gemini Neon`）"), "the selection principle must name the locked standard Neon model");
+  assert.ok(section.includes("固定只允许使用 `Gemini Neon`（模型 ID：`gemini-4-neon`）"), "the lock must name display name and standard model id");
+  assert.ok(section.includes("标准 Neon 模型"), "the rule must identify Gemini Neon as the standard Neon model");
   assert.ok(section.includes("与当前主控会话使用什么执行器或模型无关"), "the lock must be independent of the controller session");
   assert.ok(section.includes("**严禁**自行改选、降级、升级、按主控会话模型跟随切换，或按任务难度/性价比挑选其他 Antigravity 模型"), "free re-selection and session-following must be forbidden");
-  assert.ok(section.includes("每次降级前须核实目标主机 `paseo provider models antigravity --json`（本机可用 `list_models`）包含 `gemini-pro-orchestrator-neon`"), "the target host model list must be verified before fallback");
-  assert.ok(section.includes("若目标主机不存在该模型，或该模型额度耗尽/需人工验证/不可用"), "stop conditions cover missing/exhausted/manual-verification/unavailable");
+  assert.ok(section.includes("混合/编排器类模型"), "other Antigravity models including hybrid/orchestrator variants must be forbidden");
+  assert.ok(section.includes("每次降级前须核实目标主机 `paseo provider models antigravity --json`（本机可用 `list_models`）包含 `gemini-4-neon`"), "the target host model list must be verified to contain gemini-4-neon before fallback");
+  assert.ok(section.includes("若目标主机不存在 `gemini-4-neon`，或该模型额度耗尽/需人工验证/不可用"), "stop conditions cover missing gemini-4-neon/exhausted/manual-verification/unavailable");
   assert.ok(section.includes("立即停止并向用户说明，由用户指定替代模型，不得自行更换模型"), "the user picks any alternative model");
-  assert.ok(section.includes("`provider` 固定传 `antigravity/gemini-pro-orchestrator-neon`"), "the call contract fixes the provider string");
+  assert.ok(section.includes("`provider` 固定传 `antigravity/gemini-4-neon`"), "the call contract fixes the provider string to antigravity/gemini-4-neon");
   assert.ok(section.includes('modeId: "full-access"'), "full-access stays mandatory");
-  assert.ok(section.includes("仅在目标主机该模型实际声明了 `thinkingOptions` 时传对应 `thinkingOptionId`"), "thinking options stay contract-bound");
+  assert.ok(section.includes("按与 DSH 调度相同的任务复杂度分级原则"), "Antigravity thinking follows the same task-complexity principle as DSH");
+  assert.ok(section.includes("必须从目标主机该模型实时实际声明的 `thinkingOptions` 中选取"), "thinkingOptionId must come from actually declared thinkingOptions");
+  assert.ok(section.includes("`low`/`medium`/`high`/`xhigh`"), "declared Antigravity levels are documented");
+  assert.ok(section.includes("默认 `high`"), "default thinking option is high");
+  assert.ok(section.includes("只读/检索/机械修改用 `low`/`medium`/`high`"), "read-only/retrieval/mechanical edits map to low/medium/high");
+  assert.ok(section.includes("常规实现/写测/排障用 `high`"), "routine implementation/tests/troubleshooting map to high");
+  assert.ok(section.includes("根因未明的疑难排障/并发状态机/架构决策/高风险评审用 `xhigh`"), "hard troubleshooting/concurrency/architecture/high-risk review map to xhigh");
+  assert.ok(section.includes("拿不准用 `high`"), "when unsure use high");
+  assert.ok(section.includes("若该模型 `thinkingOptions` 为空则不传"), "empty thinkingOptions means omit thinkingOptionId");
+  assert.ok(!section.includes("gemini-pro-orchestrator-neon") && !section.includes("Orchestrator (Neon)"), "retired hybrid references are gone from section three");
   assert.ok(!section.includes("实时读取当前会话最新的"), "the live controller-model read step is gone");
 });
 
-test("R8-V2: section four fallback switches to the locked Neon model and stops for the user when unavailable", () => {
+test("R51: section four fallback switches to standard Gemini Neon and stops for the user when unavailable", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 四、")[1].split("# 五、")[0];
-  assert.ok(section.includes("按第三节第 2 条核实目标主机存在 `gemini-pro-orchestrator-neon`"), "section four must verify the locked model on the target host");
-  assert.ok(section.includes("固定切换至目标主机上的 `antigravity/gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）"), "section four must switch to the locked model");
+  assert.ok(section.includes("按第三节第 2 条核实目标主机存在 `gemini-4-neon`"), "section four must verify standard Gemini Neon on the target host");
+  assert.ok(section.includes("固定切换至目标主机上的 `antigravity/gemini-4-neon`（`Gemini Neon`）"), "section four must switch to standard Gemini Neon");
   assert.ok(section.includes("与当前主控会话模型无关"), "the switch must be independent of the controller session model");
   assert.ok(section.includes("严禁自行改选其他 Antigravity 模型"), "section four must forbid re-selection");
-  assert.ok(section.includes("若目标主机不存在 `gemini-pro-orchestrator-neon`，或该模型额度耗尽、需人工验证或不可用"), "stop conditions cover missing/exhausted/manual-verification/unavailable");
+  assert.ok(section.includes("包括混合/编排器类模型"), "section four must forbid other Antigravity models including hybrid variants");
+  assert.ok(section.includes("若目标主机不存在 `gemini-4-neon`，或该模型额度耗尽、需人工验证或不可用"), "stop conditions cover missing gemini-4-neon/exhausted/manual-verification/unavailable");
+  assert.ok(section.includes("推理等级沿用第三节第 2 条：仅从该模型实际声明的 `thinkingOptions` 按任务复杂度选取，为空则不传"), "section four inherits declared-thinkingOptions grading and empty omission");
   assert.ok(section.includes("试过哪些执行器/模型/供应商及各自报错"), "the stop report must carry the tried executors and errors");
   assert.ok(section.includes("当前进度与交接文件路径"), "the stop report must carry progress and the handoff path");
   assert.ok(section.includes("恢复后或用户指定替代模型后如何续做"), "the stop report must explain how to resume");
   assert.ok(!section.includes("get_agent_status"), "the live controller-model read step is gone from section four");
+  assert.ok(!section.includes("gemini-pro-orchestrator-neon") && !section.includes("Orchestrator (Neon)"), "retired hybrid references are gone from section four");
 });
 
-test("R8-V2: section five propagates the Neon lock to every derived subagent layer", () => {
+test("R51: section five propagates standard Gemini Neon and declared-thinkingOptions grading to every derived subagent layer", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 五、")[1].split("# 六、")[0];
-  assert.ok(section.includes("固定只允许使用 `antigravity/gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）"), "section five must lock the Neon model");
+  assert.ok(section.includes("固定只允许使用 `antigravity/gemini-4-neon`（`Gemini Neon`）"), "section five must lock standard Gemini Neon");
   assert.ok(section.includes("不得自行改选其他 Antigravity 模型"), "subagents must not re-select");
+  assert.ok(section.includes("含混合/编排器类等其他 Neon 变体"), "section five forbids hybrid/orchestrator variants");
+  assert.ok(section.includes("推理等级同样只能从该模型实际声明的 `thinkingOptions` 中按第三节第 2 条任务复杂度口径选取（为空则不传）"), "section five inherits declared-thinkingOptions grading and empty omission");
   assert.ok(section.includes("遵循同样的执行器选型与降级原则"), "subagents inherit the same selection/fallback principles (incl. session independence, model-list verification and stop-for-user)");
-  assert.ok(section.includes("优先 DSH 按第三节第 1 条按需选型"), "DSH-first selection stays referenced");
+  assert.ok(section.includes("优先 DSH 按第三节第 1 条固定使用实时目录 DeepSeek 并按统一推理等级口径选档"), "DSH-first fixed-DeepSeek selection stays referenced");
   assert.ok(section.includes("按第三节第 4 条把权限开到最大"), "max permission propagation stays");
+  assert.ok(!section.includes("gemini-pro-orchestrator-neon") && !section.includes("Orchestrator (Neon)"), "retired hybrid references are gone from section five");
 });
 
 test("R8-V2: no session-context block anywhere and core rules hardcode no IDs", () => {

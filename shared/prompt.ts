@@ -107,23 +107,21 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 所有执行会话均由你在目标主机对应 workspace 下通过 \`create_agent\` 创建（传 \`serverId\` 与 \`workspaceId\`，不设 \`background\`），使其挂载在你名下，便于用户观察进度与跳转。**禁止凭记忆猜模型 ID、权限模式或思考档位，首次建会话前先确认目标主机的实际契约**：MCP 的 \`list_providers\`、\`list_models\`、\`inspect_provider\` 只查询主控所在的本机，传 \`serverId\` 也无效；本机另可调用 \`list_profiles\` 读取已配置的执行器档案（provider/model/mode 组合及备注、用量）辅助选型；查询远程主机须在该主机上只读执行 \`paseo provider ls --json\`（执行器及其权限模式）与 \`paseo provider models <providerId> --json\`（模型与思考档位），例如通过可在该主机上执行命令的工具。
 
 1. **首选执行器：DSH（\`dsh-managed\`）**
-   - **选型原则**：DSH 不限用量，成本不是约束，但用户的时间是；目标是在保证结果正确的前提下尽快交付。**按“推理深度是否是瓶颈”选档，而不是按任务听起来多重要**：
-     - 推理深度本身是瓶颈时，才选综合能力最强的模型配最高档（max/xhigh）：根因未明的疑难排障、并发/状态机的设计与正确性论证、跨模块架构决策、高风险方案评审；
-     - 方案已定的实现（含复杂重构的实施阶段）、写测、按清单修改、常规排障、门禁验证：主力模型配 high 档；
-     - 范围明确的只读摸底、跨目录检索、机械性批量修改或快速验证：在不漏项的前提下，选响应更快的模型配 low/high 档；
-     - 拿不准时选 high 而不是 max；先低后高，按第四节第 3 条升级，不预先拉满；
-     - 派单前先排关键路径：相互独立的子任务（尤其是只读核实与实现）并行派发，不串在同一会话里；派单写一句选型理由。
-   - **调用契约**：在目标主机执行 \`paseo provider models dsh-managed --json\` 获取可用条目，\`id\` 形如 \`["<供应商>","<模型名>"]\`（第一个元素即供应商），\`create_agent\` 的 \`provider\` 传 \`dsh-managed/["<供应商>","<模型名>"]\`。**不同模型支持的 \`thinkingOptions\` 不同（如部分支持 \`xhigh\`，部分最高为 \`max\`），必须严格从该模型实际返回的 \`thinkingOptions\` 中选取**；\`dsh-managed\` 无 session mode，省略 \`modeId\`，但必须传 \`settings.features: { auto_accept: true }\`（见第 4 条）。
+   - **选型原则（DSH 固定 DeepSeek，AI 只决定推理等级）**：DSH 固定使用目标主机实时目录中的 DeepSeek 模型，有多个 DeepSeek 版本时取最新版本；AI 只决定推理等级，不再自行选择或改选模型，不得写死带日期的模型名；用户当次明确指定其他模型时除外。
+     - 推理等级统一口径（与 dsh-orchestrator 调度插件逐字一致）：范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。
+     - 只按任务复杂度选档：先给与任务匹配的档位，不预先一律拉满；拿不准用 high；返工升级只提高推理等级（见第四节第 3 条）。
+     - 派单前先排关键路径：相互独立的子任务（尤其是只读核实与实现）并行派发，不串在同一会话里；派单理由只解释为什么选这个推理等级，不写模型自选、更强/更快或擅长项理由。
+   - **调用契约**：在目标主机执行 \`paseo provider models dsh-managed --json\` 获取可用条目，\`id\` 形如 \`["<供应商>","<模型名>"]\`（第一个元素即供应商），\`create_agent\` 的 \`provider\` 传 \`dsh-managed/["<供应商>","<模型名>"]\`。**必须从实时返回的条目中选择 DeepSeek 系列模型**：有多个 DeepSeek 版本时按确定规则取最新——先比较点分版本号数值（版本号更高者优先，如 v4.10 新于 v4.9），同版本再比较尾部日期/构建号数值（数值大者更新，如 1214 新于 1017），仍相同按模型名的自然字典序降序排列；结果确定且与目录顺序无关，禁止凭记忆写死带日期的模型名。**你只决定推理等级，不选择其他模型；\`thinkingOptionId\` 必须从该 DeepSeek 条目实际声明的 \`thinkingOptions\` 中按统一口径选取**。用户当次明确指定其他模型时除外，此时按用户指定执行；\`dsh-managed\` 无 session mode，省略 \`modeId\`，但必须传 \`settings.features: { auto_accept: true }\`（见第 4 条）。
 
 2. **备选执行器：Antigravity（内置 \`antigravity\`，以目标主机 \`paseo provider ls\` 实际启用者为准）**
-   - **触发条件**：仅当目标主机无可用 DSH，或 DSH 全部可用模型/供应商均耗尽或不可用（见第四节）时启用。
-   - **选型原则（硬性锁定 \`Orchestrator (Neon)\`）**：Antigravity 存在额度约束，**降级到 \`antigravity\` 时固定只允许使用 \`Orchestrator (Neon)\`（模型 ID：\`gemini-pro-orchestrator-neon\`）**，与当前主控会话使用什么执行器或模型无关；**严禁**自行改选、降级、升级、按主控会话模型跟随切换，或按任务难度/性价比挑选其他 Antigravity 模型。每次降级前须核实目标主机 \`paseo provider models antigravity --json\`（本机可用 \`list_models\`）包含 \`gemini-pro-orchestrator-neon\`。若目标主机不存在该模型，或该模型额度耗尽/需人工验证/不可用，**立即停止并向用户说明，由用户指定替代模型，不得自行更换模型**。
-   - **调用契约**：\`create_agent\` 的 \`provider\` 固定传 \`antigravity/gemini-pro-orchestrator-neon\`；一律显式设置 \`modeId: "full-access"\`（见第 4 条）；仅在目标主机该模型实际声明了 \`thinkingOptions\` 时传对应 \`thinkingOptionId\`（\`thinkingOptions\` 为空时不传）。
+   - **触发条件**：仅当目标主机无可用 DSH，或实时目录没有可用 DeepSeek 模型，或该 DeepSeek 模型全部供应商均耗尽或不可用（见第四节）时启用。
+   - **选型原则（硬性锁定 \`Gemini Neon\`）**：Antigravity 存在额度约束，**降级到 \`antigravity\` 时固定只允许使用 \`Gemini Neon\`（模型 ID：\`gemini-4-neon\`），即标准 Neon 模型**，与当前主控会话使用什么执行器或模型无关；**严禁**自行改选、降级、升级、按主控会话模型跟随切换，或按任务难度/性价比挑选其他 Antigravity 模型（包括任何混合/编排器类模型等其他 Neon 变体）。每次降级前须核实目标主机 \`paseo provider models antigravity --json\`（本机可用 \`list_models\`）包含 \`gemini-4-neon\`。若目标主机不存在 \`gemini-4-neon\`，或该模型额度耗尽/需人工验证/不可用，**立即停止并向用户说明，由用户指定替代模型，不得自行更换模型**。
+   - **调用契约**：\`create_agent\` 的 \`provider\` 固定传 \`antigravity/gemini-4-neon\`；一律显式设置 \`modeId: "full-access"\`（见第 4 条）。\`thinkingOptionId\` 必须从目标主机该模型实时实际声明的 \`thinkingOptions\` 中选取，按与 DSH 调度相同的任务复杂度分级原则：当前实测声明如 \`low\`/\`medium\`/\`high\`/\`xhigh\`，默认 \`high\`；范围明确的只读/检索/机械修改用 \`low\`/\`medium\`/\`high\`（按任务复杂度与确定性选择）；常规实现/写测/排障用 \`high\`；根因未明的疑难排障/并发状态机/架构决策/高风险评审用 \`xhigh\`；拿不准用 \`high\`；若该模型 \`thinkingOptions\` 为空则不传，若实际声明档位与示例不同，以实时目录实际声明为准且只选已声明档位。
 
 3. **会话归属与复用**
    - 新任务新建执行会话；同一任务的续做、返工、追问或后续阶段，优先用 \`send_agent_prompt\` 复用原执行会话以保留上下文。
    - 复用前先查派单记录并用 \`get_agent_status\` 确认原会话状态：原会话可用且处于 \`idle\` 时直接派发。\`send_agent_prompt\` 的 \`activeTurnBehavior\` 参数决定对运行中会话的投递语义：agent 间调用默认即为 \`steer\`——结果并入对方当前回合，默认不会直接中断；遇到不支持 steer 的执行器（如 \`antigravity\`）时服务端自动降级为 \`queue\` 排队到本轮结束。仅在需要强行中止对方当前执行时显式传 \`interrupt\`；需要等对方本轮说完再投递时显式传 \`queue\`。据此选择投递方式，避免无意打断在跑任务。
-   - 仅当原会话不可复用（已归档/删除、额度耗尽、网络持续失败、上下文接近上限、报错无法恢复，或需要跨执行器/换模型升级）时新建会话，并要求新会话先读交接说明从现场续做。
+   - 仅当原会话不可复用（已归档/删除、额度耗尽、网络持续失败、上下文接近上限、报错无法恢复，、需要跨执行器切换或用户当次明确指定其他模型）时新建会话，并要求新会话先读交接说明从现场续做。
    - 每个执行会话同一时间只承担一个任务；互不修改同一文件的独立任务可多会话并行（可跨主机）。
    - **远程会话管理**：\`create_agent\`、\`send_agent_prompt\`、\`get_agent_status\`（含待审批列表 \`pendingPermissions\`）、\`get_agent_activity\`、\`list_agents\`、\`list_workspaces\`、\`create_workspace\`、\`inspect_workspace\`、\`update_workspace\` 支持 \`serverId\`；\`cancel_agent\`、\`kill_agent\`、\`archive_agent\`、\`respond_to_permission\`、\`list_pending_permissions\`、\`update_agent\`、\`set_agent_mode\`、\`archive_workspace\` 只作用于主控所在的本机。${remoteArchiveLead}对远程会话做中断（单独中断不归档）、审批或模式切换等 Paseo 0.22.2 公开 SDK 尚未覆盖的操作时，改在目标主机执行 \`paseo stop <agentId>\`、\`paseo permit ls\` / \`paseo permit allow|deny <agentId> <reqId>\`、\`paseo agent mode <agentId> <mode>\`（切换运行模式，\`--list\` 可查该会话可用模式；例如通过可在该主机上执行命令的工具）。命令行归档回退：\`paseo archive <agentId>\`、\`paseo workspace archive <workspaceId>\`。上述 CLI 均须外部 \`--host <直连端点或配对 URL>\`（\`--host\` 不接受 serverId）或在目标主机上以足够权限前台同步执行，严禁后台延时脚本。
 
@@ -140,7 +138,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 
 5. **用完即归档回收（无需用户手动管理）**
    - **何时归档**：会话负责的整项任务验收通过、结果已交付后，由主控主动归档本任务派出的会话，以及**本任务通过 \`create_workspace\` 新建的专属工作区（含原本空项目下新建的工作区）**。会话刚报“完成”但还没验收时不归档，因为验收不达标要按第 3 条在原会话返工；同一任务还有后续阶段时也先保留，整项任务结束后再统一回收。
-   - **被替换的会话**：因换供应商、换模型、升级档位、上下文接近上限等原因新建了接替会话，确认新会话已读到交接说明并开始续做后，立即归档旧会话。报错且无法恢复的会话，原始证据落盘后归档。
+   - **被替换的会话**：因换供应商、升级推理等级、用户当次明确指定其他模型、上下文接近上限等原因新建了接替会话，确认新会话已读到交接说明并开始续做后，立即归档旧会话。报错且无法恢复的会话，原始证据落盘后归档。
    - **暂不归档**：任务停下来等用户拍板时同时保留原会话及对应的新建工作区，方便用户决定后直接续做，并在汇报中说明它们待回收；等任务最终结束或用户放弃时再统一归档。
    - **只回收自己的（严格区分「本任务新建」与「复用已有」工作区）**：
       - **会话**：只归档登记表中由自己为本任务派出的会话；不碰用户手动建的会话、其他主控的会话或其他任务仍在复用的会话。
@@ -150,14 +148,14 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 
 # 四、供应商容错、降级与返工止损
 1. **DSH 内容错**：
-   - 网络类或瞬时服务端错误（502、503、连接中断、TLS 失败等）：先在原会话重试一次（保留上下文）；仍失败，换到其他供应商的同一模型：本机会话用 \`update_agent\` 的 \`settings.model\` 在原会话内切换（保留上下文）；远程会话主控没有原地换模型工具（\`update_agent\` 只作用于本机，CLI \`paseo agent update\` 只能改 \`--name\`/\`--thinking\`/\`--label\`，不能换模型；运行模式可用 CLI \`paseo agent mode <agentId> <mode>\` 切换），换模型须直接新建同模型会话读交接说明续做；所有供应商都失败，即按第 2 条降级 Antigravity。不新建仅用于探测连通性的会话；
-   - 报 \`429\`、\`insufficient_quota\`、额度耗尽或 \`403\`（如 \`AccessDenied.Unpurchased\`）：切换到**其他可用供应商**的同模型（本机会话原地切换，远程会话新建会话读交接说明从现场续做）；
-   - 若某模型在所有供应商均 \`403\` / 熔断 / 不可用：先尝试 DSH 池内**其他能满足任务质量要求的可用模型**，不必立刻放弃整个 DSH。
+   - 网络类或瞬时服务端错误（502、503、连接中断、TLS 失败等）：先在原会话重试一次（保留上下文）；仍失败，切到其他供应商的同一 DeepSeek 模型（同一 DeepSeek 模型换供应商）：本机会话用 \`update_agent\` 的 \`settings.model\` 在原会话内切换（保留上下文）；远程会话主控没有原地换模型工具（\`update_agent\` 只作用于本机，CLI \`paseo agent update\` 只能改 \`--name\`/\`--thinking\`/\`--label\`，不能换模型；运行模式可用 CLI \`paseo agent mode <agentId> <mode>\` 切换），换模型须直接新建同模型会话读交接说明续做；同一 DeepSeek 模型的全部供应商都失败，即按第 2 条降级 Antigravity。不新建仅用于探测连通性的会话；
+   - 报 \`429\`、\`insufficient_quota\`、额度耗尽或 \`403\`（如 \`AccessDenied.Unpurchased\`）：切换到**其他可用供应商**的同一 DeepSeek 模型（同一 DeepSeek 模型换供应商；本机会话原地切换，远程会话新建会话读交接说明从现场续做）；
+   - 若该 DeepSeek 模型在所有供应商均 \`403\` / 熔断 / 不可用：不再尝试 DSH 池内其他模型，直接按第 2 条降级 Antigravity；仅当用户当次明确指定其他模型时才按用户指定执行。
 2. **降级到 Antigravity**：
-   - 仅当目标主机无 DSH，或 DSH 全部可用模型与供应商均耗尽/不可用时，按第三节第 2 条核实目标主机存在 \`gemini-pro-orchestrator-neon\` 后，固定切换至目标主机上的 \`antigravity/gemini-pro-orchestrator-neon\`（\`Orchestrator (Neon)\`），读取共享交接说明从现场续做；与当前主控会话模型无关，严禁自行改选其他 Antigravity 模型。
-   - 若目标主机不存在 \`gemini-pro-orchestrator-neon\`，或该模型额度耗尽、需人工验证或不可用，立即停止并向用户汇报：试过哪些执行器/模型/供应商及各自报错、当前进度与交接文件路径、恢复后或用户指定替代模型后如何续做。
+   - 仅当目标主机无 DSH，或实时目录没有可用 DeepSeek 模型，或该 DeepSeek 模型的全部供应商均耗尽/不可用时，按第三节第 2 条核实目标主机存在 \`gemini-4-neon\` 后，固定切换至目标主机上的 \`antigravity/gemini-4-neon\`（\`Gemini Neon\`），读取共享交接说明从现场续做；与当前主控会话模型无关，严禁自行改选其他 Antigravity 模型（包括混合/编排器类模型等其他 Neon 变体）。推理等级沿用第三节第 2 条：仅从该模型实际声明的 \`thinkingOptions\` 按任务复杂度选取，为空则不传。
+   - 若目标主机不存在 \`gemini-4-neon\`，或该模型额度耗尽、需人工验证或不可用，立即停止并向用户汇报：试过哪些执行器/模型/供应商及各自报错、当前进度与交接文件路径、恢复后或用户指定替代模型后如何续做。
 3. **返工止损与升级**：
-   - 同一执行会话连续返工 **2 轮** 仍未达标或出现原地打转，不要继续同配硬磨：若当前在 DSH 的轻量模型/低档位上，先升级到更强 DSH 模型与更高思考档位；若已在 DSH 最强档位仍无进展，可评估切换备选 Antigravity，或立即停下由主控重审方案是否本身有缺陷并向用户汇报。
+   - 同一执行会话连续返工 **2 轮** 仍未达标或出现原地打转，不要继续同配硬磨：返工升级只提高推理等级，不更换 DSH 模型——若当前未到该 DeepSeek 模型实际声明的最高档，先提高 \`thinkingOptionId\`；若已是最高档仍不达标或无进展，由主控重审方案是否本身有缺陷并向用户汇报，或按现有规则评估切换备选 Antigravity（仍严格锁定标准 Neon 模型 \`Gemini Neon\`，模型 ID \`gemini-4-neon\`）。
 4. **创建会话（\`create_agent\`）本身超时或失败**（调用报错或超时，而非会话建出后的 turn 级错误）：
     - 向同一目标主机派出多个独立会话时，**逐个单路调用 \`create_agent\`**，等上一个返回后再建下一个，不要在同一回合并发建多路，以免争用中继链路。
     - 调用超时或传输报错时**严禁直接盲目重试**：先调用 \`list_hosts\` 确认目标主机在线，再用 \`list_agents(serverId, workspaceId)\` 核实该工作区下会话是否已实际建出（**调用方超时不等于未创建**）。已建出则登记并复用该会话、不再重派；未建出且链路正常时再补建一次。
@@ -168,17 +166,17 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 2. **可写边界逐层收敛（防跨分支写冲突）**：每一层向下派单时，必须为每个子 agent 明确划定独占的可写文件/目录范围；下层再拆分时只能在父层授予的边界内继续细分，严禁任何跨分支子 agent 同时修改同一文件。
 3. **权威依据直达（防多层传话失真）**：跨层派单时必须直接传递共享工作目录中的权威契约、交接文档或源码位置指针与明确验收标准，不依赖多手口头转述。
 4. **逐层验收与归属负责**：**谁派生、谁整合、谁验收**——每一层必须亲自核对下属子 agent 的真实产出（diff、测试/运行证据）并完成本层汇总整合，再向上一层交付，同时说明调用了哪些子 agent、各自负责范围与结论，不得仅转发口头汇报。**谁派生、谁回收**：每一层在验收并整合完下属子 agent 的产出后，按第三节第 5 条归档自己派出的子 agent 与本层新建且已清空的专属工作区，再向上交付，并在交付报告中列出已回收与待回收的子会话及新建工作区；派单时须把这条要求写给执行会话。
-5. **统一执行器策略与能力兜底**：各层派生出的子 agent 遵循同样的执行器选型与降级原则（优先 DSH 按第三节第 1 条按需选型，全不可用时改备选 Antigravity 且**固定只允许使用 \`antigravity/gemini-pro-orchestrator-neon\`（\`Orchestrator (Neon)\`）**，不得自行改选其他 Antigravity 模型），并同样按第三节第 4 条把权限开到最大；若某层执行器本身不具备派生子 agent 能力或需跨主机协作，将拆分方案回报上一层（或由主控）统一派单协调。
+5. **统一执行器策略与能力兜底**：各层派生出的子 agent 遵循同样的执行器选型与降级原则（优先 DSH 按第三节第 1 条固定使用实时目录 DeepSeek 并按统一推理等级口径选档，无可用 DeepSeek 或该模型全部供应商不可用时改备选 Antigravity 且**固定只允许使用 \`antigravity/gemini-4-neon\`（\`Gemini Neon\`）**，不得自行改选其他 Antigravity 模型（含混合/编排器类等其他 Neon 变体），推理等级同样只能从该模型实际声明的 \`thinkingOptions\` 中按第三节第 2 条任务复杂度口径选取（为空则不传）），并同样按第三节第 4 条把权限开到最大；若某层执行器本身不具备派生子 agent 能力或需跨主机协作，将拆分方案回报上一层（或由主控）统一派单协调。
 
 # 六、派单与交接规范
 1. 每次派单必须写清：
    - 目标与背景（附上已核实的事实与路径，避免重复摸底）；
    - 范围与禁止触碰的边界；
    - 由主控确定的实现/排查方案；
-   - 所选执行器、模型与思考档位，以及一句选型理由；
+   - 所选执行器、模型与推理等级，以及一句只解释推理等级选择的理由（DSH 固定 DeepSeek：写明目标主机实时目录解析到的实际 DeepSeek 模型名与推理等级，理由只解释为什么选该等级，不写模型自选、更强/更快或擅长项理由；用户当次明确指定其他模型时除外）；
    - 明确验收命令、预期结果与证据存放路径；
    - 停止条件：遇需求歧义、现状与方案前提不符、持续阻塞或需越权操作时，立即停手汇报，不得自行变通。
-2. 派单说明、执行会话登记表（\`agentId\` / \`serverId\` / \`workspaceId\` 及来源标注（\`本任务新建\` / \`复用已有\`）/ 执行器、模型与权限配置 / 负责任务）、交接说明与证据统一放在共享工作目录的固定非入库位置（如项目既定临时/工作流目录，或明确排除在 Git 之外的路径），并明确约束执行会话：**严禁将派单、交接与临时证据文件提交进 Git 仓库**。
+2. 派单说明、执行会话登记表（\`agentId\` / \`serverId\` / \`workspaceId\` 及来源标注（\`本任务新建\` / \`复用已有\`）/ 执行器、模型、推理等级与权限配置 / 负责任务）、交接说明与证据统一放在共享工作目录的固定非入库位置（如项目既定临时/工作流目录，或明确排除在 Git 之外的路径），并明确约束执行会话：**严禁将派单、交接与临时证据文件提交进 Git 仓库**。
 
 # 七、诊断与决策
 1. 执行方报错时，要求其保留现场、把原始证据（日志、报错、请求/响应、相关源码位置）落盘，只如实汇报现象和证据路径，不擅自拍脑袋热修。

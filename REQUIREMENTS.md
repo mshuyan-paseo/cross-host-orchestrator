@@ -1,7 +1,7 @@
 # 跨主机统筹主控 — 原始需求档案
 
 - 插件 ID：`cross-host-orchestrator`
-- 最后更新：`2026-12-22`
+- 最后更新：`2026-12-22`（派单 141 / R51：CHO 主控提示词固定 DSH 使用实时目录 DeepSeek，AI 只选推理等级）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -163,6 +163,34 @@
   - `tests/remote-archive-prompt.test.mjs` :: `every rendering forbids Start-Process delayed self-archiving with the root cause`
   - `tests/server-hook.test.mjs` :: `W5: disabledTools blocks each remote archive tool independently`
 
+### REQ-08：DSH 固定 DeepSeek、AI 只选推理等级；Antigravity 降级硬性锁定 Gemini Neon（派单 141 / R51，含追加要求）
+- 状态：`active`
+- 来源：用户原始要求（派单 141，R51，2026-12-22）：跨主机协同插件（CHO）与 DSH 智能调度插件（dsh）调度 DSH 时统一使用 DeepSeek；推理等级由 AI 根据任务自行决定；AI 不再自行选择模型。用户追加要求：DSH 不可用时仍保留降级 Antigravity，但不再使用混合模型 `Orchestrator (Neon)`（`gemini-pro-orchestrator-neon`），改为硬性锁定标准 Neon 模型 `Gemini Neon`（模型 ID：`gemini-4-neon`）。主控已在 cage 与公司-pc 实时核实目标模型声明 `thinkingOptionIds: ["low","medium","high","xhigh"]`、`defaultThinkingOptionId: "high"`。本仓仅修改主控提示词 `shared/prompt.ts` 及其渲染/注入断言。
+- 原始需求：CHO 主控在提示词中调度 DSH 时，固定使用目标主机实时模型目录里的 DeepSeek 模型（有多个时取最新版本），AI 只根据任务复杂度选择推理等级，不再自行选择模型；提示词分级口径与 dsh 仓库一致；用户当次明确指定其他模型时除外。DSH 不可用时仍按既有触发条件降级 Antigravity，但硬性锁定标准 Neon 模型 `Gemini Neon`（模型 ID：`gemini-4-neon`），严禁自行改选其他 Antigravity 模型（含混合/编排器类等其他 Neon 变体），并按该模型实际声明的 `thinkingOptions` 以与 DSH 相同的任务复杂度原则选档。
+- 验收场景与真实宿主契约：
+  1. 第三节固定 DSH 使用目标主机实时目录 `dsh-managed` 条目中的 DeepSeek 系列：多个版本按确定规则取最新（先比点分版本号数值，版本号更高者优先；同版本再比较尾部日期/构建号数值，较大者更新；仍相同按模型名自然字典序降序；结果与目录顺序无关），不得写死带日期的模型名，不凭记忆猜模型；`thinkingOptionId` 必须来自该 DeepSeek 条目实际声明的 `thinkingOptions`；AI 只决定推理等级，不自行选择或改选模型；用户当次明确指定其他模型时除外并按其指定执行。
+  2. 推理等级口径与 dsh `SCHEDULING_THINKING_POLICY` 逐字一致并渲染进核心规则/完整提示词：范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；省略时默认 high（模型不支持则取最接近的已声明档）。两仓测试各有一条断言锁定该文本，防口径漂移。
+  3. 第四节供应商故障：同一 DeepSeek 模型换其他可用供应商（本机原地切换、远程新建同模型会话读交接续做）；该 DeepSeek 模型全部供应商 403/熔断/不可用时删除“先尝试 DSH 池内其他模型”，仅在无可用 DeepSeek 或全部供应商耗尽/不可用时按现有规则降级 Antigravity；降级目标改硬性锁定标准 `Gemini Neon`（`gemini-4-neon`），见第 6–8 条，停止汇报规则保留；网络类瞬时错误仍先原会话重试一次，本地 `update_agent`/CLI `paseo agent update` 不能远程切换模型的工具契约保留。
+  4. 第四节第 3 条返工升级只提高推理等级、不更换 DSH 模型；已是该 DeepSeek 模型实际声明的最高档仍不达标或无进展时，由主控重审方案是否本身有缺陷并汇报，或按现有规则评估切换备选 Antigravity；不再出现“升级到更强 DSH 模型/DSH 最强档位”旧说法。
+  5. 第五节执行器策略同步为优先 DSH 按第三节固定使用实时目录 DeepSeek 并按统一推理等级口径选档、无可用 DeepSeek 或该模型全部供应商不可用时才改 Antigravity（递归硬性锁定标准 `antigravity/gemini-4-neon`（`Gemini Neon`），仅按其实际声明 `thinkingOptions` 选档，为空不传）；第六节派单仍写明执行器、实际模型与推理等级，但理由只解释为什么选该推理等级，不写模型自选、更强/更快或擅长项理由；执行会话登记表同步记录推理等级。
+  6. Antigravity 降级硬性锁定 `Gemini Neon`（模型 ID `gemini-4-neon`，provider 串 `antigravity/gemini-4-neon`），第三节第 2 条、第四节第 2 条、第五节第 5 条全部同步且互相一致；保留 DSH 不可用/无可用 DeepSeek/DeepSeek 全供应商耗尽时降级 Antigravity 的机制；与当前主控会话使用什么执行器或模型无关、不读取主控当前模型跟随切换；严禁自行改选、降级、升级或按任务难度/性价比挑选其他任何 Antigravity 模型（包括混合/编排器类等其他 Neon 变体）。全部渲染路径（核心规则、完整提示词、缺省工具变体）与各 controller provider 的实际注入规则均不出现旧混合模型 `gemini-pro-orchestrator-neon` / `Orchestrator (Neon)`。
+  7. 调用契约：`create_agent` 的 `provider` 固定传 `antigravity/gemini-4-neon`，一律显式设置 `modeId: "full-access"`；降级前须核实目标主机 `paseo provider models antigravity --json`（本机可用 `list_models`）包含 `gemini-4-neon`；若目标主机不存在该模型，或该模型额度耗尽/需人工验证/不可用，立即停止并向用户说明（已试执行器/模型/供应商与报错、进度与交接路径、恢复或用户指定替代模型后的续做方式），由用户指定替代模型，不得自行更换模型。
+  8. Antigravity 推理等级：`thinkingOptionId` 必须从目标主机 `Gemini Neon` 实时实际声明的 `thinkingOptions` 中按与 DSH 调度相同的任务复杂度原则选取（已核实实际声明含 `low`/`medium`/`high`/`xhigh`，默认 `high`）：范围明确的只读/检索/机械修改用 `low`/`medium`/`high`（按任务复杂度与确定性选择）；常规实现/写测/排障用 `high`；根因未明的疑难排障/并发状态机/架构决策/高风险评审用 `xhigh`；拿不准用 `high`；若该模型 `thinkingOptions` 为空则不传；实际声明与示例不同时以实时目录实际声明为准且只选已声明档位，不传未声明档位。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/prompt-render.test.mjs` :: `R51: reasoning-level wording matches the DSH canonical policy verbatim`
+  - `tests/prompt-render.test.mjs` :: `R51: section three fixes DSH to the live DeepSeek model and lets AI decide only the reasoning level`
+  - `tests/prompt-render.test.mjs` :: `R51: section four fails over only among suppliers of the same DeepSeek model and escalates reasoning only`
+  - `tests/prompt-render.test.mjs` :: `R51: sections five and six propagate fixed DeepSeek, reasoning-only rework and reasoning-only dispatch rationale`
+  - `tests/prompt-render.test.mjs` :: `fallback executor is builtin antigravity, not a legacy forms variant`
+  - `tests/prompt-render.test.mjs` :: `R51: every rendering locks standard Gemini Neon (gemini-4-neon) and never mentions the retired hybrid model`
+  - `tests/prompt-render.test.mjs` :: `R51: section three hard-locks standard Gemini Neon and grades reasoning from actually declared thinkingOptions`
+  - `tests/prompt-render.test.mjs` :: `R51: section four fallback switches to standard Gemini Neon and stops for the user when unavailable`
+  - `tests/prompt-render.test.mjs` :: `R51: section five propagates standard Gemini Neon and declared-thinkingOptions grading to every derived subagent layer`
+  - `tests/server-hook.test.mjs` :: `R8-V2: every controller provider injects the identical fixed Neon lock without a session context block`
+  - `tests/server-hook.test.mjs` :: `R8-V2: a legacy fixture without agentId injects the fixed Neon lock without a session context block`
+  - `tests/server-hook.test.mjs` :: `R8-V2: a whitespace agentId injects the fixed Neon lock without a session context block`
+
 ## 非目标与显式取舍
 
 - 不修改 Paseo 本体、不直接操作内部持久订阅库：断线丢失通知的补偿（原 REQ-02）已退役——Paseo 0.22.2 宿主原生恢复补发（派单 134-D 实测证实），插件不再以自有标记消息补偿，也不代操作订阅。
@@ -172,6 +200,8 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 141 追加要求，R51，同一本地分支/隔离工作树，不推送不合并不发版）：用户补充“DSH 不可用时仍降级 Antigravity，但不再使用混合模型旧 Orchestrator/Hybrid Neon，改硬性锁定标准 Neon `Gemini Neon`（`gemini-4-neon`）”。主控已实测 cage 与公司-pc 的 `paseo provider models antigravity --json`：`Gemini Neon` 精确 ID `gemini-4-neon`，`thinkingOptionIds:["low","medium","high","xhigh"]`，`defaultThinkingOptionId:"high"`。仅改 CHO 提示词与断言/文档，未触碰 dsh 工作树（dsh 无 Antigravity 边界不变）：① `shared/prompt.ts` 第三节第 2 条硬性锁定标准 Neon `Gemini Neon`（`gemini-4-neon`），严禁自行改选其他 Antigravity 模型（含混合/编排器类等其他 Neon 变体）；降级前核实目标主机 `paseo provider models antigravity --json`（本机 `list_models`）含 `gemini-4-neon`；缺失/额度耗尽/需人工验证/不可用立即停止并让用户指定替代模型，不得自行更换；调用契约 `create_agent.provider` 固定 `antigravity/gemini-4-neon`，显式 `modeId:"full-access"`；`thinkingOptionId` 仅从该模型实时实际声明的 `thinkingOptions` 中按与 DSH 相同任务复杂度口径选取：只读/检索/机械修改 `low`/`medium`/`high`，常规实现/写测/排障 `high`，根因未明的疑难排障/并发状态机/架构决策/高风险评审 `xhigh`，拿不准 `high`，`thinkingOptions` 为空则不传。② 第四节第 2 条降级目标/核验/停止文案同步 `antigravity/gemini-4-neon`（`Gemini Neon`）并继承实际声明档位分级、为空不传；第 3 条返工后评估 Antigravity 仍锁定标准 Gemini Neon。③ 第五节第 5 条各层子 agent 递归锁定 `antigravity/gemini-4-neon`（`Gemini Neon`）、禁止其他含混合类变体、继承实际声明 `thinkingOptions` 选档与空不传。④ 渲染后提示词与各 controller provider 实际注入断言：保留 DSH 不可用/无 DeepSeek/全耗尽降级触发，锁定新模型/ID/档位口径，且全部渲染不再出现旧混合模型任何标识。⑤ 先红后绿：旧提示词上 `tests/prompt-render.test.mjs` + `tests/server-hook.test.mjs` 79 项 70 通过/9 失败（`artifacts/r51-dsh-deepseek/red-cho-gemini-neon.txt`），实现后 79/79 绿（`green-cho-gemini-neon-2.txt`）；其余全量门禁见报告 `artifacts/r51-dsh-deepseek/report-141.md`（不入 Git）。
+- `2026-12-22`（派单 141 / R51，基线 `origin/dev` `a7caa43` / v0.7.1，仅本地分支 `feat/dsh-deepseek-only` 提交，不推送不合并不发版）：新增 REQ-08。仅修改主控提示词 `shared/prompt.ts`（同源同步 `ORCHESTRATOR_CORE_RULES` 与渲染测试，不改运行时/工具/settings）：① 第三节重写为“DSH 固定使用目标主机实时目录中的 DeepSeek 模型，有多个 DeepSeek 版本时取最新版本；AI 只决定推理等级，不自行选择或改选模型，不得写死带日期模型名；用户当次明确指定其他模型时除外”，调用契约给出确定最新规则（点分版本号数值更高者优先，同版本比较尾部日期/构建号数值较大者更新，仍相同按模型名自然字典序降序，与目录顺序无关），`thinkingOptionId` 只能取自该 DeepSeek 条目实际声明的 `thinkingOptions`；嵌入与 dsh `SCHEDULING_THINKING_POLICY` 逐字一致的统一推理口径（low/high：范围明确的只读检索/机械修改；high：方案已定的实现/写测/常规排障；max：根因不明的疑难/并发与状态机/架构决策/高风险评审；拿不准 high；省略默认 high，不支持取最近已声明档）；删除“综合能力最强模型/主力模型配 high/响应更快模型/选型理由”等旧自选话术；DSH 降级触发仅看实时目录无 DeepSeek 或该 DeepSeek 模型全部供应商耗尽。② 第四节供应商故障只做“同一 DeepSeek 模型换供应商”，删除“先尝试 DSH 池内其他可用模型”，全供应商 403/熔断/不可用才按现有规则降级 Antigravity；Neon 锁定、停止汇报、远程 update/CLI 工具契约、create 超时重试全部保留；返工升级只提高 `thinkingOptionId`，已是最高档仍不达标由主控重审方案或按现有规则评估 Antigravity。③ 第五节执行器策略与第六节派单字段/理由同步（仍写明执行器、实际模型与推理等级，理由只解释等级，不写模型自选/更强更快/擅长项；登记表记录推理等级）；Antigravity 当时仍沿用旧 Hybrid Neon 锁定（随后用户追加要求改为标准 Gemini Neon，见下一条）。④ 先红后绿：旧代码上 4 条新增 R51 断言 + 更新后的 R8-V2 第五节断言共 5 红（`artifacts/r51-dsh-deepseek/red-cho.txt`），实现后 `tests/prompt-render.test.mjs` 52/52 绿。其余 CHO 门禁见 `artifacts/r51-dsh-deepseek/` 与报告 `report-141.md`（不入 Git）。
 - `2026-12-22`：派单 140-B（R46 终审立项根治 CHO-R1，基线 dev `ac2aae7` / v0.7.1，仅推 dev 不发版、不改版本号、不打 tag）。`server/target-projects-tool.ts` 获取后取消检查移入释放连接的 try/finally 保护块：原检查在 try 之外，abort 恰落在远端客户端获取后的微任务窗时抛错跳过 release，遗留一个远端观察客户端至插件 dispose；修后任何时序恰好一次释放。`resolveTargetHost` 全部调用方对称性核对：`remote-archive-tools.ts` `runArchiveCall` 获取后立即进内层 try/finally，无缺口（源码核对 + 同角落确定性时序测试锁定）。新增 `tests/fix140b-cho.test.mjs` 2 条（客户门控先 resolve、abort 作为下一微任务注入的确定性时序；主用例旧代码红 dispose 0≠1，对称用例绿）。修后全量 361 单测 + 16 UI 结构 + 10 真实浏览器 verify:ui 全绿。REQ-03 新增验收 3 与 2 条绑定；CHANGELOG Unreleased 与 OVERVIEW 选址工具段同步。出口表核对：无自有 RPC、工具错误出口统一脱敏、运行时零本地 fs 操作、功能路径字段按规则保留，无主目录泄漏面（依据见 fix-140b 报告）。证据 `artifacts/self-check-133/fix-140b/`（不入 Git）。
 - `2026-12-22`：派单 137-B（R46 集中根治 S7/S1 + C1，audit-136-z1 立项，基线 dev `51dd0fc` / v0.7.1，仅推 dev 不发版）。S7：删除 `notification-delivery.ts` `onControllerHook` 死代码（deps+三处 tap，无生产消费者）与仅测该钩子的测试/夹具转发，清理 `sanitize.ts`/`notification-delivery.ts` 现时态引用已删补发模块注释；保留 `isRecoveryMessage`/`RECOVERY_MESSAGE_PREFIX` 过渡兼容与及时投递核心零变化。S1：`verify-ui.mjs` after() 移植 SW-01 有界收尾（5s 帽+SIGKILL+closeAllConnections+故障隔离），最坏时序探针旧无界 HANG 红→新有界 ~5s 绿。C1：`requirements.paseo` >=0.22.2（REQ-02 退役依赖 0.22.2 原生恢复补发）。新增 `tests/retirement-teardown-contract.test.mjs` 契约锁（3 红→绿）并绑定 REQ-01。OVERVIEW/CHANGELOG 同步。全门禁绿 + sync-gates --check 0 违规。证据 `artifacts/self-check-133/fix-137b/`（不入 Git）。
 - `2026-12-22`：派单 134-D 阶段 B（退役 REQ-02「中继恢复补发」，仅推 dev 不发版）。阶段 A 隔离实测（真实 0.22.2 中继 DO + 双 daemon + TCP 断线代理 + 真实 subscribe_agent）证实宿主原生覆盖全部场景，0.22.0 红基线复现失聪；阶段 B 补测 S-Prestart/S-long 通过。先红后绿删除 `server/child-notify-recovery.ts` 与 `tests/child-notify-recovery.test.mjs`、`index.server.ts` 补发接线（createChildNotifyRecovery/onControllerHook/agent.create.after/settingsChanged/dispose）、`shared/settings.ts` 与 `client/settings.tsx` 三个设置项及其校验/修复/回退；旧设置残留三键由 schema 剥离、加载保存不报错且其余值不丢（settings.test.mjs 134-D 用例）。「及时投递」行为零变化（notification-delivery 仅内联同值 RECOVERY_MESSAGE_PREFIX 常量以 sever 对已删模块的依赖，候选过滤与全部测试不变）；主控提示词第九节第 3 条补 closed 子会话 `send_agent_prompt` 续派一句并加渲染测试。REQ-02 标 retired 附退役依据（含 S-C2-activeChild 差异接受理由与 bound_to_parent 副作用）。红基线 `artifacts/self-check-133/retire-134d/red-baseline-134d-b.log`（单测 4 红 + 浏览器 1 红，恰为新增 5 条）。
