@@ -96,9 +96,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const [extraNotes, setExtraNotes] = useState("");
   const [notificationDeliveryEnabled, setNotificationDeliveryEnabled] = useState(true);
   const [forceWaitText, setForceWaitText] = useState("120");
-  const [childNotifyRecoveryEnabled, setChildNotifyRecoveryEnabled] = useState(true);
-  const [recoveryMergeWindowText, setRecoveryMergeWindowText] = useState("30");
-  const [recoveryPollText, setRecoveryPollText] = useState("10");
   const [errors, setErrors] = useState<KeyedSettingsErrors | null>(null);
   const [notice, setNotice] = useState("");
   // The revision whose values have actually been hydrated into the draft state. SettingsInput is
@@ -124,9 +121,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       setExtraNotes(values.extraNotes);
       setNotificationDeliveryEnabled(values.notificationDeliveryEnabled);
       setForceWaitText(String(values.notificationForceWaitSeconds));
-      setChildNotifyRecoveryEnabled(values.childNotifyRecoveryEnabled);
-      setRecoveryMergeWindowText(String(values.childNotifyRecoveryMergeWindowSeconds));
-      setRecoveryPollText(String(values.childNotifyRecoveryPollSeconds));
       setErrors(null);
       setNotice("");
       setHydratedRevision(revision);
@@ -158,13 +152,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     extraNotes,
     notificationDeliveryEnabled,
     notificationForceWaitSeconds: forceWaitText.trim() === "" ? Number.NaN : Number(forceWaitText),
-    childNotifyRecoveryEnabled,
-    // 89-A R3-G1-02: the draft carries the raw input (blank → NaN). The single validation
-    // authority validateCrossHostSettingsDraft repairs ANY invalid/out-of-range value when
-    // recovery is off (CH-L3 contract: last valid persisted value wins, else schema default),
-    // so there is no local fallback logic here that could disagree with the schema.
-    childNotifyRecoveryMergeWindowSeconds: recoveryMergeWindowText.trim() === "" ? Number.NaN : Number(recoveryMergeWindowText),
-    childNotifyRecoveryPollSeconds: recoveryPollText.trim() === "" ? Number.NaN : Number(recoveryPollText),
   }), [
     enabled,
     controllerLabel,
@@ -177,9 +164,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     extraNotes,
     notificationDeliveryEnabled,
     forceWaitText,
-    childNotifyRecoveryEnabled,
-    recoveryMergeWindowText,
-    recoveryPollText,
   ]);
 
   const preview = useMemo(() => ({
@@ -218,8 +202,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     // the last valid persisted value (or the 120s default) is kept instead.
     const result = validateCrossHostSettingsDraft(draft, {
       fallbackForceWaitSeconds: settings.values.notificationForceWaitSeconds,
-      fallbackRecoveryMergeWindowSeconds: settings.values.childNotifyRecoveryMergeWindowSeconds,
-      fallbackRecoveryPollSeconds: settings.values.childNotifyRecoveryPollSeconds,
     });
     if (result.errors) {
       setErrors(toKeyedErrors(result.errors, targetHosts, pathMappings));
@@ -321,34 +303,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           error={errors?.general?.find((e) => e.field === "notificationForceWaitSeconds")?.message ?? null}
           onChangeText={setForceWaitText}
           disabled={settings.saving || !notificationDeliveryEnabled}
-        />
-      </SettingsCard>
-
-      <SettingsCard>
-        <SettingsSwitch
-          label="启用中继恢复补发子会话通知"
-          hint="某台目标主机从中继断线恢复后，向本机父会话补发断线期间可能丢失的子会话完成通知，并提示重建失效订阅/清理已归档残留。只读主机状态，不用定时心跳唤醒会话。"
-          value={childNotifyRecoveryEnabled}
-          onValueChange={setChildNotifyRecoveryEnabled}
-          disabled={settings.saving}
-        />
-        <SettingsInput
-          key={`${hydratedRevision ?? "init"}-childNotifyRecoveryMergeWindowSeconds`}
-          label="重复合并窗口秒数"
-          placeholder="例如：30"
-          initialValue={recoveryMergeWindowText}
-          error={errors?.general?.find((e) => e.field === "childNotifyRecoveryMergeWindowSeconds")?.message ?? null}
-          onChangeText={setRecoveryMergeWindowText}
-          disabled={settings.saving || !childNotifyRecoveryEnabled}
-        />
-        <SettingsInput
-          key={`${hydratedRevision ?? "init"}-childNotifyRecoveryPollSeconds`}
-          label="主机状态轮询间隔秒数"
-          placeholder="例如：10"
-          initialValue={recoveryPollText}
-          error={errors?.general?.find((e) => e.field === "childNotifyRecoveryPollSeconds")?.message ?? null}
-          onChangeText={setRecoveryPollText}
-          disabled={settings.saving || !childNotifyRecoveryEnabled}
         />
       </SettingsCard>
 

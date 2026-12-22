@@ -28,16 +28,6 @@ export const crossHostOrchestratorSettingsSchema = z.object({
   extraNotes: z.string().max(4000).default(""),
   notificationDeliveryEnabled: z.boolean().default(true),
   notificationForceWaitSeconds: z.number().int().min(10).max(3600).default(120),
-  // Relay-recovery redelivery of child finish notices lost during a host outage.
-  // Cross-disable-window Td semantics (dispatch 51-A G1-09): while this switch is OFF the plugin does
-  // no background hosts.list polling and clears any pending episode. If an outage STRADDLES the
-  // disabled window (host went offline while OFF and is still offline when re-enabled), the new
-  // episode's Td is the RE-ENABLE time, not the original outage start — children that completed
-  // before re-enable are classified D (log-only, never delivered) rather than A (redeliver result).
-  // Turning the switch off therefore forfeits recovery for outages wholly or partly inside the disabled window.
-  childNotifyRecoveryEnabled: z.boolean().default(true),
-  childNotifyRecoveryMergeWindowSeconds: z.number().int().min(5).max(600).default(30),
-  childNotifyRecoveryPollSeconds: z.number().int().min(5).max(15).default(10),
 });
 
 export const crossHostOrchestratorSettings = defineSettings({
@@ -96,16 +86,11 @@ const FIELD_LABELS: Record<string, string> = {
   remotePrefix: "远端前缀",
   notificationDeliveryEnabled: "子会话结果及时投递",
   notificationForceWaitSeconds: "强制投递等待秒数",
-  childNotifyRecoveryEnabled: "中继恢复补发子会话通知",
-  childNotifyRecoveryMergeWindowSeconds: "重复合并窗口秒数",
-  childNotifyRecoveryPollSeconds: "主机状态轮询间隔秒数",
 };
 
 /** Integer-second fields with a min/max range, for precise validation messages. */
 const SECOND_RANGE_FIELDS: Record<string, { min: number; max: number }> = {
   notificationForceWaitSeconds: { min: 10, max: 3600 },
-  childNotifyRecoveryMergeWindowSeconds: { min: 5, max: 600 },
-  childNotifyRecoveryPollSeconds: { min: 5, max: 15 },
 };
 
 interface DraftIssue {
@@ -152,14 +137,6 @@ export interface CrossHostSettingsValidateOptions {
    * on the disabled input and never loses the user's previous valid configuration.
    */
   fallbackForceWaitSeconds?: number;
-  /**
-   * 89-A R3-G1-02: the last valid persisted recovery merge-window / poll seconds. Same CH-L3
-   * contract as the delivery wait: when recovery is disabled, ANY invalid/out-of-range value in
-   * the disabled inputs is repaired to these persisted values (else the schema default) so turning
-   * recovery off never blocks on a disabled input and never loses the previous valid configuration.
-   */
-  fallbackRecoveryMergeWindowSeconds?: number;
-  fallbackRecoveryPollSeconds?: number;
 }
 
 /**
@@ -190,29 +167,6 @@ export function validateCrossHostSettingsDraft(
         notificationForceWaitSeconds: fallback.success ? fallback.data : waitSchema.parse(undefined),
       };
     }
-  }
-  // 89-A R3-G1-02: recovery off repairs ANY invalid/out-of-range window/poll value, exactly the
-  // CH-L3 contract above (last valid persisted value wins, else the schema default). The schema
-  // remains the single range/default authority; only the disabled draft inputs are repaired so
-  // saving "off" never blocks on a disabled input. Enabled recovery still validates strictly.
-  if (draft.childNotifyRecoveryEnabled === false) {
-    const windowSchema = crossHostOrchestratorSettingsSchema.shape.childNotifyRecoveryMergeWindowSeconds;
-    const pollSchema = crossHostOrchestratorSettingsSchema.shape.childNotifyRecoveryPollSeconds;
-    let window = effectiveDraft.childNotifyRecoveryMergeWindowSeconds;
-    let poll = effectiveDraft.childNotifyRecoveryPollSeconds;
-    if (!windowSchema.safeParse(window).success) {
-      const fallback = windowSchema.safeParse(options.fallbackRecoveryMergeWindowSeconds);
-      window = fallback.success ? fallback.data : windowSchema.parse(undefined);
-    }
-    if (!pollSchema.safeParse(poll).success) {
-      const fallback = pollSchema.safeParse(options.fallbackRecoveryPollSeconds);
-      poll = fallback.success ? fallback.data : pollSchema.parse(undefined);
-    }
-    effectiveDraft = {
-      ...effectiveDraft,
-      childNotifyRecoveryMergeWindowSeconds: window,
-      childNotifyRecoveryPollSeconds: poll,
-    };
   }
 
   const targetHostsErrors: NonNullable<CrossHostSettingsDraftErrors["targetHosts"]> = [];

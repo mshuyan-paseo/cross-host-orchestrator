@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### 派单 134-D（退役 REQ-02「中继恢复补发」，仅推 dev 不发版）
+
+- 退役依据：Paseo 0.22.2 宿主已原生根治远程订阅断线静默死亡（观察客户端 `subscribeConnectionStatus` surfaced `DAEMON_CONNECTION_LOST`，`runWatch` 保留 `wasActive` 退避重开并对账补发）。派单 134-D 阶段 A 隔离实测（真实 0.22.2 中继 DO + 父/子双 daemon + 可控 TCP 断线代理 + 真实 `subscribe_agent` 持久订阅，零插件）13 场景全部符合预期，0.22.0 红基线复现失聪；阶段 B 补测 S-Prestart（P 重启期间子完成）与 S-long（≥90s 长断线）通过，合计 15 场景。证据：`artifacts/self-check-133/retire-134d/report-134d-phaseA.md`、`report-134d-phaseB.md`。
+- 删除：`server/child-notify-recovery.ts`、`tests/child-notify-recovery.test.mjs`；`index.server.ts` 补发接线（`createChildNotifyRecovery`、`onControllerHook`、仅为补发的 `agent.create.after`、`settingsChanged` 补发调用、`dispose`）；`shared/settings.ts` 与 `client/settings.tsx` 三个设置项（`childNotifyRecoveryEnabled`/`childNotifyRecoveryMergeWindowSeconds`/`childNotifyRecoveryPollSeconds`）及其校验、修复与回退逻辑、设置页三行。
+- 兼容：已持久化旧设置残留这三个键时，schema 剥离、插件加载与保存均不报错、其余设置值不丢（`tests/settings.test.mjs` 134-D 用例锁定）。
+- 及时投递零变化：`server/notification-delivery.ts` 仅把原从已删模块导入的 `RECOVERY_MESSAGE_PREFIX` 改为内联同值常量，候选过滤与全部既有测试断言不变。
+- 主控提示词：`shared/prompt.ts` 第九节第 3 条补一句「收到已关闭（closed）子会话的完成通知时，可直接 `send_agent_prompt` 续派恢复」（原补发消息里有、宿主通知里没有的指导），`tests/prompt-render.test.mjs` 渲染测试锁定。
+- REQ-02 标 `retired` 并附退役依据（含 S-C2-activeChild 差异接受理由：宿主与不断线时父等待中子被归档的通知一致；`bound_to_parent` 副作用：插件退订再重订会改变订阅绑定性质）。先红后绿：旧代码单测 4 红 + 浏览器 1 红（恰为新增 5 条），删除后全门禁绿。红基线 `artifacts/self-check-133/retire-134d/red-baseline-134d-b.log`。
+
 ### 派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）
 
 - `G2-CHO-01`：`server/child-notify-recovery.ts` `runRecovery` 不再把父 `local.agents.ref(parentId).refresh()` 的 RPC 抛错归一为 null（父缺失）静默跳过：抛错是瞬时故障，置 `hadRetryableDeliveryFailure = true` 并按连续失败节流记日志（首条、任一 refresh 成功重置），跳过本轮以触发既有 4 次 / 15s 退避重试，次轮完成子会话完成补发；返回 null（父真缺失/已归档）仍跳过且不重试。根治恢复期瞬时 RPC 故障窄窗口下补发被永久丢失（REQ-02 补偿目的落空）。

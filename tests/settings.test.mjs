@@ -138,3 +138,65 @@ test("fallback dirs reject overlong values", () => {
     false,
   );
 });
+
+// ---- 派单 134-D：退役「中继恢复补发」（REQ-02 retired）----
+const RECOVERY_KEYS = [
+  "childNotifyRecoveryEnabled",
+  "childNotifyRecoveryMergeWindowSeconds",
+  "childNotifyRecoveryPollSeconds",
+];
+
+test("134-D: settings schema no longer carries the three relay-recovery keys", () => {
+  for (const key of RECOVERY_KEYS) {
+    assert.ok(!(key in crossHostOrchestratorSettingsSchema.shape), `schema must not define ${key}`);
+    assert.ok(!(key in DEFAULT_CROSS_HOST_SETTINGS), `defaults must not carry ${key}`);
+  }
+});
+
+test("134-D: legacy persisted settings with residual recovery keys load and save cleanly, keep other values, strip the recovery keys", () => {
+  // 真实用户升级场景：旧版本持久化的设置里残留三个补发键。
+  const legacy = {
+    enabled: true,
+    controllerLabel: "主控",
+    controllerNodeHint: "node-01",
+    localHostPathStyle: "windows",
+    controllerFallbackProjectDir: "E:\\ai-workspace\\杂项",
+    enforceLocalReportPaths: true,
+    targetHosts: [{ label: "A", serverId: "srv-1", os: "windows", hostname: "win-host", dshPermissionNote: "danger-full-access", fallbackProjectDir: "E:\\ai-workspace\\杂项" }],
+    pathMappings: [{ localPrefix: "E:\\", remoteHostLabel: "A", remotePrefix: "/mnt/e/" }],
+    extraNotes: "保留我",
+    notificationDeliveryEnabled: true,
+    notificationForceWaitSeconds: 90,
+    // 残留的旧补发键（升级后必须被剥离，且不得影响加载/保存）
+    childNotifyRecoveryEnabled: false,
+    childNotifyRecoveryMergeWindowSeconds: 45,
+    childNotifyRecoveryPollSeconds: 12,
+  };
+
+  // 加载（schema.parse 是宿主 settings.read 的校验权威）不报错、其余值不丢、补发键被剥离。
+  const parsed = crossHostOrchestratorSettingsSchema.parse(legacy);
+  assert.equal(parsed.enabled, true);
+  assert.equal(parsed.controllerLabel, "主控");
+  assert.equal(parsed.localHostPathStyle, "windows");
+  assert.equal(parsed.controllerFallbackProjectDir, "E:\\ai-workspace\\杂项");
+  assert.equal(parsed.extraNotes, "保留我");
+  assert.equal(parsed.notificationDeliveryEnabled, true);
+  assert.equal(parsed.notificationForceWaitSeconds, 90);
+  assert.equal(parsed.targetHosts[0].label, "A");
+  assert.equal(parsed.pathMappings[0].remotePrefix, "/mnt/e/");
+  for (const key of RECOVERY_KEYS) {
+    assert.ok(!(key in parsed), `loaded values must strip residual ${key}`);
+  }
+
+  // 保存（validateCrossHostSettingsDraft 是保存校验权威）不报错、其余值不丢、补发键被剥离。
+  const { values, errors } = validateCrossHostSettingsDraft(legacy);
+  assert.equal(errors, null, "saving legacy settings with residual recovery keys must not error");
+  assert.equal(values.enabled, true);
+  assert.equal(values.notificationForceWaitSeconds, 90);
+  assert.equal(values.extraNotes, "保留我");
+  assert.equal(values.targetHosts[0].serverId, "srv-1");
+  assert.equal(values.pathMappings[0].localPrefix, "E:\\");
+  for (const key of RECOVERY_KEYS) {
+    assert.ok(!(key in values), `saved values must strip residual ${key}`);
+  }
+});

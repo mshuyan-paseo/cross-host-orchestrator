@@ -1,7 +1,10 @@
 import type { AgentToolContext, PluginLifecycleRegistration } from "@getpaseo/plugin/server";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
-import { RECOVERY_MESSAGE_PREFIX } from "./child-notify-recovery.ts";
 import { describeError } from "./sanitize.ts";
+
+// 派单 134-D：child-notify-recovery 已退役，不再产生该前缀的消息。此常量原从该模块导入，
+// 现内联同值保留，使及时投递的候选过滤逻辑与全部既有测试零变化（行为完全一致）。
+const RECOVERY_MESSAGE_PREFIX = "chnotify-recovery:";
 
 // Derive the Paseo API surface from the plugin SDK's own tool context type so this module never
 // imports `@getpaseo/client` (an undeclared transitive dependency) directly — the same convention

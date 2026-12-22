@@ -8,7 +8,6 @@ import { buildCrossHostPrompt, shouldInjectCrossHostOrchestrator } from "./share
 import { createListTargetProjectsTool } from "./server/target-projects-tool.ts";
 import { createArchiveRemoteAgentTool, createArchiveRemoteWorkspaceTool } from "./server/remote-archive-tools.ts";
 import { createNotificationDelivery } from "./server/notification-delivery.ts";
-import { createChildNotifyRecovery } from "./server/child-notify-recovery.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -31,23 +30,9 @@ export default function contribute(server: PluginServerContext) {
   const archiveRemoteAgentTool = createArchiveRemoteAgentTool();
   const archiveRemoteWorkspaceTool = createArchiveRemoteWorkspaceTool();
 
-  const childNotifyRecovery = createChildNotifyRecovery({
-    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
-  });
-
   const notificationDelivery = createNotificationDelivery({
     addHook: (name, handler) => server.addHook(name, handler),
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
-    // Merge recovery attach into notification-delivery's EXISTING turn.before/turn.after/archive.after
-    // registrations (no second addHook for those names). The host only replays agent.open.before
-    // (reason=refresh) lazily on the next prompt/tool call, so these activity hooks are what start the
-    // watcher after a plugin reload when no new session opens.
-    onControllerHook: (paseo) => childNotifyRecovery.attach(paseo),
-  });
-
-  // create.after is not registered by notification-delivery; register it once here for recovery attach.
-  const removeCreateHook = server.addHook("agent.create.after", async (_payload, { paseo }) => {
-    childNotifyRecovery.attach(paseo);
   });
 
   const unsubscribe = settings.subscribe((next) => {
@@ -57,7 +42,6 @@ export default function contribute(server: PluginServerContext) {
     // already-due deliveries instead of waiting for the next queue/timeline event.
     if (next.status === "ready") {
       notificationDelivery.settingsChanged();
-      childNotifyRecovery.settingsChanged();
     }
   });
 
@@ -76,8 +60,6 @@ export default function contribute(server: PluginServerContext) {
 
   const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     await readyPromise;
-    // Capture the plugin PaseoApi once to watch host recovery; independent of injection filtering.
-    childNotifyRecovery.attach(paseo);
     if (disposed || state.status !== "ready") return;
     if (!shouldInjectCrossHostOrchestrator(request, state.values)) return;
     // CH-D1: only a refresh replay of an already-registered session attaches immediately (covers
@@ -120,8 +102,6 @@ export default function contribute(server: PluginServerContext) {
     disposed = true;
     unsubscribe();
     removeHook();
-    removeCreateHook();
     notificationDelivery.dispose();
-    childNotifyRecovery.dispose();
   };
 }

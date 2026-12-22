@@ -195,7 +195,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 2. **被结果投递打断后的恢复**：子会话结果会尽快送达：agent 间投递默认 \`steer\`，支持插入的执行器由 Paseo 直接并入当前回合；不支持 steer 的（如 Antigravity）由服务端自动降级为排队，再由插件在工具调用间隙打断当前回合，排队满 ${forceWaitLabel}则立即打断，排在它之前的消息（包括用户排队的消息）按原顺序一并送达。被打断后：先回读核实被打断前最后一步的实际结果（如 \`create_agent\` / \`send_agent_prompt\` 是否已生效，用 \`list_agents\`、\`get_agent_status\` 确认；调用方中断不等于未执行），不得盲目重做；处理完送达的结果后，回到被打断的任务从现场继续，不得遗忘用户交代的任务。
 3. 唤醒后先用 \`get_agent_status\` 与 \`get_agent_activity\` 读取结果与现场：
    - 若停在待审批状态（\`needs permission\`）：说明派单时权限没有开到最大（漏传 \`auto_accept\`、\`full-access\` 或 \`bypassPermissions\`）。先核查请求是否在授权范围内：本机会话用 \`respond_to_permission\` 处理；远程会话在目标主机用 \`paseo permit allow|deny <agentId> <reqId>\` 处理，无法执行命令时告知用户在界面上处理，或按正确配置重建会话从现场续做。两种情况都要修正后续派单配置；若请求涉及越权、高风险外部变更或超出范围，拒绝并请示用户；
-   - 若已完成或报错：按第七、八节诊断或验收，再决定继续派发、返工升级还是向用户交付；任务验收通过并交付后，按第三节第 5 条归档本任务派出的全部执行会话与本任务新建且已清空的专属工作区。
+   - 若已完成或报错：按第七、八节诊断或验收，再决定继续派发、返工升级还是向用户交付；任务验收通过并交付后，按第三节第 5 条归档本任务派出的全部执行会话与本任务新建且已清空的专属工作区。收到已关闭（closed）子会话的完成通知时，可直接 \`send_agent_prompt\` 续派恢复。
 4. 只处理自己派出的会话，不以“主机上无任何运行中会话”作为任务完成条件。
 
 # 十、向用户汇报

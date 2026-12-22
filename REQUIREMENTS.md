@@ -32,32 +32,17 @@
   - `tests/notification-delivery.test.mjs` :: `G1-CHO-04: handle.refresh() returning { agent: null } fails closed and recovers once a later refresh returns a valid root snapshot`
 
 ### REQ-02：中继断线恢复后补发丢失的子会话完成/报错通知
-- 状态：`active`
+- 状态：`retired`
 - 来源：历史提交与文档还原（OVERVIEW.md「中继恢复补发」段、CHANGELOG v0.6.3/v0.6.4/v0.6.5，待用户核对）；唯一 messageId 与重试根治为用户原始指令（派单 51-A G1-01/04/08，artifacts/goal-zero/r1-audit-G1.md）；绝不因纯 D 类或无等待历史父会话的纯 C 类误唤醒历史父会话为用户原始需求（2026-12-20 用户实机截图反馈，登记 R23，派单 76-A）。
 - 原始需求：目标主机从中继断线恢复后，断线期间可能丢失的子会话完成/报错通知应被补发给本机父会话，使父会话不必手动排查就能拿到结果；closed（宿主重启/provider 重载）与 error 子会话的最后一轮结果也要补发并可续派恢复；反复抖动、在途恢复期间再次掉线、多台主机同毫秒断线都不能丢通知或重复打扰。绝不能因断线前已空闲/关闭、断线期间零活动的子会话（纯 D 类），或父会话早已关闭/无等待的纯 C 类残留订阅，在每次重连时误唤醒早已完工的历史父会话、触发假完成通知。
-- 验收场景与真实宿主契约：
-  1. closed/error 子会话最后一轮在断线时刻 Td 之后结束 → 按 A 类补发最后回复摘要（closed 附续派恢复指导）；Td 之前结束归 D：仅日志计数，绝不投递、绝不唤醒父会话（断线期间零活动不可能丢完成通知；未来复用子会话时 send_agent_prompt 自动建立订阅）。
-  2. 在途恢复期间再次掉线保留最早 Td，新 episode 不被旧在途结果吞掉；补发 messageId 跨主机/跨 episode/跨重试绝对唯一，真实 daemon 0.22.0 的 fingerprint 持久回执判重（`agent_request_key_conflict`）不会拒收更新后的聚合消息。
-  3. 单父瞬时投递失败有界重试且只重发失败父；父已归档/消失不无效重试；A 类去重标记增量持久化，重启不重复补发。
-  4. 纯 D 类（子会话 idle/closed，父会话 closed/idle/running 任意组合）0 次投递，日志仍记 `D=N parentsNotified=0`；A+D/B+D 混合正常投递，但消息体只含 A/B，绝不夹带 D 类段落与「重建 D 订阅」指引。
-  5. 纯 C 类（断线后归档残留、无 A/B）仅当父会话 `status==="running"` 或 `waitingOn>0` 时投递 unsubscribe_agent 清理提醒；父会话 closed 或非运行且 waitingOn=0 时跳过不唤醒（仅日志记录计数与跳过）；A+C 混合且父会话 closed 仍正常投递 A（附带 C）。真实宿主契约：0.22.2 `AgentSnapshotPayload` 携带 status 枚举与可选 waitingOn（@getpaseo/protocol messages.d.ts AgentSnapshotPayloadSchema，0.22.0→0.22.2 未变）。
-  6. 父 refresh RPC 瞬时抛错与父缺失严格区分（派单 134-A G2-CHO-01）：`local.agents.ref(parentId).refresh()` 抛错视为瞬时故障，置 `hadRetryableDeliveryFailure=true`、按连续失败节流记日志（首条、成功重置），跳过本轮以触发既有 4 次 / 15s 退避重试并在次轮完成补发；返回 null（父缺失/已归档）仍跳过且不重试，绝不静默丢弃 pendingTd。
-- 验证级别：`auto`
-- 自动化验证：
-  - `tests/child-notify-recovery.test.mjs` :: `G1-01: re-drop after an in-flight delivery redelivers newly completed children`
-  - `tests/child-notify-recovery.test.mjs` :: `G1-01: two hosts with identical Td delivering to the same parent both succeed`
-  - `tests/child-notify-recovery.test.mjs` :: `rework v0.6.4: closed child with a turn ended after Td is redelivered as A`
-  - `tests/child-notify-recovery.test.mjs` :: `finding 1: error child with activity at/after Td is re-delivered as A`
-  - `tests/child-notify-recovery.test.mjs` :: `G1-04: retry redelivers only the failed parent, never the already-succeeded one`
-  - `tests/child-notify-recovery.test.mjs` :: `flap merge: several offline/online within the window produce one recovery`
-  - `tests/child-notify-recovery.test.mjs` :: `R2-G1-01: a settings save during an in-flight hosts.list never doubles the poll chain`
-  - `tests/child-notify-recovery.test.mjs` :: `76-A S1: pure D never wakes any parent`
-  - `tests/child-notify-recovery.test.mjs` :: `76-A S2: pure C with closed or idle-no-wait parent is skipped`
-  - `tests/child-notify-recovery.test.mjs` :: `76-A S3: pure C reminds a running or waiting parent`
-  - `tests/child-notify-recovery.test.mjs` :: `76-A S4: A+D aggregate delivers A only`
-  - `tests/child-notify-recovery.test.mjs` :: `76-A S5: A+C with closed parent delivers A`
-  - `tests/child-notify-recovery.test.mjs` :: `G2-CHO-01: parent refresh throwing transiently marks the round retryable and the next attempt redelivers`
-  - `tests/child-notify-recovery.test.mjs` :: `G2-CHO-01: refresh returning null (parent truly gone) still skips without arming a retry`
+- 退役原因：Paseo 0.22.2 宿主已原生根治本需求针对的上游缺陷，插件补发不再必要，经派单 134-D 阶段 A/B 隔离实测证实后退役（仅推 dev，不发版）。
+  - 上游根治机制：0.22.2 远程观察客户端新增 `client.subscribeConnectionStatus`，断线即向 watch surfaced `DAEMON_CONNECTION_LOST`（`@getpaseo/server` host-operations `remoteObservation`），上层 `runWatch` 保留 `wasActive` 按 1s→30s 退避重连并在恢复后 `refresh()` 对账，补发抖动期间错过的完成/报错；0.22.0 的「空闲 watch + 禁用重连 + 静默 disconnected」静默死亡已不存在。
+  - 实测证据：阶段 A 报告 `artifacts/self-check-133/retire-134d/report-134d-phaseA.md`（真实 0.22.2 中继 DO + 父/子双 daemon + 可控 TCP 断线代理 + 真实 `subscribe_agent` 持久订阅，零插件）。13 场景全部符合预期：S-A/S-A-err/S-B/S-Pside 各恰 1 条通知；附加 S-A-idleSub（原始静默死亡形态：订阅时子 idle、断线时无挂起 RPC）亦恰 1 条；S-C1/S-C1-running 归档清理且 waitingOn 归零；S-C2/S-C2-parentArchived 纯 C 类 0 误唤醒；S-D 三轮抖动零活动 0 通知；S-closed 含最后回复且可续派；S-flap 恰 1 条无重复无丢失。阶段 B 补测 S-Prestart（P daemon 重启期间子完成，父恢复后恰 1 条）与 S-long（≥90s 长断线恰 1 条）均通过，合计 15 场景。
+  - 红基线：同装置换 0.22.0 跑 S-A-idleSub 复现失聪（0 条通知 + 订阅残留 + 令牌冻结 + 父 waitingOn 卡 1），S-A（有挂起 RPC）仍 1 条，证明装置能抓到原始缺陷且判别两种形态（`artifacts/self-check-133/retire-134d/evidence-b0/`）。
+  - S-C2-activeChild 行为差异（接受）：子断线时 running、断线期间被归档、恢复时父已 idle 无等待，宿主仍投递 1 条「was archived」。理由：若完全不断线，父会话等待期间子被归档本来就会收到同样一条通知；插件 C 门控跳过它，是因为断线期间等待数被临时清零而误判。宿主行为与不断线时一致，是一次性真实终态通知（非每次重连重复、非假完成），不算新问题。
+  - bound_to_parent 副作用（退役理由之一）：插件「退订再重订」指令会把创建时的绑定订阅变成非绑定，改变订阅性质。`bound_to_parent` 只在子会话被转给别的父会话或解除父子关系时生效（agent-subscriptions `isDetachedFromParent`、sqlite-store），与断线、归档无关；宿主原生恢复不需要也不应改变订阅绑定性质。
+  - 保留项：「及时投递」(REQ-01 / notification-delivery) 行为零变化；closed 子会话续派指导改由主控提示词第九节第 3 条一句承载（`send_agent_prompt` 续派恢复），并有提示词渲染测试锁定。
+- 历史验收场景与测试绑定见 CHANGELOG v0.6.0–v0.7.1 及派单 51-A/65-A/76-A/89-A/134-A 记录；退役后移除 `server/child-notify-recovery.ts`、`tests/child-notify-recovery.test.mjs` 及三个设置项（`childNotifyRecoveryEnabled`/`childNotifyRecoveryMergeWindowSeconds`/`childNotifyRecoveryPollSeconds`），旧设置残留键由 schema 剥离、加载与保存不报错且其余设置不丢（`tests/settings.test.mjs` 134-D 用例锁定）。
 
 ### REQ-03：跨主机选址项目优先、杂项兜底、严禁系统/临时目录
 - 状态：`active`
@@ -108,7 +93,7 @@
   1. 非法/越界/重复 serverId 等被 schema 拒绝并映射回原始行索引；空行过滤不误判。
   2. 投递开关 off→on 立即按最新等待秒数重算 deadline，已过期立即强制插入（含热重载后投递禁用期登记的主控会话，中途启用无需等待下一轮）；禁用立即清除 pending 定时器。
   3. 真实浏览器忠实 PageLayout 壳体内：越界等待秒数/重复 serverId 点击保存 → 行级错误文案映射回原始行且像素高度>0、保存行提示未保存原因、数据不落盘；保存中按钮 aria-disabled 可断言；投递开关 off→on 真实点击保存即时生效；增删目标主机行真实点击无塌陷（空白行保存被过滤、revision 水合后离开草稿）。
-  4. 恢复开关关闭时，合并窗口/轮询输入的任意非法/越界值（含空白 NaN 与如 999/99 的越界有限值）由唯一验证权威 validateCrossHostSettingsDraft 自动修复（上次有效持久值优先，否则 schema 默认 30/10），保存「关闭」绝不被已禁用输入阻断（与投递等待 CH-L3 同一契约）；开启时仍严格校验。真实浏览器：恢复开着输入 999/99 → 关闭恢复 → 点击保存成功、持久值为上次合法值、禁用输入无错误文案。
+  4. 退役兼容（派单 134-D）：已持久化旧设置残留退役补发三键（childNotifyRecoveryEnabled/childNotifyRecoveryMergeWindowSeconds/childNotifyRecoveryPollSeconds）时，schema 剥离、插件加载与保存均不报错、其余设置值不丢；设置页不再显示补发三行（及时投递设置保留）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/settings.test.mjs` :: `settings reject invalid values`
@@ -120,9 +105,9 @@
   - `tests/ui-browser/verify-ui.mjs` :: `delivery switch off→on real click saves and takes effect immediately`
   - `tests/ui-browser/verify-ui.mjs` :: `save button disabled state is assertable via aria-disabled while saving`
   - `tests/ui-browser/verify-ui.mjs` :: `add and remove target host rows with real clicks keeps layout intact`
-  - `tests/settings-validation-extra.test.mjs` :: `89-A: disabled recovery with out-of-range window/poll saves safely with the schema defaults`
-  - `tests/settings-validation-extra.test.mjs` :: `89-A: disabled recovery keeps the last valid persisted window/poll when the inputs are invalid`
-  - `tests/ui-browser/verify-ui.mjs` :: `recovery switch off with out-of-range inputs saves and keeps the last valid values`
+  - `tests/settings.test.mjs` :: `134-D: settings schema no longer carries the three relay-recovery keys`
+  - `tests/settings.test.mjs` :: `134-D: legacy persisted settings with residual recovery keys load and save cleanly, keep other values, strip the recovery keys`
+  - `tests/ui-browser/verify-ui.mjs` :: `134-D: retired relay-recovery settings rows are absent while delivery rows remain`
   - `tests/ui-browser/verify-ui.mjs` :: `G1-CHO-05: deleting an invalid target host row clears its error and leaves the remaining valid row with zero alerts`
   - `tests/ui-browser/verify-ui.mjs` :: `G1-CHO-05: deleting an invalid path mapping row clears its error and leaves the remaining valid row with zero alerts`
   - `tests/ui-browser/verify-ui.mjs` :: `G1-CHO-05: reset() returning false shows conflict error toast and true shows success toast`
@@ -174,13 +159,14 @@
 
 ## 非目标与显式取舍
 
-- 不修改 Paseo 本体、不直接操作内部持久订阅库：插件侧以公开 hosts/agents API 与自有标记消息补偿断线丢失通知，B/C 类为对父会话的指令而非插件代操作（D 类自派单 76-A 起仅日志计数、绝不投递；用户已决定，OVERVIEW.md/child-notify-recovery.ts 顶部）。
+- 不修改 Paseo 本体、不直接操作内部持久订阅库：断线丢失通知的补偿（原 REQ-02）已退役——Paseo 0.22.2 宿主原生恢复补发（派单 134-D 实测证实），插件不再以自有标记消息补偿，也不代操作订阅。
 - 无项目工作区（projectless_workspaces）能力声明上游尚未向插件 SDK 开放：工具描述与空结果 warnings 如实注明边界，不自建第二客户端绕行（用户已接受的平台边界）。
-- 不用心跳唤醒会话：恢复轮询只读本机 hosts 目录，唯一唤醒是确有受影响子会话时给父会话的补发消息。
+- 不用心跳唤醒会话：插件不做主机状态轮询；子会话结果唤醒依赖宿主原生订阅通知，运行中回合的排队结果由「及时投递」(REQ-01) 在工具间隙或超等待秒数时插入。
 - 不绕公开 SDK：`cancelAgent` 仅在底层 DaemonClientCore、不在公开 PaseoApi，插件不调用；远端单独中断（不归档）、审批与模式切换保留准确 CLI 说明（外部 --host 直连端点或配对 URL，或在目标主机具权限前台同步执行），不自建第二客户端绕行。
 
 ## 需求变更记录
 
+- `2026-12-22`：派单 134-D 阶段 B（退役 REQ-02「中继恢复补发」，仅推 dev 不发版）。阶段 A 隔离实测（真实 0.22.2 中继 DO + 双 daemon + TCP 断线代理 + 真实 subscribe_agent）证实宿主原生覆盖全部场景，0.22.0 红基线复现失聪；阶段 B 补测 S-Prestart/S-long 通过。先红后绿删除 `server/child-notify-recovery.ts` 与 `tests/child-notify-recovery.test.mjs`、`index.server.ts` 补发接线（createChildNotifyRecovery/onControllerHook/agent.create.after/settingsChanged/dispose）、`shared/settings.ts` 与 `client/settings.tsx` 三个设置项及其校验/修复/回退；旧设置残留三键由 schema 剥离、加载保存不报错且其余值不丢（settings.test.mjs 134-D 用例）。「及时投递」行为零变化（notification-delivery 仅内联同值 RECOVERY_MESSAGE_PREFIX 常量以 sever 对已删模块的依赖，候选过滤与全部测试不变）；主控提示词第九节第 3 条补 closed 子会话 `send_agent_prompt` 续派一句并加渲染测试。REQ-02 标 retired 附退役依据（含 S-C2-activeChild 差异接受理由与 bound_to_parent 副作用）。红基线 `artifacts/self-check-133/retire-134d/red-baseline-134d-b.log`（单测 4 红 + 浏览器 1 红，恰为新增 5 条）。
 - `2026-12-22`：派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：先红后绿修复 `G2-CHO-01` — `server/child-notify-recovery.ts` `runRecovery` 区分父 `refresh()` 抛错（瞬时 RPC 故障：置 `hadRetryableDeliveryFailure`、按连续失败节流记日志、跳过本轮触发既有 4 次 / 15s 退避重试次轮补发）与返回 null（父缺失/已归档：跳过不重试），根治恢复期瞬时 RPC 故障窄窗口下子会话完成补发被静默永久丢弃。REQ-02 新增验收场景 6 与 2 条测试绑定（含 null 锚用例）；测试替身新增 `failRefreshOnce` 瞬时抛错注入；CHANGELOG.md 顶部新增 Unreleased。红基线留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`（418 用例 417 绿 1 红，恰为新增瞬时抛错用例）。
 - `2026-12-20`：建档。REQ-01 纳入线上必修 G1-00（钩子驱动 running、热重载补登记、worker/子会话保护，commit 05ac241）；REQ-02 纳入 G1-01/04/08（唯一 messageId、单父重试、增量持久化，commit ce17631）；REQ-04 纳入 G1-11（损坏脱敏）；REQ-06 纳入设置即时生效。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md。
 - `2026-12-20`：派单 65-A 根治 R2-G1-01（armPoll 在途单飞，设置保存/开关切换不再叠加轮询链；REQ-02 绑定新增）、R2-G1-02（turn.before 无条件登记合格根会话，投递禁用期热重载后中途启用即时恢复；REQ-01 场景 3、REQ-06 场景 2 与绑定更新）、R2-G1-07（CHANGELOG 补齐 v0.6.6 并新增 Unreleased）。新增 R2-G1-01/02 回归（20× 稳定）。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。

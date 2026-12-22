@@ -341,6 +341,14 @@ test("section nine item 2 covers recovery after result-delivery interrupts", () 
   assert.ok(item2.includes("不得遗忘用户交代的任务"), "item 2 keeps the original task in scope");
 });
 
+test("134-D: section nine tells the controller to resume a closed child via send_agent_prompt", () => {
+  const section = sectionNine();
+  const item3 = section.split("\n3. ")[1].split("\n4. ")[0];
+  assert.ok(item3.includes("已关闭（closed）子会话"), "item 3 names the closed-child completion notice");
+  assert.ok(item3.includes("`send_agent_prompt` 续派恢复"), "item 3 instructs direct send_agent_prompt resume");
+  assert.ok(ORCHESTRATOR_CORE_RULES.includes("已关闭（closed）子会话"), "the default rendering carries the closed-resume guidance");
+});
+
 test("section nine renumbers the old items 2 and 3 to 3 and 4", () => {
   const section = sectionNine();
   const item3 = section.split("\n3. ")[1].split("\n4. ")[0];
