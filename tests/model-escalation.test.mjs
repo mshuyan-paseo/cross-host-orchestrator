@@ -34,6 +34,16 @@ const PRE_166_BASELINE = Object.freeze({
   promptBytes: 32220,
 });
 const MAX_LENGTH_GROWTH = 0.05;
+/** 派单 188（R50 配套）获批新增的唯一条款；长度回归只对改前已有文本计 5% 增长。 */
+const R50_RULE_MARKER = "**待确认卡片分工（硬性约束）**";
+
+function withoutApprovedR50Rule(text) {
+  const lines = text.split("\n").filter((line) => line.includes(R50_RULE_MARKER));
+  assert.equal(lines.length, 1, "恰好一条 R50 待确认卡片分工规则行");
+  const line = `${lines[0]}\n`;
+  assert.ok(text.includes(line), "R50 规则行以独立行存在");
+  return text.replace(line, "");
+}
 
 function renderedPrompts() {
   return [
@@ -328,9 +338,12 @@ test("派单166: 共用推理分级文字常量与全部渲染的 SHA-256 保持
   }
 });
 
-test("派单166: 核心规则与默认渲染提示词的字数和字节较改前基线增长均不超过 5%（上限合理）", () => {
-  const core = ORCHESTRATOR_CORE_RULES;
-  const prompt = buildCrossHostPrompt(baseValues);
+test("派单166 长度: 剔除派单188批准的R50单行后，核心规则与默认渲染提示词的字数和字节较改前基线增长均不超过 5%（上限合理）", () => {
+  const fullCore = ORCHESTRATOR_CORE_RULES;
+  const fullPrompt = buildCrossHostPrompt(baseValues);
+  const core = withoutApprovedR50Rule(fullCore);
+  const prompt = withoutApprovedR50Rule(fullPrompt);
+  assert.equal(fullCore.length - core.length, fullPrompt.length - prompt.length, "核心规则与完整渲染只新增同一条 R50 规则行");
   const coreChars = core.length;
   const coreBytes = Buffer.byteLength(core, "utf8");
   const promptChars = prompt.length;
@@ -347,4 +360,5 @@ test("派单166: 核心规则与默认渲染提示词的字数和字节较改前
   assert.ok(promptBytes <= limits.promptBytes, `full prompt bytes grew past the 5% cap: ${promptBytes} > ${limits.promptBytes}`);
   // A quick canary against accidental truncation: the new chain must still be present in the measured text.
   assert.ok(core.includes("**先归档旧会话再建新会话**") && core.includes("最新的 qwen max"), "the measured core actually contains the new escalation text");
+  assert.ok(fullCore.includes(R50_RULE_MARKER) && fullPrompt.includes(R50_RULE_MARKER), "the full core and prompt still carry the approved R50 rule");
 });

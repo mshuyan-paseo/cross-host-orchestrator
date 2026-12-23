@@ -1,5 +1,14 @@
 # Changelog
 
+### Unreleased
+
+#### 派单 188 / R50 配套（主控提示词待确认卡片分工硬约束 + Paseo 0.22.4 SDK 对齐；独占分支 feat/r50-subagent-card-rule，待验收发版 v0.7.5，不改版本号、不合并、不打 tag、不安装主机）
+
+- 提示词（新增 REQ-11）：`shared/prompt.ts` 第五节「分工与子 agent」新增第 6 条「待确认卡片分工（硬性约束）」单行 306 字符——**严禁子会话直接向用户弹出待确认卡片**（服务端已程序级硬拦截，子会话调用必被拒）；执行会话/子会话遇到需要拍板、补充信息或歧义的问题，一律停手向父会话/主控汇报；主控收到上报后，属于权限和事实范围内能自行判断的直接代答推进，确需用户拍板的再由主控在**顶层主会话**调用确认卡片工具 `request_user_choices`（统一进入「待确认 · N」胶囊，单选/多选/纯问答合一）；发卡后若有不依赖用户回复的其他任务可继续并行推进，无需干等；用户已在聊天直接答复或问题过时，调用 `resolve_user_choices` 按 `cardId` 撤回。工具名与子会话程序级硬拦截按 `session-workbench` R50 分支 `origin/feat/r50-pending-choices-capsule` `99b1088`（`shared/choices.ts`、`server/choices/agent-tools.ts`）只读核验；本仓只注入提示词规则，不改运行时、工具、设置。
+- SDK 对齐：`package.json` devDependency `@getpaseo/plugin` 由 `0.22.3` 精确升至 `0.22.4`，`npm install --no-audit --no-fund` 同步 `package-lock.json`，仅 `@getpaseo/{plugin,client,protocol,relay}` 四个包的版本/解析地址/完整性及根声明变化（4 packages changed，无其他依赖漂移，不引入 `zod-aot`）；插件自身 `version` 保持 `0.7.4`，`paseo-plugin.json.requirements.paseo` 保持 `>=0.22.2`。与 0.22.3 实测对比：`@getpaseo/plugin` 仅 `dist/server/lifecycle.d.ts`（`PluginCommandRunRequest.purpose` 新增 `"port"` 及 `command`/`wrap` 注释）与包版本变化，运行时 JS 未变，本仓不消费该命令运行钩子；`@getpaseo/client`、`@getpaseo/protocol`、`@getpaseo/relay` 的上游变化不被本仓源码直接导入。本机宿主 `D:\software\Paseo\resources\app.asar` 内 `@getpaseo/server` 实测 `0.22.4`。
+- 长度实测（Node v24.24.0，对照 v0.7.4 旧提示词）：核心规则 `ORCHESTRATOR_CORE_RULES` 15033→15340 字符（+307，+2.042%）、33019→33779 UTF-8 字节（+760，+2.302%）；基准 `buildCrossHostPrompt` 15314→15621 字符（+307，+2.005%）、33636→34396 字节（+760，+2.260%）；新增规则 306 字符 / 759 字节 + 换行。既有 R66 长度回归改为「剔除派单 188 唯一获批的 R50 规则单行后不超过 v0.7.3 实测 15033/15314，且总长度恰为基线加该单行」；既有派单 166 的 5% 上限回归改为只对剔除 R50 单行后的既有文本计量，旧基线 14377/31603/14658/32220 与上限 15096/33184/15391/33831 不变，不借新规则放宽旧文本上限。
+- 测试与证据：新增 `tests/r50-subagent-card-rule.test.mjs` 6 条（第五节唯一规则行与全部渲染、硬禁子会话发卡与程序级硬拦截、子会话停手上报与主控分层处置、顶层主会话 `request_user_choices` 与三合一胶囊、发卡后并行推进与 `resolve_user_choices` 按 `cardId` 撤回、真实 `agent.open.before` 注入）与 `tests/sdk-pin.test.mjs` 3 条（package pin/版本边界、lock 四包与无 `zod-aot`、实际安装版本）。先红后绿：旧代码（`fb41e49` + 旧提示词 + SDK `0.22.3`）上 9 项全红（`artifacts/self-check-133/fix-188/red-cho-r50.log`）→ 实现后新增 9/9 绿，新增+长度+prompt-render+server-hook+model-escalation 目标套件 103/103 绿（`green-targeted-cho-r50.log`）。本提交同步 `REQUIREMENTS.md`（新增 REQ-11、更新绑定标题与最后更新）、`OVERVIEW.md`（现时态 R50 与 SDK 0.22.4 条目及当日历史）和本文件顶部 `### Unreleased`；根 `CHANGELOG.md` 是唯一版本历史源，`check-docs` 硬门禁禁止 `OVERVIEW.md` 保留 Unreleased 标题，故 Unreleased 标题只追加于根 CHANGELOG。证据与门禁日志均在 Git 外 `artifacts/self-check-133/fix-188/`，不入库。
+
 ## v0.7.4（2026-12-23）
 
 ### 派单 169 乙 / R66（仅提示词：跨主机派单并行与瓶颈规则；基于 v0.7.3 发布版，分支 feat/requirement-order，不改版本号、不发版、不含合并动作）

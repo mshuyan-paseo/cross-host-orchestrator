@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+/**
+ * 派单 188：Paseo 0.22.4 SDK 对齐锁。
+ * - package.json 的 @getpaseo/plugin 精确对齐 0.22.4，插件自身 version 保持 0.7.4；
+ * - package-lock.json 根声明与 @getpaseo/{plugin,client,protocol,relay} 四个包同步 0.22.4，不引入 zod-aot；
+ * - paseo-plugin.json 的 requirements.paseo 保持 >=0.22.2；
+ * - node_modules 实际安装的 SDK 版本等于声明 pin。
+ */
+
+const readJson = (relativePath) => JSON.parse(readFileSync(new URL(relativePath, import.meta.url), "utf8"));
+const SDK_PIN = "0.22.4";
+const PLUGIN_VERSION = "0.7.4";
+const PASEO_FLOOR = ">=0.22.2";
+const GETPASEO_PACKAGES = ["plugin", "client", "protocol", "relay"];
+
+test("派单188 SDK pin: package.json 精确锁定 @getpaseo/plugin 0.22.4，插件 version 保持 0.7.4，requirements.paseo 保持 >=0.22.2", () => {
+  const pkg = readJson("../package.json");
+  const manifest = readJson("../paseo-plugin.json");
+  assert.equal(pkg.version, PLUGIN_VERSION, "插件自身 version 保持 0.7.4 不改");
+  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], SDK_PIN, "devDependency 精确锁定 @getpaseo/plugin 0.22.4");
+  assert.equal(pkg.dependencies?.["@getpaseo/plugin"], undefined, "不把 @getpaseo/plugin 挪进运行时 dependencies");
+  assert.equal(manifest.requirements?.paseo, PASEO_FLOOR, "清单 requirements.paseo 保持 >=0.22.2");
+  assert.ok(manifest.description.startsWith(`v${PLUGIN_VERSION} ·`), "清单简介版本仍为 v0.7.4");
+});
+
+test("派单188 SDK lock: package-lock.json 根声明与四个 @getpaseo 包同步 0.22.4，且未引入 zod-aot", () => {
+  const lock = readJson("../package-lock.json");
+  assert.equal(lock.lockfileVersion, 3);
+  assert.equal(lock.packages?.[""]?.version, PLUGIN_VERSION, "lock 根版本保持 0.7.4");
+  assert.equal(lock.packages?.[""]?.devDependencies?.["@getpaseo/plugin"], SDK_PIN, "lock 根 devDependencies 同步 0.22.4");
+  for (const name of GETPASEO_PACKAGES) {
+    const key = `node_modules/@getpaseo/${name}`;
+    const entry = lock.packages?.[key];
+    assert.ok(entry, `lock 必须包含 ${key}`);
+    assert.equal(entry.version, SDK_PIN, `${key} 版本同步 0.22.4`);
+    assert.equal(entry.resolved, `https://registry.npmjs.org/@getpaseo/${name}/-/${name}-${SDK_PIN}.tgz`, `${key} 解析地址同步 0.22.4`);
+    assert.match(entry.integrity ?? "", /^sha512-/, `${key} 保留完整性摘要`);
+  }
+  const getpaseoKeys = Object.keys(lock.packages).filter((key) => key.includes("@getpaseo/"));
+  assert.deepEqual(
+    getpaseoKeys.map((key) => key.replace("node_modules/@getpaseo/", "")).sort(),
+    [...GETPASEO_PACKAGES].sort(),
+    "lock 仅含 @getpaseo/{plugin,client,protocol,relay} 四个包",
+  );
+  assert.ok(!Object.keys(lock.packages).some((key) => key.includes("zod-aot")), "lock 不引入 zod-aot");
+});
+
+test("派单188 SDK installed: node_modules 实际安装的 SDK 与声明 pin 一致为 0.22.4", () => {
+  const installed = readJson("../node_modules/@getpaseo/plugin/package.json");
+  assert.equal(installed.version, SDK_PIN, "已安装 @getpaseo/plugin 必须与声明 pin 一致");
+});

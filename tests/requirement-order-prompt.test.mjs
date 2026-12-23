@@ -22,6 +22,20 @@ const V073_CORE_CHARS = 15033;
 const V073_RENDERED_CHARS = 15314;
 const BASE_RENDERED = buildCrossHostPrompt(baseValues);
 const SECTION_THREE = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+/** 派单 188（R50 配套）唯一获批新增的单行；剔除它后，其余文本仍不得比 v0.7.3 更长。 */
+const R50_RULE_MARKER = "**待确认卡片分工（硬性约束）**";
+
+function r50RuleLineOf(text) {
+  const lines = text.split("\n").filter((line) => line.includes(R50_RULE_MARKER));
+  assert.equal(lines.length, 1, "派单188仅批准一条 R50 待确认卡片分工规则行");
+  return lines[0];
+}
+
+function withoutR50Rule(text) {
+  const line = r50RuleLineOf(text);
+  assert.ok(text.includes(`${line}\n`), "R50 规则行以独立行存在");
+  return text.replace(`${line}\n`, "");
+}
 
 test("R66 跨主机并行规则：不设同时进行数量上限、有余量继续并行派发互不冲突任务、按需看 CPU/内存/磁盘/模型额度、变慢先定位瓶颈（换盘/分到其他主机）、解决不了才减少并行、资源不够按需求清单顺序、大需求先设计再并行、质量门禁不减少", () => {
   console.log(`[R66-METRIC-CHO] prompt chars core=${ORCHESTRATOR_CORE_RULES.length} rendered=${BASE_RENDERED.length}`);
@@ -64,9 +78,18 @@ test("R66 跨主机并行规则：删除/合并冲突的旧并行句，保留每
   assert.ok(SECTION_THREE.includes("难题升级写明换模型原因"), "保留难题升级换模型原因口径");
 });
 
-test("R66 跨主机并行规则：提示词总长度不增加（核心规则与基准渲染均不超过 v0.7.3 派单前实测）", () => {
+test("R66/R50 长度：剔除派单188批准的R50待确认卡片规则单行后，核心规则与基准渲染均不超过 v0.7.3 派单前实测；总长度恰为基线加该单行", () => {
   assert.equal(V073_CORE_CHARS, 15033);
   assert.equal(V073_RENDERED_CHARS, 15314);
-  assert.ok(ORCHESTRATOR_CORE_RULES.length <= V073_CORE_CHARS, `核心规则长度不得增加：${V073_CORE_CHARS} → ${ORCHESTRATOR_CORE_RULES.length}`);
-  assert.ok(BASE_RENDERED.length <= V073_RENDERED_CHARS, `渲染长度不得增加：${V073_RENDERED_CHARS} → ${BASE_RENDERED.length}`);
+  const ruleLine = r50RuleLineOf(ORCHESTRATOR_CORE_RULES);
+  assert.equal(r50RuleLineOf(BASE_RENDERED), ruleLine, "基准渲染携带同一条 R50 规则行");
+  const coreWithoutR50 = withoutR50Rule(ORCHESTRATOR_CORE_RULES);
+  const renderedWithoutR50 = withoutR50Rule(BASE_RENDERED);
+  assert.ok(coreWithoutR50.length <= V073_CORE_CHARS, `剔除 R50 单行后核心规则长度不得增加：${V073_CORE_CHARS} → ${coreWithoutR50.length}`);
+  assert.ok(renderedWithoutR50.length <= V073_RENDERED_CHARS, `剔除 R50 单行后渲染长度不得增加：${V073_RENDERED_CHARS} → ${renderedWithoutR50.length}`);
+  const addedChars = ruleLine.length + 1;
+  assert.equal(ORCHESTRATOR_CORE_RULES.length, coreWithoutR50.length + addedChars, "总长度只允许增加 R50 规则单行及换行");
+  assert.equal(BASE_RENDERED.length, renderedWithoutR50.length + addedChars, "渲染总长度只允许增加同一条 R50 规则单行及换行");
+  assert.equal(coreWithoutR50.length, V073_CORE_CHARS, "R66 的并行与压缩改写仍保持 v0.7.3 实测总长度不增不降");
+  assert.equal(renderedWithoutR50.length, V073_RENDERED_CHARS, "基准渲染剔除 R50 单行后仍为 v0.7.3 实测长度");
 });
