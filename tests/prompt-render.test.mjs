@@ -525,12 +525,13 @@ test("R51: explicit thinkingOptionId rule is scoped to create_agent dispatch and
   }
 });
 
-test("R51: section three fixes DSH to the live DeepSeek model and lets AI decide only the reasoning level", () => {
+test("R51/166: section three defaults DSH to the live DeepSeek model, lets AI decide only the reasoning level, and names the only two exceptions", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
-  assert.ok(section.includes("DSH 固定使用目标主机实时目录中的 DeepSeek 模型"), "must lock DeepSeek");
+  assert.ok(section.includes("DSH 默认使用目标主机实时目录中的 DeepSeek 模型"), "must default DSH to the live DeepSeek model");
   assert.ok(section.includes("有多个 DeepSeek 版本时取最新版本"), "must pick latest when multiple DeepSeek versions exist");
-  assert.ok(section.includes("用户当次明确指定其他模型时除外"), "must keep the explicit per-dispatch user exception");
+  assert.ok(section.includes("唯一例外是第四节第 3 条的难题升级与用户当次明确指定其他模型"), "must name only the item-3 escalation and the explicit per-dispatch user choice as exceptions");
   assert.ok(section.includes("AI 只决定推理等级"), "AI only chooses reasoning level");
+  assert.ok(section.includes("不自行选择或改选模型"), "AI still must not choose or switch models on its own");
   assert.ok(section.includes("不得写死带日期的模型名"), "must not hardcode dated model names");
   assert.ok(section.includes("按确定规则取最新"), "must state a deterministic latest-version rule");
   assert.ok(section.includes("连续数字段去掉前导零后按数值比较（数值大者优先"), "natural numeric version comparison must be stated");
@@ -559,40 +560,63 @@ test("R51: section three fixes DSH to the live DeepSeek model and lets AI decide
   }
   const datedModel = /\bdeepseek-[a-z0-9.-]*\d{4}\b/i;
   assert.doesNotMatch(section, datedModel, "no hardcoded dated DeepSeek model name");
+  assert.ok(!section.includes("DSH 固定 DeepSeek"), "the old absolute fixed-model title is gone");
+  assert.ok(!section.includes("DSH 固定使用"), "the old fixed-use wording is gone");
 });
 
-test("R51: section four fails over only among suppliers of the same DeepSeek model and escalates reasoning only", () => {
+test("R51/166: section four fails over only among suppliers of the same DSH model; rework raises reasoning first and then escalates", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 四、")[1].split("# 五、")[0];
   assert.ok(section.includes("同一 DeepSeek 模型换供应商"), "provider failure keeps the same DeepSeek model and swaps supplier");
   assert.ok(section.includes("全部供应商均"), "all-supplier failure is the Antigravity trigger");
   assert.ok(section.includes("不再尝试 DSH 池内其他模型"), "must not retry other models in the DSH pool");
   assert.ok(section.includes("固定切换至目标主机上的 `antigravity/gemini-4-neon`（`Gemini Neon`）"), "existing Antigravity fallback now locks standard Gemini Neon");
   assert.ok(section.includes("**返工止损与升级**"), "rework heading stays item 3");
-  assert.ok(section.includes("返工升级只提高推理等级，不更换 DSH 模型"), "rework may only raise the reasoning level");
-  assert.ok(section.includes("若已是最高档仍不达标或无进展"), "highest-level still failing escalates to controller review / Antigravity evaluation");
-  assert.ok(section.includes("由主控重审方案是否本身有缺陷"), "main controller must review the approach");
-  assert.ok(section.includes("按现有规则评估切换备选 Antigravity"), "existing Antigravity evaluation stays available");
+  assert.ok(section.includes("DeepSeek 未到最高档先提高推理等级"), "below the top tier, rework only raises the reasoning level first");
+  assert.ok(section.includes("提高 `thinkingOptionId`"), "raising the reasoning level means raising thinkingOptionId");
+  assert.ok(section.includes("DeepSeek 最高档连续两轮仍没完成主体"), "the escalation trigger is two consecutive top-tier rounds without completing the main body");
+  assert.ok(section.includes("主控先检查派单是否过大、设计是否不够细"), "the controller first checks whether the dispatch is too large or the design lacks detail");
+  assert.ok(section.includes("写交接"), "the controller writes a handoff before replacing the session");
+  assert.ok(section.includes("**先归档旧会话再建新会话**"), "the old session is archived before the new one is created");
+  assert.ok(section.includes("细化派单"), "the dispatch is refined for the new session");
+  assert.ok(section.includes("新会话可改用目标主机实时目录最新的 qwen max"), "the new session may move to the latest live qwen max");
+  assert.ok(section.includes("千问返工两轮仍不达标或不可用"), "two failed or unavailable qwen rework rounds leave qwen");
+  assert.ok(section.includes("按第 2 条转 `antigravity/gemini-4-neon`"), "qwen failure falls through item 2 to antigravity/gemini-4-neon");
+  assert.ok(section.includes("仍不行按第 2 条向用户汇报"), "the last resort is reporting to the user");
+  assert.ok(section.includes("不再升级第三个 DSH 模型"), "no third DSH model enters the chain");
+  assert.ok(section.includes("供应商故障不触发本升级"), "supplier faults never trigger qwen escalation");
   for (const stale of [
     "先尝试 DSH 池内",
     "其他能满足任务质量要求的可用模型",
     "升级到更强 DSH 模型",
     "DSH 最强档位",
     "换模型升级",
+    "返工不更换 DSH 模型",
+    "不更换 DSH 模型",
+    "返工升级只提高推理等级，不更换 DSH 模型",
+    "若已是最高档仍不达标或无进展",
+    "由主控重审方案是否本身有缺陷",
+    "按现有规则评估切换备选 Antigravity",
   ]) {
     assert.ok(!section.includes(stale), `stale retry/model-upgrade wording must be gone: ${stale}`);
   }
 });
 
-test("R51: sections five and six propagate fixed DeepSeek, reasoning-only rework and reasoning-only dispatch rationale", () => {
+test("R51/166: sections five and six propagate default DeepSeek, the escalation chain, model-switch record and dispatch rationale", () => {
   const sectionFive = ORCHESTRATOR_CORE_RULES.split("# 五、")[1].split("# 六、")[0];
-  assert.ok(sectionFive.includes("优先 DSH 按第三节第 1 条固定使用实时目录 DeepSeek 并按统一推理等级口径选档"), "section five inherits fixed DeepSeek + reasoning-only grading");
-  assert.ok(sectionFive.includes("无可用 DeepSeek 或该模型全部供应商不可用时改备选 Antigravity"), "section five fallback only when DeepSeek is unavailable");
+  assert.ok(sectionFive.includes("优先 DSH 按第三节第 1 条默认用实时目录最新 DeepSeek 并按统一推理等级口径选档"), "section five inherits default latest DeepSeek + unified reasoning grading");
+  assert.ok(sectionFive.includes("无可用 DeepSeek、其全部供应商不可用，或千问不可用/全部失败/返工两轮不达标时，改备选 Antigravity"), "section five fallback covers unavailable DeepSeek and escalated qwen that is unavailable or still failing after two rework rounds");
   assert.ok(sectionFive.includes("不得自行改选其他 Antigravity 模型"), "Neon lock propagates to derived layers");
+  assert.ok(sectionFive.includes("遵循同样的执行器选型、降级与难题升级原则"), "derived layers inherit the same selection, fallback and escalation principles");
+  assert.ok(sectionFive.includes("难题仅按第四节第 3 条升级最新 qwen max"), "derived layers may escalate to the latest qwen max only through section four item 3");
+  assert.ok(!sectionFive.includes("DSH 固定"), "the old absolute fixed wording is gone from section five");
   const sectionSix = ORCHESTRATOR_CORE_RULES.split("# 六、")[1].split("# 七、")[0];
   assert.ok(sectionSix.includes("所选执行器、模型与推理等级"), "dispatch still states executor, model and reasoning level");
   assert.ok(sectionSix.includes("理由只解释为什么选该等级"), "dispatch rationale only explains the reasoning level");
   assert.ok(sectionSix.includes("不写模型自选、更强/更快或擅长项理由"), "dispatch rationale must not explain self-selected/stronger/faster models");
-  assert.ok(sectionSix.includes("DSH 固定 DeepSeek"), "section six restates the fixed DSH model");
+  assert.ok(sectionSix.includes("DSH 默认 DeepSeek"), "section six restates the default DeepSeek policy");
+  assert.ok(sectionSix.includes("常规理由只解释为什么选该等级"), "routine dispatch rationale is scoped to the reasoning level");
+  assert.ok(sectionSix.includes("按第四节第 3 条难题升级或用户当次指定其他模型时，写明实际模型/档位、来源原会话（如有）及换模型原因"), "model-switch dispatches record the actual target model/tier, source session and reason");
+  assert.ok(sectionSix.includes("换模型原因，任务结束时补结果：是否完成、返工轮数（供评估默认模型）"), "the registry records the model-switch reason and the task-end outcome for later default-model evaluation");
   assert.ok(!sectionSix.includes("以及一句选型理由"), "old generic model-selection rationale is gone");
 });
 
@@ -686,8 +710,10 @@ test("R51: section five propagates standard Gemini Neon and declared-thinkingOpt
   assert.ok(section.includes("不得自行改选其他 Antigravity 模型"), "subagents must not re-select");
   assert.ok(section.includes("含混合/编排器类等其他 Neon 变体"), "section five forbids hybrid/orchestrator variants");
   assert.ok(section.includes("推理等级同样只能从该模型实际声明的 `thinkingOptions` 中按第三节第 2 条任务复杂度口径选取（为空则不传）"), "section five inherits declared-thinkingOptions grading and empty omission");
-  assert.ok(section.includes("遵循同样的执行器选型与降级原则"), "subagents inherit the same selection/fallback principles (incl. session independence, model-list verification and stop-for-user)");
-  assert.ok(section.includes("优先 DSH 按第三节第 1 条固定使用实时目录 DeepSeek 并按统一推理等级口径选档"), "DSH-first fixed-DeepSeek selection stays referenced");
+  assert.ok(section.includes("遵循同样的执行器选型、降级与难题升级原则"), "subagents inherit the same selection/fallback/escalation principles (incl. session independence, model-list verification and stop-for-user)");
+  assert.ok(section.includes("优先 DSH 按第三节第 1 条默认用实时目录最新 DeepSeek 并按统一推理等级口径选档"), "DSH-first default-latest-DeepSeek selection stays referenced");
+  assert.ok(section.includes("难题仅按第四节第 3 条升级最新 qwen max"), "subagents inherit the item-3 qwen max escalation only");
+  assert.ok(section.includes("无可用 DeepSeek、其全部供应商不可用，或千问不可用/全部失败/返工两轮不达标时，改备选 Antigravity"), "subagent fallback covers unavailable DeepSeek and an unavailable or still-failing escalated qwen");
   assert.ok(section.includes("按第三节第 4 条把权限开到最大"), "max permission propagation stays");
   assert.ok(!section.includes("gemini-pro-orchestrator-neon") && !section.includes("Orchestrator (Neon)"), "retired hybrid references are gone from section five");
 });
