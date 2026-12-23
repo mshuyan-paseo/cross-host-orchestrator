@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 派单 154-A 发版前提（@getpaseo/* 精确对齐 0.22.3，依赖对齐单独提交）
+
+- 本机开发/发版宿主已是 Paseo 0.22.3，`check-host-compile` 要求依赖与宿主一致；本仓原精确钉 `0.22.2` 无法通过 `release.mjs`。`package.json` 已有的 `@getpaseo/plugin` 精确升至 `0.22.3`，经 `npm install --no-audit --no-fund` 更新 `package-lock.json`：仅 `@getpaseo/plugin` 及传递 `@getpaseo/client`、`@getpaseo/protocol`、`@getpaseo/relay` 四个包的版本/解析地址/完整性变化（4 packages changed），无其他依赖漂移。两版接口逐字节相同；`requirements.paseo` 保持 `>=0.22.2`；不改 `scripts/` 母版、不改版本号、不在此提交发版。同步 `OVERVIEW.md` 当前 SDK 版本与 `REQUIREMENTS.md` 现时态公开契约版本，历史记录中的 0.22.2 保留。
+
 ### 派单 154-A（F-154A-01/F-154A-02：拆分两仓共用分级文字与派发入口省略语义，仅推 dev 不发版）
 
 - F-154A-01 根治（只动提示词、常量、注释、需求档案与测试，不改运行时）：① `shared/prompt.ts` 新增两仓唯一共用分级文字常量 `DSH_SCHEDULING_THINKING_TIERS`（与 dsh `shared/settings.ts` 的 `SCHEDULING_THINKING_TIERS` 逐字相同，固定 SHA-256 `ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e`）并渲染进核心规则/完整提示词/缺省工具变体；「必须显式传 `thinkingOptionId`，不得省略或传 `auto`」独立成句且仅适用于本插件 `create_agent` 手动会话派单；「逐字一致」只修饰共用分级文字。② 「通过 dsh_dispatch 派发时省略则默认 high。」是 dsh 派发入口专属语义，不进入 CHO 渲染、dsh_followup 或返工文字。③ 两仓测试均对实际导出常量/实际渲染文字算 SHA-256 并比对固定值，不再自抄文案；新增断言 CHO 全部渲染不含 `省略时默认 high`、DSH 返工文字不含该措辞。先红后绿：旧实现上 CHO `prompt-render`+`deepseek-order` 62 项中 3 红，DSH 相关 50 项中 6 红、`server-entry` 目标用例 1 红；修复后 CHO 62/62、DSH 67/67 与 `server-entry` 目标用例绿。
