@@ -1,6 +1,6 @@
 # Changelog
 
-### Unreleased
+### v0.7.5（2026-12-24）
 
 #### 派单 188 / R50 配套（主控提示词待确认卡片分工硬约束 + Paseo 0.22.4 SDK 对齐；独占分支 feat/r50-subagent-card-rule，待验收发版 v0.7.5，不改版本号、不合并、不打 tag、不安装主机）
 
