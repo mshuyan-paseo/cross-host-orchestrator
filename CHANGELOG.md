@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.7.3（2026-12-23）
 
 ### 派单 166 乙（仅提示词：DSH 默认 DeepSeek 与难题升级链最新 qwen max→标准 Gemini Neon；仅本地分支，不提交不推送不发版，不改版本号）
 
