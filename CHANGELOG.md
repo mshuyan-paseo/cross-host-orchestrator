@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 派单 154-A（F-154A-01/F-154A-02：拆分两仓共用分级文字与派发入口省略语义，仅推 dev 不发版）
+
+- F-154A-01 根治（只动提示词、常量、注释、需求档案与测试，不改运行时）：① `shared/prompt.ts` 新增两仓唯一共用分级文字常量 `DSH_SCHEDULING_THINKING_TIERS`（与 dsh `shared/settings.ts` 的 `SCHEDULING_THINKING_TIERS` 逐字相同，固定 SHA-256 `ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e`）并渲染进核心规则/完整提示词/缺省工具变体；「必须显式传 `thinkingOptionId`，不得省略或传 `auto`」独立成句且仅适用于本插件 `create_agent` 手动会话派单；「逐字一致」只修饰共用分级文字。② 「通过 dsh_dispatch 派发时省略则默认 high。」是 dsh 派发入口专属语义，不进入 CHO 渲染、dsh_followup 或返工文字。③ 两仓测试均对实际导出常量/实际渲染文字算 SHA-256 并比对固定值，不再自抄文案；新增断言 CHO 全部渲染不含 `省略时默认 high`、DSH 返工文字不含该措辞。先红后绿：旧实现上 CHO `prompt-render`+`deepseek-order` 62 项中 3 红，DSH 相关 50 项中 6 红、`server-entry` 目标用例 1 红；修复后 CHO 62/62、DSH 67/67 与 `server-entry` 目标用例绿。
+- F-154A-02 同类消除：dsh 提示词第 6、7 条及 `dsh_dispatch` 描述把本机调度约束限定为经 `dsh_dispatch` 派发的本机任务（含其返工）；会话同时带跨主机主控规则时，用 `create_agent` 派往其他主机的 `dsh-managed` 会话及其推理等级、全部耗尽后的降级均按跨主机主控规则执行；新增回归锁定作用域且不写死禁用的 `dsh_followup` 工具名。证据 `artifacts/self-check-133/fix-154/evidence-a/`（不入 Git）。
+
 ### 派单 149（共享脱敏母版定稿同步，仅推 dev 不发版）
 
 - 经 `sync-gates --apply --repos cross-host-orchestrator` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 CHO 诊断脱敏出口继续委托该模块，全量门禁通过（typecheck/build:check/npm test/check-requirements/check-docs/check-log-sanitize/sync-gates --check）。

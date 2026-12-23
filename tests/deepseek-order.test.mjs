@@ -125,13 +125,14 @@ test("CHO02 提示词：显式传实时声明的 thinkingOptionId、禁止省略
   for (const text of rendered) {
     assert.ok(text.includes("提交 DSH 派单时必须显式传目标主机该模型实时声明的 `thinkingOptionId`，不得省略或传 `auto`"), "显式声明档位要求进入全部渲染入口");
     assert.ok(text.includes("拿不准用 high"), "拿不准仍用 high");
-    assert.ok(text.includes("模型未声明想要的档位时取实时目录中最接近的已声明档"), "模型未声明时取最接近已声明档");
+    assert.ok(text.includes("模型未声明想要的档位时取最接近的已声明档。"), "共用分级文字保留未声明档位取最接近已声明档");
     assert.ok(!text.includes("省略时默认 high"), "不得再暗示省略会生效 high");
     assert.ok(!text.includes("省略/auto 会生效 high"), "不得错误声称省略/auto 得到 high");
   }
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
   assert.ok(section.includes("省略/auto 会落到该模型最高档而非 high"), "说明 dsh-managed 手动会话省略/auto 取最高档的真实风险");
-  assert.ok(section.includes("推理等级统一口径"), "保留统一推理口径");
+  assert.ok(section.includes("推理分级口径（仅此分级文字与 dsh-orchestrator 调度插件逐字一致）"), "逐字一致只修饰两仓共用分级文字");
+  assert.ok(section.includes("仅适用于通过本插件 `create_agent` 派单时"), "显式传档要求单独成句且只约束 create_agent 派单");
   assert.ok(section.includes("`Gemini Neon`") && section.includes("gemini-4-neon"), "保留 Gemini Neon 硬锁");
   assert.doesNotMatch(section, /\bdeepseek-[a-z0-9.-]*\d{4}\b/i, "无硬编码带日期模型");
 });

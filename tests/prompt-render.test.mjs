@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { buildCrossHostPrompt, renderHostEnvironmentBlock, formatForceWaitLabel, ORCHESTRATOR_CORE_RULES } from "../shared/prompt.ts";
 import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
@@ -11,9 +12,17 @@ const baseValues = crossHostOrchestratorSettingsSchema.parse({
   enforceLocalReportPaths: true,
 });
 
-// 派单 141 / R51：与 dsh-orchestrator shared/settings.ts SCHEDULING_THINKING_POLICY 逐字一致。
-const R51_THINKING_POLICY_CLAUSE =
-  "范围明确的只读检索、机械修改用 low 或 high；方案已定的实现、写测、常规排障用 high；根因不明的疑难、并发与状态机、架构决策、高风险评审用 max；拿不准用 high；提交 DSH 派单时必须显式传目标主机该模型实时声明的 `thinkingOptionId`，不得省略或传 `auto`；模型未声明想要的档位时取实时目录中最接近的已声明档。";
+// 派单 154-A：两仓唯一共用分级文字的固定 SHA-256。只对实际渲染出的文字算哈希，不在测试里抄写文案。
+const DSH_THINKING_TIERS_SHA256 = "ee9d89c6ef8815a5b4326ca3cff11d7a45e24324992fc99da865a32534c88d8e";
+const CHO_TIERS_MARKER = "推理分级口径（仅此分级文字与 dsh-orchestrator 调度插件逐字一致）：";
+const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+function renderedThinkingTiers(text) {
+  const start = text.indexOf(CHO_TIERS_MARKER);
+  assert.notEqual(start, -1, "rendered prompt must carry the shared tier-wording marker");
+  const rest = text.slice(start + CHO_TIERS_MARKER.length);
+  const end = rest.indexOf("\n");
+  return (end === -1 ? rest : rest.slice(0, end)).trim();
+}
 
 test("prompt contains all ten sections and role boundary", () => {
   const prompt = buildCrossHostPrompt(baseValues);
@@ -488,17 +497,32 @@ test("section eight item 3 echoes the waiting rule for staged deliveries pausing
 
 // --- R51 / dispatch 141: DSH is fixed to DeepSeek, AI only picks reasoning level ------
 
-test("R51: reasoning-level wording matches the DSH canonical policy verbatim", () => {
+test("R51: actual rendered tier wording matches the fixed cross-repo SHA-256", () => {
   const rendered = [
     ORCHESTRATOR_CORE_RULES,
     buildCrossHostPrompt(baseValues),
     buildCrossHostPrompt(baseValues, { includeListTargetProjectsTool: false }),
   ];
   for (const text of rendered) {
-    assert.ok(text.includes(R51_THINKING_POLICY_CLAUSE), "canonical reasoning-level policy must be present verbatim");
+    assert.equal(sha256(renderedThinkingTiers(text)), DSH_THINKING_TIERS_SHA256, "actual rendered tier wording must match the shared cross-repo hash");
   }
   const sectionThree = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
-  assert.ok(sectionThree.includes(R51_THINKING_POLICY_CLAUSE), "section three grading口径 must stay in sync with dsh");
+  assert.equal(sha256(renderedThinkingTiers(sectionThree)), DSH_THINKING_TIERS_SHA256, "section three grading口径 must stay in sync with dsh");
+});
+
+test("R51: explicit thinkingOptionId rule is scoped to create_agent dispatch and never claims omission yields high", () => {
+  const rendered = [
+    ORCHESTRATOR_CORE_RULES,
+    buildCrossHostPrompt(baseValues),
+    buildCrossHostPrompt(baseValues, { includeListTargetProjectsTool: false }),
+  ];
+  for (const text of rendered) {
+    assert.ok(!text.includes("省略时默认 high"), "CHO rendering must not carry the dsh_dispatch omission default");
+    assert.ok(!text.includes("通过 dsh_dispatch 派发时省略则默认 high"), "CHO create_agent path must not inherit dsh_dispatch omission semantics");
+    assert.ok(text.includes("仅适用于通过本插件 `create_agent` 派单时"), "explicit-only rule must be scoped to create_agent dispatch");
+    assert.ok(text.includes("提交 DSH 派单时必须显式传目标主机该模型实时声明的 `thinkingOptionId`，不得省略或传 `auto`"), "explicit-only rule must stay a separate sentence");
+    assert.ok(text.includes("省略/auto 会落到该模型最高档而非 high"), "the real dsh-managed manual-session risk must stay explained");
+  }
 });
 
 test("R51: section three fixes DSH to the live DeepSeek model and lets AI decide only the reasoning level", () => {
