@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 派单 149（共享脱敏母版定稿同步，仅推 dev 不发版）
+
+- 经 `sync-gates --apply --repos cross-host-orchestrator` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 CHO 诊断脱敏出口继续委托该模块，全量门禁通过（typecheck/build:check/npm test/check-requirements/check-docs/check-log-sanitize/sync-gates --check）。
+
 ### 派单 144-M（CHO01：诊断脱敏接入舰队共享模块，仅推 dev 不发版）
 
 - CHO01 根治：`server/sanitize.ts` 删除仓库自带的路径/凭据/邮箱正则，改为委托舰队唯一共享脱敏模块 `shared/private-text-redaction.ts`（经 `sync-gates --apply --repos cross-host-orchestrator` 同步，模板 SHA-256 与 `fix-144/shared-ready.md` 一致）。全部字符串出口统一共享全漏斗：`describeError`、`redactSecrets`、`redactEmails`（兼容别名）、`sanitizeErrorText`、`sanitizeArchiveWarning` 的 message 与递归 params 字符串；mode `all` 遮罩全部绝对路径（POSIX cage/Linux `/home`、`/Users`、`/opt`、`/srv`、`/var`、`/tmp`、`file:/…`、撇号/空格路径、Windows 盘符/UNC）、凭据与邮箱，保留占位 `<REDACTED>`、`<REDACTED_EMAIL>`、`[路径已隐藏]`；`sanitizeArchiveWarning` 保留递归深度 4（`[truncated]`）、环引用 `[circular]`、非字符串结构字段与功能字段透传。
