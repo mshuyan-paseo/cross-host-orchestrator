@@ -120,7 +120,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
      - 推理分级口径（仅此分级文字与 dsh-orchestrator 调度插件逐字一致）：${DSH_SCHEDULING_THINKING_TIERS}
      - 仅适用于通过本插件 \`create_agent\` 派单时：提交 DSH 派单时必须显式传目标主机该模型实时声明的 \`thinkingOptionId\`，不得省略或传 \`auto\`（本插件创建的 dsh-managed 是手动会话，省略/auto 会落到该模型最高档而非 high）。
      - 只按任务复杂度选档：先给与任务匹配的档位，不预先一律拉满；拿不准用 high；返工未到最高档只提高推理等级，升档见第四节第 3 条。
-     - 派单前先排关键路径：相互独立的子任务（尤其是只读核实与实现）并行派发，不串在同一会话里；常规理由只解释为什么选这个推理等级，不写模型自选、更强/更快或擅长项理由；难题升级另写明换模型原因。
+     - 理由只解释为何选该推理等级，不写模型自选/更强/更快/擅长；难题升级写明换模型原因。
    - **调用契约**：在目标主机执行 \`paseo provider models dsh-managed --json\` 获取可用条目，\`id\` 形如 \`["<供应商>","<模型名>"]\`，\`create_agent\` 的 \`provider\` 传 \`dsh-managed/["<供应商>","<模型名>"]\`。**默认必须选实时条目中的 DeepSeek 系列模型**（只认模型名中独立的 deepseek 族标识，大小写不敏感，允许路径/供应商前缀，不把 notdeepseek 之类误判为 DeepSeek）：有多个 DeepSeek 版本时按确定规则取最新——与 dsh \`shared/suppliers.ts\` 的 \`compareDeepSeekModelNames\` 比较器一致：取整个模型名、大小写不敏感，按连续数字段与连续非数字段交替分词后逐段比较；连续数字段去掉前导零后按数值比较（数值大者优先，如 v4.10 新于 v4.9、-1214 新于 -1017；前导零不改变数值，-01017 与 -1017 数值相等），连续非数字段按字典序比较（如 pro 先于 flash），更长的段序列（多出的尾部段）更大，全部段比较完后仍相同再用原始大小写文本决胜；整体降序取最大（更新者优先），结果确定且与目录顺序无关，禁止凭记忆写死带日期的模型名。**默认你只决定推理等级，不选择其他模型；\`thinkingOptionId\` 必须从该 DeepSeek 条目实际声明的 \`thinkingOptions\` 中按上述分级口径选取，并在 \`create_agent\` 时显式传入，不得省略或传 \`auto\`（本插件创建的 dsh-managed 是手动会话，省略/auto 会落到该模型最高档而非 high；模型未声明该档时按上述分级口径取最接近的已声明档）**。仅第四节第 3 条难题升级可改用 qwen max；用户当次指定其他模型时按指定执行；\`dsh-managed\` 无 session mode，省略 \`modeId\`，但必须传 \`settings.features: { auto_accept: true }\`（见第 4 条）。
 
 2. **备选执行器：Antigravity（内置 \`antigravity\`，以目标主机 \`paseo provider ls\` 实际启用者为准）**
@@ -132,7 +132,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
    - 新任务新建执行会话；同一任务的续做、返工、追问或后续阶段，优先用 \`send_agent_prompt\` 复用原执行会话以保留上下文。
    - 复用前先查派单记录并用 \`get_agent_status\` 确认原会话状态：原会话可用且处于 \`idle\` 时直接派发。\`send_agent_prompt\` 的 \`activeTurnBehavior\` 参数决定对运行中会话的投递语义：agent 间调用默认即为 \`steer\`——结果并入对方当前回合，默认不会直接中断；遇到不支持 steer 的执行器（如 \`antigravity\`）时服务端自动降级为 \`queue\` 排队到本轮结束。仅在需要强行中止对方当前执行时显式传 \`interrupt\`；需要等对方本轮说完再投递时显式传 \`queue\`。据此选择投递方式，避免无意打断在跑任务。
    - 仅当原会话不可复用（已归档/删除、额度耗尽、网络持续失败、上下文接近上限、报错无法恢复、需要跨执行器切换、用户当次明确指定其他模型或按第四节第 3 条难题升级）时新建会话，并要求新会话先读交接说明从现场续做。
-   - 每个执行会话同一时间只承担一个任务；互不修改同一文件的独立任务可多会话并行（可跨主机）。
+   - 不设同时进行数量上限，有余量就继续并行派发互不冲突任务（每会话同刻一项）；派发前按需看CPU、内存、磁盘和模型额度，变慢时先定位瓶颈（换盘、分到其他主机），解决不了才减少并行；资源不够按需求清单顺序；大需求先设计再并行，质量门禁不减少。
    - **远程会话管理**：\`create_agent\`、\`send_agent_prompt\`、\`get_agent_status\`（含待审批列表 \`pendingPermissions\`）、\`get_agent_activity\`、\`list_agents\`、\`list_workspaces\`、\`create_workspace\`、\`inspect_workspace\`、\`update_workspace\` 支持 \`serverId\`；\`cancel_agent\`、\`kill_agent\`、\`archive_agent\`、\`respond_to_permission\`、\`list_pending_permissions\`、\`update_agent\`、\`set_agent_mode\`、\`archive_workspace\` 只作用于主控所在的本机。${remoteArchiveLead}对远程会话做中断（单独中断不归档）、审批或模式切换等 Paseo 0.22.2 公开 SDK 尚未覆盖的操作时，改在目标主机执行 \`paseo stop <agentId>\`、\`paseo permit ls\` / \`paseo permit allow|deny <agentId> <reqId>\`、\`paseo agent mode <agentId> <mode>\`（切换运行模式，\`--list\` 可查该会话可用模式；例如通过可在该主机上执行命令的工具）。命令行归档回退：\`paseo archive <agentId>\`、\`paseo workspace archive <workspaceId>\`。上述 CLI 均须外部 \`--host <直连端点或配对 URL>\`（\`--host\` 不接受 serverId）或在目标主机上以足够权限前台同步执行，严禁后台延时脚本。
 
 4. **执行会话权限一律开到最大（硬性要求）**
@@ -171,7 +171,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
    - 用 \`paseo provider models dsh-managed --json\` 实时核实最新 qwen max 条目：只认独立片段 \`qwen<版本>-max\`（允许供应商/路径前缀与日期后缀，大小写不敏感，不误认 qwen-plus/notqwen4-max/qwen4-maxi），多版本同第三节第 1 条比较器取最新，不写死日期名；\`provider\` 传 \`dsh-managed/["<供应商>","<模型名>"]\`，\`thinkingOptionId\` 只从该模型实际声明的 \`thinkingOptions\` 中选并显式传入，契约同 DeepSeek。AI 不得自由选模型，GLM 不进入升级链。
    - 千问选用即钉定同一型号；千问返工两轮仍不达标或不可用（目录无此型号、全部供应商失败），按第 2 条转 \`antigravity/gemini-4-neon\`；仍不行按第 2 条向用户汇报，不再升级第三个 DSH 模型。
 4. **创建会话（\`create_agent\`）本身超时或失败**（调用报错或超时，而非会话建出后的 turn 级错误）：
-    - 向同一目标主机派出多个独立会话时，**逐个单路调用 \`create_agent\`**，等上一个返回后再建下一个，不要在同一回合并发建多路，以免争用中继链路。
+    - 向同一目标主机派出多个独立会话时，**逐个单路调用 \`create_agent\`**，等上一个返回后再建下一个。
     - 调用超时或传输报错时**严禁直接盲目重试**：先调用 \`list_hosts\` 确认目标主机在线，再用 \`list_agents(serverId, workspaceId)\` 核实该工作区下会话是否已实际建出（**调用方超时不等于未创建**）。已建出则登记并复用该会话、不再重派；未建出且链路正常时再补建一次。
     - 同一配置**连续创建失败 2 次**，或目标主机离线、中继链路持续断连时，立即停手并向用户汇报链路层现象（报错原文、\`list_hosts\` 状态与已核实的结果），**不无限盲试**。
 
