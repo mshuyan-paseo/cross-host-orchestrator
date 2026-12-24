@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 派单 224-C（224-M 正式母版续同步、默认遮蔽收紧回归；仅推 `origin dev`，版本保持 `0.7.5`，不改 main/tag、不跑 release、不装机）
+
+- 经 `node scripts/sync-gates.mjs --apply --repos session-workbench,remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator,paseo-island-reporter` 仅同步本批五仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `615c3dcf…`）与 `tests/fixtures/path-redaction-vectors.json`（475 条，SHA-256 `728c3557…`）逐字节对齐 224-M 正式母版；**当前状态向量计数 475 条**（原 444 条及更早历史条目数字保持原样）。224-M 将邮箱脱敏改为默认遮蔽、仅保留三类整域名例外（80 项未委派资源扩展名；数字密度资源名；预发布标识均为纯数字/字母数字混合/14 个未委派预发布词的完整版本号），并新增 `emailPlaceholder` 回调能力；本仓 `server/sanitize.ts` 仍只经共享模块并使用默认字符串占位符 `<REDACTED_EMAIL>`，无生产代码改动。
+- `tests/fix-215b-email-boundary.test.mjs` 追加两条 224-M 强回归，经真实生产出口 `sanitizeErrorText`（Error/string）与 `sanitizeArchiveWarning`（message 与递归 params）精确断言并幂等：混写变音符 IDN `alice@example.vermögensberater`、版本前缀真实 TLD `alice@v1.2.3-rc.example.com`、预发布词表外真实 TLD `pkg@1.2.3-rc.dev`/`pkg@1.2.3-rc.next`、`alice@v1.2.3-rc.example.zip` 与数字尾标签 `alice@example.com1`/`co1m`/`com2024年` 整封遮为 `<REDACTED_EMAIL>` 并保留外部标点、词缀与正文「年」；完整版本 `pkg@2.0.0-beta.1`/`pkg@1.3.0-rc`、资源扩展名 `report@example.docx`/`icon@example.woff2`、数字密度资源名 `clip@2x.mov`/`data@2x.map`、非地址令牌 `pkg@1.2.3`/`actions/checkout@v4.1.1`/`left-pad@1.3.0-rc` 及非邮箱形态 `alice@example.c`/`alice@example.com1.2` 原样保留。既有测试期望零变更；REQ-07 新增验收项 12 与两条测试绑定；全套门禁经 `suite-lock.mjs` 串行执行通过；先例收紧均为 224-M 契约明示，无业务日志误伤；证据与门禁日志见 `artifacts/self-check-204/fix-224c/`（不入 Git）。
+
 ### 派单 220-B 阶段二（220-M 定稿母版同步与五类边界回归；仅推 `origin dev`，版本保持 `0.7.5`，不改 main/tag、不跑 release、不装机）
 
 - 经 `node scripts/sync-gates.mjs --apply --repos session-workbench,paseo-island-reporter,remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator` 仅同步本批五仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `f165b1e5…`）与 `tests/fixtures/path-redaction-vectors.json`（444 条，SHA-256 `a711ddcb…`）逐字节对齐定稿 220-M 母版；**当前状态向量计数 444 条**（215/217/218 历史条目数字保持原样）。

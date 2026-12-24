@@ -185,3 +185,71 @@ test('220-M CHO: clip@2x.mov resource name stays verbatim and idempotent through
   assert.deepEqual(sanitizeArchiveWarning(expectedWarning), expectedWarning, '220-M sanitizeArchiveWarning idempotent on clip@2x.mov');
   assert.ok(!JSON.stringify(warning).includes('<REDACTED_EMAIL>'), '220-M does not mis-mask clip@2x.mov as an email');
 });
+
+// 派单 224-M（共享母版邮箱脱敏默认遮蔽 + 三类整域名例外）：混写变音符 IDN、版本前缀真实 TLD、
+// 预发布词表外的真实 TLD、com1 类数字尾标签一律整封遮为 <REDACTED_EMAIL>；完整版本、资源扩展名、
+// 数字密度资源名与非邮箱令牌保持原样。CHO 诊断与归档 warning 出口只经共享母版且精确幂等。
+const EMAIL_CASES_224M = [
+  ['alice@example.vermögensberater', '<REDACTED_EMAIL>'],
+  ['alice@example.vermögensberatung.', '<REDACTED_EMAIL>.'],
+  ['alice@v1.2.3-rc.example.com', '<REDACTED_EMAIL>'],
+  ['SMTP rejected alice@v2.0.0-beta.example.com.', 'SMTP rejected <REDACTED_EMAIL>.'],
+  ['pkg@1.2.3-rc.dev', '<REDACTED_EMAIL>'],
+  ['pkg@1.2.3-rc.next', '<REDACTED_EMAIL>'],
+  ['alice@v1.2.3-rc.example.zip', '<REDACTED_EMAIL>'],
+  ['alice@example.com1', '<REDACTED_EMAIL>'],
+  ['SMTP rejected alice@example.com1.', 'SMTP rejected <REDACTED_EMAIL>.'],
+  ['contact alice@example.co1m now', 'contact <REDACTED_EMAIL> now'],
+  ['contact alice@example.com2024年', 'contact <REDACTED_EMAIL>年'],
+  ['alice@example.com1-please', '<REDACTED_EMAIL>-please'],
+];
+const expectedArchiveWarning224M = (expected) => ({
+  code: 'archive.blocked',
+  message: expected,
+  params: { to: expected, nested: [expected, { approval: expected, count: 2, flag: true }] },
+});
+
+test('224-M CHO: default-masked mixed IDN, version-prefixed real TLD and digit-suffix labels are masked whole and idempotently', () => {
+  for (const [input, expected] of EMAIL_CASES_224M) {
+    assert.equal(sanitizeErrorText(new Error(input)), expected, `224-M sanitizeErrorText(Error) exact output for ${input}`);
+    assert.equal(sanitizeErrorText(input), expected, `224-M sanitizeErrorText(string) exact output for ${input}`);
+    const warning = sanitizeArchiveWarning({
+      code: 'archive.blocked',
+      message: input,
+      params: { to: input, nested: [input, { approval: input, count: 2, flag: true }] },
+    });
+    const expectedWarning = expectedArchiveWarning224M(expected);
+    assert.deepEqual(warning, expectedWarning, `224-M sanitizeArchiveWarning exact recursive output for ${input}`);
+    assert.ok(!expected.includes(input), `224-M no raw address survives for ${input}: ${expected}`);
+    assert.equal(sanitizeErrorText(expected), expected, `224-M sanitizeErrorText(string) idempotent for ${input}`);
+    assert.equal(sanitizeErrorText(new Error(expected)), expected, `224-M sanitizeErrorText(Error) idempotent for ${input}`);
+    assert.deepEqual(sanitizeArchiveWarning(expectedWarning), expectedWarning, `224-M sanitizeArchiveWarning idempotent for ${input}`);
+  }
+});
+
+test('224-M CHO: asset extensions, numeric-density resources, complete versions and non-address tokens stay verbatim', () => {
+  for (const input of [
+    'report@example.docx',
+    'photo@1.5x.png',
+    'clip@2x.mov',
+    'data@2x.map',
+    'icon@example.woff2',
+    'pkg@2.0.0-beta.1',
+    'pkg@1.3.0-rc',
+    'pkg@1.2.3',
+    'actions/checkout@v4.1.1',
+    'left-pad@1.3.0-rc',
+    'alice@example.c',
+    'alice@example.com1.2',
+  ]) {
+    assert.equal(sanitizeErrorText(input), input, `224-M sanitizeErrorText(string) keeps ${input}`);
+    assert.equal(sanitizeErrorText(new Error(input)), input, `224-M sanitizeErrorText(Error) keeps ${input}`);
+    const warning = sanitizeArchiveWarning({ message: input, params: { detail: input, nested: [input] } });
+    assert.equal(warning.message, input, `224-M sanitizeArchiveWarning.message keeps ${input}`);
+    assert.equal(warning.params.detail, input, `224-M sanitizeArchiveWarning.params.detail keeps ${input}`);
+    assert.equal(warning.params.nested[0], input, `224-M sanitizeArchiveWarning.params.nested[0] keeps ${input}`);
+    assert.ok(!JSON.stringify(warning).includes('<REDACTED_EMAIL>'), `224-M does not mis-mask ${input} as an email`);
+    assert.equal(sanitizeErrorText(warning.message), warning.message, `224-M sanitizeErrorText idempotent on ${input}`);
+    assert.deepEqual(sanitizeArchiveWarning(warning), warning, `224-M sanitizeArchiveWarning idempotent on ${input}`);
+  }
+});
