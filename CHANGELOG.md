@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 派单 228-C（228-M 母版精准同步、PEM 私钥整块脱敏回归；仅推 `origin dev`，版本保持 `0.7.5`，不改 main/tag、不跑 release、不装机）
+
+- 经 `node scripts/sync-gates.mjs --apply --repos remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator` 仅同步三仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `13a1fb26…`）与 `tests/fixtures/path-redaction-vectors.json`（487 条，SHA-256 `a494b1f3…`）逐字节对齐 228-M 母版；**当前状态向量计数 487 条**（原 475 条及更早历史条目数字保持原样）。228-M 在凭据阶段统一线性整块遮罩标准 PEM 私钥（`PRIVATE KEY`/RSA/EC/DSA/OPENSSH/ENCRYPTED 及 PGP PRIVATE KEY BLOCK，含 <32 字短末行；未闭合截断态 fail-closed；证书/公钥不误伤）；本仓 `server/sanitize.ts` 仍只经共享模块并使用 `<REDACTED>` 占位、严格 ≤200 字，生产代码零改动、无业务文本误伤。
+- `tests/fix-215b-email-boundary.test.mjs` 追加一条 228-M 强回归：合成假 PEM 闭合多行、闭合 RSA CRLF、未闭合截断 RSA 经 `sanitizeErrorText`（Error/string）与 `sanitizeArchiveWarning`（message 与递归 params/嵌套数组对象）精确断言单个 `<REDACTED>` 占位符、换行原样、周围诊断与 count/flag 结构保留、零头尾/体/短末行残留并幂等。既有测试期望零变更，无需适配旧断言；旧副本红基线 9/10（新增 1 条红）→ 同步后定向 10/10 绿；REQ-07 新增验收项 13 与一条绑定；全套门禁经 `suite-lock.mjs` 串行执行通过；证据与门禁日志见 `artifacts/self-check-204/fix-228c/`（不入 Git）。
+
 ### 派单 224-C（224-M 正式母版续同步、默认遮蔽收紧回归；仅推 `origin dev`，版本保持 `0.7.5`，不改 main/tag、不跑 release、不装机）
 
 - 经 `node scripts/sync-gates.mjs --apply --repos session-workbench,remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator,paseo-island-reporter` 仅同步本批五仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `615c3dcf…`）与 `tests/fixtures/path-redaction-vectors.json`（475 条，SHA-256 `728c3557…`）逐字节对齐 224-M 正式母版；**当前状态向量计数 475 条**（原 444 条及更早历史条目数字保持原样）。224-M 将邮箱脱敏改为默认遮蔽、仅保留三类整域名例外（80 项未委派资源扩展名；数字密度资源名；预发布标识均为纯数字/字母数字混合/14 个未委派预发布词的完整版本号），并新增 `emailPlaceholder` 回调能力；本仓 `server/sanitize.ts` 仍只经共享模块并使用默认字符串占位符 `<REDACTED_EMAIL>`，无生产代码改动。

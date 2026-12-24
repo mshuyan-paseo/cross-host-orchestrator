@@ -253,3 +253,65 @@ test('224-M CHO: asset extensions, numeric-density resources, complete versions 
     assert.deepEqual(sanitizeArchiveWarning(warning), warning, `224-M sanitizeArchiveWarning idempotent on ${input}`);
   }
 });
+
+// 派单 228-M（PEM 私钥整块脱敏）：合成假 PEM（非真实密钥），末行 LU07IE5PVCA= 不足 32 字；
+// 闭合块含头/体/末行/尾整体替换为单个 <REDACTED>，CRLF 原样保留，未闭合截断态 fail-closed。
+// CHO 诊断与归档 warning 出口只经共享母版且精确幂等。
+const PEM_CLOSED_228M = [
+  'key dump follows:',
+  '-----BEGIN PRIVATE KEY-----',
+  'U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg',
+  'LU07IE5PVCA=',
+  '-----END PRIVATE KEY-----',
+  'after kept',
+].join('\n');
+const PEM_RSA_CRLF_228M = [
+  'win log line',
+  '-----BEGIN RSA PRIVATE KEY-----',
+  'U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg',
+  'LU07IE5PVCA=',
+  '-----END RSA PRIVATE KEY-----',
+  'next kept',
+].join('\r\n');
+const PEM_UNCLOSED_228M = [
+  'upload interrupted: -----BEGIN RSA PRIVATE KEY-----',
+  'U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg',
+  'LU07IE5PVCA=',
+].join('\n');
+
+test('228-M CHO: sanitizeErrorText and sanitizeArchiveWarning mask whole PEM private-key blocks including short final lines and truncated tails', () => {
+  const expectedClosed = 'key dump follows:\n<REDACTED>\nafter kept';
+  const expectedCrlf = 'win log line\r\n<REDACTED>\r\nnext kept';
+  const expectedUnclosed = 'upload interrupted: <REDACTED>';
+  const leakTokens = ['-----BEGIN', '-----END', 'PRIVATE KEY', 'Proc-Type', 'DEK-Info', 'U3ludGhldGlj', 'LU07IE5PVCA='];
+  for (const [label, input, expected] of [
+    ['closed multiline', PEM_CLOSED_228M, expectedClosed],
+    ['closed CRLF RSA', PEM_RSA_CRLF_228M, expectedCrlf],
+    ['unclosed truncated RSA', PEM_UNCLOSED_228M, expectedUnclosed],
+  ]) {
+    assert.equal(sanitizeErrorText(input), expected, `228-M ${label}: sanitizeErrorText(string) exact output`);
+    assert.equal(sanitizeErrorText(new Error(input)), expected, `228-M ${label}: sanitizeErrorText(Error) exact output`);
+    assert.ok(expected.length <= 200, `228-M ${label}: bounded within 200`);
+    for (const token of leakTokens) {
+      assert.ok(!expected.includes(token), `228-M ${label}: must not leak ${token}: ${expected}`);
+    }
+    assert.equal(sanitizeErrorText(expected), expected, `228-M ${label}: sanitizeErrorText(string) idempotent`);
+    assert.equal(sanitizeErrorText(new Error(expected)), expected, `228-M ${label}: sanitizeErrorText(Error) idempotent`);
+  }
+  const warning = sanitizeArchiveWarning({
+    code: 'archive.blocked',
+    message: PEM_CLOSED_228M,
+    params: { detail: PEM_UNCLOSED_228M, nested: [PEM_RSA_CRLF_228M, { approval: PEM_CLOSED_228M, count: 2, flag: true }] },
+  });
+  const expectedWarning = {
+    code: 'archive.blocked',
+    message: expectedClosed,
+    params: { detail: expectedUnclosed, nested: [expectedCrlf, { approval: expectedClosed, count: 2, flag: true }] },
+  };
+  assert.deepEqual(warning, expectedWarning, '228-M sanitizeArchiveWarning exact recursive output');
+  const serialized = JSON.stringify(warning);
+  for (const token of leakTokens) {
+    assert.ok(!serialized.includes(token), `228-M archive warning must not leak ${token}: ${serialized}`);
+  }
+  assert.deepEqual(sanitizeArchiveWarning(warning), warning, '228-M sanitizeArchiveWarning idempotent');
+});
