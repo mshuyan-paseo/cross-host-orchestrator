@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+### 派单 218-B：阶段二终轮收敛 B 批——续同步 217-M 共享脱敏母版 + 连字符后缀/IDN/atext/引号本地部/CJK 尾词强回归（EMAIL-01；仅推 `origin dev`，版本保持 `0.7.5`）
+
+- 经 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 将 `shared/private-text-redaction.ts`（SHA-256 `dbf9a776…`）与 `tests/fixtures/path-redaction-vectors.json`（353 条向量）同步为 217-M 根治版；`server/sanitize.ts` 未改配置（`mode:"all"` + `redactEmails:true` + `<REDACTED_EMAIL>` + 严格 ≤200），不新增本地正则。
+- `tests/fix-215b-email-boundary.test.mjs` 追加两条 218-B 强回归：`sanitizeErrorText`（Error/字符串）与 `sanitizeArchiveWarning` 的 `message`/递归 `params` 对 `SMTP rejected alice@example.com-please` → `SMTP rejected <REDACTED_EMAIL>-please`、`alice@example.中国`/`alice&bob@example.com`/`"alice ops"@example.com` → `<REDACTED_EMAIL>`、`联系 alice@例子.公司失败` → `联系 <REDACTED_EMAIL>失败` 精确断言（保留尾词「失败」，结构字段 count/flag 原样）；`icon@2x.webp`、`left-pad@1.3.0-rc` 及句内形态原样可读不误遮。先红后绿证据与全套门禁日志见 `artifacts/self-check-204/fix-218b/`（不入 Git）。
+
 ### 派单 215-B：同步 213-M 共享脱敏母版 + 句末标点邮箱与 200 字边界强回归（EMAIL-01 / Z2-211-01/02/06；仅推 `origin dev`，版本保持 `0.7.5`）
 
-- 经 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 将 `shared/private-text-redaction.ts` 与 `tests/fixtures/path-redaction-vectors.json`（292 条向量）同步为 213-M 根治版；本仓诊断唯一门面 `server/sanitize.ts` 未改配置（`mode:"all"` + `redactEmails:true` + `<REDACTED_EMAIL>` + 严格 ≤200），不新增任何本地邮箱正则。
+- 经 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 将 `shared/private-text-redaction.ts` 与 `tests/fixtures/path-redaction-vectors.json`（353 条向量）同步为 213-M 根治版；本仓诊断唯一门面 `server/sanitize.ts` 未改配置（`mode:"all"` + `redactEmails:true` + `<REDACTED_EMAIL>` + 严格 ≤200），不新增任何本地邮箱正则。
 - 新增 `tests/fix-215b-email-boundary.test.mjs`：`sanitizeErrorText(new Error("SMTP rejected alice@example.com."))` 精确输出 `SMTP rejected <REDACTED_EMAIL>.`（保留句末句点），`sanitizeArchiveWarning` 的 `message` 与递归 `params`/嵌套对象/数组字符串同样整封遮蔽 `alice@example.com.`/`bob@example.com.` 且保留结构字段；对 `sanitizeErrorText`、`sanitizeArchiveWarning.message`、`params.detail`、嵌套 `summary`、数组项分别扫描 0–220 字前缀，断言输出严格 ≤200、末尾截断时仍零 `alice`/`example`/`@example` 明文或片段泄漏（红基线在旧共享母版上三个测试全部失败，修后全绿）。证据 `artifacts/self-check-204/fix-215b/`（不入 Git）。
 
 ### 派单 207-B：阶段二集中根治（CHO-01/02/03/04/05 + X-01 + 邮箱脱敏横扫；仅推 `origin dev`，版本号保持已发布 `0.7.5`，不改 main、不打 tag、不装机）

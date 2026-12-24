@@ -83,3 +83,55 @@ test('215-B CHO: sanitizeArchiveWarning message and recursive params scan 0–22
     assert.equal(warning.params.nested.list[2], null);
   }
 });
+
+// 派单 218-B：217-M 母版根治连字符后缀 / IDN / atext 特殊字符 / 带引号 local-part
+// 与 CJK TLD 尾词吞并；CHO 的诊断与归档 warning 出口保持 <REDACTED_EMAIL> 占位。
+const EMAIL_CASES_218B = [
+  ['SMTP rejected alice@example.com-please', 'SMTP rejected <REDACTED_EMAIL>-please', ['alice', 'example.com', 'example']],
+  ['alice@example.中国', '<REDACTED_EMAIL>', ['alice', 'example', '中国']],
+  ['alice&bob@example.com', '<REDACTED_EMAIL>', ['alice', 'bob', 'example.com', 'example', '&bob']],
+  ['"alice ops"@example.com', '<REDACTED_EMAIL>', ['alice', 'ops', 'example.com', 'example']],
+  ['联系 alice@例子.公司失败', '联系 <REDACTED_EMAIL>失败', ['alice', '例子', '公司']],
+];
+
+test('218-B CHO: sanitizeErrorText and sanitizeArchiveWarning mask hyphen-suffix, IDN, ampersand and quoted-local emails exactly', () => {
+  for (const [input, expected, forbidden] of EMAIL_CASES_218B) {
+    assert.equal(sanitizeErrorText(new Error(input)), expected, `sanitizeErrorText(Error) exact output for ${input}`);
+    assert.equal(sanitizeErrorText(input), expected, `sanitizeErrorText(string) exact output for ${input}`);
+    const warning = sanitizeArchiveWarning({
+      code: 'archive.blocked',
+      message: input,
+      params: { to: input, nested: [input, { approval: input, count: 2, flag: true }] },
+    });
+    assert.equal(warning.code, 'archive.blocked');
+    assert.equal(warning.message, expected, `sanitizeArchiveWarning.message exact output for ${input}`);
+    assert.equal(warning.params.to, expected, `sanitizeArchiveWarning.params.to exact output for ${input}`);
+    assert.equal(warning.params.nested[0], expected, `sanitizeArchiveWarning.params.nested[0] exact output for ${input}`);
+    assert.equal(warning.params.nested[1].approval, expected, `sanitizeArchiveWarning.params.nested[1].approval exact output for ${input}`);
+    assert.equal(warning.params.nested[1].count, 2);
+    assert.equal(warning.params.nested[1].flag, true);
+    for (const token of forbidden) {
+      assert.ok(!expected.toLowerCase().includes(token.toLowerCase()), `redacted output does not retain ${token}: ${expected}`);
+      assert.ok(!String(warning.message).toLowerCase().includes(token.toLowerCase()), `warning does not leak ${token}: ${warning.message}`);
+    }
+  }
+  const cjkTail = sanitizeErrorText(new Error('联系 alice@例子.公司失败'));
+  assert.equal(cjkTail, '联系 <REDACTED_EMAIL>失败', 'CJK TLD boundary keeps the trailing prose word 失败');
+  assert.ok(cjkTail.endsWith('失败'), 'the failure reason after the address is never swallowed');
+});
+
+test('218-B CHO: sanitizeErrorText and sanitizeArchiveWarning keep icon@2x.webp and left-pad@1.3.0-rc readable', () => {
+  for (const input of [
+    'icon@2x.webp',
+    'Cannot decode icon@2x.webp',
+    'left-pad@1.3.0-rc',
+    'Cannot resolve package left-pad@1.3.0-rc from registry',
+  ]) {
+    assert.equal(sanitizeErrorText(input), input, `sanitizeErrorText(string) keeps ${input}`);
+    assert.equal(sanitizeErrorText(new Error(input)), input, `sanitizeErrorText(Error) keeps ${input}`);
+    const warning = sanitizeArchiveWarning({ message: input, params: { detail: input, nested: [input] } });
+    assert.equal(warning.message, input, `sanitizeArchiveWarning.message keeps ${input}`);
+    assert.equal(warning.params.detail, input, `sanitizeArchiveWarning.params.detail keeps ${input}`);
+    assert.equal(warning.params.nested[0], input, `sanitizeArchiveWarning.params.nested[0] keeps ${input}`);
+  }
+});
