@@ -20,6 +20,14 @@ const baseValues = crossHostOrchestratorSettingsSchema.parse({
 /** v0.7.3（7dd15d4）派单前实测：ORCHESTRATOR_CORE_RULES 与 base 渲染后提示词字符数。 */
 const V073_CORE_CHARS = 15033;
 const V073_RENDERED_CHARS = 15314;
+/**
+ * 派单 207-B（CHO-03/04）获批的提示词校正实测：把本机 DSH 边界与 0.22.4 审批口径写准，
+ * 同时压缩第三节引言冗余措辞抵消新增字数。剔除 R50 单行后核心 15092 字符（较 v0.7.3 +59，
+ * 仍低于派单 166 既有 5% 上限 15096 字符 / 33184 字节），渲染 15373 字符（+59）。
+ */
+const DISPATCH_207B_CORE_CHARS = 15092;
+const DISPATCH_207B_RENDERED_CHARS = 15373;
+const DISPATCH_207B_MAX_CORE_CHARS = 15096;
 const BASE_RENDERED = buildCrossHostPrompt(baseValues);
 const SECTION_THREE = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
 /** 派单 188（R50 配套）唯一获批新增的单行；剔除它后，其余文本仍不得比 v0.7.3 更长。 */
@@ -78,18 +86,19 @@ test("R66 跨主机并行规则：删除/合并冲突的旧并行句，保留每
   assert.ok(SECTION_THREE.includes("难题升级写明换模型原因"), "保留难题升级换模型原因口径");
 });
 
-test("R66/R50 长度：剔除派单188批准的R50待确认卡片规则单行后，核心规则与基准渲染均不超过 v0.7.3 派单前实测；总长度恰为基线加该单行", () => {
+test("R66/R50/207B 长度：剔除派单188批准的R50待确认卡片规则单行后，核心规则与基准渲染等于派单207B获批实测值（较 v0.7.3 仅获批的 +59 字校正，仍不超派单166既有 15096 字上限）；总长度恰为该基线加 R50 单行", () => {
   assert.equal(V073_CORE_CHARS, 15033);
   assert.equal(V073_RENDERED_CHARS, 15314);
   const ruleLine = r50RuleLineOf(ORCHESTRATOR_CORE_RULES);
   assert.equal(r50RuleLineOf(BASE_RENDERED), ruleLine, "基准渲染携带同一条 R50 规则行");
   const coreWithoutR50 = withoutR50Rule(ORCHESTRATOR_CORE_RULES);
   const renderedWithoutR50 = withoutR50Rule(BASE_RENDERED);
-  assert.ok(coreWithoutR50.length <= V073_CORE_CHARS, `剔除 R50 单行后核心规则长度不得增加：${V073_CORE_CHARS} → ${coreWithoutR50.length}`);
-  assert.ok(renderedWithoutR50.length <= V073_RENDERED_CHARS, `剔除 R50 单行后渲染长度不得增加：${V073_RENDERED_CHARS} → ${renderedWithoutR50.length}`);
+  assert.ok(coreWithoutR50.length <= DISPATCH_207B_MAX_CORE_CHARS, `剔除 R50 单行后核心规则不得突破既有 5% 上限：${DISPATCH_207B_MAX_CORE_CHARS} → ${coreWithoutR50.length}`);
+  assert.equal(coreWithoutR50.length, DISPATCH_207B_CORE_CHARS, "核心规则等于派单207B校正后的获批实测长度（未借新规则继续膨胀）");
+  assert.equal(renderedWithoutR50.length, DISPATCH_207B_RENDERED_CHARS, "基准渲染等于派单207B校正后的获批实测长度");
   const addedChars = ruleLine.length + 1;
   assert.equal(ORCHESTRATOR_CORE_RULES.length, coreWithoutR50.length + addedChars, "总长度只允许增加 R50 规则单行及换行");
   assert.equal(BASE_RENDERED.length, renderedWithoutR50.length + addedChars, "渲染总长度只允许增加同一条 R50 规则单行及换行");
-  assert.equal(coreWithoutR50.length, V073_CORE_CHARS, "R66 的并行与压缩改写仍保持 v0.7.3 实测总长度不增不降");
-  assert.equal(renderedWithoutR50.length, V073_RENDERED_CHARS, "基准渲染剔除 R50 单行后仍为 v0.7.3 实测长度");
+  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, 59, "相对 v0.7.3 的净增仅限派单207B获批的 59 字");
+  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, 59, "基准渲染相对 v0.7.3 的净增同样仅 59 字");
 });

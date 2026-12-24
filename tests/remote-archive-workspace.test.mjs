@@ -322,14 +322,26 @@ test("a missing workspace (refresh null) reports clearly and never archives", as
   assert.equal(local.state.archiveCalls.length, 0);
 });
 
-test("an already archived workspace is reported idempotently", async () => {
-  const local = makeApi({ workspace: workspaceDescriptor({ archivedAt: "2026-12-20T00:00:00.000Z" }) });
+test("CHO-02: an already archived workspace is indistinguishable from a missing one because real 0.22.4 refresh returns null for active-only lists; report a clear structured not-active error and never claim success or re-archive", async () => {
+  // Real 0.22.4 contract: workspace.refresh() searches the active workspace list only, so an
+  // archived workspace returns null (the descriptor has no archivedAt field at all).
+  const local = makeApi({ workspace: null });
   const { context } = makeContext({ local });
   const result = await makeTool().execute({ workspaceId: "ws-target" }, context);
-  assert.equal(result.isError, undefined);
-  assert.equal(result.structuredContent.ok, true);
-  assert.equal(result.structuredContent.alreadyArchived, true);
-  assert.equal(result.structuredContent.archivedAt, "2026-12-20T00:00:00.000Z");
+  assert.equal(result.isError, true, "null refresh is an explicit error, never an alreadyArchived success");
+  assert.deepEqual(result.structuredContent, {
+    ok: false,
+    reason: "missing_or_archived",
+    serverId: "srv-self",
+    hostLabel: "controller",
+    workspaceId: "ws-target",
+  });
+  assert.match(result.text, /ws-target/);
+  assert.match(result.text, /不存在|已被归档|不在活跃/);
+  assert.match(result.text, /无法区分|可能/);
+  assert.doesNotMatch(result.text, /已归档成功|幂等成功/);
+  assert.equal("alreadyArchived" in result.structuredContent, false, "no unreachable alreadyArchived success promise");
+  assert.equal("archivedAt" in result.structuredContent, false, "the active-only refresh contract has no archivedAt to report");
   assert.equal(local.state.archiveCalls.length, 0);
 });
 
@@ -524,4 +536,7 @@ test("the tool description states the zero-active guard and the 25s default budg
   assert.match(tool.description, /活跃会话/);
   assert.match(tool.description, /25/);
   assert.match(tool.description, /force/);
+  assert.match(tool.description, /missing_or_archived/, "CHO-02: description explains the honest structured not-active result");
+  assert.match(tool.description, /无法区分/, "CHO-02: description no longer promises a distinguishable already-archived success");
+  assert.doesNotMatch(tool.description, /已归档均清晰回报|已归档幂等/);
 });

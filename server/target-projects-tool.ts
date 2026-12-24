@@ -129,7 +129,13 @@ async function listAllActiveWorkspaces(api: PaseoApiLike, deadline: QueryDeadlin
     }
     let result;
     try {
-      result = await deadline.race(api.workspaces.list({ page: { limit: workspacePageLimit, ...(cursor ? { cursor } : {}) } }));
+      // CHO-01: the real Paseo 0.22.4 host workspace-directory filter drops
+      // background workspaces unless the caller explicitly opts in. Request
+      // them so "全部活跃工作区" also covers active background workspaces.
+      result = await deadline.race(api.workspaces.list({
+        includeBackground: true,
+        page: { limit: workspacePageLimit, ...(cursor ? { cursor } : {}) },
+      }));
     } catch (err) {
       if (err instanceof QueryCancelled) {
         return { entries, warning: `查询已被宿主取消，工作区列表在第 ${page} 页后中止翻页，已停止向目标主机继续请求。` };
@@ -295,9 +301,10 @@ async function queryTarget(
     // ProjectListRequest has no page/cursor, so there is nothing to paginate).
     // workspaces.list() IS paginated (page.limit defaults to 200 server-side and the
     // response carries pageInfo.nextCursor/hasMore), so follow the cursor to collect
-    // every active workspace instead of silently dropping the tail. The fetch filter
-    // has no includeArchived flag in @getpaseo/client 0.22.2; archived workspaces are
-    // already excluded server-side, and archiving ones are skipped below.
+    // every active workspace instead of silently dropping the tail. The list request
+    // explicitly opts into includeBackground:true (CHO-01) because the real 0.22.4 host
+    // filters background workspaces by default; archived workspaces are excluded
+    // server-side, and archiving ones are skipped below.
     // A request that fails outright still fails the call at once; only a request that
     // has not answered when the budget runs out is handled as "not collected".
     const paging = listAllActiveWorkspaces(targetApi, deadline, abort);

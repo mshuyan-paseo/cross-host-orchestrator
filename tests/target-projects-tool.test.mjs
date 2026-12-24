@@ -8,7 +8,7 @@ function makeSettings(overrides = {}) {
 }
 
 function makeApi({ projects = [], workspaces = [], failProjects = false } = {}) {
-  const state = { disposed: 0 };
+  const state = { disposed: 0, workspaceListOptions: [] };
   return {
     state,
     api: {
@@ -19,11 +19,19 @@ function makeApi({ projects = [], workspaces = [], failProjects = false } = {}) 
         },
       },
       workspaces: {
-        list: async () => ({
-          requestId: "r",
-          entries: workspaces,
-          pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
-        }),
+        // Faithful to the real Paseo 0.22.4 host workspace-directory filter:
+        // background workspaces are omitted by default unless the caller asks
+        // for them via includeBackground: true (top-level or filter).
+        list: async (options = {}) => {
+          state.workspaceListOptions.push(JSON.parse(JSON.stringify(options ?? {})));
+          const includeBackground = options?.includeBackground === true || options?.filter?.includeBackground === true;
+          const visible = includeBackground ? workspaces : workspaces.filter((entry) => entry.background !== true);
+          return {
+            requestId: "r",
+            entries: visible,
+            pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+          };
+        },
       },
       dispose: async () => {
         state.disposed += 1;
@@ -190,6 +198,40 @@ test("internal and archiving workspaces are excluded from active lists", async (
   const result = await tool.execute({}, context);
   const active = result.structuredContent.projects[0].activeWorkspaces;
   assert.deepEqual(active.map((w) => w.workspaceId), ["ws-1"]);
+});
+
+test("CHO-01 background workspaces: the double filters background entries like the real host and list_target_projects explicitly requests includeBackground: true", async () => {
+  const local = makeApi({
+    projects: [project()],
+    workspaces: [
+      workspace(),
+      workspace({ id: "ws-bg", background: true, title: "后台活跃工作区" }),
+      workspace({ id: "ws-bg-archiving", background: true, archivingAt: "2026-12-24T00:00:00.000Z" }),
+    ],
+  });
+  const remote = makeApi({
+    projects: [project({ projectId: "p-remote", projectRootPath: "E:\\repo" })],
+    workspaces: [
+      workspace({ id: "ws-remote", projectId: "p-remote", workspaceDirectory: "E:\\repo" }),
+      workspace({ id: "ws-remote-bg", projectId: "p-remote", workspaceDirectory: "E:\\repo-bg", background: true, title: "远端后台活跃工作区" }),
+    ],
+  });
+  const { context } = makeContext({ local, hosts: [hostEntry()], remotes: { "srv-remote": remote } });
+  const tool = makeTool(makeSettings());
+
+  const localResult = await tool.execute({}, context);
+  assert.equal(localResult.isError, undefined);
+  assert.deepEqual(localResult.structuredContent.projects[0].activeWorkspaces.map((w) => w.workspaceId), ["ws-1", "ws-bg"], "local active background workspace is listed; internal/archiving exclusions stay intact");
+  assert.equal(localResult.structuredContent.projectlessWorkspaces.length, 0);
+  assert.equal(local.state.workspaceListOptions.length, 1);
+  assert.equal(local.state.workspaceListOptions[0].includeBackground, true, "local list request explicitly passes includeBackground: true");
+
+  const remoteResult = await tool.execute({ serverId: "srv-remote" }, context);
+  assert.equal(remoteResult.isError, undefined);
+  assert.deepEqual(remoteResult.structuredContent.projects[0].activeWorkspaces.map((w) => w.workspaceId), ["ws-remote", "ws-remote-bg"], "remote active background workspace is listed through the same path");
+  assert.equal(remote.state.workspaceListOptions.length, 1);
+  assert.equal(remote.state.workspaceListOptions[0].includeBackground, true, "remote list request explicitly passes includeBackground: true");
+  assert.equal(remote.state.disposed, 1);
 });
 
 test("workspace title and cwd fall back sensibly", async () => {

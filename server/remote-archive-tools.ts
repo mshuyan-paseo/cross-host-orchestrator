@@ -46,13 +46,14 @@ type AgentRefetchLike = Awaited<ReturnType<AgentHandleLike["refresh"]>>;
 type AgentListEntryLike = Awaited<ReturnType<PaseoApiLike["agents"]["list"]>>["entries"][number];
 type WorkspaceHandleLike = ReturnType<PaseoApiLike["workspaces"]["ref"]>;
 /**
- * The 0.22.2 workspace descriptor does not type `archivedAt` (archived workspaces are
- * excluded from listings server-side); the optional widening keeps tolerating a descriptor
- * that carries it as parsing defense, preserving every other field's SDK shape.
+ * CHO-02: real Paseo 0.22.4 `workspaces.ref(id).refresh()` looks the id up in
+ * the ACTIVE workspace list only and returns `PaseoWorkspace | null`. An
+ * archived workspace therefore returns null, and the protocol descriptor
+ * (`WorkspaceDescriptorPayload`) has no `archivedAt` field (only `archivingAt`).
+ * There is no observable "already archived" snapshot to branch on: null means
+ * "not in the active list" (missing OR already archived — indistinguishable).
  */
-type WorkspaceSnapshotLike = NonNullable<Awaited<ReturnType<WorkspaceHandleLike["refresh"]>>> & {
-  archivedAt?: string | null;
-};
+type WorkspaceSnapshotLike = NonNullable<Awaited<ReturnType<WorkspaceHandleLike["refresh"]>>>;
 
 interface ActiveAgentSummary {
   id: string;
@@ -264,7 +265,7 @@ export function createArchiveRemoteWorkspaceTool({ timeoutMs = defaultArchiveTim
     name: "archive_remote_workspace",
     title: "软归档本机或远端工作区",
     description:
-      "软归档本机或指定在线远端主机上的一个工作区（仅软删除，local 隔离不删本地磁盘目录）。归档前先全分页实时核查该工作区活跃会话数（includeArchived: false、includeBackground: true）：活跃会话数 > 0 一律拒绝并附会话清单，无论 force 为何值均不可绕过；任何分页截断、重复游标、超时或请求报错一律 fail-closed 放弃归档。默认 force: false：worktree 有未提交改动等 warnings 阻断或返回 error 时如实回报完整结构化结果，绝不自动改用 force: true 重试；force: true 仅在调用方显式传入时透传。工作区不存在或已归档均清晰回报。整次调用共享一个时间预算（默认 25 秒，严格低于宿主 30 秒 RPC 上限），超时或宿主取消即止并释放远端连接。",
+      "软归档本机或指定在线远端主机上的一个工作区（仅软删除，local 隔离不删本地磁盘目录）。归档前先全分页实时核查该工作区活跃会话数（includeArchived: false、includeBackground: true）：活跃会话数 > 0 一律拒绝并附会话清单，无论 force 为何值均不可绕过；任何分页截断、重复游标、超时或请求报错一律 fail-closed 放弃归档。默认 force: false：worktree 有未提交改动等 warnings 阻断或返回 error 时如实回报完整结构化结果，绝不自动改用 force: true 重试；force: true 仅在调用方显式传入时透传。真实 Paseo 0.22.4 公开 SDK 的 workspaces.ref().refresh() 只查活跃工作区列表：返回空表示目标不在活跃列表（不存在或已被归档，两者无法区分），工具以 ok:false / reason:missing_or_archived 的结构化错误清晰回报，绝不误报已归档成功、也不自动重发归档。整次调用共享一个时间预算（默认 25 秒，严格低于宿主 30 秒 RPC 上限），超时或宿主取消即止并释放远端连接。",
     input: z.object({
       serverId: z.string().trim().min(1).optional(),
       workspaceId: z.string().trim().min(1),
@@ -290,21 +291,22 @@ export function createArchiveRemoteWorkspaceTool({ timeoutMs = defaultArchiveTim
         }
         const workspace: WorkspaceSnapshotLike | null = await deadline.race(targetApi.workspaces.ref(input.workspaceId).refresh());
         if (!workspace) {
-          return {
-            isError: true,
-            text: `目标工作区 "${input.workspaceId}" 在主机 "${hostLabel}" (${resolvedServerId}) 上不存在或未返回（可能已被归档删除）。请用 list_workspaces 核对 workspaceId，不要猜测。`,
-          };
-        }
-        if (workspace.archivedAt != null) {
+          // CHO-02: real 0.22.4 refresh() returns null for archived workspaces too
+          // (active-only lookup; the protocol has no archivedAt and the descriptor
+          // cannot distinguish archived from missing). Report the honest structured
+          // not-active error; never promise an unreachable alreadyArchived success.
           const payload = {
-            ok: true,
-            alreadyArchived: true,
-            archivedAt: workspace.archivedAt,
+            ok: false,
+            reason: "missing_or_archived",
             serverId: resolvedServerId,
             hostLabel,
             workspaceId: input.workspaceId,
           };
-          return { text: JSON.stringify(payload, null, 2), structuredContent: payload };
+          return {
+            isError: true,
+            text: `目标工作区 "${input.workspaceId}" 不在主机 "${hostLabel}" (${resolvedServerId}) 的活跃工作区列表中，可能不存在或已被归档（公开 SDK 的 refresh 只查询活跃工作区，两者无法区分）。请用 list_workspaces 核实该 workspaceId 与归档状态，不要猜测或盲目重试归档。`,
+            structuredContent: payload,
+          };
         }
         const forced = input.force === true;
         const outcome = await deadline.race(targetApi.workspaces.archive(input.workspaceId, { force: forced }));

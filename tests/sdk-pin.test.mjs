@@ -9,17 +9,17 @@ import { test } from "node:test";
  *   （不再硬编码插件版本：待验收开发阶段为 0.7.4，release.mjs 发版提交为 0.7.5）；
  * - package.json 的 @getpaseo/plugin 精确对齐 0.22.4；
  * - package-lock.json 根声明与 @getpaseo/{plugin,client,protocol,relay} 四个包同步 0.22.4，不引入 zod-aot；
- * - paseo-plugin.json 的 requirements.paseo 保持 >=0.22.2；
+ * - paseo-plugin.json 的 requirements.paseo 为 >=0.22.4（派单 207-B / X-01 随四机稳定 0.22.4 抬升）；
  * - node_modules 实际安装的 SDK 版本等于声明 pin。
  */
 
 const readJson = (relativePath) => JSON.parse(readFileSync(new URL(relativePath, import.meta.url), "utf8"));
 const SDK_PIN = "0.22.4";
-const PASEO_FLOOR = ">=0.22.2";
+const PASEO_FLOOR = ">=0.22.4";
 const GETPASEO_PACKAGES = ["plugin", "client", "protocol", "relay"];
 const STABLE_SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 
-test("派单188/192 SDK pin: package.json/lock/paseo-plugin.json 版本一致且为合法 semver，精确锁定 @getpaseo/plugin 0.22.4，requirements.paseo 保持 >=0.22.2", () => {
+test("派单188/192/207B SDK pin: package.json/lock/paseo-plugin.json 版本一致且为合法 semver，精确锁定 @getpaseo/plugin 0.22.4，requirements.paseo 为 >=0.22.4", () => {
   const pkg = readJson("../package.json");
   const lock = readJson("../package-lock.json");
   const manifest = readJson("../paseo-plugin.json");
@@ -33,7 +33,7 @@ test("派单188/192 SDK pin: package.json/lock/paseo-plugin.json 版本一致且
   );
   assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], SDK_PIN, "devDependency 精确锁定 @getpaseo/plugin 0.22.4");
   assert.equal(pkg.dependencies?.["@getpaseo/plugin"], undefined, "不把 @getpaseo/plugin 挪进运行时 dependencies");
-  assert.equal(manifest.requirements?.paseo, PASEO_FLOOR, "清单 requirements.paseo 保持 >=0.22.2");
+  assert.equal(manifest.requirements?.paseo, PASEO_FLOOR, "清单 requirements.paseo 为 >=0.22.4（与共享母版 REQUIRED_PASEO 一致）");
 });
 
 test("派单188/192 SDK lock: package-lock.json 根声明与四个 @getpaseo 包同步 0.22.4，且未引入 zod-aot", () => {

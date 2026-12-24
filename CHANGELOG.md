@@ -1,8 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### 派单 207-B：阶段二集中根治（CHO-01/02/03/04/05 + X-01 + 邮箱脱敏横扫；仅推 `origin dev`，版本号保持已发布 `0.7.5`，不改 main、不打 tag、不装机）
+
+- **CHO-01（必修）`list_target_projects` 漏列活跃后台工作区**：真实 Paseo 0.22.4 宿主 `workspace-directory` 默认过滤 `background: true` 工作区，`server/target-projects-tool.ts` 的分页 `workspaces.list` 现显式传 `includeBackground: true`，保留分页、预算、取消与 projectless 上游边界。先改忠实替身 `tests/target-projects-tool.test.mjs#makeApi` 按真实规则默认过滤 background（仅显式请求时返回）并加本机+远端活跃后台工作区回归：旧代码 39 项中 1 红（漏列 `ws-bg`，`artifacts/self-check-204/fix-207b/logs/cho01-red-unit.log`）→ 修复后 39/39 绿（`cho01-green-unit.log`）。
+- **CHO-02（建议）`archive_remote_workspace` 不可达的 `archivedAt` 分支**：按真实 0.22.4 公开 SDK 契约（`workspace.refresh()` 只查活跃列表，已归档/缺失均为 `null`；协议描述符只有 `archivingAt`，无 `archivedAt`）删除不可达的“已归档幂等成功”分支与类型加宽；`refresh` 返回空时以 `isError: true` + `structuredContent { ok:false, reason:"missing_or_archived", serverId, hostLabel, workspaceId }` 清晰回报“不在活跃列表、可能不存在或已归档、无法区分”，绝不误报成功或自动重发归档。忠实测试替身以 `workspace: null`（真实返回）替代伪造 `archivedAt`；同步工具描述与 `REQUIREMENTS.md` REQ-07。旧代码红：`artifacts/self-check-204/fix-207b/logs/cho02-red-unit.log`（缺结构化 not-active 结果）→ 修复后 `cho02-green-unit.log` 25/25 绿。
+- **CHO-03（建议）共注入本机/远程边界**：`shared/prompt.ts` 第三节引言与并行规则精炼限定——`create_agent` 派单与“不设同时进行数量上限”规则只适用于远程目标或非 `dsh-orchestrator` 管理的执行；控制器本机用 DSH 时交本机 `dsh_dispatch`/`dsh_followup` 及其真实程序并发预算管理，消除与 dsh-orchestrator 共注入时绕开作业记账/与程序并发预算冲突的矛盾。新增 `tests/prompt-boundary-207b.test.mjs` 对抗断言并绑定 REQ-10。
+- **CHO-04（可选）0.22.4 权限口径**：`shared/prompt.ts` 将过时的“Paseo 0.22.2 公开 SDK 尚未覆盖远程审批”改为真实口径——0.22.4 公开 SDK 已提供 `respondToPermission`，但本插件当前未暴露远程审批工具，仍走 CLI 回退；单独中断与模式切换公开句柄仍未覆盖，CLI 命令与 `--host` 约束保留。同步 `REQUIREMENTS.md` REQ-07/08/10 现时态与测试绑定。
+- **提示词长度护栏**：不放松既有 5% 上限（`tests/model-escalation.test.mjs` 原基线/上限 15096 字符、33184 字节不变）；通过压缩第三节引言冗余措辞抵消新增内容，剔除 R50 单行后 `ORCHESTRATOR_CORE_RULES` 15092 字符（33052 字节）、基准渲染 15373 字符，较 v0.7.3 仅净增派单 207-B 获批的 59 字，仍低于 15096/15391 字符上限；并行规则正文 149 字（≤150）。`tests/requirement-order-prompt.test.mjs` 同步为获批实测基线 +59，其余 `prompt-render`/`model-escalation`/`remote-archive-prompt`/`deepseek-order`/`r50-subagent-card-rule`/`server-hook` 全部保持绿（`artifacts/self-check-204/fix-207b/logs/cho03-04-green-unit.log`）。
+- **CHO-05 / X-01**：修正已发布 `v0.7.5` 的 CHANGELOG 标题中“待验收发版、不改版本号”的残留为历史事实说明；`paseo-plugin.json` 的 `requirements.paseo` 由 `>=0.22.2` 抬升至 `>=0.22.4`（与共享母版一致），`tests/sdk-pin.test.mjs` 同步锁定；经 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 同步门禁模板。版本号保持 `0.7.5`，仅推 `origin dev`。
+- **邮箱脱敏横扫**：全仓诊断出口唯一经 `server/sanitize.ts`（`describeError`/`redactSecrets`/`redactEmails`/`sanitizeErrorText`/`sanitizeArchiveWarning` 递归 message+params）委托共享模块并启用 `redactEmails: true` → `<REDACTED_EMAIL>`，无裸 `console`/直写出口旁路；`tests/sanitize.test.mjs` 新增“CHO-05 / 207-B email sweep”断言覆盖全部漏斗、结构化告警嵌套字段与 200 字截断边界，普通邮箱无明文/局部泄漏（13/13 绿）。全部完整门禁与真实浏览器日志见 `artifacts/self-check-204/fix-207b/logs/`。
+
 ### v0.7.5（2026-12-24）
 
-#### 派单 188 / R50 配套（主控提示词待确认卡片分工硬约束 + Paseo 0.22.4 SDK 对齐；独占分支 feat/r50-subagent-card-rule，待验收发版 v0.7.5，不改版本号、不合并、不打 tag、不安装主机）
+#### 派单 188 / R50 配套（主控提示词待确认卡片分工硬约束 + Paseo 0.22.4 SDK 对齐；开发提交当时未发版，随后由派单 192 发布 v0.7.5，保留历史事实）
 
 - 提示词（新增 REQ-11）：`shared/prompt.ts` 第五节「分工与子 agent」新增第 6 条「待确认卡片分工（硬性约束）」单行 306 字符——**严禁子会话直接向用户弹出待确认卡片**（服务端已程序级硬拦截，子会话调用必被拒）；执行会话/子会话遇到需要拍板、补充信息或歧义的问题，一律停手向父会话/主控汇报；主控收到上报后，属于权限和事实范围内能自行判断的直接代答推进，确需用户拍板的再由主控在**顶层主会话**调用确认卡片工具 `request_user_choices`（统一进入「待确认 · N」胶囊，单选/多选/纯问答合一）；发卡后若有不依赖用户回复的其他任务可继续并行推进，无需干等；用户已在聊天直接答复或问题过时，调用 `resolve_user_choices` 按 `cardId` 撤回。工具名与子会话程序级硬拦截按 `session-workbench` R50 分支 `origin/feat/r50-pending-choices-capsule` `99b1088`（`shared/choices.ts`、`server/choices/agent-tools.ts`）只读核验；本仓只注入提示词规则，不改运行时、工具、设置。
 - SDK 对齐：`package.json` devDependency `@getpaseo/plugin` 由 `0.22.3` 精确升至 `0.22.4`，`npm install --no-audit --no-fund` 同步 `package-lock.json`，仅 `@getpaseo/{plugin,client,protocol,relay}` 四个包的版本/解析地址/完整性及根声明变化（4 packages changed，无其他依赖漂移，不引入 `zod-aot`）；插件自身 `version` 保持 `0.7.4`，`paseo-plugin.json.requirements.paseo` 保持 `>=0.22.2`。与 0.22.3 实测对比：`@getpaseo/plugin` 仅 `dist/server/lifecycle.d.ts`（`PluginCommandRunRequest.purpose` 新增 `"port"` 及 `command`/`wrap` 注释）与包版本变化，运行时 JS 未变，本仓不消费该命令运行钩子；`@getpaseo/client`、`@getpaseo/protocol`、`@getpaseo/relay` 的上游变化不被本仓源码直接导入。本机宿主 `D:\software\Paseo\resources\app.asar` 内 `@getpaseo/server` 实测 `0.22.4`。
