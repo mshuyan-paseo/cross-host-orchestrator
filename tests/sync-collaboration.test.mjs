@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { test, beforeEach } from "node:test";
-import { writeFile, readFile, mkdir, rm, readdir } from "node:fs/promises";
+import { test, beforeEach, afterEach } from "node:test";
+import { writeFile, readFile, mkdir, rm, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
@@ -19,6 +19,19 @@ beforeEach(async () => {
   sourcePath = path.join(tempDir, "COLLABORATION.md");
   paseoHome = path.join(tempDir, ".paseo");
   await mkdir(paseoHome, { recursive: true });
+});
+
+afterEach(async () => {
+  const dir = tempDir;
+  tempDir = undefined;
+  if (!dir) return;
+  // 219-Z1-03：只清理本用例刚创建的那一个目录；rm 抛错或目录仍存在都必须让用例失败。
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  await assert.rejects(
+    stat(dir),
+    (error) => error?.code === "ENOENT",
+    `临时目录清理失败：用例结束后仍存在 ${dir}`,
+  );
 });
 
 test("first update creates backup and keeps other fields", async () => {

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### 派单 220-B 阶段二（220-M 定稿母版同步与五类边界回归；仅推 `origin dev`，版本保持 `0.7.5`，不改 main/tag、不跑 release、不装机）
+
+- 经 `node scripts/sync-gates.mjs --apply --repos session-workbench,paseo-island-reporter,remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator` 仅同步本批五仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `f165b1e5…`）与 `tests/fixtures/path-redaction-vectors.json`（444 条，SHA-256 `a711ddcb…`）逐字节对齐定稿 220-M 母版；**当前状态向量计数 444 条**（215/217/218 历史条目数字保持原样）。
+- `tests/fix-215b-email-boundary.test.mjs` 追加两条 220-M 强回归，经真实生产出口 `sanitizeErrorText`（Error/string）与 `sanitizeArchiveWarning`（message/递归 params）精确断言并幂等：引号内含 @ 的 `"alice@example.com"@example.org` 整封遮为 `<REDACTED_EMAIL>`（不再泄露 `@example.org`）；域字面量 `user@[192.168.1.1]` 整封遮蔽；新增已委派中文 TLD `alice@example.网站优化` → `<REDACTED_EMAIL>优化` 保留尾词「优化」；真实 `.mov` 后缀 `alice@example.mov` 遮蔽；资源名 `clip@2x.mov` 原样保留不误遮。旧副本红基线 5/7（新增两条全红）→ 同步后定向 7/7 绿。REQ-07 新增验收项 11 与两条测试绑定；全套门禁经 `suite-lock.mjs` 串行执行通过；先红后绿证据与门禁日志见 `artifacts/self-check-204/fix-220b/stage2/`（不入 Git）。
+
+### 派单 220-B（阶段一：219-Z1-03/05 测试清理与文档更正；仅推 `origin dev`，版本保持 `0.7.5`；阶段一按要求不提交、不推送、不跑全套门禁）
+
+- **219-Z1-03 测试夹具自清理**：`tests/sync-collaboration.test.mjs` 新增 `afterEach`，每个用例结束只清理自己创建的那个 `%TEMP%` 下 `sync-test-*` 目录：`await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })` 后用 `assert.rejects(stat(dir), error.code === "ENOENT")` 确认目录确已消失；删除抛错或目录残留都会令该用例失败，绝不吞错。旧代码红基线：`node --test tests/sync-collaboration.test.mjs` 13/13 通过但 `%TEMP%` 新增恰 13 个 `sync-test-*` 目录（历史 2300→2313，精确清单见 `artifacts/self-check-204/fix-220b/red-run-new-dirs.json`）；修复后同命令 13/13 通过、exit 0，运行前后快照新增/消失均 0，`sync-test-*` 仍 2300。负向验证（仅在日志目录副本注入 `rm` 确定性拒绝）13/13 全红、exit 1，失败均为清理错误。红基线与负向验证自建的目录均按各自精确清单清理；历史约 2300 个 `sync-test-*` 目录一律未删除。同类横扫确认本仓其余含 `mkdtemp`/`tmpdir()` 的测试夹具在 `t.after` 中 `await rm`，无其他泄漏或有意保留的 `%TEMP%` 证据目录。证据见 `artifacts/self-check-204/fix-220b/`（不入 Git）。
+- **219-Z1-05 历史计数更正**：按 `HEAD^` 原文把 `CHANGELOG.md` 派单 215-B 条与 `REQUIREMENTS.md` REQ-07 验收项 9、需求变更记录派单 215-B 条目中的向量数由 353 恢复为当时真实的 292；218-B/217-M 历史条目保持 353（派单 220-B 阶段二已同步 220-M 定稿母版，当前状态向量为 444 条）。
+- **需求档案结构（220-B 补充）**：`REQUIREMENTS.md` 中误置在 `## 需求变更记录` 标题之前的 218-B 变更记录移回标题之后，REQ-07 第 10 条编号验收项移回 `- 验证级别` 之前；只移动整行、不改写任何内容，移动前后每文件物理行排序多重集完全相等；`check-requirements` 与 `check-docs` 复跑 PASS。
+
 ### 派单 218-B：阶段二终轮收敛 B 批——续同步 217-M 共享脱敏母版 + 连字符后缀/IDN/atext/引号本地部/CJK 尾词强回归（EMAIL-01；仅推 `origin dev`，版本保持 `0.7.5`）
 
 - 经 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 将 `shared/private-text-redaction.ts`（SHA-256 `dbf9a776…`）与 `tests/fixtures/path-redaction-vectors.json`（353 条向量）同步为 217-M 根治版；`server/sanitize.ts` 未改配置（`mode:"all"` + `redactEmails:true` + `<REDACTED_EMAIL>` + 严格 ≤200），不新增本地正则。
@@ -9,7 +20,7 @@
 
 ### 派单 215-B：同步 213-M 共享脱敏母版 + 句末标点邮箱与 200 字边界强回归（EMAIL-01 / Z2-211-01/02/06；仅推 `origin dev`，版本保持 `0.7.5`）
 
-- 经 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 将 `shared/private-text-redaction.ts` 与 `tests/fixtures/path-redaction-vectors.json`（353 条向量）同步为 213-M 根治版；本仓诊断唯一门面 `server/sanitize.ts` 未改配置（`mode:"all"` + `redactEmails:true` + `<REDACTED_EMAIL>` + 严格 ≤200），不新增任何本地邮箱正则。
+- 经 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 将 `shared/private-text-redaction.ts` 与 `tests/fixtures/path-redaction-vectors.json`（292 条向量）同步为 213-M 根治版；本仓诊断唯一门面 `server/sanitize.ts` 未改配置（`mode:"all"` + `redactEmails:true` + `<REDACTED_EMAIL>` + 严格 ≤200），不新增任何本地邮箱正则。
 - 新增 `tests/fix-215b-email-boundary.test.mjs`：`sanitizeErrorText(new Error("SMTP rejected alice@example.com."))` 精确输出 `SMTP rejected <REDACTED_EMAIL>.`（保留句末句点），`sanitizeArchiveWarning` 的 `message` 与递归 `params`/嵌套对象/数组字符串同样整封遮蔽 `alice@example.com.`/`bob@example.com.` 且保留结构字段；对 `sanitizeErrorText`、`sanitizeArchiveWarning.message`、`params.detail`、嵌套 `summary`、数组项分别扫描 0–220 字前缀，断言输出严格 ≤200、末尾截断时仍零 `alice`/`example`/`@example` 明文或片段泄漏（红基线在旧共享母版上三个测试全部失败，修后全绿）。证据 `artifacts/self-check-204/fix-215b/`（不入 Git）。
 
 ### 派单 207-B：阶段二集中根治（CHO-01/02/03/04/05 + X-01 + 邮箱脱敏横扫；仅推 `origin dev`，版本号保持已发布 `0.7.5`，不改 main、不打 tag、不装机）

@@ -135,3 +135,53 @@ test('218-B CHO: sanitizeErrorText and sanitizeArchiveWarning keep icon@2x.webp 
     assert.equal(warning.params.nested[0], input, `sanitizeArchiveWarning.params.nested[0] keeps ${input}`);
   }
 });
+
+// 派单 220-B 阶段二（220-M 定稿母版）：引号内含 @ 本地部、RFC 域字面量、新增已委派中文 TLD 尾词保留、
+// 真实 .mov TLD 与 @2x 资源乘数区分；CHO 诊断与归档 warning 出口保持 <REDACTED_EMAIL> 占位并精确幂等。
+const EMAIL_CASES_220M = [
+  ['"alice@example.com"@example.org', '<REDACTED_EMAIL>'],
+  ['user@[192.168.1.1]', '<REDACTED_EMAIL>'],
+  ['alice@example.网站优化', '<REDACTED_EMAIL>优化'],
+  ['alice@example.mov', '<REDACTED_EMAIL>'],
+];
+const expectedArchiveWarning220M = (expected) => ({
+  code: 'archive.blocked',
+  message: expected,
+  params: { to: expected, nested: [expected, { approval: expected, count: 2, flag: true }] },
+});
+
+test('220-M CHO: sanitizeErrorText and sanitizeArchiveWarning mask quoted-at, domain-literal, new CJK TLD suffix and real .mov TLD exactly and idempotently', () => {
+  for (const [input, expected] of EMAIL_CASES_220M) {
+    assert.equal(sanitizeErrorText(new Error(input)), expected, `220-M sanitizeErrorText(Error) exact output for ${input}`);
+    assert.equal(sanitizeErrorText(input), expected, `220-M sanitizeErrorText(string) exact output for ${input}`);
+    const warning = sanitizeArchiveWarning({
+      code: 'archive.blocked',
+      message: input,
+      params: { to: input, nested: [input, { approval: input, count: 2, flag: true }] },
+    });
+    const expectedWarning = expectedArchiveWarning220M(expected);
+    assert.deepEqual(warning, expectedWarning, `220-M sanitizeArchiveWarning exact recursive output for ${input}`);
+    assert.equal(sanitizeErrorText(expected), expected, `220-M sanitizeErrorText(string) idempotent for ${input}`);
+    assert.equal(sanitizeErrorText(new Error(expected)), expected, `220-M sanitizeErrorText(Error) idempotent for ${input}`);
+    assert.deepEqual(sanitizeArchiveWarning(expectedWarning), expectedWarning, `220-M sanitizeArchiveWarning idempotent for ${input}`);
+  }
+  assert.equal(sanitizeErrorText('alice@example.网站优化'), '<REDACTED_EMAIL>优化', '220-M new delegated CJK TLD .网站 keeps trailing prose word 优化');
+  assert.ok(sanitizeErrorText('alice@example.网站优化').endsWith('优化'), '220-M reason word after .网站 is never swallowed');
+});
+
+test('220-M CHO: clip@2x.mov resource name stays verbatim and idempotent through sanitizeErrorText and sanitizeArchiveWarning', () => {
+  const asset = 'clip@2x.mov';
+  assert.equal(sanitizeErrorText(asset), asset, '220-M sanitizeErrorText(string) keeps clip@2x.mov verbatim');
+  assert.equal(sanitizeErrorText(new Error(asset)), asset, '220-M sanitizeErrorText(Error) keeps clip@2x.mov verbatim');
+  const expectedWarning = expectedArchiveWarning220M(asset);
+  const warning = sanitizeArchiveWarning({
+    code: 'archive.blocked',
+    message: asset,
+    params: { to: asset, nested: [asset, { approval: asset, count: 2, flag: true }] },
+  });
+  assert.deepEqual(warning, expectedWarning, '220-M sanitizeArchiveWarning keeps clip@2x.mov verbatim in message and recursive params');
+  assert.equal(sanitizeErrorText(asset), asset, '220-M sanitizeErrorText(string) idempotent on clip@2x.mov');
+  assert.equal(sanitizeErrorText(new Error(asset)), asset, '220-M sanitizeErrorText(Error) idempotent on clip@2x.mov');
+  assert.deepEqual(sanitizeArchiveWarning(expectedWarning), expectedWarning, '220-M sanitizeArchiveWarning idempotent on clip@2x.mov');
+  assert.ok(!JSON.stringify(warning).includes('<REDACTED_EMAIL>'), '220-M does not mis-mask clip@2x.mov as an email');
+});
