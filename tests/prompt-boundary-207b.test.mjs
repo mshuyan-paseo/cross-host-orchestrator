@@ -38,11 +38,12 @@ test("CHO-03 共注入边界：create_agent 派单与无产品自设并发上限
     // Intro states the remote/non-dsh scope and hands local DSH to the dsh-orchestrator tools.
     assert.ok(sectionThree.includes("远程目标或非 dsh-orchestrator 管理的执行由你用 `create_agent` 在对应 workspace 创建"), "create_agent creation is scoped to remote targets or execution not managed by dsh-orchestrator");
     assert.ok(sectionThree.includes("控制器本机用 DSH 时交 `dsh_dispatch`/`dsh_followup` 按真实程序并发预算管理"), "local DSH on the controller host is delegated to dsh_dispatch/dsh_followup with their real program concurrency budget");
-    // The no-self-imposed-cap parallel rule is scoped on its own line, exactly once.
-    const parallelLines = text.split("\n").filter((line) => line.includes("不设同时进行数量上限"));
+    // The parallel-without-self-imposed-cap rule is scoped on its own line, exactly once.
+    // 派单 231-丙 compacted this same line: "远程/非 dsh-orchestrator：并行不限" carries the unchanged scope.
+    const parallelLines = text.split("\n").filter((line) => line.includes("远程/非 dsh-orchestrator：并行不限"));
     assert.equal(parallelLines.length, 1, "the parallel rule appears exactly once in every rendering");
     const rule = parallelLines[0];
-    assert.ok(rule.includes("对远程目标或非 dsh-orchestrator 管理的执行：不设同时进行数量上限"), "the no-cap rule explicitly applies only to remote targets or execution not managed by dsh-orchestrator");
+    assert.ok(rule.includes("远程/非 dsh-orchestrator：并行不限"), "the no-self-imposed-cap rule explicitly applies only to remote targets or execution not managed by dsh-orchestrator");
     assert.ok(!rule.includes("控制器本机"), "the no-cap rule never claims local DSH on the controller host");
     // Remote create_agent dispatch guidance remains intact; local DSH is routed by the scoped rule, not deleted.
     assert.ok(sectionThree.includes("`create_agent`"), "remote create_agent dispatch contract is preserved");
