@@ -1,5 +1,6 @@
 // 派单 215-B（EMAIL-01 / Z2-211-01/02/06）：CHO 的 host-facing 诊断与归档 warning 只经
-// 213-M 共享脱敏母版；句末句点邮箱整封遮为 <REDACTED_EMAIL>，200 字截断边界零明文/片段泄漏。
+// 213-M 共享脱敏母版；邮箱整封遮为 <REDACTED_EMAIL>，200 字截断边界零明文/片段泄漏。
+// 229-1 U1 更新：ASCII "." "-" "*" 与紧贴右侧的中文正文不属于固定闭集分隔符，随地址跨度一起遮。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sanitizeArchiveWarning, sanitizeErrorText } from '../server/sanitize.ts';
@@ -17,10 +18,10 @@ function prefixOf(length) {
 }
 
 test('215-B CHO: sanitizeErrorText and sanitizeArchiveWarning mask sentence-final alice@example.com. exactly', () => {
-  assert.equal(sanitizeErrorText(new Error('SMTP rejected alice@example.com.')), 'SMTP rejected <REDACTED_EMAIL>.');
-  assert.equal(sanitizeErrorText('mail alice@example.com.'), 'mail <REDACTED_EMAIL>.');
-  assert.equal(sanitizeErrorText(new Error('**alice@example.com.**')), '**<REDACTED_EMAIL>.**');
-  assert.equal(sanitizeErrorText(new Error('mail alice@example.com-')), 'mail <REDACTED_EMAIL>-');
+  assert.equal(sanitizeErrorText(new Error('SMTP rejected alice@example.com.')), 'SMTP rejected <REDACTED_EMAIL>');
+  assert.equal(sanitizeErrorText('mail alice@example.com.'), 'mail <REDACTED_EMAIL>');
+  assert.equal(sanitizeErrorText(new Error('**alice@example.com.**')), '<REDACTED_EMAIL>');
+  assert.equal(sanitizeErrorText(new Error('mail alice@example.com-')), 'mail <REDACTED_EMAIL>');
 
   const warning = sanitizeArchiveWarning({
     code: 'archive.blocked',
@@ -31,10 +32,10 @@ test('215-B CHO: sanitizeErrorText and sanitizeArchiveWarning mask sentence-fina
     },
   });
   assert.equal(warning.code, 'archive.blocked');
-  assert.equal(warning.message, 'mail <REDACTED_EMAIL>.');
-  assert.equal(warning.params.to, '<REDACTED_EMAIL>.');
-  assert.equal(warning.params.nested[0], 'SMTP rejected <REDACTED_EMAIL>.');
-  assert.equal(warning.params.nested[1].approval, '<REDACTED_EMAIL>.');
+  assert.equal(warning.message, 'mail <REDACTED_EMAIL>');
+  assert.equal(warning.params.to, '<REDACTED_EMAIL>');
+  assert.equal(warning.params.nested[0], 'SMTP rejected <REDACTED_EMAIL>');
+  assert.equal(warning.params.nested[1].approval, '<REDACTED_EMAIL>');
   assert.equal(warning.params.nested[1].count, 2);
   assert.equal(warning.params.nested[1].flag, true);
 });
@@ -46,12 +47,12 @@ test('215-B CHO: sanitizeErrorText 0–220 prefix scan at the 200-char cap leaks
     assert.ok(out.length <= 200, `prefix=${length}: length ${out.length} exceeds 200`);
     assertNoEmailFragment(out, `sanitizeErrorText prefix=${length}`);
     if (length <= 160) {
-      assert.ok(out.includes('SMTP rejected <REDACTED_EMAIL>.'), `prefix=${length}: redacted reason expected: ${out}`);
+      assert.ok(out.includes('SMTP rejected <REDACTED_EMAIL>'), `prefix=${length}: redacted reason expected: ${out}`);
     }
   }
   assert.equal(
     sanitizeErrorText(new Error('SMTP rejected alice@example.com.')),
-    'SMTP rejected <REDACTED_EMAIL>.',
+    'SMTP rejected <REDACTED_EMAIL>',
     'minimal sentence-final sample',
   );
 });
@@ -75,7 +76,7 @@ test('215-B CHO: sanitizeArchiveWarning message and recursive params scan 0–22
       assert.ok(out.length <= 200, `${label} prefix=${length}: length ${out.length} exceeds 200`);
       assertNoEmailFragment(out, `${label} prefix=${length}`);
       if (length <= 160) {
-        assert.ok(out.includes('SMTP rejected <REDACTED_EMAIL>.'), `${label} prefix=${length}: redacted reason expected: ${out}`);
+        assert.ok(out.includes('SMTP rejected <REDACTED_EMAIL>'), `${label} prefix=${length}: redacted reason expected: ${out}`);
       }
     }
     assert.equal(warning.code, 'remote.archive.failed');
@@ -87,11 +88,11 @@ test('215-B CHO: sanitizeArchiveWarning message and recursive params scan 0–22
 // 派单 218-B：217-M 母版根治连字符后缀 / IDN / atext 特殊字符 / 带引号 local-part
 // 与 CJK TLD 尾词吞并；CHO 的诊断与归档 warning 出口保持 <REDACTED_EMAIL> 占位。
 const EMAIL_CASES_218B = [
-  ['SMTP rejected alice@example.com-please', 'SMTP rejected <REDACTED_EMAIL>-please', ['alice', 'example.com', 'example']],
+  ['SMTP rejected alice@example.com-please', 'SMTP rejected <REDACTED_EMAIL>', ['alice', 'example.com', 'example', '-please']],
   ['alice@example.中国', '<REDACTED_EMAIL>', ['alice', 'example', '中国']],
   ['alice&bob@example.com', '<REDACTED_EMAIL>', ['alice', 'bob', 'example.com', 'example', '&bob']],
   ['"alice ops"@example.com', '<REDACTED_EMAIL>', ['alice', 'ops', 'example.com', 'example']],
-  ['联系 alice@例子.公司失败', '联系 <REDACTED_EMAIL>失败', ['alice', '例子', '公司']],
+  ['联系 alice@例子.公司失败', '联系 <REDACTED_EMAIL>', ['alice', '例子', '公司', '失败']],
 ];
 
 test('218-B CHO: sanitizeErrorText and sanitizeArchiveWarning mask hyphen-suffix, IDN, ampersand and quoted-local emails exactly', () => {
@@ -115,24 +116,50 @@ test('218-B CHO: sanitizeErrorText and sanitizeArchiveWarning mask hyphen-suffix
       assert.ok(!String(warning.message).toLowerCase().includes(token.toLowerCase()), `warning does not leak ${token}: ${warning.message}`);
     }
   }
+  // 229-1 U1 category C4: leading Chinese reason stays; glued CJK suffix is swallowed.
   const cjkTail = sanitizeErrorText(new Error('联系 alice@例子.公司失败'));
-  assert.equal(cjkTail, '联系 <REDACTED_EMAIL>失败', 'CJK TLD boundary keeps the trailing prose word 失败');
-  assert.ok(cjkTail.endsWith('失败'), 'the failure reason after the address is never swallowed');
+  assert.equal(cjkTail, '联系 <REDACTED_EMAIL>', 'glued CJK suffix belongs to the masked span');
+  assert.ok(cjkTail.startsWith('联系 '), 'leading Chinese reason remains readable');
+  assert.ok(!cjkTail.includes('失败'), 'old glued tail cannot survive');
 });
 
-test('218-B CHO: sanitizeErrorText and sanitizeArchiveWarning keep icon@2x.webp and left-pad@1.3.0-rc readable', () => {
+test('218-B CHO (229-1 U2): asset multipliers are masked; exact P2 left-pad@1.3.0-rc stays readable', () => {
+  for (const [input, expected] of [
+    ['icon@2x.webp', '<REDACTED_EMAIL>'],
+    ['Cannot decode icon@2x.webp', 'Cannot decode <REDACTED_EMAIL>'],
+    ['left-pad@1.3.0-rc', 'left-pad@1.3.0-rc'],
+    ['Cannot resolve package left-pad@1.3.0-rc from registry', 'Cannot resolve package left-pad@1.3.0-rc from registry'],
+  ]) {
+    assert.equal(sanitizeErrorText(input), expected, `sanitizeErrorText(string) exact output for ${input}`);
+    assert.equal(sanitizeErrorText(new Error(input)), expected, `sanitizeErrorText(Error) exact output for ${input}`);
+    const warning = sanitizeArchiveWarning({ message: input, params: { detail: input, nested: [input] } });
+    assert.equal(warning.message, expected, `sanitizeArchiveWarning.message exact output for ${input}`);
+    assert.equal(warning.params.detail, expected, `sanitizeArchiveWarning.params.detail exact output for ${input}`);
+    assert.equal(warning.params.nested[0], expected, `sanitizeArchiveWarning.params.nested[0] exact output for ${input}`);
+    if (expected.includes('<REDACTED_EMAIL>')) {
+      assert.ok(!expected.includes(input) && !expected.includes(input.split(' ').at(-1)), `U2 asset token must not remain: ${input}`);
+    } else {
+      assert.ok(!JSON.stringify(warning).includes('<REDACTED_EMAIL>'), `exact P2 coordinate stays unmasked: ${input}`);
+    }
+    assert.equal(sanitizeErrorText(expected), expected, `idempotent ${input}`);
+  }
   for (const input of [
     'icon@2x.webp',
     'Cannot decode icon@2x.webp',
     'left-pad@1.3.0-rc',
     'Cannot resolve package left-pad@1.3.0-rc from registry',
   ]) {
-    assert.equal(sanitizeErrorText(input), input, `sanitizeErrorText(string) keeps ${input}`);
-    assert.equal(sanitizeErrorText(new Error(input)), input, `sanitizeErrorText(Error) keeps ${input}`);
+    if (input.includes('@2x.')) {
+      assert.ok(sanitizeErrorText(input).includes('<REDACTED_EMAIL>'), `U2 masks asset multiplier ${input}`);
+      assert.ok(!sanitizeErrorText(input).includes(input));
+      continue;
+    }
+    assert.equal(sanitizeErrorText(input), input, `exact P2 coordinate keeps ${input}`);
+    assert.equal(sanitizeErrorText(new Error(input)), input, `exact P2 Error keeps ${input}`);
     const warning = sanitizeArchiveWarning({ message: input, params: { detail: input, nested: [input] } });
-    assert.equal(warning.message, input, `sanitizeArchiveWarning.message keeps ${input}`);
-    assert.equal(warning.params.detail, input, `sanitizeArchiveWarning.params.detail keeps ${input}`);
-    assert.equal(warning.params.nested[0], input, `sanitizeArchiveWarning.params.nested[0] keeps ${input}`);
+    assert.equal(warning.message, input);
+    assert.equal(warning.params.detail, input);
+    assert.equal(warning.params.nested[0], input);
   }
 });
 
@@ -141,7 +168,7 @@ test('218-B CHO: sanitizeErrorText and sanitizeArchiveWarning keep icon@2x.webp 
 const EMAIL_CASES_220M = [
   ['"alice@example.com"@example.org', '<REDACTED_EMAIL>'],
   ['user@[192.168.1.1]', '<REDACTED_EMAIL>'],
-  ['alice@example.网站优化', '<REDACTED_EMAIL>优化'],
+  ['alice@example.网站优化', '<REDACTED_EMAIL>'],
   ['alice@example.mov', '<REDACTED_EMAIL>'],
 ];
 const expectedArchiveWarning220M = (expected) => ({
@@ -165,25 +192,26 @@ test('220-M CHO: sanitizeErrorText and sanitizeArchiveWarning mask quoted-at, do
     assert.equal(sanitizeErrorText(new Error(expected)), expected, `220-M sanitizeErrorText(Error) idempotent for ${input}`);
     assert.deepEqual(sanitizeArchiveWarning(expectedWarning), expectedWarning, `220-M sanitizeArchiveWarning idempotent for ${input}`);
   }
-  assert.equal(sanitizeErrorText('alice@example.网站优化'), '<REDACTED_EMAIL>优化', '220-M new delegated CJK TLD .网站 keeps trailing prose word 优化');
-  assert.ok(sanitizeErrorText('alice@example.网站优化').endsWith('优化'), '220-M reason word after .网站 is never swallowed');
+  // 229-1 U1 category C4: glued tail after the old CJK TLD exception is swallowed.
+  assert.equal(sanitizeErrorText('alice@example.网站优化'), '<REDACTED_EMAIL>');
+  assert.ok(!sanitizeErrorText('alice@example.网站优化').includes('优化'));
 });
 
-test('220-M CHO: clip@2x.mov resource name stays verbatim and idempotent through sanitizeErrorText and sanitizeArchiveWarning', () => {
+test('220-M CHO (229-1 U2): clip@2x.mov resource multiplier is masked and idempotent through sanitizeErrorText and sanitizeArchiveWarning', () => {
   const asset = 'clip@2x.mov';
-  assert.equal(sanitizeErrorText(asset), asset, '220-M sanitizeErrorText(string) keeps clip@2x.mov verbatim');
-  assert.equal(sanitizeErrorText(new Error(asset)), asset, '220-M sanitizeErrorText(Error) keeps clip@2x.mov verbatim');
-  const expectedWarning = expectedArchiveWarning220M(asset);
+  assert.equal(sanitizeErrorText(asset), '<REDACTED_EMAIL>', '229-1 U2 masks clip@2x.mov through sanitizeErrorText(string)');
+  assert.equal(sanitizeErrorText(new Error(asset)), '<REDACTED_EMAIL>', '229-1 U2 masks clip@2x.mov through sanitizeErrorText(Error)');
+  const expectedWarning = expectedArchiveWarning220M('<REDACTED_EMAIL>');
   const warning = sanitizeArchiveWarning({
     code: 'archive.blocked',
     message: asset,
     params: { to: asset, nested: [asset, { approval: asset, count: 2, flag: true }] },
   });
-  assert.deepEqual(warning, expectedWarning, '220-M sanitizeArchiveWarning keeps clip@2x.mov verbatim in message and recursive params');
-  assert.equal(sanitizeErrorText(asset), asset, '220-M sanitizeErrorText(string) idempotent on clip@2x.mov');
-  assert.equal(sanitizeErrorText(new Error(asset)), asset, '220-M sanitizeErrorText(Error) idempotent on clip@2x.mov');
-  assert.deepEqual(sanitizeArchiveWarning(expectedWarning), expectedWarning, '220-M sanitizeArchiveWarning idempotent on clip@2x.mov');
-  assert.ok(!JSON.stringify(warning).includes('<REDACTED_EMAIL>'), '220-M does not mis-mask clip@2x.mov as an email');
+  assert.deepEqual(warning, expectedWarning, '229-1 U2 masks clip@2x.mov in message and recursive params');
+  assert.equal(sanitizeErrorText('<REDACTED_EMAIL>'), '<REDACTED_EMAIL>', 'idempotent masked clip placeholder');
+  assert.deepEqual(sanitizeArchiveWarning(expectedWarning), expectedWarning, 'archive warning idempotent on masked clip');
+  assert.ok(JSON.stringify(warning).includes('<REDACTED_EMAIL>'), 'U2 masks clip@2x.mov as non-P2 asset');
+  for (const leak of ['clip', '@2x', 'mov']) assert.ok(!JSON.stringify(warning).includes(leak), `clip asset fragment leaked: ${leak}`);
 });
 
 // 派单 224-M（共享母版邮箱脱敏默认遮蔽 + 三类整域名例外）：混写变音符 IDN、版本前缀真实 TLD、
@@ -191,17 +219,17 @@ test('220-M CHO: clip@2x.mov resource name stays verbatim and idempotent through
 // 数字密度资源名与非邮箱令牌保持原样。CHO 诊断与归档 warning 出口只经共享母版且精确幂等。
 const EMAIL_CASES_224M = [
   ['alice@example.vermögensberater', '<REDACTED_EMAIL>'],
-  ['alice@example.vermögensberatung.', '<REDACTED_EMAIL>.'],
+  ['alice@example.vermögensberatung.', '<REDACTED_EMAIL>'],
   ['alice@v1.2.3-rc.example.com', '<REDACTED_EMAIL>'],
-  ['SMTP rejected alice@v2.0.0-beta.example.com.', 'SMTP rejected <REDACTED_EMAIL>.'],
+  ['SMTP rejected alice@v2.0.0-beta.example.com.', 'SMTP rejected <REDACTED_EMAIL>'],
   ['pkg@1.2.3-rc.dev', '<REDACTED_EMAIL>'],
   ['pkg@1.2.3-rc.next', '<REDACTED_EMAIL>'],
   ['alice@v1.2.3-rc.example.zip', '<REDACTED_EMAIL>'],
   ['alice@example.com1', '<REDACTED_EMAIL>'],
-  ['SMTP rejected alice@example.com1.', 'SMTP rejected <REDACTED_EMAIL>.'],
+  ['SMTP rejected alice@example.com1.', 'SMTP rejected <REDACTED_EMAIL>'],
   ['contact alice@example.co1m now', 'contact <REDACTED_EMAIL> now'],
-  ['contact alice@example.com2024年', 'contact <REDACTED_EMAIL>年'],
-  ['alice@example.com1-please', '<REDACTED_EMAIL>-please'],
+  ['contact alice@example.com2024年', 'contact <REDACTED_EMAIL>'],
+  ['alice@example.com1-please', '<REDACTED_EMAIL>'],
 ];
 const expectedArchiveWarning224M = (expected) => ({
   code: 'archive.blocked',
@@ -227,20 +255,32 @@ test('224-M CHO: default-masked mixed IDN, version-prefixed real TLD and digit-s
   }
 });
 
-test('224-M CHO: asset extensions, numeric-density resources, complete versions and non-address tokens stay verbatim', () => {
+test('224-M CHO (229-1 U2): asset/non-P2 forms are masked; exact P2 versions and coordinates stay verbatim', () => {
   for (const input of [
     'report@example.docx',
     'photo@1.5x.png',
     'clip@2x.mov',
     'data@2x.map',
     'icon@example.woff2',
+    'actions/checkout@v4.1.1',
+    'alice@example.c',
+    'alice@example.com1.2',
+  ]) {
+    const masked = '<REDACTED_EMAIL>';
+    assert.equal(sanitizeErrorText(input), masked, `224-M U2 masks string ${input}`);
+    assert.equal(sanitizeErrorText(new Error(input)), masked, `224-M U2 masks Error ${input}`);
+    const warning = sanitizeArchiveWarning({ message: input, params: { detail: input, nested: [input] } });
+    assert.equal(warning.message, masked, `224-M U2 warning.message masks ${input}`);
+    assert.equal(warning.params.detail, masked, `224-M U2 warning.params.detail masks ${input}`);
+    assert.equal(warning.params.nested[0], masked, `224-M U2 warning.params.nested masks ${input}`);
+    assert.ok(!sanitizeErrorText(input).includes(input.split('@')[0]), `no local part prefix leak for ${input}`);
+    assert.equal(sanitizeErrorText(masked), masked, `224-M U2 idempotent masked ${input}`);
+  }
+  for (const input of [
     'pkg@2.0.0-beta.1',
     'pkg@1.3.0-rc',
     'pkg@1.2.3',
-    'actions/checkout@v4.1.1',
     'left-pad@1.3.0-rc',
-    'alice@example.c',
-    'alice@example.com1.2',
   ]) {
     assert.equal(sanitizeErrorText(input), input, `224-M sanitizeErrorText(string) keeps ${input}`);
     assert.equal(sanitizeErrorText(new Error(input)), input, `224-M sanitizeErrorText(Error) keeps ${input}`);
