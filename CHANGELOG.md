@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.7.6（2026-12-25）
 
 ### 派单 231-丙（R88 配套：CHO 并行派单提示词合并压缩 + SELF-CHECK-SPEC 同步；仅推 `origin dev`，版本保持 `0.7.5`，不改 main/tag、不跑 release、不发版不装机不重载）
 
