@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 派单 215-B：同步 213-M 共享脱敏母版 + 句末标点邮箱与 200 字边界强回归（EMAIL-01 / Z2-211-01/02/06；仅推 `origin dev`，版本保持 `0.7.5`）
+
+- 经 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 将 `shared/private-text-redaction.ts` 与 `tests/fixtures/path-redaction-vectors.json`（292 条向量）同步为 213-M 根治版；本仓诊断唯一门面 `server/sanitize.ts` 未改配置（`mode:"all"` + `redactEmails:true` + `<REDACTED_EMAIL>` + 严格 ≤200），不新增任何本地邮箱正则。
+- 新增 `tests/fix-215b-email-boundary.test.mjs`：`sanitizeErrorText(new Error("SMTP rejected alice@example.com."))` 精确输出 `SMTP rejected <REDACTED_EMAIL>.`（保留句末句点），`sanitizeArchiveWarning` 的 `message` 与递归 `params`/嵌套对象/数组字符串同样整封遮蔽 `alice@example.com.`/`bob@example.com.` 且保留结构字段；对 `sanitizeErrorText`、`sanitizeArchiveWarning.message`、`params.detail`、嵌套 `summary`、数组项分别扫描 0–220 字前缀，断言输出严格 ≤200、末尾截断时仍零 `alice`/`example`/`@example` 明文或片段泄漏（红基线在旧共享母版上三个测试全部失败，修后全绿）。证据 `artifacts/self-check-204/fix-215b/`（不入 Git）。
+
 ### 派单 207-B：阶段二集中根治（CHO-01/02/03/04/05 + X-01 + 邮箱脱敏横扫；仅推 `origin dev`，版本号保持已发布 `0.7.5`，不改 main、不打 tag、不装机）
 
 - **CHO-01（必修）`list_target_projects` 漏列活跃后台工作区**：真实 Paseo 0.22.4 宿主 `workspace-directory` 默认过滤 `background: true` 工作区，`server/target-projects-tool.ts` 的分页 `workspaces.list` 现显式传 `includeBackground: true`，保留分页、预算、取消与 projectless 上游边界。先改忠实替身 `tests/target-projects-tool.test.mjs#makeApi` 按真实规则默认过滤 background（仅显式请求时返回）并加本机+远端活跃后台工作区回归：旧代码 39 项中 1 红（漏列 `ws-bg`，`artifacts/self-check-204/fix-207b/logs/cho01-red-unit.log`）→ 修复后 39/39 绿（`cho01-green-unit.log`）。
