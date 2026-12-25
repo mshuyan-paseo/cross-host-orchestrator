@@ -835,6 +835,57 @@ function enqueueTelemetryTransportWrite<T>(transport: object, task: () => Promis
   return run;
 }
 
+/**
+ * r5 F-02: per-transport ledger of physical writes, mirroring the lease coordinator's late-write
+ * compensation invariant. A write that was bypassed by the bounded timeout may still physically
+ * commit its OLD signal after a newer authoritative signal has already been written. When such a
+ * bypassed write finally resolves, we re-assert the newest successfully-committed signal through the
+ * same serial chain (singleflight, bounded) so the physical store converges back to the authoritative
+ * state instead of being left overwritten by the stale late write.
+ */
+interface TelemetryTransportWriteLedger {
+  nextWriteOpId: number;
+  /** Highest writeOpId whose physical write successfully committed (the authoritative signal). */
+  latestOkOpId: number;
+  latestOkRewrite: (() => Promise<unknown>) | null;
+  latestOkIsLive: (() => boolean) | null;
+  compensating: boolean;
+  compensationQueued: boolean;
+}
+
+const telemetryTransportWriteLedgers = new WeakMap<object, TelemetryTransportWriteLedger>();
+
+function getTelemetryTransportWriteLedger(transport: object): TelemetryTransportWriteLedger {
+  let ledger = telemetryTransportWriteLedgers.get(transport);
+  if (!ledger) {
+    ledger = { nextWriteOpId: 0, latestOkOpId: 0, latestOkRewrite: null, latestOkIsLive: null, compensating: false, compensationQueued: false };
+    telemetryTransportWriteLedgers.set(transport, ledger);
+  }
+  return ledger;
+}
+
+function scheduleTelemetryWriteCompensation(
+  transport: object,
+  ledger: TelemetryTransportWriteLedger,
+  bounds: TelemetryTransportWriteBounds<"ok" | "failed" | "stale">,
+): void {
+  if (ledger.compensating) { ledger.compensationQueued = true; return; }
+  const rewrite = ledger.latestOkRewrite;
+  if (!rewrite) return;
+  if (ledger.latestOkIsLive && !ledger.latestOkIsLive()) return;
+  ledger.compensating = true;
+  void enqueueTelemetryTransportWrite<"ok" | "failed" | "stale">(transport, async () => {
+    try { await rewrite(); } catch { /* best-effort physical re-assert of the authoritative signal */ }
+    return "ok";
+  }, bounds).then(() => {
+    ledger.compensating = false;
+    if (ledger.compensationQueued) {
+      ledger.compensationQueued = false;
+      scheduleTelemetryWriteCompensation(transport, ledger, bounds);
+    }
+  });
+}
+
 export interface HostTelemetryActivity {
   runningCount: number;
 }
@@ -1153,22 +1204,46 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
         const transportKey = (typeof transport === "object" && transport !== null) || typeof transport === "function"
           ? transport as unknown as object
           : options.transport as unknown as object;
+        // r5 F-02: track this physical write's monotonic opId and whether the bounded timeout
+        // bypassed it, so a late resolve of a bypassed old write can be compensated.
+        const ledger = getTelemetryTransportWriteLedger(transportKey);
+        const writeOpId = ++ledger.nextWriteOpId;
+        let bypassed = false;
+        const rewriteThis = () => write(paseo, signal, preferredDirectory ? { preferredDirectory } : undefined);
+        const writeBounds: TelemetryTransportWriteBounds<"ok" | "failed" | "stale"> = {
+          writeTimeoutMs,
+          setTimer,
+          clearTimer,
+          timeoutValue: "failed",
+          onTimeout: () => {
+            bypassed = true;
+            logError(`[host-telemetry] transport write timed out timeoutMs=${writeTimeoutMs}`);
+          },
+        };
         writeOutcome = await enqueueTelemetryTransportWrite<"ok" | "failed" | "stale">(transportKey, async () => {
           // Final last-moment publishGeneration check immediately before physical transport entry:
           // a task that became stale while queued behind an older write is skipped entirely.
           if (isStale()) return "stale";
           try {
-            return (await write(paseo, signal, preferredDirectory ? { preferredDirectory } : undefined)) === true ? "ok" : "failed";
+            const ok = (await rewriteThis()) === true;
+            if (ok && !bypassed && writeOpId > ledger.latestOkOpId) {
+              ledger.latestOkOpId = writeOpId;
+              ledger.latestOkRewrite = rewriteThis;
+              ledger.latestOkIsLive = () => !disposed;
+            }
+            // F-02: a bypassed old write that late-commits may have overwritten a newer authoritative
+            // signal -> re-assert the newest committed signal through the serial chain (singleflight).
+            if (bypassed && ledger.latestOkOpId > writeOpId) {
+              scheduleTelemetryWriteCompensation(transportKey, ledger, writeBounds);
+            }
+            return ok ? "ok" : "failed";
           } catch {
+            if (bypassed && ledger.latestOkOpId > writeOpId) {
+              scheduleTelemetryWriteCompensation(transportKey, ledger, writeBounds);
+            }
             return "failed";
           }
-        }, {
-          writeTimeoutMs,
-          setTimer,
-          clearTimer,
-          timeoutValue: "failed",
-          onTimeout: () => logError(`[host-telemetry] transport write timed out timeoutMs=${writeTimeoutMs}`),
-        });
+        }, writeBounds);
       }
     } catch {
       writeOutcome = "failed";

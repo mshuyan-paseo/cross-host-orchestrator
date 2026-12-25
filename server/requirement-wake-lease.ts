@@ -215,6 +215,14 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
   const inFlightOps = new Map<string, Map<number, WriteOp>>();
   /** r4: confirmed records whose physical durability is suspect after a late stale write. */
   const dirtyActive = new Set<string>();
+  /**
+   * r5 F-01 (W-03 singleflight): agents with a dirty-lease reassert write currently in flight.
+   * While a reassert is pending, convergence is owned by that write's settle/timeout event — the
+   * worker must neither issue a duplicate same-seq reassert nor re-kick in a microtask spin.
+   */
+  const reassertInFlight = new Set<string>();
+  /** r5 F-01: a newer stale invalidate landed while a reassert was in flight; reassert again after it settles. */
+  const reassertAgain = new Set<string>();
   /** r4: settleTick of the most recent resolved set / clear per agent (ghost detection). */
   const lastSetCommitTick = new Map<string, number>();
   const lastClearCommitTick = new Map<string, number>();
@@ -382,6 +390,16 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
    * r4: central settle handler for EVERY underlying write (normal or late-after-timeout). It only
    * mutates state and schedules the async worker; it never awaits or recurses, keeping O(1) stack.
    */
+  /**
+   * r5 F-01: mark a confirmed record dirty. If a reassert is already in flight for this agent,
+   * record that another reassert will be needed once the current one settles (event-driven), rather
+   * than issuing a duplicate same-seq write now (W-03 singleflight).
+   */
+  function markDirty(agentId: string): void {
+    dirtyActive.add(agentId);
+    if (reassertInFlight.has(agentId)) reassertAgain.add(agentId);
+  }
+
   function settleOp(op: WriteOp, resolved: boolean, late: boolean, error?: unknown): void {
     removeInFlight(op);
     const tick = ++settleTick;
@@ -394,7 +412,7 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
         // while a newer confirmed record exists may have physically wiped it -> invalidate now.
         const rec = active.get(op.agentId);
         if (rec && op.opId < rec.opId) {
-          dirtyActive.add(op.agentId);
+          markDirty(op.agentId);
           log(`[requirement-wake-lease] stale clear invalidated newer lease agent=${op.agentId} seq=${rec.seq}`);
           scheduleWorker();
         }
@@ -433,7 +451,7 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
     if (rec && op.opId < rec.opId && op.seq <= rec.seq) {
       // An older late commit may have overwritten the newer confirmed lease back to an older seq:
       // mark dirty and reconverge by rewriting the newest lease (never null it).
-      dirtyActive.add(op.agentId);
+      markDirty(op.agentId);
       log(`[requirement-wake-lease] stale late set invalidated newer lease agent=${op.agentId} seq=${rec.seq}`);
       scheduleWorker();
       return;
@@ -525,18 +543,30 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
 
   /** r4: fire-and-forget bounded rewrite of a dirty-but-current confirmed lease (same seq). */
   function rewriteDirtyLease(agentId: string, record: ActiveLeaseRecord): void {
+    // r5 F-01 / W-03 singleflight: exactly one reassert per dirty record in flight at a time.
+    reassertInFlight.add(agentId);
     void writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: record.lease }, { kind: "set", seq: record.seq, lease: record.lease }).then((outcome) => {
+      reassertInFlight.delete(agentId);
       const cur = active.get(agentId);
       if (outcome.status === "ok") {
         if (cur === record) {
           record.opId = outcome.opId;
-          dirtyActive.delete(agentId);
+          if (reassertAgain.has(agentId)) {
+            // A newer stale invalidate landed while this reassert was in flight: stay dirty and let
+            // the event-driven worker issue one more reassert (never a duplicate while in flight).
+            reassertAgain.delete(agentId);
+          } else {
+            dirtyActive.delete(agentId);
+          }
           log(`[requirement-wake-lease] re-asserted newer lease agent=${agentId} seq=${record.seq}`);
+        } else {
+          reassertAgain.delete(agentId);
         }
       } else if (cur === record) {
         // Fail closed: the physical lease may be stale; force a normal renewal/retry.
         active.delete(agentId);
         dirtyActive.delete(agentId);
+        reassertAgain.delete(agentId);
         retryAt.set(agentId, monotonicNow() + retryDelayMs);
         if (outcome.status === "timeout") {
           logError(`[requirement-wake-lease] re-assert timed out agent=${agentId} seq=${record.seq} timeoutMs=${writeTimeoutMs}`);
@@ -544,6 +574,8 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
           logError(`[requirement-wake-lease] re-assert failed agent=${agentId} seq=${record.seq}: ${describeError(outcome.error)}`);
         }
         scheduleCheck();
+      } else {
+        reassertAgain.delete(agentId);
       }
       scheduleWorker();
     });
@@ -591,7 +623,9 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
         attempted.add(agentId);
         continue;
       }
-      if (hasInFlightKind(agentId, "set")) continue; // a rewrite/renewal already in flight
+      // r5 F-01 / W-03: a reassert already in flight owns this dirty record; wait for its
+      // settle/timeout event instead of issuing a duplicate same-seq write.
+      if (reassertInFlight.has(agentId)) continue;
       rewriteDirtyLease(agentId, record);
       return true;
     }
@@ -626,7 +660,13 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
   /** r4: cheap sync predicate mirroring convergenceStep, used to re-kick after a pass exits. */
   function convergencePending(): boolean {
     for (const [agentId, record] of active) {
-      if (dirtyActive.has(agentId)) return true;
+      if (dirtyActive.has(agentId)) {
+        // r5 F-01: an in-flight reassert owns the dirty record; convergence is event-driven from its
+        // settle/timeout. Reporting pending here would re-kick in a microtask spin and starve the
+        // event loop while the reassert is a real pending promise.
+        if (reassertInFlight.has(agentId)) continue;
+        return true;
+      }
       if (!isRecordCurrent(agentId, record)) return true;
     }
     const mono = monotonicNow();
