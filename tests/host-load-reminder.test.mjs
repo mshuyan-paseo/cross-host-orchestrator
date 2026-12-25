@@ -83,12 +83,30 @@ function snapshot(counts, controllerCounts = counts) {
   const toTarget = (h) => ({ label: h.label, serverId: h.serverId, runningCount: h.runningCount });
   const slack = reachable.length >= 2 && max > min;
   const threshold = slack ? Math.min(max - 1, min + 1) : -1;
-  const recommendedTargets = reachable.filter((h) => h.runningCount === min).map(toTarget);
   const idleTargets = reachable.filter((h) => h.runningCount === 0).map(toTarget);
   const lowLoadTargets = threshold >= 0 ? reachable.filter((h) => h.runningCount <= threshold).map(toTarget) : [];
-  const canAcceptTargets = reachable.filter((h) => h.runningCount === 0 || (threshold >= 0 && h.runningCount <= threshold)).map(toTarget);
-  const idleVsBusy = reachable.some((h) => h.runningCount === 0) && reachable.some((h) => h.runningCount >= 2);
-  const imbalanced = reachable.length >= 2 && max >= 2 && max - min >= 2;
+  // R123 r2 M-01 shape: the pure elastic engine is the only dispatch authority. Synthetic reminder
+  // snapshots model low-load hosts as admitted/open; legacy recommendation fields mirror that order.
+  const recommendedOrder = lowLoadTargets.map((t, index) => ({
+    ...t,
+    online: true,
+    reachable: true,
+    truncated: false,
+    elasticState: "open",
+    telemetryStatus: "valid",
+    admitted: true,
+    eligible: true,
+    capacityAdmitted: true,
+    rank: index + 1,
+    taskWeight: "heavy",
+    reason: "可承接(净余6.4核/24.0GB)",
+  }));
+  const recommendedTargets = lowLoadTargets;
+  const canAcceptTargets = lowLoadTargets.map((target) => ({ ...target }));
+  const admittedCounts = recommendedOrder.map((h) => h.runningCount);
+  const admittedSlack = admittedCounts.length >= 2 && Math.max(...admittedCounts) > Math.min(...admittedCounts);
+  const idleVsBusy = admittedCounts.some((c) => c === 0) && admittedCounts.some((c) => c >= 2);
+  const imbalanced = admittedCounts.length >= 2 && (idleVsBusy || Math.max(...admittedCounts) - Math.min(...admittedCounts) >= 2);
   const controllerRunningSignature = reachable
     .filter((h) => h.controllerRunningCount > 0)
     .map((h) => `${h.serverId}:own${h.controllerRunningCount}`)
@@ -105,13 +123,16 @@ function snapshot(counts, controllerCounts = counts) {
     idleTargets,
     lowLoadTargets,
     canAcceptTargets,
-    hasSlack: slack,
-    loadGap: reachable.length >= 2 ? max - min : 0,
+    hasSlack: admittedSlack,
+    loadGap: admittedCounts.length >= 2 ? Math.max(...admittedCounts) - Math.min(...admittedCounts) : 0,
     controllerRunningSignature,
     imbalanced,
     imbalanceKind: idleVsBusy ? "idle_vs_busy" : imbalanced ? "load_spread" : null,
+    recommendedOrder,
+    dispatchOrder: recommendedOrder,
     warnings: [],
   };
+  snap.elasticSummary = `[弹性调度] 任务重量:heavy；推荐:${recommendedOrder.map((h, i) => `${i + 1}.${h.label}(${h.reason})`).join(" → ") || "无"}；各机:${hosts.map((h) => `${h.label}:${lowLoadTargets.some((t) => t.serverId === h.serverId) ? "可承接" : "饱和中"}`).join("；")}`;
   return snap;
 }
 
@@ -214,8 +235,10 @@ test("R115 reminder: low-load hosts below the busiest host are reminded even wit
   // taker for waiting work and must be promoted immediately.
   const h = setup({ snapshot: LOW_LOAD });
   assert.equal(LOW_LOAD.idleTargets.length, 0);
-  assert.equal(LOW_LOAD.imbalanceKind, "load_spread");
-  assert.equal(LOW_LOAD.hasSlack, true);
+  // R123 r2 M-01: compatibility fields derive only from the admitted set (here just the one
+  // low-load host), while the reminder's anti-wake eligibility still sees observed relative slack.
+  assert.equal(LOW_LOAD.imbalanceKind, null);
+  assert.equal(LOW_LOAD.hasSlack, false);
   await completeTurn(h);
   assert.equal(h.calls.length, 1);
   const text = h.calls[0].text;
@@ -223,9 +246,9 @@ test("R115 reminder: low-load hosts below the busiest host are reminded even wit
   assert.match(text, /公司-笔记本: 1在跑/);
   assert.match(text, /家-pc: 3在跑/);
   assert.match(text, /公司-pc: 3在跑/);
-  assert.match(text, /【可承接主机提醒】/);
-  assert.match(text, /推荐立即派给：公司-笔记本\(1在跑\)/);
-  assert.match(text, /低负载可承接：公司-笔记本\(1在跑\)/);
+  assert.match(text, /【弹性调度推荐】/);
+  assert.match(text, /推荐立即派给：公司-笔记本\(可承接\(/);
+  assert.doesNotMatch(text, /低负载可承接：/);
   assert.match(text, /立即派出/);
   assert.match(text, /任务空等/);
   assert.match(text, /主机空转/);
@@ -238,17 +261,17 @@ test("R115 reminder: low-load slack of a single task (1 vs 2) and an idle host b
   const slight = setup({ snapshot: snapshot({ "srv-laptop": 1, "srv-home": 2, "srv-company": 2 }) });
   await completeTurn(slight);
   assert.equal(slight.calls.length, 1);
-  assert.match(slight.calls[0].text, /推荐立即派给：公司-笔记本\(1在跑\)/);
+  assert.match(slight.calls[0].text, /推荐立即派给：公司-笔记本\(可承接\(/);
   assert.doesNotMatch(slight.calls[0].text, /\(空闲\)/);
   // [0,1,1] contains an idle host while one task runs elsewhere: idle capacity must not sit empty.
   const idle = setup({ snapshot: ZERO_VS_ONE });
   assert.equal(ZERO_VS_ONE.imbalanceKind, null, "old hard-imbalance flag stays false for 0-vs-1");
-  assert.equal(ZERO_VS_ONE.hasSlack, true);
+  assert.equal(ZERO_VS_ONE.hasSlack, false, "only one admitted host, no admitted-vs-admitted slack");
   await completeTurn(idle);
   assert.equal(idle.calls.length, 1);
-  assert.match(idle.calls[0].text, /公司-笔记本: 0在跑\(空闲\)/);
+  assert.match(idle.calls[0].text, /公司-笔记本: 0在跑/);
   assert.match(idle.calls[0].text, /家-pc: 1在跑/);
-  assert.match(idle.calls[0].text, /推荐立即派给：公司-笔记本\(0在跑，空闲\)/);
+  assert.match(idle.calls[0].text, /推荐立即派给：公司-笔记本\(可承接\(/);
   assert.match(idle.calls[0].text, /立即派出/);
 });
 
@@ -273,11 +296,11 @@ test("R115 reminder: idle-vs-busy skew while the controller still owns running c
   assert.equal(call.agentId, "ctrl-1");
   assert.ok(call.context.maxChars <= 400, "reminder advertises the short budget");
   assert.match(call.text, /^\[跨主机实时负载\]/);
-  assert.match(call.text, /公司-笔记本: 0在跑\(空闲\)/);
+  assert.match(call.text, /公司-笔记本: 0在跑/);
   assert.match(call.text, /家-pc: 2在跑/);
   assert.match(call.text, /公司-pc: 3在跑/);
-  assert.match(call.text, /【可承接主机提醒】空闲\/低负载主机可直接承接任务/);
-  assert.match(call.text, /推荐立即派给：公司-笔记本\(0在跑，空闲\)/);
+  assert.match(call.text, /【弹性调度推荐】/);
+  assert.match(call.text, /推荐立即派给：公司-笔记本\(可承接\(/);
   assert.match(call.text, /立即派出/);
   assert.ok(call.text.length <= 280, `reminder is very short: ${call.text.length}`);
   assert.equal(h.snapshotCalls.length, 1);
@@ -608,7 +631,7 @@ test("R115 P6 (M-02): reminder-woken empty turn suppresses repeated wakes while 
   const own = { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 };
   const totals = (home, company) => snapshot({ "srv-laptop": 1, "srv-home": home, "srv-company": company }, own);
   const initial = totals(3, 3);
-  assert.equal(initial.hasSlack, true);
+  assert.equal(initial.hasSlack, false, "only the admitted low-load host is in the legacy admitted-set slack calculation");
   assert.equal(initial.controllerRunningSignature, "srv-laptop:own1");
   const h = setup({ snapshot: initial });
   await completeTurn(h);
@@ -982,6 +1005,7 @@ test("R115 P5 (M-07): default sender hard-caps a 20-host long-label reminder at 
     controllerRunningSignature: "srv-19:own1",
     imbalanced: true,
     imbalanceKind: "idle_vs_busy",
+    recommendedOrder: hosts.filter((h) => h.runningCount <= 1).map((h, index) => ({ ...toTarget(h), runningCount: h.runningCount, elasticState: "open", telemetryStatus: "valid", admitted: true, rank: index + 1, taskWeight: "heavy", reason: "可承接(净余6.4核/24.0GB)" })),
     warnings: [],
   };
   const h = makeDefaultHandleReminder({ snapshotValue: wide });
@@ -994,11 +1018,10 @@ test("R115 P5 (M-07): default sender hard-caps a 20-host long-label reminder at 
   assert.equal(h.sends.length, 1);
   const text = h.sends[0].text;
   assert.ok(text.length <= 400, `defaultSend text length=${text.length}`);
-  assert.match(text, /【可承接主机提醒】/);
+  assert.match(text, /【弹性调度推荐】/);
   assert.match(text, /推荐立即派给：/);
-  assert.match(text, /低负载可承接：/);
-  assert.match(text, /等5台/);
   assert.match(text, /等7台/);
+  assert.match(text, /可承接/);
   assert.match(text, /立即派出/);
   assert.match(text, /勿让任务空等、主机空转/);
   h.reminder.dispose();

@@ -165,21 +165,22 @@ test("R115 balanced hosts: no imbalance, recommended host is the least loaded on
   assert.equal(c.runningCount, 1);
   assert.equal(c.controllerRunningCount, 1);
   assert.equal(c.idleCount, 2);
-  assert.deepEqual(snapshot.recommendedTargets, [{ label: "C", serverId: "srv-c", runningCount: 1 }]);
-  // R115 follow-up: [1,2,2] is not a hard imbalance, but C is a genuinely low-load host that can
-  // take waiting work immediately — it must be listed as low-load/can-accept, not only as a tie.
+  // R123 r2 M-01: no host has telemetry here and all three have running>0, so the elastic engine
+  // conservatively admits none; legacy recommendation fields derive only from admitted hosts.
+  assert.deepEqual(snapshot.recommendedOrder, []);
+  assert.deepEqual(snapshot.recommendedTargets, []);
   assert.equal(snapshot.imbalanceKind, null);
-  assert.equal(snapshot.hasSlack, true);
-  assert.equal(snapshot.loadGap, 1);
+  assert.equal(snapshot.hasSlack, false);
+  assert.equal(snapshot.loadGap, 0);
   assert.deepEqual(snapshot.idleTargets, []);
-  assert.deepEqual(snapshot.lowLoadTargets, [{ label: "C", serverId: "srv-c", runningCount: 1 }]);
-  assert.deepEqual(snapshot.canAcceptTargets, [{ label: "C", serverId: "srv-c", runningCount: 1 }]);
+  assert.deepEqual(snapshot.lowLoadTargets, []);
+  assert.deepEqual(snapshot.canAcceptTargets, []);
+  assert.equal(snapshot.hosts.every((h) => h.runningCount >= 1 && h.admitted === false && h.reason === `未装采集降级(${h.runningCount}在跑暂缓)`), true);
   const line = formatHostLoadLine(snapshot);
-  assert.match(line, /^\[跨主机实时负载\]/);
-  assert.doesNotMatch(line, /负载倾斜/, "balanced load must not raise a skew warning");
-  assert.match(line, /【可承接主机】推荐立即派给：C\(1在跑\)/);
-  assert.match(line, /低负载可承接：C\(1在跑\)/);
-  assert.match(line, /立即派出/);
+  assert.match(line, /^\[跨主机实时负载\]（仅会话数观测，不代表可派）/);
+  assert.doesNotMatch(line, /负载倾斜|【可承接主机】|推荐立即派给/, "no legacy competing recommendation voice");
+  assert.match(line, /C: 1在跑/);
+  assert.match(line, /\[弹性调度\] 任务重量:heavy；推荐:无；各机:.*C:未装采集降级\(1在跑暂缓\)/);
 });
 
 test("R115 skew: idle host plus busy host marks imbalanced and recommends every idlest host", async () => {
@@ -200,39 +201,37 @@ test("R115 skew: idle host plus busy host marks imbalanced and recommends every 
     ...fastOptions,
   });
   const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
-  assert.equal(snapshot.imbalanced, true);
-  assert.equal(snapshot.imbalanceKind, "idle_vs_busy");
+  // Only the zero-running laptop is admitted (degraded one-slot, no telemetry); the busy hosts
+  // without telemetry are not dispatchable, so admitted-only legacy fields contain just laptop.
+  assert.equal(snapshot.imbalanced, false);
+  assert.equal(snapshot.imbalanceKind, null);
   assert.deepEqual(snapshot.hosts.map((h) => [h.label, h.runningCount]), [["公司-笔记本", 0], ["家-pc", 1], ["公司-pc", 3]]);
   assert.deepEqual(snapshot.recommendedTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
-  assert.equal(snapshot.hasSlack, true);
-  assert.equal(snapshot.loadGap, 3);
+  assert.equal(snapshot.hasSlack, false);
+  assert.equal(snapshot.loadGap, 0);
   assert.deepEqual(snapshot.idleTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
-  assert.deepEqual(snapshot.lowLoadTargets, [
-    { label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 },
-    { label: "家-pc", serverId: "srv-home", runningCount: 1 },
-  ]);
+  assert.deepEqual(snapshot.lowLoadTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
   assert.deepEqual(snapshot.canAcceptTargets, snapshot.lowLoadTargets);
   assert.equal(snapshot.hosts.reduce((sum, h) => sum + h.controllerRunningCount, 0), 3);
 
   const line = formatHostLoadLine(snapshot);
-  assert.match(line, /\[跨主机实时负载\]/);
-  assert.match(line, /公司-笔记本: 0在跑\(空闲\)/);
+  assert.match(line, /^\[跨主机实时负载\]（仅会话数观测，不代表可派）/);
+  assert.match(line, /公司-笔记本: 0在跑\(仅会话数观测\)/);
   assert.match(line, /家-pc: 1在跑/);
   assert.match(line, /公司-pc: 3在跑/);
-  assert.match(line, /【可承接主机】推荐立即派给：公司-笔记本\(0在跑，空闲\)/);
-  assert.match(line, /低负载可承接：公司-笔记本\(0在跑，空闲\)、家-pc\(1在跑\)/);
-  assert.match(line, /未开工、可拆分或原本在等忙机而可改派/);
-  assert.match(line, /当轮立即派出/);
-  assert.match(line, /勿让任务空等、主机空转/);
+  assert.match(line, /\[弹性调度\] 任务重量:heavy；推荐:1\.公司-笔记本\(未装采集降级\(0在跑可接1路\)\)；各机:/);
+  assert.match(line, /家-pc:未装采集降级\(1在跑暂缓\)/);
+  assert.match(line, /公司-pc:未装采集降级\(3在跑暂缓\)/);
+  assert.doesNotMatch(line, /【可承接主机】|推荐立即派给|\(空闲\)|低负载可承接/);
   assert.ok(line.length < 420, `summary line stays readable: ${line.length}`);
 
   const reminder = buildLoadReminderText(snapshot);
   assert.match(reminder, /^\[跨主机实时负载\]/);
-  assert.match(reminder, /公司-笔记本: 0在跑\(空闲\)/);
+  assert.match(reminder, /公司-笔记本: 0在跑/);
   assert.match(reminder, /公司-pc: 3在跑/);
-  assert.match(reminder, /【可承接主机提醒】空闲\/低负载主机可直接承接任务/);
-  assert.match(reminder, /推荐立即派给：公司-笔记本\(0在跑，空闲\)/);
-  assert.match(reminder, /低负载可承接：公司-笔记本\(0在跑，空闲\)、家-pc\(1在跑\)/);
+  assert.match(reminder, /【弹性调度推荐】/);
+  assert.match(reminder, /推荐立即派给：公司-笔记本\(未装采集降级\(0在跑可接1路\)\)/);
+  assert.doesNotMatch(reminder, /推荐立即派给：[^\n]*家-pc|低负载可承接|可承接主机提醒|\(空闲\)/);
   assert.match(reminder, /立即派出/);
   assert.match(reminder, /任务空等/);
   assert.match(reminder, /主机空转/);
@@ -250,18 +249,21 @@ test("R115 skew and low-load variants: any relative slack is listable and remind
     return service.getSnapshot(paseo, { controllerAgentId: ctrl });
   };
   const spread = await run({ "srv-a": 1, "srv-b": 3 });
-  assert.equal(spread.imbalanced, true);
-  assert.equal(spread.imbalanceKind, "load_spread");
-  assert.deepEqual(spread.recommendedTargets.map((t) => t.label), ["srv-a"]);
-  assert.equal(spread.hasSlack, true, "the 1-running host is less busy than the 3-running host");
+  // r2 M-01: no telemetry on either busy host -> neither is admitted, so legacy recommendation
+  // fields are empty; observed session counts remain available for introspection.
+  assert.equal(spread.imbalanced, false);
+  assert.equal(spread.imbalanceKind, null);
+  assert.deepEqual(spread.recommendedTargets, []);
+  assert.equal(spread.hasSlack, false);
+  assert.equal(spread.hosts.find((h) => h.label === "srv-a").runningCount, 1);
+  assert.equal(spread.hosts.find((h) => h.label === "srv-b").runningCount, 3);
   assert.deepEqual(spread.idleTargets, [], "no host is idle");
-  assert.deepEqual(spread.lowLoadTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 1 }]);
+  assert.deepEqual(spread.lowLoadTargets, []);
   assert.deepEqual(spread.canAcceptTargets, spread.lowLoadTargets);
   const lowLoadReminder = buildLoadReminderText(spread);
-  assert.match(lowLoadReminder, /【可承接主机提醒】/, "low-load capable hosts are reminded even without any idle host");
-  assert.match(lowLoadReminder, /推荐立即派给：srv-a\(1在跑\)/);
-  assert.match(lowLoadReminder, /立即派出/);
-  assert.doesNotMatch(lowLoadReminder, /\(空闲\)/, "no host is mislabelled as idle");
+  assert.match(lowLoadReminder, /【弹性调度】暂无可承接主机/);
+  assert.doesNotMatch(lowLoadReminder, /推荐立即派给：srv-a|\(空闲\)/, "busy hosts without telemetry are never recommended or mislabelled idle");
+  assert.equal(isLoadReminderEligible(spread), false);
 
   for (const counts of [{ "srv-a": 0, "srv-b": 1 }, { "srv-a": 1, "srv-b": 2 }, { "srv-a": 2, "srv-b": 2 }, { "srv-a": 0, "srv-b": 0 }, { "srv-a": 1 }]) {
     const snap = await run(counts);
@@ -270,13 +272,14 @@ test("R115 skew and low-load variants: any relative slack is listable and remind
   }
 
   const zeroVsOne = await run({ "srv-a": 0, "srv-b": 1 });
-  assert.equal(zeroVsOne.hasSlack, true, "0 vs 1 still has an idle host able to accept waiting work");
+  assert.equal(zeroVsOne.hasSlack, false, "only srv-a is admitted, so admitted-vs-admitted slack is false");
   assert.deepEqual(zeroVsOne.idleTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 0 }]);
   assert.deepEqual(zeroVsOne.lowLoadTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 0 }]);
+  assert.deepEqual(zeroVsOne.recommendedTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 0 }]);
 
   const oneVsTwo = await run({ "srv-a": 1, "srv-b": 2 });
-  assert.equal(oneVsTwo.hasSlack, true, "1 vs 2 has a less-busy host that can take a task");
-  assert.deepEqual(oneVsTwo.lowLoadTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 1 }]);
+  assert.equal(oneVsTwo.hasSlack, false);
+  assert.deepEqual(oneVsTwo.lowLoadTargets, [], "srv-a is busy without telemetry and cannot take work");
 
   const evenlyBusy = await run({ "srv-a": 2, "srv-b": 2 });
   assert.equal(evenlyBusy.hasSlack, false);
@@ -292,11 +295,11 @@ test("R115 skew and low-load variants: any relative slack is listable and remind
   const single = await run({ "srv-a": 1 });
   assert.equal(single.hasSlack, false);
   assert.deepEqual(single.lowLoadTargets, []);
-  assert.deepEqual(single.recommendedTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 1 }]);
+  assert.deepEqual(single.recommendedTargets, []);
 
   const zeroAndTwo = await run({ "srv-a": 0, "srv-b": 2 });
-  assert.equal(zeroAndTwo.imbalanced, true);
-  assert.equal(zeroAndTwo.imbalanceKind, "idle_vs_busy");
+  assert.equal(zeroAndTwo.imbalanced, false);
+  assert.equal(zeroAndTwo.imbalanceKind, null);
   assert.deepEqual(zeroAndTwo.idleTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 0 }]);
   assert.deepEqual(zeroAndTwo.lowLoadTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 0 }]);
 });
@@ -312,38 +315,39 @@ test("R115 low-load takeover: a not-idle but less-busy host is named as ready to
     return service.getSnapshot(paseo, { controllerAgentId: ctrl });
   };
 
-  // [1,3,3]: no host is idle and the gap is 2; the 1-running host is the low-load taker.
+  // [1,3,3] without telemetry: all hosts are busy and unavailable for normal admission; the
+  // new engine's conservative verdict replaces the legacy min-count recommendation.
   const oneVsThree = await run({ "srv-least": 1, "srv-busy2": 3, "srv-busy1": 3 });
-  assert.equal(oneVsThree.hasSlack, true);
-  assert.equal(oneVsThree.loadGap, 2);
+  assert.equal(oneVsThree.hasSlack, false);
+  assert.equal(oneVsThree.loadGap, 0);
   assert.deepEqual(oneVsThree.idleTargets, []);
-  assert.deepEqual(oneVsThree.recommendedTargets, [{ label: "srv-least", serverId: "srv-least", runningCount: 1 }]);
-  assert.deepEqual(oneVsThree.lowLoadTargets, [{ label: "srv-least", serverId: "srv-least", runningCount: 1 }]);
+  assert.deepEqual(oneVsThree.recommendedTargets, []);
+  assert.deepEqual(oneVsThree.lowLoadTargets, []);
   assert.deepEqual(oneVsThree.canAcceptTargets, oneVsThree.lowLoadTargets);
   const line = formatHostLoadLine(oneVsThree);
   assert.match(line, /srv-least: 1在跑/);
-  assert.match(line, /【可承接主机】推荐立即派给：srv-least\(1在跑\)/);
-  assert.match(line, /家|待派|立即派出/);
-  assert.doesNotMatch(line, /srv-least\(1在跑，空闲\)/, "a 1-running host must never be called idle");
+  assert.match(line, /\[弹性调度\] 任务重量:heavy；推荐:无；各机:/);
+  assert.match(line, /srv-least:未装采集降级\(1在跑暂缓\)/);
+  assert.doesNotMatch(line, /【可承接主机】|推荐立即派给|\(空闲\)/, "a 1-running host is never called idle or immediately dispatchable without capacity evidence");
 
-  // [2,3,4]: the two clearly lower hosts can take over; the least-loaded one is recommended first.
+  // [2,3,4] without telemetry: again no busy host is admitted; observation counts stay intact.
   const graded = await run({ "srv-a": 2, "srv-b": 3, "srv-c": 4 });
-  assert.equal(graded.hasSlack, true);
-  assert.equal(graded.loadGap, 2);
-  assert.equal(graded.imbalanceKind, "load_spread");
-  assert.deepEqual(graded.recommendedTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 2 }]);
-  assert.deepEqual(graded.lowLoadTargets.map((t) => [t.label, t.runningCount]), [["srv-a", 2], ["srv-b", 3]]);
-  assert.deepEqual(graded.canAcceptTargets.map((t) => t.label), ["srv-a", "srv-b"]);
+  assert.equal(graded.hasSlack, false);
+  assert.equal(graded.loadGap, 0);
+  assert.equal(graded.imbalanceKind, null);
+  assert.deepEqual(graded.recommendedTargets, []);
+  assert.deepEqual(graded.lowLoadTargets, []);
+  assert.deepEqual(graded.canAcceptTargets, []);
+  assert.deepEqual(graded.hosts.map((h) => [h.label, h.runningCount]), [["srv-a", 2], ["srv-b", 3], ["srv-c", 4]]);
   const reminder = buildLoadReminderText(graded);
-  assert.match(reminder, /推荐立即派给：srv-a\(2在跑\)/);
-  assert.match(reminder, /低负载可承接：srv-a\(2在跑\)、srv-b\(3在跑\)/);
-  assert.match(reminder, /能跑就当轮立即派出/);
+  assert.match(reminder, /【弹性调度】暂无可承接主机/);
+  assert.doesNotMatch(reminder, /推荐立即派给：srv-|低负载可承接/);
 
-  // [1,2,2]: only one task separates them, yet the 1-running host is still a low-load taker.
+  // [1,2,2] without telemetry: same conservative verdict; old relative min-count advice is gone.
   const slight = await run({ "srv-a": 1, "srv-b": 2, "srv-c": 2 });
-  assert.equal(slight.hasSlack, true);
-  assert.deepEqual(slight.lowLoadTargets, [{ label: "srv-a", serverId: "srv-a", runningCount: 1 }]);
-  assert.match(buildLoadReminderText(slight), /推荐立即派给：srv-a\(1在跑\)/);
+  assert.equal(slight.hasSlack, false);
+  assert.deepEqual(slight.lowLoadTargets, []);
+  assert.match(buildLoadReminderText(slight), /【弹性调度】暂无可承接主机/);
 });
 
 test("R115 offline/unregistered/disabled hosts are excluded and never misreported as idle", async () => {
@@ -364,7 +368,8 @@ test("R115 offline/unregistered/disabled hosts are excluded and never misreporte
   assert.equal(snapshot.imbalanced, false, "offline/disabled/ghost hosts must not be treated as idle capacity");
   assert.equal(snapshot.onlineRegisteredCount, 2);
   assert.equal(snapshot.reachableRegisteredCount, 2);
-  assert.deepEqual(snapshot.recommendedTargets.map((t) => t.label), ["A", "B"], "only measured online hosts may be recommended");
+  assert.deepEqual(snapshot.recommendedTargets, [], "measured busy hosts without telemetry are not admitted; unavailable hosts never add recommendations");
+  assert.deepEqual(snapshot.hosts.filter((h) => h.status === "ok").map((h) => h.label).sort(), ["A", "B"], "only measured online hosts remain observable");
   assert.equal(snapshot.hasSlack, false, "equal load on the two measured hosts; unavailable hosts add no slack");
   assert.deepEqual(snapshot.idleTargets, []);
   assert.deepEqual(snapshot.lowLoadTargets, []);
@@ -460,7 +465,9 @@ test("R115 single-host timeout/error degrades without affecting peers and saniti
   }
   assert.match(byLabel["B-hang"].error, /超时|毫秒/);
   assert.equal(snapshot.imbalanced, false, "one reachable host cannot form an imbalance");
-  assert.deepEqual(snapshot.recommendedTargets, [{ label: "A", serverId: "srv-ok", runningCount: 1 }]);
+  assert.deepEqual(snapshot.recommendedTargets, [], "healthy peer is observed with count 1 but has no telemetry, so the elastic engine conservatively admits none");
+  assert.equal(byLabel.A.admitted, false);
+  assert.equal(byLabel.A.reason, "未装采集降级(1在跑暂缓)");
   assert.equal(calls.disposed.filter((id) => id === "srv-hang").length, 1, "timed-out host client released exactly once");
   assert.equal(calls.disposed.filter((id) => id === "srv-throw").length, 1);
   assert.equal(calls.lists.get("srv-ok"), 1, "healthy peer queried once");
@@ -889,8 +896,10 @@ function assertDenseFreshRetrySnapshot(snapshot, counts) {
   }
   assert.equal(snapshot.reachableRegisteredCount, 2);
   assert.equal(snapshot.completeRegisteredCount, 2);
-  assert.deepEqual(snapshot.recommendedTargets.map((t) => t.serverId).sort(), ["srv-a", "srv-b"]);
-  assert.equal(snapshot.recommendedTargets.every((t) => t && typeof t.label === "string" && t.runningCount === 1), true);
+  // Both hosts are measured (count=1) but have no telemetry: the new engine admits none of them.
+  assert.deepEqual(snapshot.recommendedTargets, []);
+  assert.deepEqual(snapshot.recommendedOrder, []);
+  assert.equal(snapshot.hosts.every((h) => h && typeof h.label === "string" && h.runningCount === 1 && h.admitted === false), true);
   assert.deepEqual(snapshot.idleTargets, []);
   assert.deepEqual(snapshot.lowLoadTargets, []);
   assert.equal(snapshot.hasSlack, false);
@@ -971,7 +980,10 @@ test("R115 S-01/O-1: 2005-session pagination truncation is flagged and excluded 
   assert.equal(snapshot.reachableRegisteredCount, 2);
   assert.equal(snapshot.completeRegisteredCount, 1);
   assert.match(snapshot.warnings.join("\n"), /Big.*超过分页上限.*计数不完整/);
-  assert.deepEqual(snapshot.recommendedTargets, [{ label: "Small", serverId: "srv-small", runningCount: 1 }]);
+  // Big is truncated and excluded. Small is complete but busy (1) without telemetry, so the
+  // elastic engine conservatively admits nobody; legacy recommendation fields follow that verdict.
+  assert.deepEqual(snapshot.recommendedOrder, []);
+  assert.deepEqual(snapshot.recommendedTargets, []);
   assert.deepEqual(snapshot.idleTargets, []);
   assert.deepEqual(snapshot.lowLoadTargets, []);
   assert.deepEqual(snapshot.canAcceptTargets, []);
@@ -981,6 +993,7 @@ test("R115 S-01/O-1: 2005-session pagination truncation is flagged and excluded 
   assert.match(line, /Big: 2000在跑\(计数截断\)/);
   assert.match(line, /截断告警：.*超过分页上限/);
   assert.doesNotMatch(line, /Big\(\d+在跑/);
+  assert.match(line, /Small:未装采集降级\(1在跑暂缓\)/);
 });
 
 test("R115 S-01/O-1: hasMore=true with missing/empty nextCursor is truncated, never treated as an idle 0-running host", async () => {
@@ -1007,7 +1020,7 @@ test("R115 S-01/O-1: hasMore=true with missing/empty nextCursor is truncated, ne
   assert.deepEqual(snapshot.idleTargets, [], "truncated zero-running host is NOT idle capacity");
   assert.deepEqual(snapshot.lowLoadTargets, []);
   assert.deepEqual(snapshot.canAcceptTargets, []);
-  assert.deepEqual(snapshot.recommendedTargets, [{ label: "Busy", serverId: "srv-busy", runningCount: 2 }]);
+  assert.deepEqual(snapshot.recommendedTargets, [], "Busy(2) without telemetry is not admitted; Malformed is truncated");
   assert.equal(snapshot.hasSlack, false);
   assert.equal(snapshot.imbalanced, false);
   assert.equal(isLoadReminderEligible(snapshot), false, "truncated min/max never triggers a reminder wake");
@@ -1038,10 +1051,16 @@ test("R115 O-2: with an unreachable online host the all-idle wording says 全部
   assert.equal(snapshot.hosts.find((h) => h.label === "Broken").online, true);
   assert.equal(snapshot.hosts.find((h) => h.label === "Broken").reachable, false);
   assert.equal(snapshot.idleTargets.length, 2);
+  // r2 M-01: the old "all hosts idle" recommendation wording is replaced by observation-only
+  // counts plus the new engine's conservative verdict (both zero-running hosts admitted degraded).
+  assert.deepEqual(snapshot.recommendedOrder.map((h) => h.serverId), ["srv-a", "srv-b"]);
+  assert.equal(snapshot.recommendedOrder.every((h) => h.reason === "未装采集降级(0在跑可接1路)"), true);
   const line = formatHostLoadLine(snapshot);
-  assert.match(line, /当前全部可达主机空闲，新任务可立即派给/);
-  assert.doesNotMatch(line, /当前全部在线主机空闲/);
-  assert.match(line, /Broken: 不可用\(查询失败\)/);
+  assert.match(line, /^\[跨主机实时负载\]（仅会话数观测，不代表可派）/);
+  assert.match(line, /A: 0在跑\(仅会话数观测\)/);
+  assert.match(line, /推荐:1\.A\(未装采集降级\(0在跑可接1路\)\) → 2\.B\(未装采集降级\(0在跑可接1路\)\)/);
+  assert.match(line, /Broken:不可用\(查询失败\)/);
+  assert.doesNotMatch(line, /当前全部可达主机空闲|当前全部在线主机空闲/);
 });
 
 test("R115 P5 (M-07): 20 hosts with 80-character labels still produce a reminder strictly <= 400 chars with core instructions", async () => {
@@ -1067,16 +1086,18 @@ test("R115 P5 (M-07): 20 hosts with 80-character labels still produce a reminder
   const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
   assert.equal(snapshot.completeRegisteredCount, 20);
   assert.equal(snapshot.recommendedTargets.length, 5);
-  assert.equal(snapshot.lowLoadTargets.length, 7);
+  assert.equal(snapshot.lowLoadTargets.length, 5, "only admitted (zero-running, degraded) hosts appear in legacy recommendation lists");
+  assert.deepEqual(snapshot.recommendedTargets, snapshot.lowLoadTargets);
+  assert.deepEqual(snapshot.canAcceptTargets, snapshot.lowLoadTargets);
   const reminder = buildLoadReminderText(snapshot);
   assert.ok(reminder.length <= 400, `20 hosts x 80-char labels reminder length=${reminder.length}`);
   assert.ok(Array.from(reminder).length <= 400);
-  assert.match(reminder, /【可承接主机提醒】/);
+  assert.match(reminder, /【弹性调度推荐】/);
   assert.match(reminder, /共20台可达在线主机/);
   assert.match(reminder, /推荐立即派给：/);
-  assert.match(reminder, /低负载可承接：/);
   assert.match(reminder, /等5台/);
-  assert.match(reminder, /等7台/);
+  assert.match(reminder, /可承接|降级/);
+  assert.doesNotMatch(reminder, /低负载可承接：|可承接主机提醒|等7台/);
   assert.match(reminder, /立即派出/);
   assert.match(reminder, /勿让任务空等、主机空转/);
   assert.doesNotMatch(reminder, /长{20}/, "long labels are compacted instead of dumping all 20 full names");

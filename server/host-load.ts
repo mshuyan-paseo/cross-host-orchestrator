@@ -10,15 +10,18 @@ import { sanitizeErrorText } from "./sanitize.ts";
 import type { HostTelemetrySignal } from "./host-telemetry.ts";
 import { createWorkspaceMetadataTelemetryTransport, type HostTelemetryTransport } from "./telemetry-transport.ts";
 import {
-  applyHostFeedback,
   evaluateElasticSchedule,
+  formatElasticScheduleLine,
+  getActiveHostReservations,
   inferTaskWeightFromLabels,
-  recordElasticDispatch,
+  isReservationObservedByHost,
+  HOST_RESERVATION_TTL_MS,
+  type ElasticHostInput,
   type ElasticHostEvaluation,
   type ElasticScheduleResult,
-  type HostBackoffTable,
-  type HostFeedbackEvent,
-  type HostPacingLockTable,
+  type HostDispatchClaimResult,
+  type HostDispatchReservation,
+  type ObservedSessionSummary,
   type TaskWeight,
   type TelemetryStatus,
 } from "./elastic-scheduler.ts";
@@ -78,9 +81,13 @@ export interface HostLoadEntry {
   elasticStateDetail?: string;
   baseReserveMB?: number;
   runningBufferMB?: number;
+  pendingBufferMB?: number;
+  pendingTaskBufferMB?: number;
+  requiredMemMB?: number;
   netFreeMemGB?: number;
   elasticScore?: number;
   admitted?: boolean;
+  taskWeight?: TaskWeight;
 }
 
 export interface RecommendedTarget {
@@ -97,21 +104,17 @@ export interface HostLoadSnapshot {
   hosts: HostLoadEntry[];
   /** Number of reachable online hosts whose counts are complete (status ok and not truncated). */
   completeRegisteredCount: number;
-  /** Least-loaded reachable online registered hosts (runningCount === min), all tied min hosts listed. */
+  /** R123 r2 M-01: admitted hosts in new-engine recommendedOrder order (legacy shape). */
   recommendedTargets: RecommendedTarget[];
-  /** Reachable online registered hosts with runningCount === 0. */
+  /** Pure session-count observation: reachable complete hosts with runningCount === 0 (may be non-admissible, e.g. full). */
   idleTargets: RecommendedTarget[];
-  /**
-   * Low-load hosts that can take over waiting work, not only idle ones. Threshold is
-   * min(maxRunning - 1, minRunning + 1): least-loaded hosts and hosts clearly below the busiest
-   * host (at most one above the minimum). Empty when all reachable hosts are equally loaded.
-   */
+  /** R123 r2 M-01: admitted hosts in new-engine recommendedOrder order (legacy shape). */
   lowLoadTargets: RecommendedTarget[];
-  /** Union of idleTargets and lowLoadTargets: every host with relative slack that can accept work. */
+  /** R123 r2 M-01: admitted hosts in new-engine recommendedOrder order (legacy shape). */
   canAcceptTargets: RecommendedTarget[];
-  /** Any relative slack among >=2 reachable hosts: the least-loaded host is below the busiest. */
+  /** Derived only from admitted hosts: relative running-count slack among >=2 admitted hosts. */
   hasSlack: boolean;
-  /** maxRunningCount - minRunningCount among reachable hosts (0 when fewer than 2). */
+  /** maxRunningCount - minRunningCount among admitted hosts (0 when fewer than 2 admitted). */
   loadGap: number;
   /**
    * Stable signature of this controller's own running sub-sessions (serverId:agentId sorted).
@@ -131,6 +134,8 @@ export interface HostLoadSnapshot {
   elasticSummary: string;
   /** R123: full pure scheduler result backing the fields above. */
   elasticSchedule: ElasticScheduleResult;
+  /** R123 r2 M-03: present only when list_host_load was asked to claim a dispatch slot. */
+  claim?: HostDispatchClaimResult;
 }
 
 export interface HostLoadServiceOptions {
@@ -147,10 +152,8 @@ export interface HostLoadServiceOptions {
   maxPages?: number;
   /** R123: telemetry transport (defaults to the workspace-metadata implementation; injectable for tests/future RPC). */
   telemetryTransport?: HostTelemetryTransport;
-  /** R123: optional latest local scheduling tables; when omitted the service keeps its own. */
-  getSchedulerState?: () => { pacingLocks?: HostPacingLockTable | null; feedback?: HostBackoffTable | null };
-  pacingLocks?: HostPacingLockTable;
-  feedback?: HostBackoffTable;
+  /** R123 r2: local reservation TTL (defaults to 45s; tests may shorten). */
+  reservationTtlMs?: number;
 }
 
 export interface HostLoadSnapshotOptions {
@@ -172,12 +175,14 @@ export interface HostLoadService {
   invalidate(): void;
   /** Abort any in-flight shared scan (plugin dispose) and drop the warm cache. */
   dispose(): void;
-  /** R123 explicit local observation: record one dispatch into the 45s pacing lock (and half-open probe). */
-  recordDispatch?(serverId: string, at?: number): void;
-  /** R123 feedback report: startup duration / dispatch failure / 429 / normal completion. */
-  reportFeedback?(serverId: string, event: HostFeedbackEvent, at?: number): void;
-  /** R123 inspect the local pacing/feedback tables (copies). */
-  getSchedulerState?(): { pacingLocks: HostPacingLockTable; feedback: HostBackoffTable };
+  /**
+   * R123 r2 M-03: synchronous atomic claim. Re-evaluates the host with the latest observation
+   * plus all local reservations, then records a 45s pending reservation on success. Accepts a
+   * serverId (uses the latest scan facts) or a full ElasticHostInput. Never awaits inside.
+   */
+  tryClaimDispatch(host: string | ElasticHostInput | ElasticHostEvaluation, taskWeight?: TaskWeight): HostDispatchClaimResult;
+  /** Active local reservations after pure TTL-expiry/observed-conversion filtering. */
+  getActiveReservations(): HostDispatchReservation[];
 }
 
 export const DEFAULT_HOST_LOAD_CACHE_TTL_MS = 2500;
@@ -197,6 +202,13 @@ interface RunningAgentFact {
   weight: TaskWeight;
 }
 
+/** Public Paseo AgentSnapshot fields retained from one observed session (no private/internal fields). */
+interface ObservedSessionFact extends ObservedSessionSummary {
+  id: string;
+  status: string;
+  weight: TaskWeight;
+}
+
 type RawHostResult =
   | {
       label: string;
@@ -204,6 +216,7 @@ type RawHostResult =
       online: boolean;
       status: "ok";
       runningAgents: RunningAgentFact[];
+      observedSessions: ObservedSessionFact[];
       idleCount: number;
       truncated: boolean;
       telemetry?: HostTelemetrySignal | null;
@@ -246,6 +259,7 @@ async function raceWithDeadline<T>(deadline: QueryDeadline, factory: () => Promi
 
 interface MeasuredAgents {
   runningAgents: RunningAgentFact[];
+  observedSessions: ObservedSessionFact[];
   idleCount: number;
   truncated: boolean;
   truncationReason: "page_cap" | "missing_cursor" | "cursor_loop" | null;
@@ -254,6 +268,7 @@ interface MeasuredAgents {
 
 async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLimit: number, maxPages: number): Promise<MeasuredAgents> {
   const runningAgents: RunningAgentFact[] = [];
+  const observedSessions: ObservedSessionFact[] = [];
   let idleCount = 0;
   let truncated = false;
   let truncationReason: MeasuredAgents["truncationReason"] = null;
@@ -271,12 +286,23 @@ async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLim
     for (const entry of entries) {
       const agent = entry?.agent;
       if (!agent) continue;
-      const status = agent.status;
+      const status = typeof agent.status === "string" ? agent.status : "";
+      const observedId = typeof agent.id === "string" && agent.id.length > 0 ? agent.id : `anonymous-${observedSessions.length}`;
+      const weight = inferTaskWeightFromLabels(agent.labels as Readonly<Record<string, unknown>> | null | undefined);
+      // Snapshot the PUBLIC summary fields needed for observation-derived pacing/feedback.
+      // Only `createdAt`/`updatedAt`/`status`/optional `lastError` are retained; nothing private.
+      observedSessions.push({
+        id: observedId,
+        status,
+        weight,
+        ...(typeof agent.createdAt === "string" || (typeof agent.createdAt === "number" && Number.isFinite(agent.createdAt)) ? { createdAt: agent.createdAt } : {}),
+        ...(typeof agent.updatedAt === "string" || (typeof agent.updatedAt === "number" && Number.isFinite(agent.updatedAt)) ? { updatedAt: agent.updatedAt } : {}),
+        ...(typeof agent.lastError === "string" ? { lastError: agent.lastError } : {}),
+      });
       if (status === "running" || status === "initializing") {
         const rawParent = agent.labels?.[PARENT_AGENT_LABEL];
         const parent = typeof rawParent === "string" && rawParent.trim().length > 0 ? rawParent.trim() : null;
-        const id = typeof agent.id === "string" && agent.id.length > 0 ? agent.id : `anonymous-${runningAgents.length}`;
-        runningAgents.push({ id, parentAgentId: parent, weight: inferTaskWeightFromLabels(agent.labels as Readonly<Record<string, unknown>> | null | undefined) });
+        runningAgents.push({ id: observedId, parentAgentId: parent, weight });
       } else if (status === "idle") {
         idleCount += 1;
       }
@@ -303,7 +329,7 @@ async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLim
     seenCursors.add(next);
     cursor = next;
   }
-  return { runningAgents, idleCount, truncated, truncationReason };
+  return { runningAgents, observedSessions, idleCount, truncated, truncationReason };
 }
 
 async function readHostTelemetry(
@@ -490,6 +516,7 @@ async function scanRegisteredTargets(
           online: true,
           status: "ok",
           runningAgents: measured.runningAgents,
+          observedSessions: measured.observedSessions,
           idleCount: measured.idleCount,
           truncated: measured.truncated,
           telemetry: measured.telemetry ?? null,
@@ -541,8 +568,24 @@ export interface HostLoadDerivationMeta {
   preferredServerId?: string;
   taskWeight?: TaskWeight;
   requireLocal?: boolean;
-  pacingLocks?: HostPacingLockTable | null;
-  feedback?: HostBackoffTable | null;
+  /** Local pending reservations only; observation-derived pacing/backoff comes from sessions. */
+  reservations?: readonly HostDispatchReservation[] | null;
+}
+
+/** Map raw controller-independent scan facts to the pure scheduler input (public fields only). */
+export function toElasticHostInputs(raw: RawScan): ElasticHostInput[] {
+  return raw.hosts.map((entry) => ({
+    serverId: entry.serverId,
+    label: entry.label,
+    online: entry.online,
+    reachable: entry.status === "ok",
+    status: entry.status === "ok" ? "ok" : entry.status,
+    runningCount: entry.status === "ok" ? entry.runningAgents.length : null,
+    truncated: entry.status === "ok" ? entry.truncated : false,
+    running: entry.status === "ok" ? entry.runningAgents.map((agent) => ({ id: agent.id, weight: agent.weight })) : [],
+    sessions: entry.status === "ok" && Array.isArray(entry.observedSessions) ? entry.observedSessions : [],
+    telemetry: entry.status === "ok" ? entry.telemetry ?? null : null,
+  }));
 }
 
 /** Pure derivation of the public snapshot from the cached controller-independent facts. */
@@ -606,52 +649,41 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
   // Truncated/malformed pagination gives only an incomplete lower bound: such hosts are shown in
   // `hosts` with truncated:true, but never used as exact numbers for recommendations or reminders.
   const complete = reachable.filter((host) => host.truncated !== true);
-  const counts = complete.map((host) => host.runningCount ?? 0);
-  const minRunning = counts.length > 0 ? Math.min(...counts) : 0;
-  const maxRunning = counts.length > 0 ? Math.max(...counts) : 0;
-  const recommendedTargets: RecommendedTarget[] = complete
-    .filter((host) => host.runningCount === minRunning)
-    .map((host) => ({ label: host.label, serverId: host.serverId, runningCount: host.runningCount ?? 0 }));
-  const hasRelativeSlack = complete.length >= 2 && maxRunning > minRunning;
-  // Low-load / can-take-over threshold: the least-loaded hosts plus hosts at most one task above
-  // the minimum, capped at one below the busiest host. Examples: [0,2,3] -> {0}; [0,1,3] -> {0,1};
-  // [1,2,2] -> {1}; [2,3,3] -> {2}; [2,2,2] -> {} (evenly loaded, no relative slack).
-  const lowLoadThreshold = hasRelativeSlack ? Math.min(maxRunning - 1, minRunning + 1) : -1;
   const toTarget = (host: HostLoadEntry): RecommendedTarget => ({ label: host.label, serverId: host.serverId, runningCount: host.runningCount ?? 0 });
+  // idleTargets/runningCount are pure session-count observation. They may include hosts that the
+  // new engine rejects (e.g. a zero-running but full/CPU-saturated target).
   const idleTargets: RecommendedTarget[] = complete.filter((host) => host.runningCount === 0).map(toTarget);
-  const lowLoadTargets: RecommendedTarget[] = lowLoadThreshold >= 0 ? complete.filter((host) => (host.runningCount ?? 0) <= lowLoadThreshold).map(toTarget) : [];
-  const canAcceptTargets: RecommendedTarget[] = complete
-    .filter((host) => host.runningCount === 0 || (lowLoadThreshold >= 0 && (host.runningCount ?? 0) <= lowLoadThreshold))
-    .map(toTarget);
-  const hasIdleHost = complete.some((host) => host.runningCount === 0);
-  const hasBusyHost = complete.some((host) => (host.runningCount ?? 0) >= 2);
-  const idleVsBusy = complete.length >= 2 && hasIdleHost && hasBusyHost;
-  const spread = complete.length >= 2 && maxRunning >= 2 && maxRunning - minRunning >= 2;
-  const imbalanced = idleVsBusy || spread;
-  const imbalanceKind: ImbalanceKind = idleVsBusy ? "idle_vs_busy" : spread ? "load_spread" : null;
-  // R123 double-loop pure scheduling. Legacy R115 fields above keep their original semantics/order;
-  // the new engine output lives in recommendedOrder / elasticSummary and the per-host fields.
-  const nowMs = typeof meta.nowMs === "number" && Number.isFinite(meta.nowMs) ? meta.nowMs : Number.isFinite(Date.parse(meta.generatedAt)) ? Date.parse(meta.generatedAt) : 0;
-  const elasticInputs = raw.hosts.map((entry) => ({
-    serverId: entry.serverId,
-    label: entry.label,
-    online: entry.online,
-    reachable: entry.status === "ok",
-    status: entry.status === "ok" ? "ok" : entry.status,
-    runningCount: entry.status === "ok" ? entry.runningAgents.length : null,
-    truncated: entry.status === "ok" ? entry.truncated : false,
-    running: entry.status === "ok" ? entry.runningAgents.map((agent) => ({ id: agent.id, weight: agent.weight })) : [],
-    telemetry: entry.status === "ok" ? entry.telemetry ?? null : null,
-  }));
+  // R123 r2 M-01: the new engine is the ONLY dispatch authority. Legacy recommendation fields
+  // below are derived exclusively from admitted recommendedOrder hosts (same order); they never
+  // recommend a full/cruise/warming/backoff/paused host just because its session count is low.
+  const nowMs = typeof meta.nowMs === "number" ? meta.nowMs : Date.parse(meta.generatedAt);
+  const elasticInputs = toElasticHostInputs(raw);
   const schedule = evaluateElasticSchedule({
     hosts: elasticInputs,
     now: nowMs,
     preferredServerId: meta.preferredServerId,
     taskWeight: meta.taskWeight ?? "heavy",
     requireLocal: meta.requireLocal === true,
-    pacingLocks: meta.pacingLocks ?? null,
-    feedback: meta.feedback ?? null,
+    reservations: meta.reservations ?? null,
   });
+  const admittedTargets: RecommendedTarget[] = schedule.recommendedOrder.map((evaluation) => ({
+    label: evaluation.label,
+    serverId: evaluation.serverId,
+    runningCount: evaluation.runningCount ?? 0,
+  }));
+  const recommendedTargets: RecommendedTarget[] = admittedTargets;
+  const lowLoadTargets: RecommendedTarget[] = admittedTargets.map((target) => ({ ...target }));
+  const canAcceptTargets: RecommendedTarget[] = admittedTargets.map((target) => ({ ...target }));
+  const admittedCounts = schedule.recommendedOrder.map((evaluation) => evaluation.runningCount ?? 0);
+  const minAdmitted = admittedCounts.length > 0 ? Math.min(...admittedCounts) : 0;
+  const maxAdmitted = admittedCounts.length > 0 ? Math.max(...admittedCounts) : 0;
+  const hasRelativeSlack = admittedCounts.length >= 2 && maxAdmitted > minAdmitted;
+  const hasIdleHost = admittedCounts.some((count) => count === 0);
+  const hasBusyHost = admittedCounts.some((count) => count >= 2);
+  const idleVsBusy = admittedCounts.length >= 2 && hasIdleHost && hasBusyHost;
+  const spread = admittedCounts.length >= 2 && maxAdmitted >= 2 && maxAdmitted - minAdmitted >= 2;
+  const imbalanced = idleVsBusy || spread;
+  const imbalanceKind: ImbalanceKind = idleVsBusy ? "idle_vs_busy" : spread ? "load_spread" : null;
   const evaluationByServerId = new Map(schedule.hosts.map((evaluation) => [evaluation.serverId, evaluation]));
   for (const host of hosts) {
     const evaluation = evaluationByServerId.get(host.serverId);
@@ -666,9 +698,13 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     host.netFreeCores = evaluation.netFreeCores;
     host.baseReserveMB = evaluation.baseReserveMB;
     host.runningBufferMB = evaluation.runningBufferMB;
+    host.pendingBufferMB = evaluation.pendingBufferMB;
+    host.pendingTaskBufferMB = evaluation.pendingTaskBufferMB;
+    host.requiredMemMB = evaluation.requiredMemMB;
     host.netFreeMemGB = evaluation.netFreeMemGB;
     host.elasticScore = evaluation.score;
     host.admitted = evaluation.admitted;
+    host.taskWeight = evaluation.taskWeight;
   }
   return {
     generatedAt: meta.generatedAt,
@@ -682,7 +718,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     lowLoadTargets,
     canAcceptTargets,
     hasSlack: hasRelativeSlack,
-    loadGap: complete.length >= 2 ? maxRunning - minRunning : 0,
+    loadGap: admittedCounts.length >= 2 ? maxAdmitted - minAdmitted : 0,
     controllerRunningSignature: controllerId === null ? "" : ownSignatures.sort().join("|"),
     imbalanced,
     imbalanceKind,
@@ -717,14 +753,23 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
   let cache: { key: string; at: number; scan: RawScan } | null = null;
   let inflight: InflightScan | null = null;
   let disposed = false;
-  let pacingLocks: HostPacingLockTable = { ...(options.pacingLocks ?? {}) };
-  let feedback: HostBackoffTable = { ...(options.feedback ?? {}) };
-  const schedulerTables = (): { pacingLocks: HostPacingLockTable; feedback: HostBackoffTable } => {
-    if (options.getSchedulerState) {
-      const supplied = options.getSchedulerState();
-      return { pacingLocks: supplied?.pacingLocks ?? {}, feedback: supplied?.feedback ?? {} };
+  const reservationTtlMs = typeof options.reservationTtlMs === "number" && Number.isFinite(options.reservationTtlMs) && options.reservationTtlMs > 0 ? options.reservationTtlMs : HOST_RESERVATION_TTL_MS;
+  /** Local reservations from this plugin instance only (pending buffers/pacing, never a global lock). */
+  let reservations: HostDispatchReservation[] = [];
+  let claimCounter = 0;
+  let lastRaw: RawScan | null = null;
+
+  const activeReservationsAt = (at: number): HostDispatchReservation[] => {
+    if (!Number.isFinite(at) || reservations.length === 0) return [];
+    const inputsById = new Map((lastRaw ? toElasticHostInputs(lastRaw) : []).map((input) => [input.serverId, input]));
+    const active: HostDispatchReservation[] = [];
+    for (const reservation of reservations) {
+      if (at >= reservation.expiresAt) continue;
+      const host = inputsById.get(reservation.serverId);
+      if (host && isReservationObservedByHost(reservation, host, at)) continue;
+      active.push(reservation);
     }
-    return { pacingLocks, feedback };
+    return active;
   };
 
   const ensureKey = (key: string) => {
@@ -782,8 +827,12 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
 
   return {
     async getSnapshot(paseo, snapshotOptions = {}) {
-      const nowMs = now();
-      const generatedAt = new Date(nowMs).toISOString();
+      const rawNow = now();
+      // M-04: never coerce a non-finite clock to zero and keep trusting future samples. The
+      // generatedAt label falls back to the epoch for a printable timestamp, but `nowMs` stays
+      // NaN so the scheduler conservatively degrades every telemetry signal.
+      const nowMs = typeof rawNow === "number" && Number.isFinite(rawNow) ? rawNow : Number.NaN;
+      const generatedAt = Number.isFinite(nowMs) ? new Date(nowMs).toISOString() : new Date(0).toISOString();
       if (disposed) {
         return notReadySnapshot("插件已停用，无法读取跨主机实时负载。", generatedAt);
       }
@@ -794,20 +843,19 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       const targets = settings.targetHosts ?? [];
       const preferredRaw = snapshotOptions.preferredServerId ?? settings.preferredTargetHost ?? "";
       const preferredServerId = typeof preferredRaw === "string" && preferredRaw.trim().length > 0 ? preferredRaw.trim() : undefined;
-      const tables = schedulerTables();
-      const meta: HostLoadDerivationMeta = {
+      const metaFor = (source: "live" | "cache"): HostLoadDerivationMeta => ({
         generatedAt,
-        source: "live",
+        source,
         nowMs,
         preferredServerId,
         taskWeight: snapshotOptions.taskWeight ?? "heavy",
         requireLocal: snapshotOptions.requireLocal === true,
-        pacingLocks: tables.pacingLocks,
-        feedback: tables.feedback,
-      };
+        reservations: activeReservationsAt(nowMs),
+      });
       if (targets.length === 0) {
         const raw: RawScan = { hosts: [], warnings: [] };
-        return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, meta);
+        lastRaw = raw;
+        return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, metaFor("live"));
       }
       const key = settingsKey(targets);
       ensureKey(key);
@@ -843,7 +891,8 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         inflight = target;
         raw = await subscribeToInflight(target, signal);
       }
-      return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, { ...meta, source });
+      lastRaw = raw;
+      return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, metaFor(source));
     },
     invalidate() {
       cache = null;
@@ -858,18 +907,87 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         if (!inflight.controller.signal.aborted) inflight.controller.abort();
         inflight = null;
       }
+      reservations = [];
+      lastRaw = null;
     },
-    recordDispatch(serverId, at) {
-      const next = recordElasticDispatch({ pacingLocks, feedback }, serverId, typeof at === "number" && Number.isFinite(at) ? at : now());
-      pacingLocks = next.pacingLocks;
-      feedback = next.feedback;
+    tryClaimDispatch(host, taskWeight) {
+      const claimTime = now();
+      const weight: TaskWeight = typeof taskWeight === "string" && taskWeight.trim().toLowerCase() === "light" ? "light" : "heavy";
+      if (!Number.isFinite(claimTime)) {
+        return { granted: false, ...(typeof host === "string" && host.length > 0 ? { serverId: host } : {}), taskWeight: weight, reason: "时钟异常，无法预派" };
+      }
+      const resolveInput = (): ElasticHostInput | undefined => {
+        if (typeof host === "string") {
+          if (!lastRaw) return undefined;
+          return toElasticHostInputs(lastRaw).find((input) => input.serverId === host);
+        }
+        if (!host || typeof host !== "object") return undefined;
+        const candidate = host as ElasticHostInput & { telemetryStatus?: unknown; elasticState?: unknown };
+        if ("telemetry" in candidate || "sessions" in candidate || Array.isArray(candidate.running)) {
+          if (typeof candidate.serverId === "string" && candidate.serverId.length > 0) return candidate;
+        }
+        if (typeof candidate.serverId === "string" && lastRaw) {
+          return toElasticHostInputs(lastRaw).find((input) => input.serverId === candidate.serverId);
+        }
+        return undefined;
+      };
+      const input = resolveInput();
+      if (!input) {
+        return { granted: false, ...(typeof host === "string" && host.length > 0 ? { serverId: host } : {}), taskWeight: weight, reason: "未知主机或尚无观测" };
+      }
+      // Synchronous critical section begins here: no await until the reservation is recorded.
+      // Re-evaluate from the latest observation plus ALL currently active local reservations.
+      const activeBefore = activeReservationsAt(claimTime);
+      const check = evaluateElasticSchedule({
+        hosts: [input],
+        now: claimTime,
+        taskWeight: weight,
+        requireLocal: false,
+        reservations: activeBefore,
+      }).hosts[0];
+      if (!check || !check.admitted) {
+        return {
+          granted: false,
+          serverId: input.serverId,
+          hostLabel: check?.label ?? input.serverId,
+          taskWeight: weight,
+          reason: check?.reason ?? "不可承接",
+          ...(check ? { elasticState: check.elasticState } : {}),
+        };
+      }
+      claimCounter += 1;
+      const id = `claim-${claimTime}-${claimCounter}`;
+      const probe = check.elasticState === "half_open";
+      const reservation: HostDispatchReservation = {
+        id,
+        serverId: input.serverId,
+        taskWeight: weight,
+        claimedAt: claimTime,
+        expiresAt: claimTime + reservationTtlMs,
+        probe,
+        knownSessionIds: Array.isArray(input.sessions) ? input.sessions.map((session) => session.id).filter((value): value is string => typeof value === "string" && value.length > 0) : [],
+      };
+      reservations = [...activeBefore, reservation];
+      return {
+        granted: true,
+        serverId: input.serverId,
+        hostLabel: check.label,
+        taskWeight: weight,
+        reason: probe ? "已预约半开试探(45s观察期)" : "已预约(45s观察期，已计入待派缓冲与节拍锁)",
+        elasticState: check.elasticState,
+        claim: {
+          id,
+          serverId: input.serverId,
+          hostLabel: check.label,
+          taskWeight: weight,
+          claimedAt: claimTime,
+          expiresAt: claimTime + reservationTtlMs,
+          probe,
+        },
+      };
     },
-    reportFeedback(serverId, event, at) {
-      feedback = applyHostFeedback(feedback, serverId, event, typeof at === "number" && Number.isFinite(at) ? at : now());
-    },
-    getSchedulerState() {
-      const tablesNow = schedulerTables();
-      return { pacingLocks: { ...tablesNow.pacingLocks }, feedback: { ...tablesNow.feedback } };
+    getActiveReservations() {
+      return activeReservationsAt(now());
     },
   };
 }
@@ -881,9 +999,9 @@ function shortenLabel(label: string, maxChars: number): string {
 }
 
 /**
- * One-line snapshot for the `list_host_load` tool text (and docs). Shows offline/error targets
- * explicitly so an unavailable host never looks idle, always names the recommended host(s), and
- * whenever idle/low-load hosts have relative slack points them out as ready to take waiting work.
+ * Human-readable tool text (R123 r2 M-01): an observation-only session-count line followed by the
+ * single canonical recommendation line from the pure elastic engine. Session counts are pure
+ * observation and never presented as dispatch advice (e.g. a zero-running host may be full).
  */
 export function formatHostLoadLine(snapshot: HostLoadSnapshot, options: { maxLabelChars?: number } = {}): string {
   if (snapshot.error !== undefined && snapshot.hosts.length === 0) {
@@ -898,34 +1016,21 @@ export function formatHostLoadLine(snapshot: HostLoadSnapshot, options: { maxLab
     if (host.status === "ok") {
       const count = host.runningCount ?? 0;
       if (host.truncated === true) return `${label}: ${count}在跑(计数截断)`;
-      return `${label}: ${count}在跑${count === 0 ? "(空闲)" : ""}`;
+      return `${label}: ${count}在跑${count === 0 ? "(仅会话数观测)" : ""}`;
     }
     if (host.status === "offline") return `${label}: 离线`;
     return `${label}: 不可用(查询失败)`;
   });
-  let line = `[跨主机实时负载] ${parts.join(" | ")}`;
-  const complete = snapshot.hosts.filter((host) => host.status === "ok" && host.truncated !== true);
+  const line = `[跨主机实时负载]（仅会话数观测，不代表可派）${parts.join(" | ")}`;
   const hasTruncated = snapshot.hosts.some((host) => host.status === "ok" && host.truncated === true);
   const truncatedTail = hasTruncated && snapshot.warnings.length > 0 ? `；截断告警：${snapshot.warnings.map((warning) => sanitizeErrorText(warning)).join("；")}` : "";
-  if (complete.length === 0) {
-    if (hasTruncated) return `${line}；主机会话计数被截断/不完整，暂无可用于推荐的完整实时数据${truncatedTail}`;
-    return line;
-  }
-  const hasUnreachableOnline = snapshot.hosts.some((host) => host.online === true && host.reachable === false);
-  const describe = (target: RecommendedTarget) =>
-    `${shortenLabel(target.label, maxChars)}(${target.runningCount}在跑${target.runningCount === 0 ? "，空闲" : ""})`;
-  const recommended = snapshot.recommendedTargets.map(describe).join("、");
-  if (snapshot.hasSlack) {
-    const lowLoad = snapshot.lowLoadTargets.map(describe).join("、");
-    line += `；【可承接主机】推荐立即派给：${recommended}；低负载可承接：${lowLoad}`;
-    line += "；若有未开工、可拆分或原本在等忙机而可改派的任务，当轮立即派出，勿让任务空等、主机空转。";
-  } else if (snapshot.idleTargets.length === complete.length) {
-    const allIdleWording = hasTruncated ? "当前全部计数完整的可达主机空闲" : hasUnreachableOnline ? "当前全部可达主机空闲" : "当前全部在线主机空闲";
-    line += `；${allIdleWording}，新任务可立即派给：${recommended}。`;
-  } else {
-    line += `；当前无相对低负载主机（单机或各机负载均衡），新任务可选：${recommended}。`;
-  }
-  return `${line}${truncatedTail}`;
+  const engineLine = snapshot.elasticSummary || snapshot.elasticSchedule?.summary || formatElasticScheduleLine({
+    taskWeight: snapshot.elasticSchedule?.taskWeight ?? "heavy",
+    requireLocal: snapshot.elasticSchedule?.requireLocal ?? false,
+    recommendedOrder: snapshot.recommendedOrder ?? [],
+    hosts: snapshot.elasticSchedule?.hosts ?? [],
+  });
+  return `${line}${truncatedTail}\n${engineLine}`;
 }
 
 /** Hard JS-string-length character cap used by both the builder and the default sender. */
@@ -943,36 +1048,28 @@ const REMINDER_ACTION_TAIL =
   "。请检查未开工、可拆分或原本在等忙机而可改派的任务，能跑就当轮立即派出，勿让任务空等、主机空转；若无待派任务可忽略本提醒。";
 
 /**
- * The idle/low-load host reminder text. Deliberately very short and hard-capped at
- * HOST_LOAD_REMINDER_CHAR_BUDGET characters even for 20 hosts with 80-character labels: when the
- * full per-host detail does not fit, it degrades to a compact count summary plus up to two
- * recommended and two low-load hosts per list followed by `等N台`, always preserving the core
- * recommendation and the immediate-dispatch instruction.
+ * R123 r2 M-01 reminder text: observation line + the SAME admitted host order/reasons produced
+ * by the pure elastic engine. Never recommends a host the engine rejected. Hard-capped at
+ * HOST_LOAD_REMINDER_CHAR_BUDGET even for 20 hosts with 80-char labels.
  */
 export function buildLoadReminderText(snapshot: HostLoadSnapshot): string {
   const complete = snapshot.hosts.filter((host) => host.status === "ok" && host.truncated !== true);
   if (complete.length === 0) {
     return capReminderText("[跨主机实时负载] 暂无可用的完整主机计数。", HOST_LOAD_REMINDER_CHAR_BUDGET);
   }
+  const admitted = snapshot.recommendedOrder ?? snapshot.elasticSchedule?.recommendedOrder ?? [];
   const parts = complete.map((host) => {
     const label = shortenLabel(host.label, 24);
     const count = host.runningCount ?? 0;
-    return `${label}: ${count}在跑${count === 0 ? "(空闲)" : ""}`;
+    return `${label}: ${count}在跑`;
   });
-  const base = `[跨主机实时负载] ${parts.join(" | ")}`;
-  if (!snapshot.hasSlack || snapshot.lowLoadTargets.length === 0) {
-    if (base.length <= HOST_LOAD_REMINDER_CHAR_BUDGET) return base;
-    const counts = complete.map((host) => host.runningCount ?? 0);
-    const idleCount = counts.filter((count) => count === 0).length;
-    return capReminderText(
-      `[跨主机实时负载] 共${complete.length}台可达在线主机：空闲${idleCount}台、最少${Math.min(...counts)}在跑、最多${Math.max(...counts)}在跑。`,
-      HOST_LOAD_REMINDER_CHAR_BUDGET,
-    );
+  const observedBase = `[跨主机实时负载]（仅会话数观测）${parts.join(" | ")}`;
+  if (admitted.length === 0) {
+    return capReminderText(`${observedBase}；【弹性调度】暂无可承接主机，请以 list_host_load 的原因码为准。`, HOST_LOAD_REMINDER_CHAR_BUDGET);
   }
-  const describe = (target: RecommendedTarget) => `${shortenLabel(target.label, 24)}(${target.runningCount}在跑${target.runningCount === 0 ? "，空闲" : ""})`;
-  const recommended = snapshot.recommendedTargets.map(describe).join("、");
-  const lowLoad = snapshot.lowLoadTargets.map(describe).join("、");
-  const full = `${base}；【可承接主机提醒】空闲/低负载主机可直接承接任务，推荐立即派给：${recommended}；低负载可承接：${lowLoad}${REMINDER_ACTION_TAIL}`;
+  const describe = (host: ElasticHostEvaluation, labelChars: number) => `${shortenLabel(host.label, labelChars)}(${host.reason})`;
+  const recommended = admitted.map((host) => describe(host, 24)).join("、");
+  const full = `${observedBase}；【弹性调度推荐】推荐立即派给：${recommended}${REMINDER_ACTION_TAIL}`;
   if (full.length <= HOST_LOAD_REMINDER_CHAR_BUDGET) return full;
 
   const counts = complete.map((host) => host.runningCount ?? 0);
@@ -981,15 +1078,10 @@ export function buildLoadReminderText(snapshot: HostLoadSnapshot): string {
   const maxRunning = Math.max(...counts);
   let compact = "";
   for (let labelChars = 16; labelChars >= 2; labelChars -= 1) {
-    const compactTarget = (target: RecommendedTarget) =>
-      `${shortenLabel(target.label, labelChars)}(${target.runningCount}在跑${target.runningCount === 0 ? "，空闲" : ""})`;
-    const recTotal = snapshot.recommendedTargets.length;
-    const lowTotal = snapshot.lowLoadTargets.length;
-    const recList = snapshot.recommendedTargets.slice(0, 2).map(compactTarget).join("、") + (recTotal > 2 ? `等${recTotal}台` : "");
-    const lowList = snapshot.lowLoadTargets.slice(0, 2).map(compactTarget).join("、") + (lowTotal > 2 ? `等${lowTotal}台` : "");
+    const recList = admitted.slice(0, 2).map((host) => describe(host, labelChars)).join("、") + (admitted.length > 2 ? `等${admitted.length}台` : "");
     compact =
       `[跨主机实时负载] 共${complete.length}台可达在线主机：空闲${idleCount}台、最少${minRunning}在跑、最多${maxRunning}在跑；` +
-      `【可承接主机提醒】空闲/低负载主机可直接承接任务，推荐立即派给：${recList}；低负载可承接：${lowList}${REMINDER_ACTION_TAIL}`;
+      `【弹性调度推荐】推荐立即派给：${recList}${REMINDER_ACTION_TAIL}`;
     if (compact.length <= HOST_LOAD_REMINDER_CHAR_BUDGET) break;
   }
   return capReminderText(compact, HOST_LOAD_REMINDER_CHAR_BUDGET);
@@ -1002,6 +1094,9 @@ export function buildLoadReminderText(snapshot: HostLoadSnapshot): string {
  */
 export function isLoadReminderEligible(snapshot: HostLoadSnapshot): boolean {
   if (snapshot.error !== undefined) return false;
+  // R123 r2 M-01: only the new engine's admitted hosts may drive a reminder.
+  const admitted = snapshot.recommendedOrder ?? snapshot.elasticSchedule?.recommendedOrder ?? [];
+  if (!Array.isArray(admitted) || admitted.length === 0) return false;
   // M-07/S-01: truncated hosts only provide incomplete lower bounds and never participate in the
   // exact min/max comparison that could wake the controller.
   const measured = snapshot.hosts.filter((host) => host.status === "ok" && host.truncated !== true);
@@ -1010,9 +1105,6 @@ export function isLoadReminderEligible(snapshot: HostLoadSnapshot): boolean {
   const minRunning = Math.min(...counts);
   const maxRunning = Math.max(...counts);
   if (maxRunning <= minRunning) return false;
-  const lowLoadThreshold = Math.min(maxRunning - 1, minRunning + 1);
-  const hasIdleOrLowLoad = measured.some((host) => (host.runningCount ?? 0) <= lowLoadThreshold || host.runningCount === 0);
-  if (!hasIdleOrLowLoad) return false;
   const ownRunning = measured.reduce((sum, host) => sum + (host.controllerRunningCount ?? 0), 0);
   return ownRunning > 0;
 }

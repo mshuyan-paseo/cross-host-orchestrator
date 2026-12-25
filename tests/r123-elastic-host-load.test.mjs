@@ -169,7 +169,7 @@ test("R123 list_host_load: keeps every R115 field, adds per-host elastic telemet
   assert.equal(result.isError, undefined);
   const sc = result.structuredContent;
 
-  // ---- R115 compatibility surface: all legacy fields still present with the old semantics/order ----
+  // ---- R115 compatibility surface: all legacy fields still present; r2 M-01 derives recommendation/skew fields from admitted hosts only ----
   for (const key of [
     "generatedAt", "source", "onlineRegisteredCount", "reachableRegisteredCount", "hosts", "completeRegisteredCount",
     "recommendedTargets", "idleTargets", "lowLoadTargets", "canAcceptTargets", "hasSlack", "loadGap",
@@ -183,16 +183,21 @@ test("R123 list_host_load: keeps every R115 field, adds per-host elastic telemet
   assert.equal(sc.completeRegisteredCount, 6);
   assert.equal(sc.controllerRunningSignature, "srv-pref:pref-running");
   assert.equal(sc.hasSlack, true);
-  assert.equal(sc.loadGap, 2);
-  assert.equal(sc.imbalanced, true);
-  assert.equal(sc.imbalanceKind, "idle_vs_busy");
+  assert.equal(sc.loadGap, 1, "admitted running counts are [pref:1, beast:0, stale:0] -> gap 1");
+  assert.equal(sc.imbalanced, false, "admitted set has no busy>=2 host; cruise/full are not admitted");
+  assert.equal(sc.imbalanceKind, null);
   assert.deepEqual(
-    sc.recommendedTargets.map((t) => t.serverId).sort(),
-    ["srv-beast", "srv-cruise", "srv-full", "srv-stale"],
-    "legacy recommendedTargets still lists every least-loaded (0-running) reachable host",
+    sc.recommendedTargets,
+    [
+      { label: "公司-笔记本", serverId: "srv-pref", runningCount: 1 },
+      { label: "家-pc", serverId: "srv-beast", runningCount: 0 },
+      { label: "过时机", serverId: "srv-stale", runningCount: 0 },
+    ],
+    "legacy recommendedTargets is exactly admitted recommendedOrder (same order); full/cruise/missing are excluded",
   );
   assert.deepEqual(sc.idleTargets.map((t) => t.serverId).sort(), ["srv-beast", "srv-cruise", "srv-full", "srv-stale"]);
-  assert.deepEqual(sc.canAcceptTargets.map((t) => t.serverId).sort(), ["srv-beast", "srv-cruise", "srv-full", "srv-pref", "srv-stale"], "legacy low-load takers also include the 1-running preferred host");
+  assert.deepEqual(sc.lowLoadTargets, sc.recommendedTargets);
+  assert.deepEqual(sc.canAcceptTargets, sc.recommendedTargets);
   const legacyHost = sc.hosts.find((h) => h.serverId === "srv-pref");
   for (const key of ["label", "online", "reachable", "status", "runningCount", "idleCount", "totalRunningCount", "controllerRunningCount"]) {
     assert.ok(Object.prototype.hasOwnProperty.call(legacyHost, key), `legacy host field ${key} must be preserved`);
@@ -209,7 +214,7 @@ test("R123 list_host_load: keeps every R115 field, adds per-host elastic telemet
   assert.equal(pref.availMemMB, 20_480);
   assert.equal(pref.memHeadroomMB, 20_480 - 6144);
   assert.equal(pref.netFreeCores, 5.6);
-  assert.equal(pref.reason, "可承接(净余5.6核/12.0GB)");
+  assert.equal(pref.reason, "可承接(净余5.6核/10.0GB)");
 
   const beast = sc.hosts.find((h) => h.serverId === "srv-beast");
   assert.equal(beast.elasticState, "open");
@@ -219,7 +224,7 @@ test("R123 list_host_load: keeps every R115 field, adds per-host elastic telemet
   assert.equal(beast.availMemMB, 65_536);
   assert.equal(beast.memHeadroomMB, 65_536 - 4096, "worker-role signal reports its own 4096MB base reserve");
   assert.equal(beast.netFreeCores, 28.8);
-  assert.equal(beast.reason, "可承接(净余28.8核/60.0GB)");
+  assert.equal(beast.reason, "可承接(净余28.8核/58.0GB)");
 
   const stale = sc.hosts.find((h) => h.serverId === "srv-stale");
   assert.equal(stale.telemetryStatus, "stale");
@@ -265,7 +270,7 @@ test("R123 list_host_load: keeps every R115 field, adds per-host elastic telemet
   assert.deepEqual(sc.dispatchOrder.map((h) => h.serverId), sc.recommendedOrder.map((h) => h.serverId));
   assert.deepEqual(sc.recommendedOrder, [...sc.recommendedOrder].sort((a, b) => a.rank - b.rank));
   assert.deepEqual(sc.recommendedOrder.map((h) => h.rank), [1, 2, 3]);
-  assert.equal(sc.recommendedOrder[0].reason, "可承接(净余5.6核/12.0GB)");
+  assert.equal(sc.recommendedOrder[0].reason, "可承接(净余5.6核/10.0GB)");
   assert.equal(sc.recommendedOrder[1].score > sc.recommendedOrder[0].score, true, "high-spec PC has the higher net score but preferred stays first inside the light-load zone");
   assert.equal(typeof sc.elasticSummary, "string");
   assert.equal(sc.elasticSummary.includes("\n"), false);
@@ -296,14 +301,19 @@ test("R123 list_host_load: keeps every R115 field, adds per-host elastic telemet
   const lockedBeast = local.structuredContent.hosts.find((h) => h.serverId === "srv-beast");
   assert.equal(lockedBeast.admitted, false);
   assert.match(lockedBeast.reason, /本地限制|仅限|非首选/);
-  assert.deepEqual(local.structuredContent.recommendedTargets.map((t) => t.serverId).sort(), ["srv-beast", "srv-cruise", "srv-full", "srv-stale"], "legacy fields stay untouched even when requireLocal locks dispatch");
+  assert.deepEqual(local.structuredContent.recommendedTargets.map((t) => t.serverId), ["srv-pref"], "legacy fields derive from the same requireLocal-scoped admitted verdict");
+  assert.deepEqual(local.structuredContent.lowLoadTargets.map((t) => t.serverId), ["srv-pref"]);
+  assert.deepEqual(local.structuredContent.canAcceptTargets.map((t) => t.serverId), ["srv-pref"]);
+  assert.equal(local.structuredContent.hasSlack, false, "only one admitted host under requireLocal");
 
   // ---- reminder helpers stay compatible with the extended snapshot ----
   assert.equal(typeof buildLoadFingerprint(sc), "string");
   assert.equal(buildLoadFingerprint(sc), sc.hosts.filter((h) => h.status === "ok" && h.truncated !== true).map((h) => `${h.serverId}:${h.runningCount ?? 0}:${h.controllerRunningCount ?? 0}`).sort().join("|"));
   assert.equal(isLoadReminderEligible(sc), true, "own running child + relative slack still drives the R115 reminder eligibility");
   assert.match(buildLoadReminderText(sc), /^\[跨主机实时负载\]/);
-  assert.equal(formatHostLoadLine(sc).includes("\n"), false);
+  const formatted = formatHostLoadLine(sc);
+  assert.equal(formatted.includes("\n"), true, "observation line + single canonical engine line");
+  assert.equal(formatted.includes(sc.elasticSummary), true);
 });
 
 test("R123 list_host_load: forged/secret telemetry metadata and workspace read failures never leak into output and degrade conservatively", async () => {
@@ -341,7 +351,7 @@ test("R123 list_host_load: forged/secret telemetry metadata and workspace read f
   assert.equal(thrown.runningCount, 0);
   const ok = sc.hosts.find((h) => h.serverId === "srv-ok");
   assert.equal(ok.telemetryStatus, "valid");
-  assert.equal(ok.reason, "可承接(净余6.4核/26.0GB)");
+  assert.equal(ok.reason, "可承接(净余6.4核/24.0GB)");
 
   const everything = JSON.stringify({ structuredContent: sc, text: result.text, elasticSummary: sc.elasticSummary });
   for (const secret of ["alice", "vault.txt", "supersecret123", "bob@example.com", "id_rsa", "abc123456"]) {
@@ -387,7 +397,7 @@ test("R123 list_host_load: a legacy Paseo host without workspaces API still work
   assert.equal(result.isError, undefined);
   const sc = result.structuredContent;
   assert.deepEqual(sc.recommendedTargets, [{ label: "B", serverId: "srv-b", runningCount: 0 }], "legacy R115 recommendation unchanged");
-  assert.equal(sc.hasSlack, true);
+  assert.equal(sc.hasSlack, false, "only srv-b is admitted, so admitted-only slack is false");
   const a = sc.hosts.find((h) => h.serverId === "srv-a");
   const b = sc.hosts.find((h) => h.serverId === "srv-b");
   assert.equal(a.telemetryStatus, "unavailable");

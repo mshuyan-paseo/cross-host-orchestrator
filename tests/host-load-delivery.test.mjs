@@ -77,6 +77,25 @@ function makeSnapshot(counts) {
   const toTarget = (h) => ({ label: h.label, serverId: h.serverId, runningCount: h.runningCount });
   const slack = hosts.length >= 2 && max > min;
   const threshold = slack ? Math.min(max - 1, min + 1) : -1;
+  const lowLoadTargets = threshold >= 0 ? hosts.filter((h) => h.runningCount <= threshold).map(toTarget) : [];
+  // R123 r2 M-01: reminder consumes the elastic engine's admitted order; synthetic delivery tests
+  // model the low-load hosts as admitted/open and keep legacy fields mirrored from that verdict.
+  const recommendedOrder = lowLoadTargets.map((t, index) => ({
+    ...t,
+    online: true,
+    reachable: true,
+    truncated: false,
+    elasticState: "open",
+    telemetryStatus: "valid",
+    admitted: true,
+    eligible: true,
+    capacityAdmitted: true,
+    rank: index + 1,
+    taskWeight: "heavy",
+    reason: "可承接(净余6.4核/24.0GB)",
+  }));
+  const admittedCounts = recommendedOrder.map((h) => h.runningCount);
+  const admittedSlack = admittedCounts.length >= 2 && Math.max(...admittedCounts) > Math.min(...admittedCounts);
   const imbalanced = hosts.length >= 2 && max >= 2 && max - min >= 2;
   const controllerRunningSignature = hosts
     .filter((h) => h.controllerRunningCount > 0)
@@ -90,15 +109,18 @@ function makeSnapshot(counts) {
     reachableRegisteredCount: hosts.length,
     completeRegisteredCount: hosts.length,
     hosts,
-    recommendedTargets: hosts.filter((h) => h.runningCount === min).map(toTarget),
+    recommendedTargets: lowLoadTargets,
     idleTargets: hosts.filter((h) => h.runningCount === 0).map(toTarget),
-    lowLoadTargets: threshold >= 0 ? hosts.filter((h) => h.runningCount <= threshold).map(toTarget) : [],
-    canAcceptTargets: hosts.filter((h) => h.runningCount === 0 || (threshold >= 0 && h.runningCount <= threshold)).map(toTarget),
-    hasSlack: slack,
-    loadGap: hosts.length >= 2 ? max - min : 0,
+    lowLoadTargets,
+    canAcceptTargets: lowLoadTargets.map((target) => ({ ...target })),
+    hasSlack: admittedSlack,
+    loadGap: admittedCounts.length >= 2 ? Math.max(...admittedCounts) - Math.min(...admittedCounts) : 0,
     controllerRunningSignature,
     imbalanced,
     imbalanceKind: idle && hosts.some((h) => h.runningCount >= 2) ? "idle_vs_busy" : imbalanced ? "load_spread" : null,
+    recommendedOrder,
+    dispatchOrder: recommendedOrder,
+    elasticSummary: `[弹性调度] 任务重量:heavy；推荐:${recommendedOrder.map((h, i) => `${i + 1}.${h.label}(${h.reason})`).join(" → ") || "无"}；各机:${hosts.map((h) => `${h.label}:${lowLoadTargets.some((t) => t.serverId === h.serverId) ? "可承接" : "饱和中"}`).join("；")}`,
     warnings: [],
   };
 }
@@ -238,10 +260,10 @@ test("R115 integration: notification-delivery turn-end chain wakes an idle verif
     assert.equal(mock.sends.length, 1);
     const { text, options } = mock.sends[0];
     assert.match(text, /^\[跨主机实时负载\]/);
-    assert.match(text, /srv-laptop: 0在跑\(空闲\)/);
+    assert.match(text, /srv-laptop: 0在跑/);
     assert.match(text, /srv-company: 3在跑/);
-    assert.match(text, /【可承接主机提醒】/);
-    assert.match(text, /推荐立即派给：srv-laptop\(0在跑，空闲\)/);
+    assert.match(text, /【弹性调度推荐】/);
+    assert.match(text, /推荐立即派给：srv-laptop\(可承接\(/);
     assert.match(text, /立即派出/);
     assert.equal(options.activeTurnBehavior, "queue", "only the non-replacing, non-interrupting queue behavior is used");
     assert.equal(typeof options.messageId, "string");
@@ -276,8 +298,8 @@ test("R115 integration: a low-load host (1 vs 3, no idle host) wakes the idle ve
     assert.match(text, /srv-laptop: 1在跑/);
     assert.match(text, /srv-home: 3在跑/);
     assert.doesNotMatch(text, /\(空闲\)/, "no host is idle here; the reminder is driven by low-load slack");
-    assert.match(text, /推荐立即派给：srv-laptop\(1在跑\)/);
-    assert.match(text, /低负载可承接：srv-laptop\(1在跑\)/);
+    assert.match(text, /推荐立即派给：srv-laptop\(可承接\(/);
+    assert.doesNotMatch(text, /低负载可承接：/);
     assert.match(text, /能跑就当轮立即派出，勿让任务空等、主机空转/);
     assert.equal(options.activeTurnBehavior, "queue");
   } finally {
@@ -327,8 +349,8 @@ test("R115 P7 (M-08): a first completed turn that ends before delayed refresh co
     await s.releaseRefresh();
     assert.equal(s.mock.sends.length, 1, "pendingEndedTurn is evaluated immediately after onVerified");
     const { text, options } = s.mock.sends[0];
-    assert.match(text, /【可承接主机提醒】/);
-    assert.match(text, /推荐立即派给：srv-laptop\(1在跑\)/);
+    assert.match(text, /【弹性调度推荐】/);
+    assert.match(text, /推荐立即派给：srv-laptop\(可承接\(/);
     assert.match(text, /立即派出/);
     assert.equal(options.activeTurnBehavior, "queue");
   } finally {

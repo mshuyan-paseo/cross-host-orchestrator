@@ -89,17 +89,20 @@ test("R123 telemetry: CPU delta ratio is derived from os.cpus cumulative times, 
 test("R123 telemetry: 60s average keeps only the latest four 15s windows and spreads a single spike", () => {
   const feed = makeAveragerFeeder();
   const avg = createCpuRollingAverager();
-  assert.equal(avg.record(feed.now()), 0, "the first sample only establishes the baseline");
+  assert.equal(avg.record(feed.now()), 1, "R123 r2 M-05: baseline is unknown/warm-up conservatively treated as 100% busy, never 0%");
+  assert.equal(avg.ready, false);
   assert.deepEqual([...avg.windows], []);
 
   feed.add(50, 50); // 50% busy
-  assert.equal(avg.record(feed.now()), 0.5);
+  assert.equal(avg.record(feed.now()), 0.875, "missing warm-up slots are conservative 1.0: (0.5+1+1+1)/4");
+  assert.equal(avg.ready, false);
   feed.add(100, 0); // 100% busy spike
-  assert.equal(avg.record(feed.now()), 0.75, "one spike is only one of the windows");
+  assert.equal(avg.record(feed.now()), 0.875, "still only two real windows: (0.5+1+1+1)/4");
   feed.add(0, 100); // 0% busy
-  assert.equal(avg.record(feed.now()), 0.5);
+  assert.equal(avg.record(feed.now()), 0.625, "three real windows: (0.5+1+0+1)/4");
   feed.add(50, 50); // 50% busy -> four windows [0.5, 1, 0, 0.5]
   assert.equal(avg.record(feed.now()), 0.5);
+  assert.equal(avg.ready, true, "ready only after the first full four real windows");
   assert.equal(avg.windows.length, 4);
 
   feed.add(25, 75); // 25% busy -> oldest window (0.5) is evicted
@@ -337,9 +340,9 @@ test("R123 telemetry: dead-band publishes initial/state/bucket change immediatel
     "CPU drift >= 0.10 after 30s publishes",
   );
   assert.equal(
-    evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 60_000, cpuAvg60s: 0.29 }, lastPublished: last, working: false }).publish,
+    evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 40_000, cpuAvg60s: 0.29 }, lastPublished: last, working: false }).publish,
     false,
-    "CPU change below 0.10 is noise",
+    "CPU change below 0.10 before the idle heartbeat threshold is noise",
   );
   assert.equal(
     evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 59_999 }, lastPublished: last, working: true }).publish,
@@ -351,11 +354,18 @@ test("R123 telemetry: dead-band publishes initial/state/bucket change immediatel
     "working hosts keepalive at 60s",
   );
   assert.equal(
-    evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 60_000 }, lastPublished: last, working: false }).publish,
+    evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 44_999 }, lastPublished: last, working: false }).publish,
     false,
-    "idle hosts never send the 60s keepalive",
+    "idle heartbeat waits for <=TTL/2 (45s)",
   );
-  assert.equal(evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 600_000 }, lastPublished: last, working: false }).publish, false);
+  const idleHeartbeat = evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 45_000, cpuAvg60s: 0.29 }, lastPublished: last, working: false });
+  assert.equal(idleHeartbeat.publish, true, "R123 r2 S-03: idle host sends a sparse heartbeat at TTL/2 instead of sleeping forever");
+  assert.deepEqual(idleHeartbeat.reasons, ["idle_heartbeat"]);
+  assert.equal(
+    evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 600_000 }, lastPublished: last, working: false }).reasons.includes("idle_heartbeat"),
+    true,
+    "long idle periods keep heartbeating sparsely so the controller still ranks fresh hardware",
+  );
   assert.equal(
     evaluateTelemetryDeadband({ signal: base, lastPublished: last, runningCount: 0, activeFollowers: 1 }).publish,
     false,
@@ -370,18 +380,13 @@ test("R123 telemetry: dead-band publishes initial/state/bucket change immediatel
 test("R123 telemetry: publisher writes on discrete changes, sleeps with zero writes while idle and retries skipped writes", async () => {
   let now = T0;
   const feed = makeAveragerFeeder();
-  feed.add(50, 50); // baseline then each following window samples a steady 30% busy delta
   const writes = [];
   let runningCount = 0;
   let activeFollowers = 0;
   let memory = { availMemMB: 20_000, basis: "linux-memavailable", fallback: false };
-  let allowWrite = true;
   const transport = {
-    async read() {
-      return null;
-    },
+    async read() { return null; },
     async write(api, signal) {
-      if (!allowWrite) return false;
       writes.push({ at: now, signal: structuredClone(signal) });
       return true;
     },
@@ -401,55 +406,73 @@ test("R123 telemetry: publisher writes on discrete changes, sleeps with zero wri
     return publisher.sampleNow();
   };
 
-  // First sample establishes the CPU baseline (avg 0) and publishes the initial signal.
+  // R123 r2 M-05: baseline is unknown/warm-up; nothing is published and effective state stays
+  // conservatively non-open until a full 60s average exists.
   let result = await publisher.sampleNow();
+  assert.equal(result.published, false);
+  assert.equal(result.skippedReason, "cpu_warmup");
+  assert.equal(writes.length, 0);
+  assert.notEqual(publisher.state, "open");
+
+  // Four real steady-30% windows. First three remain silent warm-up; only ready publishes.
+  for (let i = 0; i < 3; i++) {
+    result = await step();
+    assert.equal(result.published, false);
+    assert.equal(result.skippedReason, "cpu_warmup");
+    assert.equal(writes.length, 0);
+  }
+  result = await step();
   assert.equal(result.published, true);
+  assert.equal(result.decision.reasons.includes("initial"), true);
   assert.equal(writes.length, 1);
   assert.equal(result.signal.state, "open");
-  assert.equal(result.signal.cpuAvg60s, 0);
+  assert.equal(result.signal.cpuAvg60s, 0.3);
+  assert.equal(result.signal.memoryBasis, "linux-memavailable", "public non-sensitive basis is carried; internal fallback flag is not");
   assert.equal(writes[0].signal.serverId, "srv-target");
-  assert.equal(JSON.stringify(writes[0].signal).includes("basis"), false, "internal memory basis never leaves the target");
+  assert.equal(JSON.stringify(writes[0].signal).includes("\"basis\""), false);
 
-  // t+15s: cpu avg jumps to 0.30 but the 30s throttle suppresses it and the host is idle.
-  result = await step();
-  assert.equal(result.decision.publish, false);
-  assert.equal(writes.length, 1);
-
-  // t+30s: avg is still 0.30, >= 0.10 above last published (0) and 30s elapsed -> publish once.
-  result = await step();
-  assert.equal(result.decision.publish, true);
-  assert.equal(writes.length, 2);
-  assert.equal(writes[1].signal.cpuAvg60s, 0.3);
-
-  // Idle, same state/bucket/CPU: no keepalive, zero writes while the clock advances minutes.
+  // R123 r2 S-03: idle, same state/bucket/CPU. No busy writes, only sparse idle heartbeats every
+  // 45s (<= TTL/2) so controller hardware ranking remains fresh after 4 idle minutes.
   const writesAtRest = writes.length;
   const restStart = now;
-  for (let i = 0; i < 16; i++) await step(); // t+30s .. t+270s after last publish
+  const restResults = [];
+  for (let i = 0; i < 16; i++) restResults.push(await step()); // +15s .. +240s
   assert.equal(now - restStart, 240_000);
-  assert.equal(writes.length, writesAtRest, "idle host with no discrete change writes 0 times over 4 minutes");
-  assert.equal(writes.length, 2);
+  const heartbeatResults = restResults.filter((r) => r.published);
+  assert.equal(heartbeatResults.length, 5, "5 sparse heartbeats over 240 idle seconds (45,90,135,180,225)");
+  assert.equal(heartbeatResults.every((r) => r.decision.reasons.includes("idle_heartbeat") && r.signal.sampledAt - restStart === (restResults.indexOf(r) + 1) * 15_000), true);
+  assert.equal(restResults[0].published || restResults[1].published, false, "no broadcast in the first 30 idle seconds");
+  assert.equal(writes.length, writesAtRest + 5);
+  assert.equal(writes.at(-1).at, restStart + 225_000);
 
-  // Working: keepalive every 60s since the previous publish.
+  // Working: suppress idle heartbeat and keepalive only at 60s since previous publish.
   runningCount = 1;
-  await step(); // +15
-  await step(); // +30
-  await step(); // +45
-  await step(); // +60
-  assert.equal(writes.length, 3, "working host keepalive fires at 60s");
-  assert.equal(writes[2].at - writes[1].at >= 60_000, true);
+  const workResults = [];
+  for (let i = 0; i < 4; i++) workResults.push(await step()); // +15,+30,+45,+60 since last publish
+  assert.deepEqual(workResults.map((r) => r.published), [false, false, true, false]);
+  assert.equal(workResults[2].decision.reasons.includes("working_keepalive"), true);
+  assert.equal(workResults[2].decision.reasons.includes("idle_heartbeat"), false, "working host never uses idle heartbeat");
+  assert.equal(writes.length, writesAtRest + 6);
+  assert.equal(writes.at(-1).at - writes.at(-2).at, 60_000);
 
-  // Back to idle: no more keepalives.
+  // Back to idle: sparse 45s heartbeats resume; work keepalive never fires.
   const afterKeepalive = writes.length;
   runningCount = 0;
-  for (let i = 0; i < 8; i++) await step();
-  assert.equal(writes.length, afterKeepalive);
+  const idleAgain = [];
+  for (let i = 0; i < 8; i++) idleAgain.push(await step());
+  const idleAgainPublished = idleAgain.filter((r) => r.published);
+  // Previous publish was the working keepalive at restStart+285000; the following eight 15s
+  // samples reach restStart+420000, hitting idle heartbeats at +45,+90,+135 after that publish.
+  assert.equal(idleAgainPublished.length, 3, "sparse idle heartbeats resume every 45s after returning from working");
+  assert.equal(idleAgainPublished.every((r) => r.decision.reasons.includes("idle_heartbeat") && !r.decision.reasons.includes("working_keepalive")), true);
+  assert.equal(writes.length, afterKeepalive + 3);
 
   // A memory bucket change while idle is a discrete capacity change -> publish.
   memory = { availMemMB: 18_000, basis: "linux-memavailable", fallback: false };
   result = await step();
   assert.equal(result.published, true);
-  assert.equal(writes.length, afterKeepalive + 1);
-  assert.equal(writes.at(-1).signal.netFreeMemBucketGB < writes[1].signal.netFreeMemBucketGB, true);
+  assert.equal(result.decision.reasons.includes("memory_bucket_changed"), true);
+  assert.equal(writes.at(-1).signal.netFreeMemBucketGB < writes[0].signal.netFreeMemBucketGB, true);
 
   // State flip to full is published immediately even inside 30s.
   memory = { availMemMB: 4_000, basis: "linux-memavailable", fallback: false };
@@ -457,10 +480,13 @@ test("R123 telemetry: publisher writes on discrete changes, sleeps with zero wri
   assert.equal(result.published, true);
   assert.equal(result.signal.state, "full");
   assert.equal(writes.at(-1).signal.state, "full");
+  assert.equal(result.decision.reasons.includes("state_changed"), true);
 
   publisher.dispose();
 
-  // A transport that skips (no workspace / no permission) is silent and does not update lastPublished.
+  // S-04 real retry: a refused first publish attempt keeps lastPublished null; after retryAllow is
+  // set true the next sample actually writes and only then updates lastPublished.
+  const retryFeed = makeAveragerFeeder();
   const retryWrites = [];
   let retryAllow = false;
   let retryNow = T0;
@@ -477,19 +503,34 @@ test("R123 telemetry: publisher writes on discrete changes, sleeps with zero wri
       },
     },
     now: () => retryNow,
-    sampleCpuTimes: () => feed.now(),
+    sampleCpuTimes: () => retryFeed.now(),
     sampleMemory: async () => ({ availMemMB: 20_000, basis: "linux-memavailable", fallback: false }),
     getActivity: () => ({ runningCount: 1, activeFollowers: 0 }),
     getSettings: () => ({ hostRole: "interactive", paused: false }),
   });
-  let skipped = await retrying.sampleNow();
-  assert.equal(skipped.published, false);
-  assert.equal(skipped.decision.publish, true, "the decision still wants to publish; only the transport skipped");
-  retryNow += 15_000;
-  feed.add(0, 100);
-  await retrying.sampleNow();
+  await retrying.sampleNow(); // baseline
+  let refused;
+  for (let i = 0; i < 4; i++) {
+    retryFeed.add(0, 100); // idle 0% windows; first three warm-up, fourth ready -> refused write
+    retryNow += 15_000;
+    refused = await retrying.sampleNow();
+  }
+  assert.equal(refused.published, false);
+  assert.equal(refused.skippedReason, "transport_skipped");
+  assert.equal(refused.decision.publish, true, "the decision wants to publish; only the transport refused");
+  assert.equal(refused.signal.serverId, "srv-retry");
   assert.equal(retryWrites.length, 0);
-  assert.equal(skipped.signal.serverId, "srv-retry");
+  assert.equal(retrying.lastPublished, null, "refused write must not update lastPublished");
+
+  retryAllow = true;
+  retryFeed.add(0, 100);
+  retryNow += 15_000;
+  const accepted = await retrying.sampleNow();
+  assert.equal(accepted.published, true, "the retry truly writes on the next sample");
+  assert.equal(retryWrites.length, 1);
+  assert.equal(retryWrites[0].cpuAvg60s, 0);
+  assert.notEqual(retrying.lastPublished, null, "lastPublished updates only after the real write");
+  assert.equal(retrying.lastPublished.sampledAt, retryNow);
   retrying.dispose();
 });
 
@@ -631,8 +672,16 @@ test("R123 telemetry publisher: default transport with no active workspace degra
     getActivity: () => ({ runningCount: 1, activeFollowers: 0 }),
     getSettings: () => ({ hostRole: "worker", paused: false }),
   });
+  // Warm-up is silent first; the first ready signal then reaches the transport, which finds no
+  // resident active workspace and silently skips the write (still no fake workspace/publish).
+  for (let i = 0; i < 4; i++) {
+    const warm = await publisher.sampleNow();
+    assert.equal(warm.published, false);
+    assert.equal(warm.skippedReason, "cpu_warmup");
+  }
   const result = await publisher.sampleNow();
   assert.equal(result.published, false, "no resident active workspace -> telemetry is silently skipped");
+  assert.equal(result.skippedReason, "transport_skipped");
   assert.equal(created, 0, "no fake workspace was created");
   assert.equal(result.signal.serverId, "srv-target");
   publisher.dispose();

@@ -3,6 +3,7 @@ import {
   DEFAULT_HOST_ROLE,
   DEFAULT_TELEMETRY_TTL_MS,
   getHostRoleProfile,
+  HOST_TELEMETRY_TIMING,
   hostTelemetrySignalSchema,
   type HostCapacityState,
   type HostRole,
@@ -11,16 +12,25 @@ import {
 import { sanitizeErrorText } from "./sanitize.ts";
 
 /**
- * R123 layer 2 — controller-side double-loop elastic scheduling engine.
+ * R123 layer 2 — controller-side deterministic elastic scheduling engine (r2).
  *
- * 100% deterministic pure functions: zero I/O, zero timers, zero randomness, no input mutation.
+ * 100% pure functions: zero I/O, zero timers, zero randomness, no input mutation.
  *
  * Feed-forward loop: each target publishes a discrete capacity signal; the controller trusts it
- * only while fresh (now - sampledAt <= ttlMs) and only when state === "open". Missing/expired
- * signals degrade conservatively to at most one task on a zero-running host.
+ * only while fresh and open. Missing/expired/future/rolled-back/fallback-memory signals degrade
+ * conservatively.
  *
- * Feedback loop: local pacing locks (45s observation after a dispatch) and local self-calibrated
- * exponential backoff (45s → 90s → 180s → cap 300s) with a one-probe half-open recovery.
+ * Feedback loop (r2 M-02): pacing locks and exponential backoff are DERIVED FROM THE TARGET'S
+ * REAL OBSERVED SESSION SUMMARIES (public Paseo AgentSnapshot fields `createdAt`, `updatedAt`,
+ * `status`, optional `lastError`). There is no caller-reporting authority and no in-memory table
+ * as source of truth: a restarted plugin recomputes the same conclusion from one scan, and two
+ * controllers observing the same target agree.
+ *
+ * Local reservations (r2 M-03): `tryClaimDispatch` on the singleton HostLoadService records a
+ * short-lived (45s) pending reservation. Active reservations count as pending memory buffers and
+ * pacing locks so concurrent calls in one plugin instance cannot steal the same half-open probe.
+ * Cross-controller there is no shared global lock; residual race windows are covered by the
+ * target's autonomous signal and the next observation-derived scan.
  */
 
 export type TaskWeight = "light" | "heavy";
@@ -48,9 +58,29 @@ export const HOST_BACKOFF_SCHEDULE_MS: readonly number[] = Object.freeze([45_000
 export const HOST_STARTUP_SLOW_THRESHOLD_MS = 15_000;
 export const PREFERRED_LIGHT_LOAD_CPU_MAX = 0.45;
 export const PREFERRED_LIGHT_LOAD_MAX_RUNNING = 1;
+/** Reservation TTL/pacing equals the 45s observation window. */
+export const HOST_RESERVATION_TTL_MS = HOST_WARMUP_MS;
+/** Small skew allowance when matching an observed session to a local claim. */
+export const OBSERVED_DISPATCH_CLOCK_SKEW_MS = 5_000;
 
 export interface ElasticRunningTask {
   id?: string;
+  status?: string;
+  weight?: TaskWeight | string | null;
+  taskWeight?: TaskWeight | string | null;
+  labels?: Readonly<Record<string, unknown>> | null;
+  createdAt?: string | number | null;
+  updatedAt?: string | number | null;
+  lastError?: string | null;
+}
+
+/** Public Paseo AgentSnapshot fields used for observed feedback (no internal/occasional fields). */
+export interface ObservedSessionSummary {
+  id?: string;
+  status?: string;
+  createdAt?: string | number | null;
+  updatedAt?: string | number | null;
+  lastError?: string | null;
   weight?: TaskWeight | string | null;
   taskWeight?: TaskWeight | string | null;
   labels?: Readonly<Record<string, unknown>> | null;
@@ -65,24 +95,19 @@ export interface ElasticHostInput {
   runningCount?: number | null;
   truncated?: boolean;
   running?: readonly (ElasticRunningTask | TaskWeight | string | null | undefined)[] | null;
+  sessions?: readonly ObservedSessionSummary[] | null;
   telemetry?: unknown;
 }
 
-export interface HostFeedbackState {
-  consecutiveDegradations: number;
-  consecutiveFailures: number;
-  backoffMs: number;
-  backoffUntil: number | null;
-  halfOpen: boolean;
-  probeInFlight: boolean;
-  reason: string | null;
-  lastStartupMs?: number | null;
-  lastFeedbackAt?: number | null;
-  lastOutcome?: "degraded" | "recovered" | "dispatched" | null;
+export interface HostDispatchReservation {
+  id?: string;
+  serverId: string;
+  taskWeight: TaskWeight | string;
+  claimedAt: number;
+  expiresAt: number;
+  probe?: boolean;
+  knownSessionIds?: readonly string[];
 }
-
-export type HostBackoffTable = Record<string, HostFeedbackState | undefined>;
-export type HostPacingLockTable = Record<string, number | { lastDispatchedAt?: number | null; lastDispatchAt?: number | null; at?: number | null } | undefined>;
 
 export interface ElasticScheduleInput {
   hosts: readonly ElasticHostInput[];
@@ -91,11 +116,8 @@ export interface ElasticScheduleInput {
   preferredTargetHost?: string | null;
   taskWeight?: TaskWeight | string | null;
   requireLocal?: boolean;
-  pacingLocks?: HostPacingLockTable | null;
-  pacingLockTable?: HostPacingLockTable | null;
-  feedback?: HostBackoffTable | null;
-  feedbackTable?: HostBackoffTable | null;
-  backoffTable?: HostBackoffTable | null;
+  /** Local pending reservations from this plugin instance only (never cross-controller locks). */
+  reservations?: readonly HostDispatchReservation[] | null;
 }
 
 export interface ElasticHostEvaluation {
@@ -107,19 +129,26 @@ export interface ElasticHostEvaluation {
   truncated: boolean;
   elasticState: ElasticState;
   telemetryStatus: TelemetryStatus;
+  taskWeight: TaskWeight;
   cpuCores?: number;
   cpuAvg60s?: number;
   availMemMB?: number;
   baseReserveMB?: number;
   memHeadroomMB?: number;
   runningBufferMB?: number;
+  /** Local reservation buffers awaiting observation (not the pending task being evaluated). */
+  pendingBufferMB?: number;
+  /** Memory buffer reserved for the pending task hint of this evaluation. */
+  pendingTaskBufferMB?: number;
+  /** baseReserveMB + runningBufferMB + pendingBufferMB + pendingTaskBufferMB. */
+  requiredMemMB?: number;
   netFreeCores?: number;
   netFreeMemGB?: number;
   score?: number;
   /** Final verdict after requireLocal gating. */
   admitted: boolean;
   eligible: boolean;
-  /** True only when the host passed the local capacity/memory/pacing gates before requireLocal. */
+  /** True only when the host passed the local capacity/memory/pacing/observation gates before requireLocal. */
   capacityAdmitted: boolean;
   rank: number | null;
   reason: string;
@@ -140,22 +169,31 @@ export interface ElasticScheduleResult {
   summary: string;
 }
 
-export type HostFeedbackEvent = {
-  kind?: string;
-  type?: string;
-  outcome?: string;
-  durationMs?: number;
-  startupMs?: number;
-  elapsedMs?: number;
-  startupDurationMs?: number;
-  statusCode?: number;
-  status?: number;
-  code?: number | string;
-  ok?: boolean;
-  success?: boolean;
-  error?: unknown;
-  reason?: string;
-};
+export interface ObservedHostFeedback {
+  consecutiveDegradations: number;
+  backoffMs: number;
+  backoffUntil: number | null;
+  reason: string | null;
+  phase: "healthy" | "backing_off" | "half_open";
+  halfOpen: boolean;
+  probeInFlight: boolean;
+  probeSessionId?: string;
+  lastFailureAt?: number | null;
+  lastOutcome?: "healthy" | "degraded" | "probe_pending" | "recovered";
+}
+
+export interface HostDispatchClaimResult {
+  granted: boolean;
+  serverId?: string;
+  hostLabel?: string;
+  taskWeight: TaskWeight;
+  reason: string;
+  elasticState?: ElasticState;
+  claim?: Required<Pick<HostDispatchReservation, "id" | "serverId" | "taskWeight" | "claimedAt" | "expiresAt" | "probe">> & {
+    hostLabel: string;
+    taskWeight: TaskWeight;
+  };
+}
 
 function normalizeTaskWeight(value: unknown): TaskWeight {
   return typeof value === "string" && value.trim().toLowerCase() === "light" ? "light" : "heavy";
@@ -195,11 +233,17 @@ export function getRunningTaskWeight(task: ElasticRunningTask | TaskWeight | str
   return inferTaskWeightFromLabels(task.labels);
 }
 
+function runningTasksOf(host: Pick<ElasticHostInput, "running" | "sessions">): readonly (ElasticRunningTask | TaskWeight | string | null | undefined)[] {
+  if (Array.isArray(host.running) && host.running.length > 0) return host.running;
+  if (Array.isArray(host.sessions)) return host.sessions.filter((session) => session.status === "running" || session.status === "initializing");
+  return [];
+}
+
 /** Σ running-task memory buffers. Unlisted/unlabelled/short-list remainder counts as heavy. */
-export function computeRunningBufferMB(host: Pick<ElasticHostInput, "runningCount" | "running">): number {
+export function computeRunningBufferMB(host: Pick<ElasticHostInput, "runningCount" | "running" | "sessions">): number {
   const runningCount = typeof host.runningCount === "number" && Number.isFinite(host.runningCount) && host.runningCount > 0 ? Math.floor(host.runningCount) : 0;
   if (runningCount === 0) return 0;
-  const tasks = Array.isArray(host.running) ? host.running : [];
+  const tasks = runningTasksOf(host);
   let buffer = 0;
   for (let index = 0; index < runningCount; index += 1) {
     const task = index < tasks.length ? tasks[index] : undefined;
@@ -209,146 +253,244 @@ export function computeRunningBufferMB(host: Pick<ElasticHostInput, "runningCoun
 }
 
 /* -------------------------------------------------------------------------------------------- */
-/* Feedback reducers (pure, immutable)                                                           */
+/* Observation-derived feedback and pacing (the only truth for backoff/pacing)                    */
 /* -------------------------------------------------------------------------------------------- */
 
-export function createHostFeedbackState(overrides: Partial<HostFeedbackState> = {}): HostFeedbackState {
-  return {
-    consecutiveDegradations: 0,
-    consecutiveFailures: 0,
-    backoffMs: 0,
-    backoffUntil: null,
-    halfOpen: false,
-    probeInFlight: false,
-    reason: null,
-    lastStartupMs: null,
-    lastFeedbackAt: null,
-    lastOutcome: null,
-    ...overrides,
-  };
+export function parseObservedTimestamp(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
-function backoffDurationFor(failures: number): number {
+function normalizeObservedStatus(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+/**
+ * Central rule for classifying an observed session error message into a stable, secret-free
+ * rate-limit reason. Messages mentioning 429/quota/rate-limit/too-many-requests are grouped as
+ * "429"; any other non-empty error is sanitized and length-capped.
+ */
+export function classifyObservedErrorReason(lastError: unknown): string {
+  if (typeof lastError !== "string" || lastError.trim().length === 0) return "启动失败";
+  const lower = lastError.toLowerCase();
+  if (/429|quota|rate[\s_-]*limit|too[\s_-]*many[\s_-]*requests|resource[_ ]exhausted/.test(lower)) return "429";
+  let safe = "";
+  try {
+    safe = sanitizeErrorText(lastError);
+  } catch {
+    safe = "";
+  }
+  safe = safe.replace(/[\r\n\t]+/g, " ").trim();
+  if (safe.length === 0) return "启动失败";
+  return Array.from(safe).slice(0, 24).join("");
+}
+
+function observedBackoffDurationMs(failures: number): number {
   if (failures <= 1) return HOST_BACKOFF_BASE_MS;
   if (failures === 2) return 90_000;
   if (failures === 3) return 180_000;
   return HOST_BACKOFF_MAX_MS;
 }
 
-function shortFeedbackReason(raw: string): string {
-  let safe = "";
-  try {
-    safe = sanitizeErrorText(raw);
-  } catch {
-    safe = "";
-  }
-  safe = safe.replace(/[\r\n\t]+/g, " ").trim();
-  if (safe.length === 0) return "派单失败";
-  return Array.from(safe).slice(0, 24).join("");
+function healthyObservedFeedback(): ObservedHostFeedback {
+  return { consecutiveDegradations: 0, backoffMs: 0, backoffUntil: null, reason: null, phase: "healthy", halfOpen: false, probeInFlight: false, lastFailureAt: null, lastOutcome: "healthy" };
 }
 
-type FeedbackClassification =
-  | { action: "degrade"; reason: string; startupMs?: number }
-  | { action: "recover"; startupMs?: number }
-  | { action: "none" };
-
-function classifyFeedback(event: HostFeedbackEvent | null | undefined): FeedbackClassification {
-  if (!event || typeof event !== "object") return { action: "none" };
-  const kindRaw = event.kind ?? event.type ?? event.outcome ?? "";
-  const kind = typeof kindRaw === "string" ? kindRaw.trim().toLowerCase() : "";
-  const durationCandidate = event.durationMs ?? event.startupMs ?? event.elapsedMs ?? event.startupDurationMs;
-  const durationMs = typeof durationCandidate === "number" && Number.isFinite(durationCandidate) && durationCandidate >= 0 ? durationCandidate : null;
-  const codeCandidate = event.statusCode ?? event.status ?? (typeof event.code === "number" ? event.code : typeof event.code === "string" ? Number(event.code) : undefined);
-  const statusCode = typeof codeCandidate === "number" && Number.isFinite(codeCandidate) ? codeCandidate : undefined;
-  const successKind = ["completed", "complete", "success", "normal", "recovered", "startup_ok", "ok"].includes(kind);
-  const failureKind = ["dispatch_failed", "dispatch_error", "rate_limited", "error", "failed", "startup_slow", "degraded", "degenerated", "failure", "timeout"].includes(kind);
-  const explicitSuccess = event.ok === true || event.success === true || successKind;
-  const errorFlag =
-    event.error === true ||
-    (typeof event.error === "string" && event.error.length > 0) ||
-    (event.error !== undefined && event.error !== null && event.error !== false);
-  const explicitFailure = event.ok === false || event.success === false || errorFlag || failureKind || statusCode === 429 || (statusCode !== undefined && statusCode >= 400);
-
-  if (durationMs !== null && durationMs > HOST_STARTUP_SLOW_THRESHOLD_MS) {
-    return { action: "degrade", reason: `上次启动${Math.round(durationMs / 1000)}s`, startupMs: durationMs };
-  }
-  if (statusCode === 429 || kind === "rate_limited") {
-    return { action: "degrade", reason: "429", ...(durationMs !== null ? { startupMs: durationMs } : {}) };
-  }
-  if (explicitFailure) {
-    const reason = typeof event.reason === "string" && event.reason.trim().length > 0 ? shortFeedbackReason(event.reason) : statusCode !== undefined ? `启动失败(${statusCode})` : "派单失败";
-    return { action: "degrade", reason, ...(durationMs !== null ? { startupMs: durationMs } : {}) };
-  }
-  if (explicitSuccess || durationMs !== null) {
-    return { action: "recover", ...(durationMs !== null ? { startupMs: durationMs } : {}) };
-  }
-  return { action: "none" };
-}
-
-/** Single-host feedback reducer. Success while a backoff window is still active is ignored. */
-export function reduceHostFeedback(previous: HostFeedbackState | undefined, event: HostFeedbackEvent | null | undefined, now: number): HostFeedbackState {
-  const prev = previous ?? createHostFeedbackState();
-  const classified = classifyFeedback(event);
-  if (classified.action === "none") return prev;
-  if (classified.action === "recover") {
-    if (prev.backoffUntil !== null && now < prev.backoffUntil) return prev;
-    return createHostFeedbackState({
-      lastFeedbackAt: now,
-      lastOutcome: "recovered",
-      lastStartupMs: classified.startupMs ?? null,
+/** Observed sessions in a deterministic chronological order; sessions with unusable time are ignored. */
+export function orderedObservedSessions(sessions: readonly ObservedSessionSummary[] | null | undefined, now: number): Array<{ session: ObservedSessionSummary; id: string; status: string; createdAt: number; updatedAt: number | null }> {
+  if (!Array.isArray(sessions) || !Number.isFinite(now)) return [];
+  const skew = HOST_TELEMETRY_TIMING.maxFutureSkewMs;
+  const out: Array<{ session: ObservedSessionSummary; id: string; status: string; createdAt: number; updatedAt: number | null }> = [];
+  for (const session of sessions) {
+    if (!session || typeof session !== "object") continue;
+    const status = normalizeObservedStatus(session.status);
+    if (status.length === 0) continue;
+    const createdAt = parseObservedTimestamp(session.createdAt);
+    if (createdAt === null) continue;
+    if (createdAt > now + skew) continue; // anomalous future creation timestamp is not trusted as history
+    const updatedAt = parseObservedTimestamp(session.updatedAt);
+    out.push({
+      session,
+      id: typeof session.id === "string" && session.id.length > 0 ? session.id : `session-${createdAt}`,
+      status,
+      createdAt: Math.min(createdAt, now),
+      updatedAt: updatedAt !== null && updatedAt <= now + skew ? Math.min(updatedAt, now) : null,
     });
   }
-  const failures = Math.max(0, prev.consecutiveDegradations) + 1;
-  const backoffMs = backoffDurationFor(failures);
-  return createHostFeedbackState({
-    consecutiveDegradations: failures,
-    consecutiveFailures: failures,
-    backoffMs,
-    backoffUntil: now + backoffMs,
-    halfOpen: false,
-    probeInFlight: false,
-    reason: classified.reason,
-    lastStartupMs: classified.startupMs ?? prev.lastStartupMs ?? null,
-    lastFeedbackAt: now,
-    lastOutcome: "degraded",
-  });
-}
-
-/** Table-level feedback reducer: returns a new table and never mutates the input table. */
-export function applyHostFeedback(table: HostBackoffTable | null | undefined, serverId: string, event: HostFeedbackEvent | null | undefined, now: number): HostBackoffTable {
-  const source = table ?? {};
-  const next = reduceHostFeedback(source[serverId], event, now);
-  if (next === source[serverId]) return { ...source };
-  return { ...source, [serverId]: next };
-}
-
-export const recordHostFeedback = applyHostFeedback;
-
-/** Record one explicit dispatch in the local pacing table; returns a new table. */
-export function recordHostDispatch(pacingLocks: HostPacingLockTable | null | undefined, serverId: string, now: number): HostPacingLockTable {
-  return { ...(pacingLocks ?? {}), [serverId]: now };
+  out.sort((left, right) => left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  return out;
 }
 
 /**
- * Record one explicit dispatch in both local tables. A half-open host gets exactly one probe
- * marked in flight; a healthy host only refreshes its 45s pacing timestamp.
+ * Pure observation fold. Each valid observed session is a dispatch attempt:
+ *  - `running`/`idle` after the active backoff expiry is a successful half-open probe and resets
+ *    the penalty to full health; success launched inside an active backoff is ignored;
+ *  - `error` increments consecutive degradations; lastError is classified centrally;
+ *  - `initializing` older than 15s is a slow-start failure (degradation);
+ *  - the first `initializing` session after backoff expiry and not yet stable marks the single
+ *    half-open probe in flight (no additional slot).
  */
-export function recordElasticDispatch(
-  state: { pacingLocks?: HostPacingLockTable | null; feedback?: HostBackoffTable | null } | null | undefined,
-  serverId: string,
-  now: number,
-): { pacingLocks: HostPacingLockTable; feedback: HostBackoffTable } {
-  const pacingLocks = recordHostDispatch(state?.pacingLocks, serverId, now);
-  const feedback: HostBackoffTable = { ...(state?.feedback ?? {}) };
-  const current = feedback[serverId];
-  if (current) {
-    const expiredHalfOpen = current.backoffUntil !== null && now >= current.backoffUntil;
-    if ((current.halfOpen || expiredHalfOpen) && !current.probeInFlight) {
-      feedback[serverId] = { ...current, halfOpen: true, probeInFlight: true, lastOutcome: "dispatched", lastFeedbackAt: now };
+export function deriveObservedHostFeedback(sessions: readonly ObservedSessionSummary[] | null | undefined, now: number): ObservedHostFeedback {
+  if (!Number.isFinite(now)) return healthyObservedFeedback();
+  let failures = 0;
+  let backoffMs = 0;
+  let backoffUntil: number | null = null;
+  let reason: string | null = null;
+  let lastFailureAt: number | null = null;
+  let probing = false;
+  let probeSessionId: string | undefined;
+  let lastOutcome: ObservedHostFeedback["lastOutcome"] = "healthy";
+
+  for (const observed of orderedObservedSessions(sessions, now)) {
+    const { session, id, status, createdAt, updatedAt } = observed;
+    if (status === "running" || status === "idle") {
+      if (failures === 0) {
+        probing = false;
+        probeSessionId = undefined;
+        lastOutcome = "healthy";
+        continue;
+      }
+      if (backoffUntil !== null && createdAt >= backoffUntil) {
+        failures = 0;
+        backoffMs = 0;
+        backoffUntil = null;
+        reason = null;
+        lastFailureAt = null;
+        probing = false;
+        probeSessionId = undefined;
+        lastOutcome = "recovered";
+      }
+      // Success of a task launched before the backoff expiry does not clear an active penalty.
+      continue;
+    }
+    if (status === "error") {
+      const failureAt = updatedAt !== null && updatedAt >= createdAt ? updatedAt : createdAt;
+      failures += 1;
+      backoffMs = observedBackoffDurationMs(failures);
+      backoffUntil = failureAt + backoffMs;
+      reason = classifyObservedErrorReason(session.lastError);
+      lastFailureAt = failureAt;
+      probing = false;
+      probeSessionId = undefined;
+      lastOutcome = "degraded";
+      continue;
+    }
+    if (status === "initializing") {
+      const age = now - createdAt;
+      if (age > HOST_STARTUP_SLOW_THRESHOLD_MS) {
+        // Ongoing slow start is observed failure at evaluation time: keep backing off until the
+        // session resolves into running/idle (success) or error (failure).
+        failures += 1;
+        backoffMs = observedBackoffDurationMs(failures);
+        backoffUntil = now + backoffMs;
+        reason = `上次启动${Math.round(age / 1000)}s`;
+        lastFailureAt = now;
+        probing = false;
+        probeSessionId = undefined;
+        lastOutcome = "degraded";
+        continue;
+      }
+      if (failures > 0 && backoffUntil !== null && createdAt >= backoffUntil) {
+        probing = true;
+        probeSessionId = id;
+        lastOutcome = "probe_pending";
+      }
+      continue;
+    }
+    // `closed` or unknown states are neither success nor failure evidence.
+  }
+
+  if (failures === 0) return healthyObservedFeedback();
+  if (backoffUntil !== null && now < backoffUntil) {
+    return {
+      consecutiveDegradations: failures,
+      backoffMs,
+      backoffUntil,
+      reason,
+      phase: "backing_off",
+      halfOpen: false,
+      probeInFlight: false,
+      lastFailureAt,
+      lastOutcome,
+    };
+  }
+  return {
+    consecutiveDegradations: failures,
+    backoffMs,
+    backoffUntil,
+    reason,
+    phase: "half_open",
+    halfOpen: true,
+    probeInFlight: probing,
+    ...(probeSessionId !== undefined ? { probeSessionId } : {}),
+    lastFailureAt,
+    lastOutcome,
+  };
+}
+
+export const deriveHostFeedbackFromSessions = deriveObservedHostFeedback;
+export const observeHostFeedback = deriveObservedHostFeedback;
+
+/** Most recent observed dispatch time from real sessions (clamped for small future skew). */
+export function latestObservedDispatchAt(sessions: readonly ObservedSessionSummary[] | null | undefined, now: number): number | null {
+  if (!Number.isFinite(now)) return null;
+  let latest: number | null = null;
+  for (const observed of orderedObservedSessions(sessions, now)) {
+    if (latest === null || observed.createdAt > latest) latest = observed.createdAt;
+  }
+  return latest;
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* Local reservations (pending buffer + pacing; no cross-controller lock)                         */
+/* -------------------------------------------------------------------------------------------- */
+
+export function isReservationObservedByHost(reservation: HostDispatchReservation, host: Pick<ElasticHostInput, "serverId" | "sessions">, now: number): boolean {
+  if (!Array.isArray(host.sessions) || host.sessions.length === 0) return false;
+  const skew = OBSERVED_DISPATCH_CLOCK_SKEW_MS;
+  const known = Array.isArray(reservation.knownSessionIds) ? new Set(reservation.knownSessionIds) : null;
+  for (const session of host.sessions) {
+    if (!session || typeof session !== "object") continue;
+    const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
+    const created = parseObservedTimestamp(session.createdAt);
+    if (known) {
+      if (id !== null && known.has(id)) continue;
+      if (created !== null) {
+        const effective = Number.isFinite(now) ? Math.min(created, now) : created;
+        if (effective >= reservation.claimedAt - skew) return true;
+        continue;
+      }
+      if (id !== null) return true; // a new id appeared; createdAt is absent but it is still new
+      continue;
+    }
+    if (created !== null) {
+      const effective = Number.isFinite(now) ? Math.min(created, now) : created;
+      if (effective >= reservation.claimedAt - skew) return true;
     }
   }
-  return { pacingLocks, feedback };
+  return false;
 }
+
+/** Active local reservations for one host: not expired and not yet converted to an observed session. */
+export function getActiveHostReservations(reservations: readonly HostDispatchReservation[] | null | undefined, host: Pick<ElasticHostInput, "serverId" | "sessions">, now: number): HostDispatchReservation[] {
+  if (!Array.isArray(reservations) || !Number.isFinite(now)) return [];
+  const active: HostDispatchReservation[] = [];
+  for (const reservation of reservations) {
+    if (!reservation || reservation.serverId !== host.serverId) continue;
+    if (typeof reservation.claimedAt !== "number" || !Number.isFinite(reservation.claimedAt)) continue;
+    if (typeof reservation.expiresAt !== "number" || !Number.isFinite(reservation.expiresAt)) continue;
+    if (now >= reservation.expiresAt) continue; // TTL expired -> auto release
+    if (isReservationObservedByHost(reservation, host, now)) continue; // converted to observed state
+    active.push(reservation);
+  }
+  return active;
+}
+
+export const activeHostReservations = getActiveHostReservations;
 
 /* -------------------------------------------------------------------------------------------- */
 /* Evaluation                                                                                    */
@@ -361,18 +503,6 @@ function formatOneDecimal(value: number): string {
 function roundScore(value: number): number {
   const factor = 1000;
   return Math.round((value + Number.EPSILON) * factor) / factor;
-}
-
-function pacingTimestamp(table: HostPacingLockTable | null | undefined, serverId: string): number | null {
-  const raw = table?.[serverId];
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  if (raw && typeof raw === "object") {
-    for (const key of ["lastDispatchedAt", "lastDispatchAt", "at"] as const) {
-      const value = raw[key];
-      if (typeof value === "number" && Number.isFinite(value)) return value;
-    }
-  }
-  return null;
 }
 
 interface MutableEvaluation extends ElasticHostEvaluation {
@@ -391,7 +521,10 @@ function notAdmitted(evaluation: MutableEvaluation, state: ElasticState, reason:
   return evaluation;
 }
 
-function evaluateHost(host: ElasticHostInput, context: { now: number; pacingLocks?: HostPacingLockTable | null; feedback?: HostBackoffTable | null }): MutableEvaluation {
+function evaluateHost(
+  host: ElasticHostInput,
+  context: { now: number; taskWeight: TaskWeight; reservations?: readonly HostDispatchReservation[] | null },
+): MutableEvaluation {
   const serverId = typeof host.serverId === "string" ? host.serverId : "";
   const label = typeof host.label === "string" && host.label.trim().length > 0 ? host.label : serverId;
   const runningCountValid = typeof host.runningCount === "number" && Number.isFinite(host.runningCount) && Number.isInteger(host.runningCount) && host.runningCount >= 0;
@@ -407,6 +540,7 @@ function evaluateHost(host: ElasticHostInput, context: { now: number; pacingLock
     truncated: host.truncated === true,
     elasticState: "open",
     telemetryStatus: "unavailable",
+    taskWeight: context.taskWeight,
     admitted: false,
     eligible: false,
     capacityAdmitted: false,
@@ -421,11 +555,16 @@ function evaluateHost(host: ElasticHostInput, context: { now: number; pacingLock
   if (host.truncated === true) return notAdmitted(evaluation, "truncated", "计数截断");
   if (runningCount === null) return notAdmitted(evaluation, "error", "计数不可用");
 
-  // Strict validation on every evaluation: forged extra fields / wrong host are never trusted.
+  const now = context.now;
+  const nowFinite = Number.isFinite(now);
   const parsedSignal = host.telemetry === undefined || host.telemetry === null ? null : hostTelemetrySignalSchema.safeParse(host.telemetry);
   const signal: HostTelemetrySignal | null = parsedSignal && parsedSignal.success && parsedSignal.data.serverId === serverId ? parsedSignal.data : null;
-  const age = signal ? context.now - signal.sampledAt : Number.POSITIVE_INFINITY;
-  const fresh = signal !== null && age <= signal.ttlMs;
+  const tolerance = HOST_TELEMETRY_TIMING.maxFutureSkewMs;
+  const age = signal && nowFinite ? now - signal.sampledAt : Number.NaN;
+  // M-04: only finite now + finite sampledAt with age in [-skewTolerance, ttlMs] is fresh.
+  // Future samples beyond the small tolerance (clock rollback / anomaly) and non-finite now are
+  // conservatively degraded, never trusted and never coerced to a zero clock.
+  const fresh = signal !== null && nowFinite && Number.isFinite(age) && age >= -tolerance && age <= signal.ttlMs;
   const status: TelemetryStatus = signal === null ? "unavailable" : fresh ? "valid" : "stale";
   evaluation.telemetryStatus = status;
 
@@ -443,25 +582,45 @@ function evaluateHost(host: ElasticHostInput, context: { now: number; pacingLock
   // Gate: paused is always a do-not-disturb state.
   if (signal && signal.state === "paused") return notAdmitted(evaluation, "paused", "勿扰中");
 
-  // Feedback backoff lock is a hard gate before capacity trust.
-  const feedback = context.feedback?.[serverId];
-  const backoffRemaining = feedback && feedback.backoffUntil !== null ? feedback.backoffUntil - context.now : 0;
-  if (feedback && feedback.backoffUntil !== null && context.now < feedback.backoffUntil) {
-    const remainingSec = Math.max(1, Math.ceil(backoffRemaining / 1000));
+  const sessions = Array.isArray(host.sessions) ? host.sessions : [];
+  const feedback = deriveObservedHostFeedback(sessions, now);
+
+  // Feedback backoff lock derived from real observed sessions is a hard gate.
+  if (feedback.phase === "backing_off" && feedback.backoffUntil !== null) {
+    const remainingSec = Math.max(1, Math.ceil((feedback.backoffUntil - now) / 1000));
     return notAdmitted(evaluation, "backing_off", `退避中(${feedback.reason ?? "上次异常"},剩${remainingSec}s)`);
   }
 
+  // Local reservations: pending memory buffers and a local 45s pacing timestamp.
+  const activeReservations = getActiveHostReservations(context.reservations, host, now);
+  const pendingReservationBufferMB = activeReservations.reduce((sum, reservation) => sum + TASK_MEMORY_BUFFER_MB[normalizeTaskWeight(reservation.taskWeight)], 0);
+  const pendingTaskBufferMB = TASK_MEMORY_BUFFER_MB[context.taskWeight];
+  evaluation.pendingBufferMB = pendingReservationBufferMB;
+  evaluation.pendingTaskBufferMB = pendingTaskBufferMB;
+  const observedDispatchAt = latestObservedDispatchAt(sessions, now);
+  let lastDispatchAt: number | null = observedDispatchAt;
+  for (const reservation of activeReservations) {
+    if (lastDispatchAt === null || reservation.claimedAt > lastDispatchAt) lastDispatchAt = reservation.claimedAt;
+  }
+  const pacingRemainingMs = lastDispatchAt === null ? 0 : HOST_WARMUP_MS - (now - lastDispatchAt);
+
+  const memoryFallback = signal !== null && signal.memoryBasis === "fallback-os-freemem";
   const cpuLabel = signal ? Math.round(signal.cpuAvg60s * 100) : 0;
 
-  // Feed-forward loop: missing / expired telemetry degrades conservatively to one zero-running task.
-  if (status !== "valid" || !signal) {
-    const prefix = status === "stale" ? "指标过时降级" : "未装采集降级";
+  // Fresh native signals in cruise/full are rejected by the target's own autonomous verdict.
+  if (signal && status === "valid" && !memoryFallback) {
+    if (signal.state === "cruise") return notAdmitted(evaluation, "cruise", `巡航中(CPU ${cpuLabel}%)`);
+    if (signal.state === "full") return notAdmitted(evaluation, "full", `饱和中(CPU ${cpuLabel}%)`);
+  }
+
+  // Feed-forward conservative degradation: missing, stale (including future/rollback/non-finite
+  // clock) or os.freemem fallback memory may admit at most one task on a zero-running host.
+  if (status !== "valid" || !signal || memoryFallback) {
+    if (signal && memoryFallback && signal.state === "cruise") return notAdmitted(evaluation, "cruise", `巡航中(CPU ${cpuLabel}%)`);
+    if (signal && memoryFallback && signal.state === "full") return notAdmitted(evaluation, "full", `饱和中(CPU ${cpuLabel}%)`);
+    const prefix = memoryFallback ? "内存回退降级" : status === "stale" ? "指标过时降级" : "未装采集降级";
     if (runningCount !== 0) return notAdmitted(evaluation, "degraded", `${prefix}(${runningCount}在跑暂缓)`);
-    const lastDispatch = pacingTimestamp(context.pacingLocks, serverId);
-    if (lastDispatch !== null) {
-      const remaining = HOST_WARMUP_MS - (context.now - lastDispatch);
-      if (remaining > 0) return notAdmitted(evaluation, "warming", `观察中(剩${Math.max(1, Math.ceil(remaining / 1000))}s)`);
-    }
+    if (pacingRemainingMs > 0) return notAdmitted(evaluation, "warming", `观察中(剩${Math.max(1, Math.ceil(pacingRemainingMs / 1000))}s)`);
     evaluation.elasticState = "degraded";
     evaluation.admitted = true;
     evaluation.eligible = true;
@@ -471,30 +630,30 @@ function evaluateHost(host: ElasticHostInput, context: { now: number; pacingLock
     return evaluation;
   }
 
-  if (signal.state === "cruise") return notAdmitted(evaluation, "cruise", `巡航中(CPU ${cpuLabel}%)`);
-  if (signal.state === "full") return notAdmitted(evaluation, "full", `饱和中(CPU ${cpuLabel}%)`);
-
-  // signal.state === "open" and fresh from here on.
-  const headroomMB = signal.availMemMB - signal.baseReserveMB;
-  if (!(signal.availMemMB > signal.baseReserveMB + runningBufferMB)) {
-    return notAdmitted(evaluation, "full", `内存留底线(余${formatOneDecimal(headroomMB / 1024)}GB<${formatOneDecimal(runningBufferMB / 1024)}GB)`);
+  // signal.state === "open" and fresh native signal from here on.
+  const baseReserveMB = signal.baseReserveMB;
+  const requiredMemMB = baseReserveMB + runningBufferMB + pendingReservationBufferMB + pendingTaskBufferMB;
+  evaluation.requiredMemMB = requiredMemMB;
+  if (!(signal.availMemMB > requiredMemMB)) {
+    return notAdmitted(
+      evaluation,
+      "full",
+      `内存留底线(可用${formatOneDecimal(signal.availMemMB / 1024)}GB/需要${formatOneDecimal(requiredMemMB / 1024)}GB，含基础保留${formatOneDecimal(baseReserveMB / 1024)}GB)`,
+    );
   }
-  const netFreeMemGB = Math.max(0, (signal.availMemMB - signal.baseReserveMB - runningBufferMB) / 1024);
+  const netFreeMemGB = Math.max(0, (signal.availMemMB - requiredMemMB) / 1024);
   const score = roundScore(signal.netFreeCores + netFreeMemGB);
   evaluation.netFreeMemGB = netFreeMemGB;
   evaluation.score = score;
 
-  const lastDispatch = pacingTimestamp(context.pacingLocks, serverId);
-  if (lastDispatch !== null) {
-    const remaining = HOST_WARMUP_MS - (context.now - lastDispatch);
-    if (remaining > 0) return notAdmitted(evaluation, "warming", `观察中(剩${Math.max(1, Math.ceil(remaining / 1000))}s)`);
+  // An observed half-open probe session that is not yet running/idle occupies the single probe
+  // slot: report half_open (not generic warming) until it stabilizes or fails.
+  if (feedback.phase === "half_open" && feedback.probeInFlight) {
+    return notAdmitted(evaluation, "half_open", "半开试探中(等待反馈)", 1);
   }
+  if (pacingRemainingMs > 0) return notAdmitted(evaluation, "warming", `观察中(剩${Math.max(1, Math.ceil(pacingRemainingMs / 1000))}s)`);
 
-  const halfOpen = feedback ? feedback.halfOpen === true || (feedback.backoffUntil !== null && context.now >= feedback.backoffUntil) : false;
-  if (halfOpen) {
-    if (feedback?.probeInFlight === true) {
-      return notAdmitted(evaluation, "half_open", "半开试探中(等待反馈)", 1);
-    }
+  if (feedback.phase === "half_open") {
     evaluation.elasticState = "half_open";
     evaluation.admitted = true;
     evaluation.eligible = true;
@@ -537,16 +696,15 @@ export function formatElasticScheduleLine(result: Pick<ElasticScheduleResult, "t
 
 /** Pure deterministic double-loop scheduler. */
 export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticScheduleResult {
-  const now = typeof input?.now === "number" && Number.isFinite(input.now) ? input.now : 0;
+  const now = typeof input?.now === "number" && Number.isFinite(input.now) ? input.now : Number.NaN;
   const taskWeight = normalizeTaskWeight(input?.taskWeight);
   const requireLocal = input?.requireLocal === true;
   const preferredRaw = input?.preferredServerId ?? input?.preferredTargetHost ?? "";
   const preferredServerId = typeof preferredRaw === "string" && preferredRaw.trim().length > 0 ? preferredRaw.trim() : undefined;
-  const pacingLocks = input?.pacingLocks ?? input?.pacingLockTable ?? null;
-  const feedback = input?.feedback ?? input?.feedbackTable ?? input?.backoffTable ?? null;
+  const reservations = input?.reservations ?? null;
   const hostsInput = Array.isArray(input?.hosts) ? input.hosts : [];
 
-  const evaluations = hostsInput.map((host) => evaluateHost(host, { now, pacingLocks, feedback }));
+  const evaluations = hostsInput.map((host) => evaluateHost(host, { now, taskWeight, reservations }));
 
   // requireLocal: only the preferred host may be dispatched; never silently spill to another host.
   if (requireLocal) {
@@ -596,7 +754,7 @@ export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticSch
 
   const publicOrder = ranked.map((evaluation) => evaluation as ElasticHostEvaluation);
   const result: ElasticScheduleResult = {
-    now,
+    now: now as number,
     taskWeight,
     requireLocal,
     ...(preferredServerId !== undefined ? { preferredServerId } : {}),
@@ -618,6 +776,5 @@ export const evaluateHostElasticSchedule = evaluateElasticSchedule;
 export const planElasticSchedule = evaluateElasticSchedule;
 
 /** Re-exported so pure scheduler consumers can recognize role defaults without another import. */
-export { DEFAULT_HOST_ROLE, getHostRoleProfile };
-export { buildHostTelemetrySignal, DEFAULT_TELEMETRY_TTL_MS };
+export { buildHostTelemetrySignal, DEFAULT_HOST_ROLE, DEFAULT_TELEMETRY_TTL_MS, getHostRoleProfile };
 export type { HostCapacityState, HostRole, HostTelemetrySignal };

@@ -12,26 +12,47 @@ import type { HostTelemetryTransport } from "./telemetry-transport.ts";
  *
  * Everything here is intentionally local-only and deterministic:
  *  - CPU is sampled from `os.cpus()` cumulative counters every 15s; the published value is the
- *    rolling mean of the latest four 15s windows (60s), never a single-point spike.
+ *    rolling mean of the latest four 15s windows (60s), never a single-point spike. During
+ *    warm-up the missing windows are conservatively counted as 100% busy and no signal is
+ *    published until the first full 60s average exists (baseline is "unknown", never 0%).
  *  - Linux available memory comes from `/proc/meminfo` `MemAvailable` (never `os.freemem()` on the
  *    normal path). Windows asks a hidden, bounded, non-interactive PowerShell/CIM query for
  *    `min(FreePhysicalMemory, FreeVirtualMemory)` and falls back to `os.freemem()` silently.
  *  - The role profile + dual-threshold hysteresis state machine is a pure function.
  *  - The outward signal is a minimal, Zod-strict discrete capacity document. The controller never
  *    sees sampling internals (paths, stderr, memory measurement basis, credentials, etc.).
- *  - Publishing is dead-band + keepalive gated; an idle host with no discrete change sleeps.
+ *  - Publishing is dead-band + keepalive gated; working hosts keepalive at 60s and idle hosts
+ *    send a sparse heartbeat <= TTL/2 so the controller can still rank fresh hardware signals.
  */
 
 export const HOST_TELEMETRY_VERSION = 1 as const;
-export const DEFAULT_TELEMETRY_TTL_MS = 90_000;
-export const TELEMETRY_CPU_SAMPLE_INTERVAL_MS = 15_000;
-export const TELEMETRY_CPU_WINDOW_SIZE = 4;
-export const TELEMETRY_MIN_PUBLISH_INTERVAL_MS = 30_000;
-export const TELEMETRY_KEEPALIVE_INTERVAL_MS = 60_000;
-export const TELEMETRY_CPU_PUBLISH_DELTA = 0.1;
+/** Single timing authority for sampling, dead-band, keepalive, idle heartbeat and TTL/skew. */
+export const HOST_TELEMETRY_TIMING = Object.freeze({
+  cpuSampleIntervalMs: 15_000,
+  cpuWindowSize: 4,
+  cpuWindowMs: 60_000,
+  minPublishIntervalMs: 30_000,
+  cpuPublishDelta: 0.1,
+  workingKeepaliveMs: 60_000,
+  /** Sparse idle heartbeat: must stay <= ttlMs / 2 so a fresh signal remains rankable. */
+  idleHeartbeatMs: 45_000,
+  ttlMs: 90_000,
+  /** Small centralized tolerance for slightly future samples caused by benign clock skew. */
+  maxFutureSkewMs: 5_000,
+});
+export const DEFAULT_TELEMETRY_TTL_MS = HOST_TELEMETRY_TIMING.ttlMs;
+export const TELEMETRY_CPU_SAMPLE_INTERVAL_MS = HOST_TELEMETRY_TIMING.cpuSampleIntervalMs;
+export const TELEMETRY_CPU_WINDOW_SIZE = HOST_TELEMETRY_TIMING.cpuWindowSize;
+export const TELEMETRY_MIN_PUBLISH_INTERVAL_MS = HOST_TELEMETRY_TIMING.minPublishIntervalMs;
+export const TELEMETRY_KEEPALIVE_INTERVAL_MS = HOST_TELEMETRY_TIMING.workingKeepaliveMs;
+export const TELEMETRY_IDLE_HEARTBEAT_MS = HOST_TELEMETRY_TIMING.idleHeartbeatMs;
+export const TELEMETRY_CPU_PUBLISH_DELTA = HOST_TELEMETRY_TIMING.cpuPublishDelta;
+export const TELEMETRY_MAX_FUTURE_SKEW_MS = HOST_TELEMETRY_TIMING.maxFutureSkewMs;
 export const TELEMETRY_MEM_BUCKET_MB = 2048;
 export const DEFAULT_HOST_ROLE = "interactive" as const;
 export const DEFAULT_WINDOWS_MEMORY_QUERY_TIMEOUT_MS = 1500;
+/** Bounded retry/circuit-open schedule for a continuously failing Windows native query. */
+export const WINDOWS_MEMORY_QUERY_BACKOFF_MS: readonly number[] = Object.freeze([30_000, 60_000, 120_000, 300_000]);
 
 export type HostRole = "interactive" | "worker";
 export type HostCapacityState = "open" | "cruise" | "full" | "paused";
@@ -69,6 +90,8 @@ export const hostTelemetrySignalSchema = z
     netFreeMemBucketGB: z.number().finite().min(0).max(1_000_000),
     sampledAt: z.number().finite().min(0),
     ttlMs: z.number().int().positive().max(86_400_000).default(DEFAULT_TELEMETRY_TTL_MS),
+    /** Public, non-sensitive sampling basis so a fallback period is distinguishable and degraded. */
+    memoryBasis: z.enum(["linux-memavailable", "windows-min-avail-commit", "fallback-os-freemem"]).optional(),
   })
   .strict();
 
@@ -164,11 +187,19 @@ export function rollingAverage(values: readonly number[]): number {
 }
 
 export interface CpuRollingAverager {
-  /** Feed a fresh cumulative `os.cpus()` snapshot; returns the current rolling average (0 before baseline). */
+  /**
+   * Feed a fresh cumulative `os.cpus()` snapshot. Returns the conservative rolling average:
+   * 1 (fully busy/unknown) before the first full window set, then a fixed four-window mean whose
+   * missing warm-up slots are padded with 1.0. `ready` becomes true only when all slots are real.
+   */
   record(cpus: readonly CpuTimesLike[] | CpuCounters): number;
+  /** Conservative fixed-denominator average; 1 while unknown/warm-up. */
   readonly average: number;
+  /** Real measured windows only (never the padded warm-up slots). */
   readonly windows: readonly number[];
   readonly hasBaseline: boolean;
+  /** True once the full 60s (four real 15s windows) average exists. */
+  readonly ready: boolean;
   reset(): void;
 }
 
@@ -180,27 +211,35 @@ export function createCpuRollingAverager(options: { windowSize?: number } = {}):
   const windowSize = Math.max(1, Math.floor(options.windowSize ?? TELEMETRY_CPU_WINDOW_SIZE));
   const windows: number[] = [];
   let previous: CpuCounters | null = null;
+  const conservativeAverage = (): number => {
+    const missing = Math.max(0, windowSize - windows.length);
+    const total = windows.reduce((sum, value) => sum + value, 0) + missing * 1;
+    return clamp01(total / windowSize);
+  };
   return {
     record(cpus) {
       const current = normalizeCpuTimes(cpus);
       if (previous === null) {
         previous = current;
-        return 0;
+        return conservativeAverage();
       }
       const ratio = computeCpuBusyRatio(previous, current);
       previous = current;
       windows.push(ratio);
       if (windows.length > windowSize) windows.splice(0, windows.length - windowSize);
-      return rollingAverage(windows);
+      return conservativeAverage();
     },
     get average() {
-      return rollingAverage(windows);
+      return conservativeAverage();
     },
     get windows() {
       return [...windows];
     },
     get hasBaseline() {
       return previous !== null;
+    },
+    get ready() {
+      return windows.length >= windowSize;
     },
     reset() {
       windows.length = 0;
@@ -220,8 +259,9 @@ export type MemoryMeasurementBasis = "linux-memavailable" | "windows-min-avail-c
 
 export interface AvailableMemorySample {
   availMemMB: number;
-  /** Internal sampling basis; never copied into the outward HostTelemetrySignal. */
+  /** Sampling basis; the publisher exposes this non-sensitive enum as `signal.memoryBasis`. */
   basis: MemoryMeasurementBasis;
+  /** Internal fallback marker (true only for os.freemem fallback); never exposes raw errors. */
   fallback: boolean;
 }
 
@@ -475,10 +515,39 @@ function createWindowsMemoryWorker(options: { startupTimeoutMs?: number; executa
 }
 
 let defaultWindowsMemoryWorker: WindowsMemoryWorker | null = null;
+let windowsQueryFailures = 0;
+let windowsQueryCircuitOpenUntil = 0;
 
-export function runWindowsMemoryQuery(options: { timeoutMs?: number } = {}): Promise<string> {
+/** Bounded circuit-open delay for the Nth consecutive Windows native query failure. */
+export function computeWindowsQueryBackoffMs(failures: number): number {
+  const count = Number.isFinite(failures) ? Math.max(1, Math.floor(failures)) : 1;
+  return WINDOWS_MEMORY_QUERY_BACKOFF_MS[Math.min(count - 1, WINDOWS_MEMORY_QUERY_BACKOFF_MS.length - 1)];
+}
+
+/**
+ * Query the default Windows worker with a bounded failure circuit. While open, callers fail fast
+ * so the publisher quietly uses the conservative `os.freemem()` fallback instead of re-spawning
+ * (or re-querying) every 15s. A single success resets the circuit.
+ */
+export function runWindowsMemoryQuery(options: { timeoutMs?: number; now?: () => number } = {}): Promise<string> {
+  const now = options.now ?? (() => Date.now());
+  const at = now();
+  if (Number.isFinite(windowsQueryCircuitOpenUntil) && at < windowsQueryCircuitOpenUntil) {
+    return Promise.reject(new Error("windows memory query circuit open"));
+  }
   if (!defaultWindowsMemoryWorker) defaultWindowsMemoryWorker = createWindowsMemoryWorker();
-  return defaultWindowsMemoryWorker.query(Math.max(100, options.timeoutMs ?? DEFAULT_WINDOWS_MEMORY_QUERY_TIMEOUT_MS));
+  return defaultWindowsMemoryWorker.query(Math.max(100, options.timeoutMs ?? DEFAULT_WINDOWS_MEMORY_QUERY_TIMEOUT_MS)).then(
+    (value) => {
+      windowsQueryFailures = 0;
+      windowsQueryCircuitOpenUntil = 0;
+      return value;
+    },
+    (error: unknown) => {
+      windowsQueryFailures += 1;
+      windowsQueryCircuitOpenUntil = at + computeWindowsQueryBackoffMs(windowsQueryFailures);
+      throw error;
+    },
+  );
 }
 
 /** Kill the lazily-started default worker (plugin dispose / deterministic tests). */
@@ -487,6 +556,8 @@ export function disposeWindowsMemoryQueryWorker(): void {
     defaultWindowsMemoryWorker.dispose();
     defaultWindowsMemoryWorker = null;
   }
+  windowsQueryFailures = 0;
+  windowsQueryCircuitOpenUntil = 0;
 }
 
 export interface MemorySamplerDependencies {
@@ -599,9 +670,11 @@ export interface BuildHostTelemetrySignalInput {
   baseReserveMB?: number;
   sampledAt: number;
   ttlMs?: number;
+  /** Public sampling basis (e.g. fallback-os-freemem) so degraded fallback is distinguishable. */
+  memoryBasis?: MemoryMeasurementBasis;
 }
 
-/** Build + strict-validate the minimal outward signal; internal memory basis never enters it. */
+/** Build + strict-validate the minimal outward signal; paths/stderr/credentials never enter it. */
 export function buildHostTelemetrySignal(input: BuildHostTelemetrySignalInput): HostTelemetrySignal {
   const role: HostRole = input.role === "worker" ? "worker" : "interactive";
   const profile = getHostRoleProfile(role);
@@ -622,6 +695,7 @@ export function buildHostTelemetrySignal(input: BuildHostTelemetrySignalInput): 
     netFreeMemBucketGB: computeNetFreeMemBucketGB(availMemMB, baseReserveMB),
     sampledAt: Number.isFinite(input.sampledAt) ? input.sampledAt : 0,
     ttlMs: input.ttlMs ?? DEFAULT_TELEMETRY_TTL_MS,
+    ...(input.memoryBasis !== undefined ? { memoryBasis: input.memoryBasis } : {}),
   });
 }
 
@@ -642,6 +716,7 @@ export type TelemetryPublishReason =
   | "memory_bucket_changed"
   | "cpu_delta"
   | "working_keepalive"
+  | "idle_heartbeat"
   | "deadband";
 
 export interface TelemetryPublishDecisionInput {
@@ -666,7 +741,9 @@ export interface TelemetryPublishDecision {
  *  - state flips publish immediately;
  *  - crossing a 2GB net-memory bucket publishes immediately (discrete capacity change);
  *  - CPU drift >= 0.10 publishes only after >= 30s since the last publish;
- *  - working hosts keepalive once 60s have elapsed; idle hosts do not keepalive.
+ *  - working hosts keepalive once 60s have elapsed;
+ *  - idle hosts send a sparse heartbeat once <= TTL/2 (45s) has elapsed, so the controller can
+ *    still rank them by fresh hardware after long idle periods without event storms.
  */
 export function evaluateTelemetryDeadband(input: TelemetryPublishDecisionInput): TelemetryPublishDecision {
   const last = input.lastPublished ?? null;
@@ -685,6 +762,7 @@ export function evaluateTelemetryDeadband(input: TelemetryPublishDecisionInput):
     (typeof input.activeFollowers === "number" && input.activeFollowers > 0) ||
     input.hasActiveFollowers === true;
   if (working && elapsedMs >= TELEMETRY_KEEPALIVE_INTERVAL_MS) reasons.push("working_keepalive");
+  if (!working && elapsedMs >= TELEMETRY_IDLE_HEARTBEAT_MS) reasons.push("idle_heartbeat");
   if (reasons.length === 0) return { publish: false, reasons: ["deadband"], elapsedMs };
   return { publish: true, reasons, elapsedMs };
 }
@@ -731,7 +809,7 @@ export interface HostTelemetrySampleResult {
   published: boolean;
   signal: HostTelemetrySignal | null;
   decision: TelemetryPublishDecision | null;
-  skippedReason?: "missing_server_id" | "transport_skipped" | "no_paseo";
+  skippedReason?: "missing_server_id" | "transport_skipped" | "no_paseo" | "cpu_warmup" | "sample_error";
 }
 
 export interface HostTelemetryPublisher {
@@ -807,7 +885,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     }
   };
 
-  const doSample = async (): Promise<HostTelemetrySampleResult> => {
+  const doSampleInner = async (): Promise<HostTelemetrySampleResult> => {
     const sampledAt = now();
     let cpuAvg = averager.average;
     try {
@@ -832,6 +910,17 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     }
     const role: HostRole = settings?.hostRole === "worker" ? "worker" : "interactive";
     const paused = settings?.paused === true;
+    if (!averager.ready) {
+      // Baseline/warm-up is UNKNOWN, never a real 0%. Keep the effective state non-admittable
+      // and publish nothing until the first full 60s average exists (controller degrades safely).
+      state = paused ? "paused" : "full";
+      return {
+        published: false,
+        signal: null,
+        decision: { publish: false, reasons: ["deadband"], elapsedMs: null },
+        skippedReason: "cpu_warmup",
+      };
+    }
     state = nextHostCapacityState({ currentState: state, cpuAvg60s: cpuAvg, availMemMB: memory.availMemMB, role, paused });
 
     const paseo = currentPaseo();
@@ -847,6 +936,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
       availMemMB: memory.availMemMB,
       sampledAt,
       ttlMs,
+      memoryBasis: memory.basis,
     });
 
     let runningCount = runningAgents.size;
@@ -859,7 +949,20 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
         activeFollowers = activity.activeFollowers ?? 0;
         hasFollowers = activity.hasActiveFollowers === true;
       } else {
-        runningCount = options.getRunningCount?.() ?? runningCount;
+        if (typeof options.getRunningCount === "function") {
+          runningCount = options.getRunningCount();
+        } else if (paseo && typeof paseo.agents?.list === "function") {
+          // S-02: once a local Paseo handle was captured through a lifecycle hook, use the real
+          // visible running/initializing session set instead of only locally observed turns.
+          try {
+            const listed = await paseo.agents.list({ includeBackground: true, page: { limit: 200 } });
+            const entries = Array.isArray(listed?.entries) ? listed.entries : [];
+            const count = entries.filter((entry) => entry?.agent?.status === "running" || entry?.agent?.status === "initializing").length;
+            if (Number.isFinite(count)) runningCount = count;
+          } catch {
+            // keep locally observed running count on a failed local query
+          }
+        }
         activeFollowers = options.getActiveFollowers?.() ?? 0;
         hasFollowers = options.hasActiveFollowers?.() === true;
       }
@@ -889,6 +992,17 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     return { published: true, signal, decision };
   };
 
+  const doSample = async (): Promise<HostTelemetrySampleResult> => {
+    try {
+      return await doSampleInner();
+    } catch {
+      // O-03: a sampling/clock/validation exception degrades silently and never escapes as an
+      // unhandled rejection. No raw error text/stderr/path is logged or returned.
+      state = "full";
+      return { published: false, signal: null, decision: null, skippedReason: "sample_error" };
+    }
+  };
+
   const sampleNow = (): Promise<HostTelemetrySampleResult> => {
     if (disposed) return Promise.resolve({ published: false, signal: null, decision: null, skippedReason: "no_paseo" });
     if (sampling) return sampling;
@@ -903,7 +1017,9 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     timer = setTimer(() => {
       timer = null;
       if (!started || disposed) return;
-      void sampleNow().finally(() => schedule());
+      void sampleNow()
+        .catch(() => undefined)
+        .finally(() => schedule());
     }, intervalMs);
   };
 

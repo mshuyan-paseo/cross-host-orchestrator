@@ -101,10 +101,12 @@ test("R115 list_host_load returns the full unified snapshot and explicitly bypas
   const first = await tool.execute({}, contextFor(paseo));
   assert.equal(first.isError, undefined);
   const sc = first.structuredContent;
-  assert.equal(sc.imbalanced, true);
-  assert.equal(sc.imbalanceKind, "idle_vs_busy");
-  assert.equal(sc.hasSlack, true);
-  assert.equal(sc.loadGap, 3);
+  // R123 r2 M-01: only the zero-running laptop (degraded one-slot, no telemetry) is admitted;
+  // legacy recommendation/skew fields are derived from admitted hosts only.
+  assert.equal(sc.imbalanced, false);
+  assert.equal(sc.imbalanceKind, null);
+  assert.equal(sc.hasSlack, false);
+  assert.equal(sc.loadGap, 0);
   assert.deepEqual(sc.recommendedTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
   assert.deepEqual(sc.idleTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
   assert.deepEqual(sc.lowLoadTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
@@ -115,10 +117,10 @@ test("R115 list_host_load returns the full unified snapshot and explicitly bypas
     ["公司-pc", 3, 1, 3],
   ]);
   assert.match(first.text, /\[跨主机实时负载\]/);
-  assert.match(first.text, /公司-笔记本: 0在跑\(空闲\)/);
-  assert.match(first.text, /【可承接主机】推荐立即派给：公司-笔记本\(0在跑，空闲\)/);
-  assert.match(first.text, /当轮立即派出/);
-  assert.match(first.text, /勿让任务空等、主机空转/);
+  assert.match(first.text, /公司-笔记本: 0在跑\(仅会话数观测\)/);
+  assert.match(first.text, /\[弹性调度\] 任务重量:heavy；推荐:1\.公司-笔记本\(未装采集降级\(0在跑可接1路\)\)/);
+  assert.match(first.text, /家-pc:未装采集降级\(2在跑暂缓\)/);
+  assert.doesNotMatch(first.text, /【可承接主机】|推荐立即派给|\(空闲\)/);
   assert.match(first.text, /"recommendedTargets"/);
   assert.match(first.text, /"idleTargets"/);
   assert.match(first.text, /"lowLoadTargets"/);
@@ -176,7 +178,9 @@ test("R115 list_host_load reports offline hosts without recommending them and ne
   assert.equal(byLabel.Throw.status, "error");
   assert.equal(byLabel.Throw.runningCount, null);
   assert.doesNotMatch(byLabel.Throw.error, /secret|token\.txt|abcd1234/);
-  assert.deepEqual(result.structuredContent.recommendedTargets.map((t) => t.label), ["A"]);
+  assert.deepEqual(result.structuredContent.recommendedTargets, [], "A is observed with 1 running but no telemetry -> conservative unavailable for dispatch");
+  assert.equal(byLabel.A.runningCount, 1);
+  assert.equal(byLabel.A.reason, "未装采集降级(1在跑暂缓)");
   assert.equal(result.structuredContent.imbalanced, false);
   assert.equal(result.structuredContent.hasSlack, false, "only one reachable host: no relative low-load candidate");
   assert.deepEqual(result.structuredContent.lowLoadTargets, []);
@@ -219,17 +223,17 @@ test("R115 list_host_load exposes low-load takers even when no host is idle or h
   const sc = result.structuredContent;
   assert.deepEqual(Object.fromEntries(sc.hosts.map((h) => [h.label, h.runningCount])), { "公司-笔记本": 1, "家-pc": 3, "公司-pc": 3 });
   assert.deepEqual(sc.hosts.map((h) => h.runningCount), [1, 3, 3], "still sorted ascending by runningCount");
-  assert.equal(sc.hasSlack, true);
-  assert.equal(sc.loadGap, 2);
-  assert.equal(sc.imbalanced, true, "spread >=2 with busy host >=2 still reports the strong skew signal");
-  assert.equal(sc.imbalanceKind, "load_spread");
+  // All three hosts are busy and none has telemetry: the new engine admits nobody.
+  assert.equal(sc.hasSlack, false);
+  assert.equal(sc.loadGap, 0);
+  assert.equal(sc.imbalanced, false);
+  assert.equal(sc.imbalanceKind, null);
   assert.deepEqual(sc.idleTargets, [], "no host is idle");
-  assert.deepEqual(sc.recommendedTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 1 }]);
-  assert.deepEqual(sc.lowLoadTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 1 }]);
+  assert.deepEqual(sc.recommendedTargets, []);
+  assert.deepEqual(sc.lowLoadTargets, []);
   assert.deepEqual(sc.canAcceptTargets, sc.lowLoadTargets);
-  assert.match(result.text, /推荐立即派给：公司-笔记本\(1在跑\)/);
-  assert.match(result.text, /立即派出/);
-  assert.doesNotMatch(result.text, /公司-笔记本\(1在跑，空闲\)/);
+  assert.match(result.text, /\[弹性调度\] 任务重量:heavy；推荐:无；各机:.*公司-笔记本:未装采集降级\(1在跑暂缓\)/);
+  assert.doesNotMatch(result.text, /推荐立即派给|立即派出|【可承接主机】|\(空闲\)/);
 });
 
 test("R115 list_host_load fails clearly and safely when settings are not ready or directory fails", async () => {

@@ -138,6 +138,10 @@ function activeWorkspaces(entries: readonly unknown[] | null | undefined): Works
     const entry = raw as WorkspaceEntryLike;
     if (typeof entry.id !== "string" || entry.id.length === 0) continue;
     if (typeof entry.archivedAt === "string" && entry.archivedAt.length > 0) continue;
+    // 0.22.4 descriptor authoritative archiving field: `archivingAt` (non-empty = being archived).
+    if (typeof entry.archivingAt === "string" && entry.archivingAt.trim().length > 0) continue;
+    // S-01: background workspaces are NEVER telemetry carriers, even when explicitly preferred.
+    if (entry.background === true) continue;
     active.push(entry);
   }
   return active;
@@ -149,14 +153,18 @@ function activeWorkspaces(entries: readonly unknown[] | null | undefined): Works
  *  - otherwise the first non-temporary resident active workspace (not internal/background);
  *  - never returns a temporary/internal/background workspace and never creates one.
  */
-export function selectTelemetryWorkspace(entries: readonly unknown[] | null | undefined, preferredDirectory?: string | null): WorkspaceEntryLike | null {
+export function rankTelemetryWorkspaces(entries: readonly unknown[] | null | undefined, preferredDirectory?: string | null): WorkspaceEntryLike[] {
   const active = activeWorkspaces(entries).filter((entry) => entry.internal !== true);
   const usable = active.filter((entry) => !isTemporaryWorkspaceDirectory(directoryOf(entry)));
   if (typeof preferredDirectory === "string" && preferredDirectory.trim().length > 0) {
     const preferred = usable.find((entry) => sameDirectory(directoryOf(entry), preferredDirectory));
-    if (preferred) return preferred;
+    if (preferred) return [preferred, ...usable.filter((entry) => entry !== preferred)];
   }
-  return usable.find((entry) => entry.background !== true) ?? null;
+  return usable;
+}
+
+export function selectTelemetryWorkspace(entries: readonly unknown[] | null | undefined, preferredDirectory?: string | null): WorkspaceEntryLike | null {
+  return rankTelemetryWorkspaces(entries, preferredDirectory)[0] ?? null;
 }
 
 /** Validate one workspace metadata object strictly; forged/extra fields reject the whole signal. */
@@ -252,12 +260,20 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
           preferred = undefined;
         }
       }
-      const selected = selectTelemetryWorkspace(entries, preferred);
-      if (!selected || typeof selected.id !== "string") return false;
-      const handle = workspaces.ref(selected.id);
-      if (!handle || typeof handle.setMetadata !== "function") return false;
-      await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
-      return true;
+      // S-01: try candidates in deterministic order; a permission/write failure falls through to
+      // the next resident workspace instead of giving up on the first candidate.
+      for (const candidate of rankTelemetryWorkspaces(entries, preferred)) {
+        if (typeof candidate.id !== "string" || candidate.id.length === 0) continue;
+        try {
+          const handle = workspaces.ref(candidate.id);
+          if (!handle || typeof handle.setMetadata !== "function") continue;
+          await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
+          return true;
+        } catch {
+          // try the next eligible workspace; never log raw errors/paths/credentials
+        }
+      }
+      return false;
     } catch {
       // No active workspace / no write permission / API missing: silent skip by contract.
       return false;
