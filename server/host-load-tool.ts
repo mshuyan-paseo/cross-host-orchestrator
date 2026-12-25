@@ -23,11 +23,16 @@ function cancelledText(): AgentToolResult {
 export function createListHostLoadTool({ service }: ListHostLoadToolOptions) {
   return defineAgentTool({
     name: "list_host_load",
-    title: "查看跨主机实时负载与推荐派单主机",
+    title: "查看跨主机实时负载、弹性容量与推荐派单顺序",
     description:
-      "只读：一次调用实时汇总设置中登记的全部在线目标主机当前活跃会话负载（绝不写死主机名），返回按 runningCount 升序排列的主机列表、最空闲的 recommendedTargets、空闲主机 idleTargets（running===0）、低负载/可承接主机 lowLoadTargets 与 canAcceptTargets（不只 0 路空闲，running 最小或明显低于最忙主机的在线主机都算可承接）、hasSlack/loadGap、imbalanced 倾斜判定、controllerRunningCount（本主控派出的在跑子会话数）/ totalRunningCount（主机全部在跑/初始化中会话数）与 controllerRunningSignature（本主控自有在跑子会话签名）。离线、被禁用或查询失败/超时的目标会被排除在排序、推荐与可承接判定之外并如实标注，绝不当作空闲；分页被截断或 hasMore=true 却缺少 nextCursor 的主机只给出不完整下界并标 truncated:true 与告警，同样不进入任何推荐/可承接列表、不参与提醒判定；单机失败不影响其它主机，所有错误与主机标签均已脱敏。显式调用始终绕过短 TTL 缓存返回最新实时数据（与在途实时扫描单飞），每次查询都有严格有界超时，不做任何修改；context.signal 取消会让本次调用立即返回，共享在途扫描仅在最后一个调用方取消或插件停用时才真正中止并释放远端连接。收到结果后：只要存在空闲或低负载可承接主机，立即检查是否存在未开工、可拆分或原本在等忙机而可改派的任务——能跑就当轮立即派出给推荐承接主机（recommendedTargets；低负载候选见 lowLoadTargets/canAcceptTargets），绝不让任务空等、主机空转，也不要继续堆向高负载主机。",
-    input: z.object({}).strict(),
-    async execute(_input, context: AgentToolContext): Promise<AgentToolResult> {
+      "只读：一次调用实时汇总设置中登记的全部在线目标主机当前活跃会话负载（绝不写死主机名），并整合目标机自治上报的真实硬件余量（CPU 核数/60s 均值、可用内存、基础保留内存、净剩余核数与 2GB 桶）、45s 单机启动节拍锁、指数退避与半开试探恢复，按纯函数双闭环引擎给出推荐排序和每机一行中文推荐理由（reason）。返回保留 R115 全部字段：按 runningCount 升序的主机列表、最空闲的 recommendedTargets、空闲主机 idleTargets、低负载/可承接主机 lowLoadTargets 与 canAcceptTargets、hasSlack/loadGap、imbalanced 倾斜判定、controllerRunningCount/totalRunningCount 与 controllerRunningSignature；新增 recommendedOrder/dispatchOrder、elasticSummary、每机 elasticState、telemetryStatus、cpuCores、cpuAvg60s、availMemMB、memHeadroomMB、netFreeCores、reason。可选参数 taskWeight（light/heavy，默认 heavy）与 requireLocal（默认 false，仅锁定首选主机）。目标机无采集或指标过时（TTL 90s）时平滑保守降级（仅 0 在跑可接 1 路）；离线、被禁用或查询失败/超时的目标被排除并如实标注；计数截断主机标 truncated:true 且不参与推荐；单机失败不影响其它主机，所有错误与主机标签均已脱敏。显式调用始终绕过短 TTL 缓存返回最新实时数据（与在途扫描单飞），有严格有界超时，不做任何修改；context.signal 取消让本次调用立即返回。收到结果后：优先派给 recommendedOrder 第一名；只要存在空闲或低负载可承接主机，立即检查未开工、可拆分或原本在等忙机而可改派的任务——能跑就当轮立即派出给推荐承接主机，绝不让任务空等、主机空转，也不要继续堆向高负载或饱和主机。",
+    input: z
+      .object({
+        taskWeight: z.enum(["light", "heavy"]).optional(),
+        requireLocal: z.boolean().optional(),
+      })
+      .strict(),
+    async execute(input, context: AgentToolContext): Promise<AgentToolResult> {
       const signal = context.signal;
       if (signal?.aborted) return cancelledText();
       try {
@@ -35,12 +40,14 @@ export function createListHostLoadTool({ service }: ListHostLoadToolOptions) {
           controllerAgentId: context.agent?.id ?? null,
           fresh: true,
           signal,
+          taskWeight: input.taskWeight ?? "heavy",
+          requireLocal: input.requireLocal === true,
         });
         if (snapshot.error !== undefined) {
           return { isError: true, text: snapshot.error, structuredContent: snapshot };
         }
         return {
-          text: `${formatHostLoadLine(snapshot)}\n${JSON.stringify(snapshot, null, 2)}`,
+          text: `${formatHostLoadLine(snapshot)}\n${snapshot.elasticSummary}\n${JSON.stringify(snapshot, null, 2)}`,
           structuredContent: snapshot,
         };
       } catch (error) {

@@ -58,9 +58,9 @@ const BASELINE_231C_RENDERED_BYTES = 34429;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
 /** 派单 240-L 追加/R105 扩展后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
-const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。";
-const PARALLEL_RULE_CHARS_R105 = 443;
-const PARALLEL_RULE_BYTES_R105 = 1147;
+const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。该工具已整合真实硬件余量、45s节拍锁与推荐理由。";
+const PARALLEL_RULE_CHARS_R105 = 468;
+const PARALLEL_RULE_BYTES_R105 = 1216;
 const BASE_RENDERED = buildCrossHostPrompt(baseValues);
 const SECTION_THREE = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
 /** 派单 188（R50 配套）唯一获批新增的单行；剔除它后，其余文本仍不得比 v0.7.3 更长。 */

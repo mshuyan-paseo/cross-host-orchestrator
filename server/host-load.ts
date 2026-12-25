@@ -7,6 +7,21 @@ import {
   type PaseoApiLike,
 } from "./target-host-client.ts";
 import { sanitizeErrorText } from "./sanitize.ts";
+import type { HostTelemetrySignal } from "./host-telemetry.ts";
+import { createWorkspaceMetadataTelemetryTransport, type HostTelemetryTransport } from "./telemetry-transport.ts";
+import {
+  applyHostFeedback,
+  evaluateElasticSchedule,
+  inferTaskWeightFromLabels,
+  recordElasticDispatch,
+  type ElasticHostEvaluation,
+  type ElasticScheduleResult,
+  type HostBackoffTable,
+  type HostFeedbackEvent,
+  type HostPacingLockTable,
+  type TaskWeight,
+  type TelemetryStatus,
+} from "./elastic-scheduler.ts";
 
 /**
  * R115 — 跨主机实时负载聚合核心（只读）。
@@ -48,6 +63,24 @@ export interface HostLoadEntry {
   /** True when pagination was truncated or malformed: the numeric counts are incomplete lower bounds. */
   truncated?: boolean;
   error?: string;
+  /** R123: effective closed-loop elastic state of this host for the requested task hint. */
+  elasticState: string;
+  /** R123: "valid" (fresh signal), "stale" (expired) or "unavailable" (missing/invalid). */
+  telemetryStatus: TelemetryStatus;
+  /** R123 target hardware/capacity fields; undefined when no valid signal could be read (never null holes). */
+  cpuCores?: number;
+  cpuAvg60s?: number;
+  availMemMB?: number;
+  memHeadroomMB?: number;
+  netFreeCores?: number;
+  /** R123: one-line Chinese explanation for this host. */
+  reason: string;
+  elasticStateDetail?: string;
+  baseReserveMB?: number;
+  runningBufferMB?: number;
+  netFreeMemGB?: number;
+  elasticScore?: number;
+  admitted?: boolean;
 }
 
 export interface RecommendedTarget {
@@ -90,6 +123,14 @@ export interface HostLoadSnapshot {
   imbalanceKind: ImbalanceKind;
   warnings: string[];
   error?: string;
+  /** R123: hosts ranked by the deterministic double-loop elastic scheduler (admitted only). */
+  recommendedOrder: ElasticHostEvaluation[];
+  /** Alias of recommendedOrder for callers that read a dispatch order. */
+  dispatchOrder: ElasticHostEvaluation[];
+  /** R123: human-readable one-line elastic summary (legacy formatHostLoadLine remains unchanged). */
+  elasticSummary: string;
+  /** R123: full pure scheduler result backing the fields above. */
+  elasticSchedule: ElasticScheduleResult;
 }
 
 export interface HostLoadServiceOptions {
@@ -104,6 +145,12 @@ export interface HostLoadServiceOptions {
   maxConcurrency?: number;
   pageLimit?: number;
   maxPages?: number;
+  /** R123: telemetry transport (defaults to the workspace-metadata implementation; injectable for tests/future RPC). */
+  telemetryTransport?: HostTelemetryTransport;
+  /** R123: optional latest local scheduling tables; when omitted the service keeps its own. */
+  getSchedulerState?: () => { pacingLocks?: HostPacingLockTable | null; feedback?: HostBackoffTable | null };
+  pacingLocks?: HostPacingLockTable;
+  feedback?: HostBackoffTable;
 }
 
 export interface HostLoadSnapshotOptions {
@@ -111,6 +158,12 @@ export interface HostLoadSnapshotOptions {
   /** Explicit tool queries bypass the warm cache (still single-flight with an in-flight live scan). */
   fresh?: boolean;
   signal?: AbortSignal;
+  /** R123 pending task weight hint; defaults to "heavy". */
+  taskWeight?: TaskWeight;
+  /** R123 when true only the preferred host may be recommended. */
+  requireLocal?: boolean;
+  /** R123 overrides settings.preferredTargetHost for this read. */
+  preferredServerId?: string;
 }
 
 export interface HostLoadService {
@@ -119,6 +172,12 @@ export interface HostLoadService {
   invalidate(): void;
   /** Abort any in-flight shared scan (plugin dispose) and drop the warm cache. */
   dispose(): void;
+  /** R123 explicit local observation: record one dispatch into the 45s pacing lock (and half-open probe). */
+  recordDispatch?(serverId: string, at?: number): void;
+  /** R123 feedback report: startup duration / dispatch failure / 429 / normal completion. */
+  reportFeedback?(serverId: string, event: HostFeedbackEvent, at?: number): void;
+  /** R123 inspect the local pacing/feedback tables (copies). */
+  getSchedulerState?(): { pacingLocks: HostPacingLockTable; feedback: HostBackoffTable };
 }
 
 export const DEFAULT_HOST_LOAD_CACHE_TTL_MS = 2500;
@@ -135,6 +194,7 @@ const PARENT_AGENT_LABEL = "paseo.parent-agent-id";
 interface RunningAgentFact {
   id: string;
   parentAgentId: string | null;
+  weight: TaskWeight;
 }
 
 type RawHostResult =
@@ -146,6 +206,7 @@ type RawHostResult =
       runningAgents: RunningAgentFact[];
       idleCount: number;
       truncated: boolean;
+      telemetry?: HostTelemetrySignal | null;
     }
   | {
       label: string;
@@ -188,6 +249,7 @@ interface MeasuredAgents {
   idleCount: number;
   truncated: boolean;
   truncationReason: "page_cap" | "missing_cursor" | "cursor_loop" | null;
+  telemetry?: HostTelemetrySignal | null;
 }
 
 async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLimit: number, maxPages: number): Promise<MeasuredAgents> {
@@ -214,7 +276,7 @@ async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLim
         const rawParent = agent.labels?.[PARENT_AGENT_LABEL];
         const parent = typeof rawParent === "string" && rawParent.trim().length > 0 ? rawParent.trim() : null;
         const id = typeof agent.id === "string" && agent.id.length > 0 ? agent.id : `anonymous-${runningAgents.length}`;
-        runningAgents.push({ id, parentAgentId: parent });
+        runningAgents.push({ id, parentAgentId: parent, weight: inferTaskWeightFromLabels(agent.labels as Readonly<Record<string, unknown>> | null | undefined) });
       } else if (status === "idle") {
         idleCount += 1;
       }
@@ -244,10 +306,36 @@ async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLim
   return { runningAgents, idleCount, truncated, truncationReason };
 }
 
-async function measureSelf(paseo: PaseoApiLike, budgetMs: number, pageLimit: number, maxPages: number, signal?: AbortSignal): Promise<MeasuredAgents> {
+async function readHostTelemetry(
+  api: PaseoApiLike,
+  transport: HostTelemetryTransport | undefined,
+  deadline: QueryDeadline,
+  signal?: AbortSignal,
+): Promise<HostTelemetrySignal | null> {
+  if (!transport) return null;
+  try {
+    const signalValue = await transport.read(api, { deadline, signal });
+    return signalValue ?? null;
+  } catch {
+    // Telemetry is best-effort feed-forward input; a read failure only degrades to unavailable.
+    return null;
+  }
+}
+
+async function measureSelf(
+  paseo: PaseoApiLike,
+  budgetMs: number,
+  pageLimit: number,
+  maxPages: number,
+  signal?: AbortSignal,
+  telemetryTransport?: HostTelemetryTransport,
+): Promise<MeasuredAgents> {
   const deadline = new QueryDeadline(Math.max(1, budgetMs), signal);
   try {
-    return await measureAgents(paseo, deadline, pageLimit, maxPages);
+    const measured = await measureAgents(paseo, deadline, pageLimit, maxPages);
+    measured.telemetry = await readHostTelemetry(paseo, telemetryTransport, deadline, signal);
+    if (signal?.aborted) throw new QueryCancelled();
+    return measured;
   } finally {
     deadline.dispose();
   }
@@ -260,6 +348,7 @@ async function measureRemote(
   pageLimit: number,
   maxPages: number,
   signal?: AbortSignal,
+  telemetryTransport?: HostTelemetryTransport,
 ): Promise<MeasuredAgents> {
   const timeoutMs = Math.max(1, budgetMs);
   if (signal?.aborted) throw new QueryCancelled();
@@ -288,7 +377,10 @@ async function measureRemote(
       }
       throw error;
     }
-    return await measureAgents(client, deadline, pageLimit, maxPages);
+    const measured = await measureAgents(client, deadline, pageLimit, maxPages);
+    measured.telemetry = await readHostTelemetry(client, telemetryTransport, deadline, signal);
+    if (signal?.aborted) throw new QueryCancelled();
+    return measured;
   } finally {
     deadline.dispose();
     if (client) await release(client);
@@ -314,6 +406,7 @@ async function scanRegisteredTargets(
     maxConcurrency: number;
     pageLimit: number;
     maxPages: number;
+    telemetryTransport?: HostTelemetryTransport;
   },
   signal?: AbortSignal,
 ): Promise<RawScan> {
@@ -380,8 +473,8 @@ async function scanRegisteredTargets(
       const budget = Math.max(1, Math.min(config.perHostTimeoutMs, remaining));
       try {
         const measured = isSelf
-          ? await measureSelf(paseo, budget, config.pageLimit, config.maxPages, signal)
-          : await measureRemote(paseo, serverId, budget, config.pageLimit, config.maxPages, signal);
+          ? await measureSelf(paseo, budget, config.pageLimit, config.maxPages, signal, config.telemetryTransport)
+          : await measureRemote(paseo, serverId, budget, config.pageLimit, config.maxPages, signal, config.telemetryTransport);
         if (measured.truncated) {
           const reason =
             measured.truncationReason === "missing_cursor"
@@ -399,6 +492,7 @@ async function scanRegisteredTargets(
           runningAgents: measured.runningAgents,
           idleCount: measured.idleCount,
           truncated: measured.truncated,
+          telemetry: measured.telemetry ?? null,
         };
       } catch (error) {
         if (error instanceof QueryCancelled) {
@@ -440,8 +534,19 @@ function settingsKey(targets: CrossHostOrchestratorSettingsValues["targetHosts"]
   return targets.map((target) => `${target.serverId}\u0000${target.label}`).join("\u0001");
 }
 
+export interface HostLoadDerivationMeta {
+  generatedAt: string;
+  source: "live" | "cache";
+  nowMs?: number;
+  preferredServerId?: string;
+  taskWeight?: TaskWeight;
+  requireLocal?: boolean;
+  pacingLocks?: HostPacingLockTable | null;
+  feedback?: HostBackoffTable | null;
+}
+
 /** Pure derivation of the public snapshot from the cached controller-independent facts. */
-export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string | null | undefined, meta: { generatedAt: string; source: "live" | "cache" }): HostLoadSnapshot {
+export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string | null | undefined, meta: HostLoadDerivationMeta): HostLoadSnapshot {
   const controllerId = typeof controllerAgentId === "string" && controllerAgentId.trim().length > 0 ? controllerAgentId.trim() : null;
   const ownSignatures: string[] = [];
   const hosts: HostLoadEntry[] = raw.hosts.map((entry) => {
@@ -457,6 +562,9 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
         totalRunningCount: null,
         controllerRunningCount: null,
         truncated: false,
+        elasticState: "offline",
+        telemetryStatus: "unavailable",
+        reason: entry.status === "offline" ? "离线" : "不可用(查询失败)",
         ...(entry.error !== undefined ? { error: sanitizeErrorText(entry.error) } : {}),
       };
     }
@@ -478,6 +586,9 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
       totalRunningCount: totalRunning,
       controllerRunningCount: controllerRunning,
       truncated: entry.truncated,
+      elasticState: "open",
+      telemetryStatus: "unavailable",
+      reason: "",
     };
   });
   hosts.sort((left, right) => {
@@ -518,6 +629,47 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
   const spread = complete.length >= 2 && maxRunning >= 2 && maxRunning - minRunning >= 2;
   const imbalanced = idleVsBusy || spread;
   const imbalanceKind: ImbalanceKind = idleVsBusy ? "idle_vs_busy" : spread ? "load_spread" : null;
+  // R123 double-loop pure scheduling. Legacy R115 fields above keep their original semantics/order;
+  // the new engine output lives in recommendedOrder / elasticSummary and the per-host fields.
+  const nowMs = typeof meta.nowMs === "number" && Number.isFinite(meta.nowMs) ? meta.nowMs : Number.isFinite(Date.parse(meta.generatedAt)) ? Date.parse(meta.generatedAt) : 0;
+  const elasticInputs = raw.hosts.map((entry) => ({
+    serverId: entry.serverId,
+    label: entry.label,
+    online: entry.online,
+    reachable: entry.status === "ok",
+    status: entry.status === "ok" ? "ok" : entry.status,
+    runningCount: entry.status === "ok" ? entry.runningAgents.length : null,
+    truncated: entry.status === "ok" ? entry.truncated : false,
+    running: entry.status === "ok" ? entry.runningAgents.map((agent) => ({ id: agent.id, weight: agent.weight })) : [],
+    telemetry: entry.status === "ok" ? entry.telemetry ?? null : null,
+  }));
+  const schedule = evaluateElasticSchedule({
+    hosts: elasticInputs,
+    now: nowMs,
+    preferredServerId: meta.preferredServerId,
+    taskWeight: meta.taskWeight ?? "heavy",
+    requireLocal: meta.requireLocal === true,
+    pacingLocks: meta.pacingLocks ?? null,
+    feedback: meta.feedback ?? null,
+  });
+  const evaluationByServerId = new Map(schedule.hosts.map((evaluation) => [evaluation.serverId, evaluation]));
+  for (const host of hosts) {
+    const evaluation = evaluationByServerId.get(host.serverId);
+    if (!evaluation) continue;
+    host.elasticState = evaluation.elasticState;
+    host.telemetryStatus = evaluation.telemetryStatus;
+    host.reason = evaluation.reason;
+    host.cpuCores = evaluation.cpuCores;
+    host.cpuAvg60s = evaluation.cpuAvg60s;
+    host.availMemMB = evaluation.availMemMB;
+    host.memHeadroomMB = evaluation.memHeadroomMB;
+    host.netFreeCores = evaluation.netFreeCores;
+    host.baseReserveMB = evaluation.baseReserveMB;
+    host.runningBufferMB = evaluation.runningBufferMB;
+    host.netFreeMemGB = evaluation.netFreeMemGB;
+    host.elasticScore = evaluation.score;
+    host.admitted = evaluation.admitted;
+  }
   return {
     generatedAt: meta.generatedAt,
     source: meta.source,
@@ -536,6 +688,10 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     imbalanceKind,
     warnings: [...raw.warnings],
     ...(raw.error !== undefined ? { error: raw.error } : {}),
+    recommendedOrder: schedule.recommendedOrder,
+    dispatchOrder: schedule.recommendedOrder,
+    elasticSummary: schedule.summary,
+    elasticSchedule: schedule,
   };
 }
 
@@ -553,6 +709,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
     maxConcurrency: Math.max(1, options.maxConcurrency ?? DEFAULT_HOST_LOAD_MAX_CONCURRENCY),
     pageLimit: Math.max(1, options.pageLimit ?? DEFAULT_PAGE_LIMIT),
     maxPages: Math.max(1, options.maxPages ?? DEFAULT_MAX_PAGES),
+    telemetryTransport: options.telemetryTransport ?? createWorkspaceMetadataTelemetryTransport(),
   };
 
   let epoch = 0;
@@ -560,6 +717,15 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
   let cache: { key: string; at: number; scan: RawScan } | null = null;
   let inflight: InflightScan | null = null;
   let disposed = false;
+  let pacingLocks: HostPacingLockTable = { ...(options.pacingLocks ?? {}) };
+  let feedback: HostBackoffTable = { ...(options.feedback ?? {}) };
+  const schedulerTables = (): { pacingLocks: HostPacingLockTable; feedback: HostBackoffTable } => {
+    if (options.getSchedulerState) {
+      const supplied = options.getSchedulerState();
+      return { pacingLocks: supplied?.pacingLocks ?? {}, feedback: supplied?.feedback ?? {} };
+    }
+    return { pacingLocks, feedback };
+  };
 
   const ensureKey = (key: string) => {
     if (currentKey !== key) {
@@ -616,7 +782,8 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
 
   return {
     async getSnapshot(paseo, snapshotOptions = {}) {
-      const generatedAt = new Date(now()).toISOString();
+      const nowMs = now();
+      const generatedAt = new Date(nowMs).toISOString();
       if (disposed) {
         return notReadySnapshot("插件已停用，无法读取跨主机实时负载。", generatedAt);
       }
@@ -625,9 +792,22 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         return notReadySnapshot("设置尚未就绪，无法读取跨主机实时负载，请稍后重试。", generatedAt);
       }
       const targets = settings.targetHosts ?? [];
+      const preferredRaw = snapshotOptions.preferredServerId ?? settings.preferredTargetHost ?? "";
+      const preferredServerId = typeof preferredRaw === "string" && preferredRaw.trim().length > 0 ? preferredRaw.trim() : undefined;
+      const tables = schedulerTables();
+      const meta: HostLoadDerivationMeta = {
+        generatedAt,
+        source: "live",
+        nowMs,
+        preferredServerId,
+        taskWeight: snapshotOptions.taskWeight ?? "heavy",
+        requireLocal: snapshotOptions.requireLocal === true,
+        pacingLocks: tables.pacingLocks,
+        feedback: tables.feedback,
+      };
       if (targets.length === 0) {
         const raw: RawScan = { hosts: [], warnings: [] };
-        return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, { generatedAt, source: "live" });
+        return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, meta);
       }
       const key = settingsKey(targets);
       ensureKey(key);
@@ -663,7 +843,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         inflight = target;
         raw = await subscribeToInflight(target, signal);
       }
-      return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, { generatedAt, source });
+      return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, { ...meta, source });
     },
     invalidate() {
       cache = null;
@@ -678,6 +858,18 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         if (!inflight.controller.signal.aborted) inflight.controller.abort();
         inflight = null;
       }
+    },
+    recordDispatch(serverId, at) {
+      const next = recordElasticDispatch({ pacingLocks, feedback }, serverId, typeof at === "number" && Number.isFinite(at) ? at : now());
+      pacingLocks = next.pacingLocks;
+      feedback = next.feedback;
+    },
+    reportFeedback(serverId, event, at) {
+      feedback = applyHostFeedback(feedback, serverId, event, typeof at === "number" && Number.isFinite(at) ? at : now());
+    },
+    getSchedulerState() {
+      const tablesNow = schedulerTables();
+      return { pacingLocks: { ...tablesNow.pacingLocks }, feedback: { ...tablesNow.feedback } };
     },
   };
 }

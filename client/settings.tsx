@@ -96,6 +96,10 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const [extraNotes, setExtraNotes] = useState("");
   const [notificationDeliveryEnabled, setNotificationDeliveryEnabled] = useState(true);
   const [forceWaitText, setForceWaitText] = useState("120");
+  const [hostRole, setHostRole] = useState<CrossHostOrchestratorSettingsValues["hostRole"]>("interactive");
+  const [paused, setPaused] = useState(false);
+  const [preferredTargetHost, setPreferredTargetHost] = useState("");
+  const [telemetryWorkspaceDir, setTelemetryWorkspaceDir] = useState("");
   const [errors, setErrors] = useState<KeyedSettingsErrors | null>(null);
   const [notice, setNotice] = useState("");
   // The revision whose values have actually been hydrated into the draft state. SettingsInput is
@@ -121,6 +125,10 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       setExtraNotes(values.extraNotes);
       setNotificationDeliveryEnabled(values.notificationDeliveryEnabled);
       setForceWaitText(String(values.notificationForceWaitSeconds));
+      setHostRole(values.hostRole);
+      setPaused(values.paused);
+      setPreferredTargetHost(values.preferredTargetHost);
+      setTelemetryWorkspaceDir(values.telemetryWorkspaceDir);
       setErrors(null);
       setNotice("");
       setHydratedRevision(revision);
@@ -152,6 +160,10 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     extraNotes,
     notificationDeliveryEnabled,
     notificationForceWaitSeconds: forceWaitText.trim() === "" ? Number.NaN : Number(forceWaitText),
+    hostRole,
+    paused,
+    preferredTargetHost,
+    telemetryWorkspaceDir,
   }), [
     enabled,
     controllerLabel,
@@ -164,6 +176,10 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     extraNotes,
     notificationDeliveryEnabled,
     forceWaitText,
+    hostRole,
+    paused,
+    preferredTargetHost,
+    telemetryWorkspaceDir,
   ]);
 
   const preview = useMemo(() => ({
@@ -346,6 +362,39 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           hint="向用户汇报或给出文件路径时使用本机路径写法。"
           value={enforceLocalReportPaths}
           onValueChange={setEnforceLocalReportPaths}
+          disabled={settings.saving}
+        />
+        <SettingsSelect
+          label="本机角色画像"
+          value={hostRole}
+          options={[
+            { label: "日常办公机 interactive（CPU 准入 45%，停派 60%，保留 6144 MB）", value: "interactive" },
+            { label: "后台算力机 worker（CPU 准入 65%，停派 80%，保留 4096 MB）", value: "worker" },
+          ]}
+          onValueChange={(value) => setHostRole(value as CrossHostOrchestratorSettingsValues["hostRole"])}
+          disabled={settings.saving}
+        />
+        <SettingsSwitch
+          label="暂勿扰标志（paused）"
+          hint="为后续第二期预留，开启后本机对外恒报 paused，不接收加派。"
+          value={paused}
+          onValueChange={setPaused}
+          disabled={settings.saving}
+        />
+        <SettingsInput
+          key={`${hydratedRevision ?? "init"}-preferredTargetHost`}
+          label="首选执行主机 serverId（可选）"
+          placeholder="例如：srv_home_pc"
+          initialValue={preferredTargetHost}
+          onChangeText={setPreferredTargetHost}
+          disabled={settings.saving}
+        />
+        <SettingsInput
+          key={`${hydratedRevision ?? "init"}-telemetryWorkspaceDir`}
+          label="遥测挂载工作区目录（可选）"
+          placeholder="留空时自动选择首个非临时常驻活跃工作区"
+          initialValue={telemetryWorkspaceDir}
+          onChangeText={setTelemetryWorkspaceDir}
           disabled={settings.saving}
         />
       </SettingsCard>

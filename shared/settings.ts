@@ -28,6 +28,17 @@ export const crossHostOrchestratorSettingsSchema = z.object({
   extraNotes: z.string().max(4000).default(""),
   notificationDeliveryEnabled: z.boolean().default(true),
   notificationForceWaitSeconds: z.number().int().min(10).max(3600).default(120),
+  /**
+   * R123: local role profile for this host's autonomous capacity signal.
+   * `interactive` (daily workstation, conservative thresholds) or `worker` (background compute).
+   */
+  hostRole: z.enum(["interactive", "worker"]).default("interactive"),
+  /** R123 phase-2 reserved do-not-disturb flag. Defaults off; the state machine fully supports paused. */
+  paused: z.boolean().default(false),
+  /** R123 controller-side preferred execution host (serverId) for light-load affinity. */
+  preferredTargetHost: z.string().trim().max(120).default(""),
+  /** R123 optional active workspace directory whose metadata carries this host's telemetry. */
+  telemetryWorkspaceDir: z.string().trim().max(260).default(""),
 });
 
 export const crossHostOrchestratorSettings = defineSettings({
@@ -86,6 +97,10 @@ const FIELD_LABELS: Record<string, string> = {
   remotePrefix: "远端前缀",
   notificationDeliveryEnabled: "子会话结果及时投递",
   notificationForceWaitSeconds: "强制投递等待秒数",
+  hostRole: "本机角色画像",
+  paused: "暂勿扰标志",
+  preferredTargetHost: "首选执行主机 serverId",
+  telemetryWorkspaceDir: "遥测挂载工作区目录",
 };
 
 /** Integer-second fields with a min/max range, for precise validation messages. */

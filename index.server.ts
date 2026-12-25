@@ -11,6 +11,10 @@ import { createNotificationDelivery } from "./server/notification-delivery.ts";
 import { createHostLoadService } from "./server/host-load.ts";
 import { createListHostLoadTool } from "./server/host-load-tool.ts";
 import { createHostLoadReminder } from "./server/host-load-reminder.ts";
+import { createHostTelemetryPublisher } from "./server/host-telemetry.ts";
+import { createWorkspaceMetadataTelemetryTransport } from "./server/telemetry-transport.ts";
+import { registerHostTelemetryLifecycle } from "./server/telemetry-lifecycle.ts";
+import type { PaseoApiLike } from "./server/target-host-client.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -31,14 +35,28 @@ export default function contribute(server: PluginServerContext) {
   // R115: program-level real-time cross-host load sensing. The service only reads the saved
   // ready settings; the tool always queries fresh, and the reminder only ever queues a short
   // non-interrupting follow-up after a normally completed controller turn.
+  // R123: one transport boundary for both sides of the capacity signal. On a target host the
+  // publisher writes its own active workspace metadata; on the controller the same read side is
+  // consulted by the load scan. Missing workspaces/permissions/telemetry degrade silently.
+  const telemetryTransport = createWorkspaceMetadataTelemetryTransport();
+  let localPaseo: PaseoApiLike | null = null;
   const hostLoadService = createHostLoadService({
     getSettings: () => (state.status === "ready" ? state.values : null),
+    telemetryTransport,
   });
   const listHostLoadTool = createListHostLoadTool({ service: hostLoadService });
   const hostLoadReminder = createHostLoadReminder({
     service: hostLoadService,
     getSettings: () => (state.status === "ready" ? state.values : null),
   });
+  const hostTelemetryPublisher = createHostTelemetryPublisher({
+    transport: telemetryTransport,
+    getPaseo: () => localPaseo,
+    getSettings: () => (state.status === "ready" ? state.values : null),
+    getPreferredWorkspaceDirectory: () =>
+      state.status === "ready" ? state.values.telemetryWorkspaceDir || state.values.controllerFallbackProjectDir || undefined : undefined,
+  });
+  hostTelemetryPublisher.start();
 
   // Dispatch 106-B: native cross-host soft archive through the public SDK; no settings needed.
   const archiveRemoteAgentTool = createArchiveRemoteAgentTool();
@@ -84,6 +102,8 @@ export default function contribute(server: PluginServerContext) {
   );
 
   const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    localPaseo = paseo;
+    hostTelemetryPublisher.setPaseo(paseo);
     await readyPromise;
     if (disposed || state.status !== "ready") return;
     if (!shouldInjectCrossHostOrchestrator(request, state.values)) return;
@@ -126,10 +146,18 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
+  // R123: observe local turns only to know whether this host is in a working state (keepalive
+  // vs. idle sleep). The helper registers observe-only handlers; no outbound publishing happens here.
+  const removeTelemetryLifecycle = registerHostTelemetryLifecycle(server, hostTelemetryPublisher, (paseo) => {
+    localPaseo = paseo;
+  });
+
   return () => {
     disposed = true;
     unsubscribe();
     removeHook();
+    removeTelemetryLifecycle();
+    hostTelemetryPublisher.dispose();
     notificationDelivery.dispose();
     hostLoadReminder.dispose();
     hostLoadService.dispose();
