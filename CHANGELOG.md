@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 派单 240-CHO-p1 r8 / R123 r8 最终封箱：单调累计 `pacingServedMs` + 可选 `monotonicNow` 根治 R7-01 warmup 回拨倒退（基于 `c006ceb` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
+
+- **R7-01（`server/elastic-scheduler.ts`）**：`ObservedSessionMemoryEntry` 新增可选 `pacingServedMs`（`[0, HOST_WARMUP_MS]` 单调不降）、`lastWallClockAt`（回拨时 `delta=0` 冻结进度并无条件重锚，后续正向每 `+1s` 精准累加）与 `lastMonotonicAt?: number | null`；`advanceObservationMemory` / `ElasticScheduleInput` 支持可选 `monotonicNow`（提供时节拍增量与条目 TTL 老化均以单调钟差值推进，免疫墙钟 +10min 前跳与 -3h 回拨），首见已 `>=45s` 的历史会话初始化为 `HOST_WARMUP_MS` 避免重启误锁，预约转观测按 `now >= claimedAt` 初始化已服务毫秒且回拨不倒退为负。新增导出 `latestObservedDispatchRemainingMs`（保留 `latestObservedDispatchAt` 兼容），`evaluateHost` 优先消费单调 `pacingServedMs` 剩余毫秒再与活跃预约剩余 TTL 取最大值，彻底消除旧恢复见证（`running`/`idle`）仍留列表时回拨把已到期 `half_open` 卡在 `warming` 的问题。
+- **生产单调钟接线（`server/host-load.ts`）**：`HostLoadServiceOptions` 与 `HostLoadDerivationMeta` 新增可选 `monotonicNow`；仅当未注入自定义 `now`（真实生产）时默认使用 `() => Math.trunc(performance.now())`，测试仅注入自定义 `now` 而未注入 `monotonicNow` 时严格省略单调钟，走 `lastWallClockAt` 正向增量与回拨重锚公式。
+- **先红后绿与验证**：新增 `tests/r123-r8-review.test.mjs` 4 项（保留 `slowRun + healthy-probe(running/idle)` 的纯函数与 `HostLoadService` 三档回拨 `-30s/-59s/-3h`、已服务 20s 回拨 `-3h` 冻结并满 45s 准时放行、显式 `monotonicNow` 抗 `+10min` 前跳与 `-3h` 回拨）。在未改动 `c006ceb` 红基线 **4/4 失败 exit 1**（`logs/r8-red-baseline.log`）；修复后 r8/r7/r6/r5/r4/r3/r2 定向 **59/59 绿**（既有 r3 回拨断言 100% 兼容零改动，`logs/r8-green-targeted-final.log`）；完整 `npm test`、五项静态门禁与 Node 22.18 定向复验全绿；受保护文件零改动；详版报告 `artifacts/work-240-cho-r123/report-240-CHO-r123-r8.md`。
+
 ### 派单 240-CHO-p1 r7 / R123 r7 最终收口：根治 R6-01 热态 error 45s 截止右滑 + W1 慢/错纪元解耦 + S1 M1/M2 变异测试（基于 `936d983` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
 
 - **R6-01（`server/elastic-scheduler.ts`）**：error 分支取消 `Math.max(failureAt, entry.errorObservedAt)`，当 `entry?.errorObservedAt` 为有限数值时直接以固定本地观测锚点 `entry.errorObservedAt` 作为唯一权威失败起点，仅冷启动或无记忆直调 `errorObservedAt === null` 时回退 `failureAt`。根治主控时钟回拨（`-30s`/`-59s`/`-3h`）下目标未来 `updatedAt` 每轮重夹为当次 `now` 导致 `backoffUntil` 持续右滑的缺陷（重复扫描截止恒定，`+44.999s` 仍 `backing_off`，真实 `+45s` 准时进入 `half_open` 且 `admitted=true`）；正常时钟落后目标与冷启动历史老 error 保持正确语义；会话经 `error -> 非 error -> error` 再次报错仍刷新 `errorObservedAt = now` 与新 `errorEpoch`。

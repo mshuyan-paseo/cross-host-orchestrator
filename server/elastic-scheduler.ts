@@ -70,6 +70,14 @@ import { sanitizeErrorText } from "./sanitize.ts";
  * remains as a compat/read-only wall-clock watermark, refreshed only when clearedFailureEpoch
  * truly increases.
  *
+ * Monotonic warmup pacing (r8 R7-01): each memory entry tracks monotonic accumulated
+ * `pacingServedMs` (0..HOST_WARMUP_MS), `lastWallClockAt` (unconditionally re-anchored on wall-clock
+ * rollback so subsequent +1s ticks continue accumulating instead of rewinding negative), and
+ * optional `lastMonotonicAt` (when `monotonicNow` is supplied, pacing and TTL age use monotonic
+ * deltas immune to both forward wall-clock jumps and backward rollbacks). `evaluateHost` consumes
+ * `latestObservedDispatchRemainingMs` so an older witness still listed after a rollback can never
+ * trap an expired error backoff in `warming`.
+ *
  * Local reservations (r2 M-03): `tryClaimDispatch` on the singleton HostLoadService records a
  * short-lived (45s) pending reservation. Active reservations count as pending memory buffers and
  * pacing locks so concurrent calls in one plugin instance cannot steal the same half-open probe.
@@ -164,6 +172,12 @@ export interface ObservedSessionMemoryEntry {
   errorEpoch: number | null;
   /** r6/r7: fixed local observation anchor for hot new errors (sole failure start); null for cold-start historical errors. */
   errorObservedAt: number | null;
+  /** r8 R7-01: monotonic accumulated warmup pacing served (0..HOST_WARMUP_MS); never rewinds on rollback. */
+  pacingServedMs?: number;
+  /** r8 R7-01: raw controller wall clock at last observation; re-anchored on rollback for forward deltas. */
+  lastWallClockAt?: number;
+  /** r8 R7-01: optional monotonic clock reading at last observation (only when monotonicNow is supplied). */
+  lastMonotonicAt?: number | null;
   reservationId?: string;
 }
 
@@ -198,6 +212,7 @@ export interface ObservedFeedbackContext {
   observationMemory?: HostObservationMemory | null;
   serverId?: string;
   reservations?: readonly HostDispatchReservation[] | null;
+  monotonicNow?: number | null;
 }
 
 export interface ElasticHostInput {
@@ -226,6 +241,8 @@ export interface HostDispatchReservation {
 export interface ElasticScheduleInput {
   hosts: readonly ElasticHostInput[];
   now: number;
+  /** Optional monotonic clock (ms, e.g. performance.now()) for wall-clock-proof warmup pacing and TTL aging. */
+  monotonicNow?: number | null;
   preferredServerId?: string | null;
   preferredTargetHost?: string | null;
   taskWeight?: TaskWeight | string | null;
@@ -567,21 +584,33 @@ export function advanceObservationMemory(
   hosts: readonly Pick<ElasticHostInput, "serverId" | "sessions">[],
   now: number,
   reservations?: readonly HostDispatchReservation[] | null,
+  monotonicNow?: number | null,
 ): HostObservationMemory {
   if (!Number.isFinite(now)) return cloneHostObservationMemory(memory);
+  const hasMono = typeof monotonicNow === "number" && Number.isFinite(monotonicNow);
   const limits = HOST_OBSERVATION_MEMORY_LIMITS;
   const next = cloneHostObservationMemory(memory);
   for (const [serverId, entries] of Object.entries(next.hosts)) {
     for (const [id, entry] of Object.entries(entries)) {
-      if (now - entry.lastSeenAt > limits.ttlMs) delete entries[id];
+      const entryAgeMs =
+        hasMono && typeof entry.lastMonotonicAt === "number" && Number.isFinite(entry.lastMonotonicAt)
+          ? monotonicNow - entry.lastMonotonicAt
+          : now - entry.lastSeenAt;
+      if (entryAgeMs > limits.ttlMs) delete entries[id];
     }
     if (Object.keys(entries).length === 0) delete next.hosts[serverId];
   }
   const hostInputs = Array.isArray(hosts) ? hosts : [];
+  const newlyCreatedIdsByHost = new Map<string, Set<string>>();
   for (const host of hostInputs) {
     if (!host || typeof host.serverId !== "string" || host.serverId.length === 0) continue;
     const sessions = Array.isArray(host.sessions) ? host.sessions : [];
     const entries = next.hosts[host.serverId] ?? {};
+    let newlyCreated = newlyCreatedIdsByHost.get(host.serverId);
+    if (!newlyCreated) {
+      newlyCreated = new Set<string>();
+      newlyCreatedIdsByHost.set(host.serverId, newlyCreated);
+    }
     // r6: per-host monotonic integer causal state (independent of wall clock / target clocks).
     const prevEpochState = next.hostEpochs?.[host.serverId];
     let hostNextEpoch = prevEpochState?.nextEpoch ?? 0;
@@ -599,6 +628,21 @@ export function advanceObservationMemory(
       if (prev) {
         // O3-01 (r4): controller clock rollback must never move lastSeenAt backwards.
         entry = { ...prev, lastSeenAt: Math.max(prev.lastSeenAt, now), status: status || prev.status };
+        // r8 R7-01: monotonic warmup pacing progress; rollback freezes progress and re-anchors wall clock.
+        const prevWallClock = typeof prev.lastWallClockAt === "number" && Number.isFinite(prev.lastWallClockAt) ? prev.lastWallClockAt : prev.lastSeenAt;
+        const prevPacingServed =
+          typeof prev.pacingServedMs === "number" && Number.isFinite(prev.pacingServedMs)
+            ? Math.min(HOST_WARMUP_MS, Math.max(0, prev.pacingServedMs))
+            : Math.min(HOST_WARMUP_MS, Math.max(0, prevWallClock - prev.firstObservedAt));
+        const pacingDelta =
+          hasMono && typeof prev.lastMonotonicAt === "number" && Number.isFinite(prev.lastMonotonicAt)
+            ? Math.max(0, monotonicNow - prev.lastMonotonicAt)
+            : now > prevWallClock
+              ? now - prevWallClock
+              : 0;
+        entry.pacingServedMs = Math.min(HOST_WARMUP_MS, prevPacingServed + pacingDelta);
+        entry.lastWallClockAt = now;
+        entry.lastMonotonicAt = hasMono ? monotonicNow : (prev.lastMonotonicAt ?? null);
         // Normalize legacy entries that predate the r6/r7 epoch fields.
         if (typeof entry.seenEpoch !== "number" || !Number.isFinite(entry.seenEpoch)) entry.seenEpoch = ++hostNextEpoch;
         if (entry.failureEpoch === undefined) entry.failureEpoch = null;
@@ -626,7 +670,12 @@ export function advanceObservationMemory(
           entry.failureEpoch = epoch;
         }
       } else {
+        newlyCreated.add(id);
         const seenEpoch = ++hostNextEpoch;
+        // Already-historical sessions (>= 45s old on first observation, not future-clamped) are
+        // not re-locked on controller restart; fresh/future-clamped sessions start at 0 served.
+        const historicalOnFirstSight =
+          clock.effectiveCreatedAt !== null && !clock.createdFutureClamped && now - clock.effectiveCreatedAt >= HOST_WARMUP_MS;
         entry = {
           firstObservedAt: now,
           firstSeenLocalAt: now,
@@ -642,6 +691,9 @@ export function advanceObservationMemory(
           slowStartEpoch: null,
           errorEpoch: null,
           errorObservedAt: null,
+          pacingServedMs: historicalOnFirstSight ? HOST_WARMUP_MS : 0,
+          lastWallClockAt: now,
+          lastMonotonicAt: hasMono ? monotonicNow : null,
         };
         if (status === "error") {
           const epoch = ++hostNextEpoch;
@@ -694,10 +746,19 @@ export function advanceObservationMemory(
     if (id === null) continue;
     const entry = entries[id];
     if (!entry) continue;
-    // The reservation's local claimedAt is authoritative for this newly observed session even
-    // if the controller clock has since rolled back behind that timestamp (conservative longer lock).
+    // The reservation's local claimedAt is authoritative for this newly observed session.
     entry.firstObservedAt = reservation.claimedAt;
     if (reservation.id !== undefined) entry.reservationId = reservation.id;
+    const wasNewlyCreated = newlyCreatedIdsByHost.get(reservation.serverId)?.has(id) === true;
+    if (now >= reservation.claimedAt) {
+      const baseServed = wasNewlyCreated ? 0 : (entry.pacingServedMs ?? 0);
+      entry.pacingServedMs = Math.min(HOST_WARMUP_MS, Math.max(baseServed, now - reservation.claimedAt));
+    } else if (wasNewlyCreated) {
+      // Rollback between claim and first observation: keep non-negative progress (0) and re-anchor.
+      entry.pacingServedMs = 0;
+    }
+    entry.lastWallClockAt = now;
+    if (hasMono) entry.lastMonotonicAt = monotonicNow;
   }
   // r6 R5-01/R5-02: causal recovery watermark. For every serverId in this call's inputs, re-run
   // the fold core against the UPDATED entries (incl. reservation anchors) with the host's
@@ -1074,7 +1135,8 @@ export function deriveObservedHostFeedback(
     if (memory) {
       const serverId = directMemory ? "__single_host__" : ((context as ObservedFeedbackContext).serverId ?? "__single_host__");
       const reservations = directMemory ? null : ((context as ObservedFeedbackContext).reservations ?? null);
-      const advanced = advanceObservationMemory(memory, [{ serverId, sessions }], now, reservations);
+      const monotonicNow = directMemory ? undefined : (context as ObservedFeedbackContext).monotonicNow;
+      const advanced = advanceObservationMemory(memory, [{ serverId, sessions }], now, reservations, monotonicNow);
       entries = advanced.hosts[serverId] ?? {};
       clearedFailureEpoch = advanced.hostEpochs?.[serverId]?.clearedFailureEpoch ?? 0;
     }
@@ -1092,6 +1154,58 @@ export const observeHostFeedback = deriveObservedHostFeedback;
  * raw/clamped createdAt is outside the 45s window are not re-locked merely because a restarted
  * controller sees them for the first time.
  */
+/**
+ * Remaining 45s startup warmup pacing lock (ms) across all active observed sessions.
+ *
+ * r8 R7-01: when memory entries carry monotonic `pacingServedMs` + `lastWallClockAt`, remaining
+ * time is derived from `HOST_WARMUP_MS - min(HOST_WARMUP_MS, pacingServedMs + extra)` (using
+ * `monotonicNow - lastMonotonicAt` when available, else non-negative wall-clock forward delta).
+ * Wall-clock rollback can never rewind progress into a negative age or trap half_open in warming.
+ * Stateless / legacy calls without `pacingServedMs` fall back to clamped `startedAt`.
+ */
+export function latestObservedDispatchRemainingMs(
+  sessions: readonly ObservedSessionSummary[] | null | undefined,
+  now: number,
+  memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null,
+  monotonicNow?: number | null,
+): number {
+  if (!Number.isFinite(now)) return 0;
+  const hasMono = typeof monotonicNow === "number" && Number.isFinite(monotonicNow);
+  let maxRemainingMs = 0;
+  for (const observed of orderedObservedSessions(sessions, now, memoryEntries)) {
+    if (!isActivePacingStatus(observed.status)) continue;
+    const entry = memoryEntries?.[observed.id];
+    if (
+      entry &&
+      typeof entry.pacingServedMs === "number" &&
+      Number.isFinite(entry.pacingServedMs) &&
+      typeof entry.lastWallClockAt === "number" &&
+      Number.isFinite(entry.lastWallClockAt)
+    ) {
+      const extra =
+        hasMono && typeof entry.lastMonotonicAt === "number" && Number.isFinite(entry.lastMonotonicAt)
+          ? Math.max(0, monotonicNow - entry.lastMonotonicAt)
+          : now > entry.lastWallClockAt
+            ? now - entry.lastWallClockAt
+            : 0;
+      const servedMs = Math.min(HOST_WARMUP_MS, Math.max(0, entry.pacingServedMs) + extra);
+      const remainingMs = Math.max(0, HOST_WARMUP_MS - servedMs);
+      if (remainingMs > maxRemainingMs) maxRemainingMs = remainingMs;
+      continue;
+    }
+    let startedAt = observed.createdAt;
+    const anchor = entry?.firstObservedAt;
+    const rawAge = now - startedAt;
+    const anchorApplies = entry?.reservationId !== undefined || rawAge < HOST_WARMUP_MS;
+    if (anchor !== undefined && Number.isFinite(anchor) && anchorApplies) {
+      startedAt = Math.max(startedAt, anchor);
+    }
+    const remainingMs = Math.max(0, HOST_WARMUP_MS - (now - startedAt));
+    if (remainingMs > maxRemainingMs) maxRemainingMs = remainingMs;
+  }
+  return maxRemainingMs;
+}
+
 export function latestObservedDispatchAt(
   sessions: readonly ObservedSessionSummary[] | null | undefined,
   now: number,
@@ -1183,7 +1297,14 @@ function notAdmitted(evaluation: MutableEvaluation, state: ElasticState, reason:
 
 function evaluateHost(
   host: ElasticHostInput,
-  context: { now: number; taskWeight: TaskWeight; reservations?: readonly HostDispatchReservation[] | null; memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null; clearedFailureEpoch?: number },
+  context: {
+    now: number;
+    monotonicNow?: number | null;
+    taskWeight: TaskWeight;
+    reservations?: readonly HostDispatchReservation[] | null;
+    memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null;
+    clearedFailureEpoch?: number;
+  },
 ): MutableEvaluation {
   const serverId = typeof host.serverId === "string" ? host.serverId : "";
   const label = typeof host.label === "string" && host.label.trim().length > 0 ? host.label : serverId;
@@ -1257,12 +1378,13 @@ function evaluateHost(
   const pendingTaskBufferMB = TASK_MEMORY_BUFFER_MB[context.taskWeight];
   evaluation.pendingBufferMB = pendingReservationBufferMB;
   evaluation.pendingTaskBufferMB = pendingTaskBufferMB;
-  const observedDispatchAt = latestObservedDispatchAt(sessions, now, context.memoryEntries);
-  let lastDispatchAt: number | null = observedDispatchAt;
+  const observedRemainingMs = latestObservedDispatchRemainingMs(sessions, now, context.memoryEntries, context.monotonicNow);
+  let reservationRemainingMs = 0;
   for (const reservation of activeReservations) {
-    if (lastDispatchAt === null || reservation.claimedAt > lastDispatchAt) lastDispatchAt = reservation.claimedAt;
+    const rem = Math.max(0, reservation.expiresAt - now);
+    if (rem > reservationRemainingMs) reservationRemainingMs = rem;
   }
-  const pacingRemainingMs = lastDispatchAt === null ? 0 : HOST_WARMUP_MS - (now - lastDispatchAt);
+  const pacingRemainingMs = Math.max(observedRemainingMs, reservationRemainingMs);
 
   const memoryFallback = signal !== null && signal.memoryBasis === "fallback-os-freemem";
   const cpuLabel = signal ? Math.round(signal.cpuAvg60s * 100) : 0;
@@ -1357,6 +1479,7 @@ export function formatElasticScheduleLine(result: Pick<ElasticScheduleResult, "t
 /** Pure deterministic double-loop scheduler. */
 export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticScheduleResult {
   const now = typeof input?.now === "number" && Number.isFinite(input.now) ? input.now : Number.NaN;
+  const monotonicNow = typeof input?.monotonicNow === "number" && Number.isFinite(input.monotonicNow) ? input.monotonicNow : undefined;
   const taskWeight = normalizeTaskWeight(input?.taskWeight);
   const requireLocal = input?.requireLocal === true;
   const preferredRaw = input?.preferredServerId ?? input?.preferredTargetHost ?? "";
@@ -1367,11 +1490,12 @@ export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticSch
   // always supplies it), advance it purely for this now; without it the fold uses safe clamped
   // target timestamps only (restart degrade).
   const rawMemory = input?.observationMemory ?? null;
-  const workingMemory = rawMemory ? advanceObservationMemory(rawMemory, hostsInput, now, reservations) : null;
+  const workingMemory = rawMemory ? advanceObservationMemory(rawMemory, hostsInput, now, reservations, monotonicNow) : null;
 
   const evaluations = hostsInput.map((host) =>
     evaluateHost(host, {
       now,
+      monotonicNow,
       taskWeight,
       reservations,
       memoryEntries: workingMemory ? workingMemory.hosts[host.serverId] ?? {} : undefined,

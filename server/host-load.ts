@@ -146,6 +146,8 @@ export interface HostLoadServiceOptions {
   /** Ready saved settings only; `null` while loading/invalid. */
   getSettings: () => CrossHostOrchestratorSettingsValues | null;
   now?: () => number;
+  /** Optional monotonic clock (ms, e.g. performance.now). Defaults to performance.now() only when `now` is not overridden. */
+  monotonicNow?: () => number;
   /** Short dedupe cache for non-fresh reads (tool explicit queries pass fresh:true). */
   cacheTtlMs?: number;
   perHostTimeoutMs?: number;
@@ -571,6 +573,7 @@ export interface HostLoadDerivationMeta {
   generatedAt: string;
   source: "live" | "cache";
   nowMs?: number;
+  monotonicNow?: number;
   preferredServerId?: string;
   taskWeight?: TaskWeight;
   requireLocal?: boolean;
@@ -669,6 +672,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
   const schedule = evaluateElasticSchedule({
     hosts: elasticInputs,
     now: nowMs,
+    ...(meta.monotonicNow !== undefined ? { monotonicNow: meta.monotonicNow } : {}),
     preferredServerId: meta.preferredServerId,
     taskWeight: meta.taskWeight ?? "heavy",
     requireLocal: meta.requireLocal === true,
@@ -746,6 +750,15 @@ function notReadySnapshot(reason: string, generatedAt: string): HostLoadSnapshot
 
 export function createHostLoadService(options: HostLoadServiceOptions): HostLoadService {
   const now = options.now ?? (() => Date.now());
+  // Production (no custom `now`) uses real monotonic performance.now(); fake-clock tests that
+  // override `now` without `monotonicNow` omit monotonicNow and use lastWallClockAt forward deltas.
+  const readMonotonicNow: (() => number) | undefined =
+    options.monotonicNow ?? (options.now === undefined ? () => Math.trunc(performance.now()) : undefined);
+  const currentMonotonicNow = (): number | undefined => {
+    if (!readMonotonicNow) return undefined;
+    const value = readMonotonicNow();
+    return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  };
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_HOST_LOAD_CACHE_TTL_MS;
   const config = {
     perHostTimeoutMs: options.perHostTimeoutMs ?? DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS,
@@ -854,10 +867,11 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       const targets = settings.targetHosts ?? [];
       const preferredRaw = snapshotOptions.preferredServerId ?? settings.preferredTargetHost ?? "";
       const preferredServerId = typeof preferredRaw === "string" && preferredRaw.trim().length > 0 ? preferredRaw.trim() : undefined;
-      const metaFor = (source: "live" | "cache"): HostLoadDerivationMeta => ({
+      const metaFor = (source: "live" | "cache", monoMs?: number): HostLoadDerivationMeta => ({
         generatedAt,
         source,
         nowMs,
+        ...(monoMs !== undefined ? { monotonicNow: monoMs } : {}),
         preferredServerId,
         taskWeight: snapshotOptions.taskWeight ?? "heavy",
         requireLocal: snapshotOptions.requireLocal === true,
@@ -867,7 +881,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       if (targets.length === 0) {
         const raw: RawScan = { hosts: [], warnings: [] };
         lastRaw = raw;
-        return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, metaFor("live"));
+        return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, metaFor("live", currentMonotonicNow()));
       }
       const key = settingsKey(targets);
       ensureKey(key);
@@ -904,10 +918,11 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         raw = await subscribeToInflight(target, signal);
       }
       lastRaw = raw;
+      const monoMs = currentMonotonicNow();
       if (Number.isFinite(nowMs)) {
-        observationMemory = advanceObservationMemory(observationMemory, toElasticHostInputs(raw), nowMs, reservations);
+        observationMemory = advanceObservationMemory(observationMemory, toElasticHostInputs(raw), nowMs, reservations, monoMs);
       }
-      return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, metaFor(source));
+      return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, metaFor(source, monoMs));
     },
     invalidate() {
       cache = null;
@@ -954,9 +969,11 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       // Synchronous critical section begins here: no await until the reservation is recorded.
       // Re-evaluate from the latest observation plus ALL currently active local reservations.
       const activeBefore = activeReservationsAt(claimTime);
+      const monoMs = currentMonotonicNow();
       const check = evaluateElasticSchedule({
         hosts: [input],
         now: claimTime,
+        ...(monoMs !== undefined ? { monotonicNow: monoMs } : {}),
         taskWeight: weight,
         requireLocal: false,
         reservations: activeBefore,
