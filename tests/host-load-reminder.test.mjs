@@ -820,45 +820,80 @@ test("R115 P3c (M-05): a withdrawn reminder never consumes fingerprint TTL or re
 
 test("R115 P3d (R-01): own reminder dispatched before handle.send continuation is accepted as already_dispatched, never withdraw_failed, and empty end suppresses the 120s re-wake", async () => {
   const snap = snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }, { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 });
-  for (const mode of ["still-running", "ended-before-return"]) {
-    const h = makeDefaultHandleReminder({
-      snapshotValue: snap,
-      onSend: ({ reminder, paseo }) => {
-        // The host accepts OUR queue reminder and emits its turn.before synchronously inside send.
-        reminder.onTurnStarted("ctrl-1", paseo);
-        if (mode === "ended-before-return") {
-          // The reminder-woken turn is already an empty normal completion before send resolves.
-          reminder.onTurnEnded("ctrl-1", paseo, { outcomeKind: "completed", held: false });
-        }
-      },
+  const scenarios = [
+    {
+      name: "already_dispatching",
       withdrawImpl: async () => ({ withdrawn: false, reason: "already_dispatching" }),
-    });
-    h.reminder.onTurnStarted("ctrl-1", h.paseo);
-    h.reminder.onVerified("ctrl-1", h.paseo);
-    h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
-    await flush();
-    h.clock.advance(0);
-    await flush(30);
-    assert.equal(h.sends.length, 1, `${mode}: reminder sent once`);
-    assert.equal(h.withdrawals.length, 1, `${mode}: dirty send still probes withdraw with captured handle`);
-    assert.equal(h.logs.logError.length, 0, `${mode}: already_dispatching is NOT a withdraw_failed warning`);
-    assert.equal(h.logs.log.some((line) => line.includes("withdraw failed")), false, `${mode}: no withdraw failed log`);
-    assert.ok(h.logs.log.some((line) => /\bsent\b/.test(line) || line.includes("dispatched")), `${mode}: recorded as delivered/dispatched`);
-    if (mode === "still-running") {
-      assert.equal(h.clock.pending(), 0, `${mode}: no retry timer while the reminder-woken turn is running`);
+      expectedWarnings: 0,
+    },
+    {
+      // The public @getpaseo/server@0.22.4 enum also returns not_found once the accepted message was
+      // consumed from the queue; that is our own reminder being dispatched, NOT a withdrawal failure.
+      name: "not_found",
+      withdrawImpl: async () => ({ withdrawn: false, reason: "not_found" }),
+      expectedWarnings: 0,
+    },
+    {
+      // Unknown withdraw transport error: keep one sanitized warn, but conservatively record the
+      // fingerprint + M-02 guard because the host may already have consumed the message.
+      name: "withdraw-throw",
+      withdrawImpl: async () => {
+        throw new Error("withdraw pipe failed at C:\\Users\\alice\\private\\pipe.txt token=abc123456 alice@example.com");
+      },
+      expectedWarnings: 1,
+    },
+  ];
+  for (const scenario of scenarios) {
+    for (const mode of ["still-running", "ended-before-return"]) {
+      const label = `${scenario.name}/${mode}`;
+      const h = makeDefaultHandleReminder({
+        snapshotValue: snap,
+        onSend: ({ reminder, paseo }) => {
+          // The host accepts OUR queue reminder and emits its turn.before synchronously inside send.
+          reminder.onTurnStarted("ctrl-1", paseo);
+          if (mode === "ended-before-return") {
+            // The reminder-woken turn is already an empty normal completion before send resolves.
+            reminder.onTurnEnded("ctrl-1", paseo, { outcomeKind: "completed", held: false });
+          }
+        },
+        withdrawImpl: scenario.withdrawImpl,
+      });
+      h.reminder.onTurnStarted("ctrl-1", h.paseo);
+      h.reminder.onVerified("ctrl-1", h.paseo);
       h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
       await flush();
       h.clock.advance(0);
       await flush(30);
+      assert.equal(h.sends.length, 1, `${label}: reminder sent once`);
+      assert.equal(h.withdrawals.length, 1, `${label}: dirty send still probes withdraw with captured handle`);
+      assert.equal(h.logs.logError.length, scenario.expectedWarnings, `${label}: warning count matches delivery certainty`);
+      if (scenario.expectedWarnings === 0) {
+        assert.equal(h.logs.log.some((line) => line.includes("withdraw failed")), false, `${label}: no withdraw failed log`);
+        assert.ok(h.logs.log.some((line) => /\bsent\b/.test(line) || line.includes("dispatched")), `${label}: recorded as delivered/dispatched`);
+      } else {
+        assert.match(h.logs.logError[0], /withdraw failed/, `${label}: uncertain transport failure is sanitized warned`);
+        assert.doesNotMatch(h.logs.logError[0], /alice|private|pipe\.txt|abc123456|example\.com/, `${label}: no sensitive values in warn`);
+        assert.equal(h.logs.log.some((line) => /\bsent\b/.test(line) || line.includes("dispatched")), false, `${label}: uncertain delivery is not falsely logged sent`);
+      }
+      if (mode === "still-running") {
+        assert.equal(h.clock.pending(), 0, `${label}: no retry timer while the reminder-woken turn is running`);
+        h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+        await flush();
+        h.clock.advance(0);
+        await flush(30);
+      }
+      assert.equal(h.sends.length, 1, `${label}: empty completion must not send a second reminder`);
+      assert.equal(h.clock.pending(), 0, `${label}: empty completion arms no 120s cooldown/retry timer`);
+      h.clock.advance(600_000);
+      await flush(30);
+      assert.equal(h.sends.length, 1, `${label}: advancing 600s still sends only once, no secondary false wake`);
+      assert.equal(h.withdrawals.length, 1, `${label}: no later send attempt`);
+      assert.equal(h.logs.logError.length, scenario.expectedWarnings, `${label}: warning count stays exact and is not repeated`);
+      if (scenario.expectedWarnings === 1) {
+        assert.doesNotMatch(h.logs.logError[0], /alice|private|pipe\.txt|abc123456|example\.com/, `${label}: warn remains sanitized after cooldown`);
+      }
+      h.reminder.dispose();
     }
-    assert.equal(h.sends.length, 1, `${mode}: empty completion must not send a second reminder`);
-    assert.equal(h.clock.pending(), 0, `${mode}: empty completion arms no 120s cooldown/retry timer`);
-    h.clock.advance(600_000);
-    await flush(30);
-    assert.equal(h.sends.length, 1, `${mode}: advancing 600s still sends only once`);
-    assert.equal(h.withdrawals.length, 1, `${mode}: no later send attempt`);
-    assert.equal(h.logs.logError.length, 0, `${mode}: still zero withdraw_failed warnings`);
-    h.reminder.dispose();
   }
 });
 
