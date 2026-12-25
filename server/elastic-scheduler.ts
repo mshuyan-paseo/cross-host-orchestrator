@@ -55,6 +55,17 @@ import { sanitizeErrorText } from "./sanitize.ts";
  * clock is never wrongly consumed; ongoing `initializing >15s` (failure at now) is never affected.
  * After the recovery witness is archived away or itself errors, settled old debts never resurrect.
  *
+ * Monotonic integer causal epochs (r6 R5-01/R5-02): wall-clock causality is fully replaced by a
+ * per-host integer counter (hostEpochs.nextEpoch, never decreasing, independent of NTP rollback
+ * and target clock skew). Each entry carries seenEpoch (assigned at first local observation,
+ * immutable), failureEpoch (allocated on a new error observation/transition or first slow-start
+ * detection, preserved across slow->running) and errorObservedAt (local observation anchor giving
+ * hot new errors a real 45s backoff; null for cold-start historical errors). Memory-mode folds
+ * sort by eventEpoch = failureEpoch ?? seenEpoch, consume settled debts ONLY by the integer test
+ * failureEpoch <= clearedFailureEpoch, and allow reset() only for a never-slow witness whose
+ * seenEpoch is strictly greater than every active failure epoch. hostRecoveries remains as a
+ * compat/read-only wall-clock watermark, refreshed only when clearedFailureEpoch truly increases.
+ *
  * Local reservations (r2 M-03): `tryClaimDispatch` on the singleton HostLoadService records a
  * short-lived (45s) pending reservation. Active reservations count as pending memory buffers and
  * pacing locks so concurrent calls in one plugin instance cannot steal the same half-open probe.
@@ -139,6 +150,12 @@ export interface ObservedSessionMemoryEntry {
   /** Most recent local observation of that ongoing slow initializing status (never moves backwards). */
   slowStartLastObservedAt: number | null;
   slowStartDurationMs: number | null;
+  /** r6: monotonic per-host epoch assigned at first local observation; never changes afterwards. */
+  seenEpoch: number;
+  /** r6: causal epoch of this session's failure event (new error / first slow detection); null if never failed. */
+  failureEpoch: number | null;
+  /** r6: local observation time of a hot new error (real 45s backoff anchor); null for cold-start historical errors. */
+  errorObservedAt: number | null;
   reservationId?: string;
 }
 
@@ -150,11 +167,23 @@ export interface HostRecoveryWatermark {
   clearedFailureFloorAt: number;
 }
 
+/** r6: per-host monotonic integer causal epoch state, maintained/evicted with the maxHosts cap. */
+export interface HostEpochState {
+  /** Last allocated epoch; the next allocation is ++nextEpoch. Never decreases. */
+  nextEpoch: number;
+  /** Highest failure epoch settled by a real half-open recovery; the ONLY consumption authority. */
+  clearedFailureEpoch: number;
+  /** False only during the host's very first scan (cold start); true afterwards. */
+  initialized: boolean;
+}
+
 /** Bounded per-host local observation memory. Treated as immutable input/output by pure functions. */
 export interface HostObservationMemory {
   hosts: Record<string, Record<string, ObservedSessionMemoryEntry>>;
-  /** Optional for backward compatibility: absent/empty means no recorded recovery. */
+  /** r5 compat/read-only wall-clock watermark; refreshed only when clearedFailureEpoch increases. */
   hostRecoveries?: Record<string, HostRecoveryWatermark>;
+  /** r6: optional for backward compatibility; absent means no epoch state yet (cold start). */
+  hostEpochs?: Record<string, HostEpochState>;
 }
 
 export interface ObservedFeedbackContext {
@@ -468,6 +497,15 @@ export function cloneHostObservationMemory(memory: HostObservationMemory | null 
     }
     if (Object.keys(recoveries).length > 0) cloned.hostRecoveries = recoveries;
   }
+  if (memory.hostEpochs && typeof memory.hostEpochs === "object") {
+    const epochs: Record<string, HostEpochState> = {};
+    for (const [serverId, state] of Object.entries(memory.hostEpochs)) {
+      if (!state || typeof state !== "object") continue;
+      if (!Number.isFinite(state.nextEpoch) || !Number.isFinite(state.clearedFailureEpoch)) continue;
+      epochs[serverId] = { nextEpoch: state.nextEpoch, clearedFailureEpoch: state.clearedFailureEpoch, initialized: state.initialized === true };
+    }
+    if (Object.keys(epochs).length > 0) cloned.hostEpochs = epochs;
+  }
   return cloned;
 }
 
@@ -511,6 +549,10 @@ function matchedNewSessionId(reservation: HostDispatchReservation, sessions: rea
  * advances the per-host half-open recovery watermark (hostRecoveries) purely from a fold-core
  * check over the updated entries; watermarks are retained while their host is retained and are
  * evicted together with the maxHosts cap, so settled debts never resurrect after the witness goes.
+ * r6 R5-01/R5-02: allocates the monotonic per-host causal epochs (seenEpoch/failureEpoch), anchors
+ * hot new errors at their local observation time (errorObservedAt), and advances
+ * hostEpochs.clearedFailureEpoch ONLY when a fold truly triggers failures>0 -> reset(); the compat
+ * hostRecoveries record is refreshed only when the cleared epoch actually increases.
  */
 export function advanceObservationMemory(
   memory: HostObservationMemory | null | undefined,
@@ -531,8 +573,12 @@ export function advanceObservationMemory(
   for (const host of hostInputs) {
     if (!host || typeof host.serverId !== "string" || host.serverId.length === 0) continue;
     const sessions = Array.isArray(host.sessions) ? host.sessions : [];
-    if (sessions.length === 0) continue;
     const entries = next.hosts[host.serverId] ?? {};
+    // r6: per-host monotonic integer causal state (independent of wall clock / target clocks).
+    const prevEpochState = next.hostEpochs?.[host.serverId];
+    let hostNextEpoch = prevEpochState?.nextEpoch ?? 0;
+    const hostInitialized = prevEpochState?.initialized === true;
+    const hostClearedEpoch = prevEpochState?.clearedFailureEpoch ?? 0;
     for (const session of sessions) {
       if (!session || typeof session !== "object") continue;
       const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
@@ -545,6 +591,10 @@ export function advanceObservationMemory(
       if (prev) {
         // O3-01 (r4): controller clock rollback must never move lastSeenAt backwards.
         entry = { ...prev, lastSeenAt: Math.max(prev.lastSeenAt, now), status: status || prev.status };
+        // Normalize legacy entries that predate the r6 epoch fields.
+        if (typeof entry.seenEpoch !== "number" || !Number.isFinite(entry.seenEpoch)) entry.seenEpoch = ++hostNextEpoch;
+        if (entry.failureEpoch === undefined) entry.failureEpoch = null;
+        if (entry.errorObservedAt === undefined) entry.errorObservedAt = null;
         if (status && status !== prev.status) {
           entry.statusSince = now;
           entry.stableSince = status === "running" || status === "idle" ? now : null;
@@ -553,7 +603,16 @@ export function advanceObservationMemory(
         } else {
           entry.stableSince = null;
         }
+        // r6: a new error observation/transition allocates a fresh failure epoch; a hot new error
+        // anchors its real 45s backoff at local now (fixed once, never pushed by later scans).
+        if (status === "error" && prev.status !== "error") {
+          entry.failureEpoch = ++hostNextEpoch;
+          if (hostInitialized) entry.errorObservedAt = now;
+        } else if (status === "error" && entry.failureEpoch === null) {
+          entry.failureEpoch = ++hostNextEpoch;
+        }
       } else {
+        const seenEpoch = ++hostNextEpoch;
         entry = {
           firstObservedAt: now,
           firstSeenLocalAt: now,
@@ -564,11 +623,21 @@ export function advanceObservationMemory(
           slowStartAt: null,
           slowStartLastObservedAt: null,
           slowStartDurationMs: null,
+          seenEpoch,
+          failureEpoch: null,
+          errorObservedAt: null,
         };
+        if (status === "error") {
+          entry.failureEpoch = ++hostNextEpoch;
+          // Cold-start historical errors already lying in the list keep the clamped target
+          // timestamp (errorObservedAt=null); never freshly punish a 3h-old error from now.
+          if (hostInitialized) entry.errorObservedAt = now;
+        }
       }
       if (status === "initializing" && clock.effectiveCreatedAt !== null) {
         const ageMs = now - clock.effectiveCreatedAt;
         if (ageMs > HOST_STARTUP_SLOW_THRESHOLD_MS) {
+          const firstSlowDetection = prev?.slowStartAt === null || prev?.slowStartAt === undefined;
           entry.slowStartAt = prev?.slowStartAt ?? now;
           // O3-01 (r4): even under controller clock rollback the last slow observation stays
           // monotonic non-decreasing, so the derived backoff deadline can never shrink.
@@ -577,11 +646,17 @@ export function advanceObservationMemory(
               ? Math.max(prev.slowStartLastObservedAt, now)
               : now;
           entry.slowStartDurationMs = Math.max(prev?.slowStartDurationMs ?? 0, ageMs);
+          // r6: first slow detection allocates a fresh failure epoch; ongoing slow start and the
+          // later slow->running transition preserve it (the causal slow-start fact).
+          if (firstSlowDetection) entry.failureEpoch = ++hostNextEpoch;
         }
       }
       entries[id] = entry;
     }
     next.hosts[host.serverId] = entries;
+    const epochMap = next.hostEpochs ?? {};
+    epochMap[host.serverId] = { nextEpoch: hostNextEpoch, clearedFailureEpoch: hostClearedEpoch, initialized: true };
+    next.hostEpochs = epochMap;
   }
   // Reservation -> observed conversion: keep the reservation claimedAt as the pacing anchor.
   const reservationList = Array.isArray(reservations) ? reservations : [];
@@ -602,30 +677,36 @@ export function advanceObservationMemory(
     entry.firstObservedAt = reservation.claimedAt;
     if (reservation.id !== undefined) entry.reservationId = reservation.id;
   }
-  // r5 R4-01: symmetric persistence of the half-open recovery watermark. For every serverId in
-  // this call's inputs, re-run the fold core against the UPDATED entries (incl. reservation
-  // anchors) and the host's persisted recovery. A triggered reset() raises the watermark
-  // monotonically; otherwise the existing record is retained as a fresh object (never the input).
+  // r6 R5-01/R5-02: causal recovery watermark. For every serverId in this call's inputs, re-run
+  // the fold core against the UPDATED entries (incl. reservation anchors) with the host's
+  // persisted clearedFailureEpoch. ONLY a real failures>0 -> reset() advances the epoch watermark;
+  // the compat wall-clock hostRecoveries record is refreshed only when the cleared epoch truly
+  // increases (an old witness on ordinary failures===0 scans never pushes recoveredAt again).
   const inputServerIds = Array.from(new Set(hostInputs.filter((host) => host && typeof host.serverId === "string" && host.serverId.length > 0).map((host) => host.serverId)));
   if (inputServerIds.length > 0) {
     const recoveries = next.hostRecoveries ?? {};
+    const epochMap = next.hostEpochs ?? {};
     for (const serverId of inputServerIds) {
       const host = hostInputs.find((candidate) => candidate?.serverId === serverId);
       const sessions = host && Array.isArray(host.sessions) ? host.sessions : [];
       const prevRecovery = recoveries[serverId];
-      const { clearedFailureFloorAt } = deriveObservedHostFeedbackCore(sessions, now, next.hosts[serverId] ?? {}, prevRecovery ?? null);
-      if (clearedFailureFloorAt !== null && Number.isFinite(clearedFailureFloorAt)) {
+      const epochState = epochMap[serverId] ?? { nextEpoch: 0, clearedFailureEpoch: 0, initialized: true };
+      const prevCleared = epochState.clearedFailureEpoch;
+      const { clearedFailureFloorAt, clearedFailureEpoch } = deriveObservedHostFeedbackCore(sessions, now, next.hosts[serverId] ?? {}, prevCleared);
+      if (clearedFailureEpoch !== null && clearedFailureEpoch > prevCleared) {
+        epochMap[serverId] = { ...epochState, clearedFailureEpoch: clearedFailureEpoch };
         recoveries[serverId] = {
-          recoveredAt: Math.max(prevRecovery?.recoveredAt ?? Number.NEGATIVE_INFINITY, now),
-          clearedFailureFloorAt: Math.max(prevRecovery?.clearedFailureFloorAt ?? Number.NEGATIVE_INFINITY, clearedFailureFloorAt),
+          recoveredAt: now,
+          clearedFailureFloorAt: Math.max(prevRecovery?.clearedFailureFloorAt ?? Number.NEGATIVE_INFINITY, clearedFailureFloorAt ?? Number.NEGATIVE_INFINITY),
         };
       } else if (prevRecovery) {
         recoveries[serverId] = { ...prevRecovery };
       }
     }
     if (Object.keys(recoveries).length > 0) next.hostRecoveries = recoveries;
+    if (Object.keys(epochMap).length > 0) next.hostEpochs = epochMap;
   }
-  // Bounds: per-host entry caps, then global host cap over hosts AND recovery watermarks.
+  // Bounds: per-host entry caps, then global host cap over hosts, recovery watermarks and epochs.
   for (const [serverId, entries] of Object.entries(next.hosts)) {
     const ids = Object.keys(entries);
     if (ids.length > limits.maxEntriesPerHost) {
@@ -635,7 +716,8 @@ export function advanceObservationMemory(
     if (Object.keys(entries).length === 0) delete next.hosts[serverId];
   }
   const recoveryMap = next.hostRecoveries ?? {};
-  const hostIds = Array.from(new Set([...Object.keys(next.hosts), ...Object.keys(recoveryMap)]));
+  const epochMap = next.hostEpochs ?? {};
+  const hostIds = Array.from(new Set([...Object.keys(next.hosts), ...Object.keys(recoveryMap), ...Object.keys(epochMap)]));
   if (hostIds.length > limits.maxHosts) {
     const lastSeen = (serverId: string): number => {
       const entries = next.hosts[serverId];
@@ -647,16 +729,21 @@ export function advanceObservationMemory(
     for (const serverId of hostIds.slice(limits.maxHosts)) {
       delete next.hosts[serverId];
       delete recoveryMap[serverId];
+      delete epochMap[serverId];
     }
   }
   if (next.hostRecoveries && Object.keys(next.hostRecoveries).length === 0) delete next.hostRecoveries;
+  if (next.hostEpochs && Object.keys(next.hostEpochs).length === 0) delete next.hostEpochs;
   return next;
 }
 
 /**
  * Observed sessions in deterministic chronological order. Every timestamp comparison is done by
  * resolveObservedSessionClock; far-future target clocks are clamped to anchor/local now and are
- * never silently dropped.
+ * never silently dropped. r6: in memory mode the causal eventEpoch (failureEpoch ?? seenEpoch)
+ * orders events strictly by local observation causality, so a lagging target createdAt can never
+ * place a brand-new failure before an older recovery witness; equal/absent epochs fall back to the
+ * original createdAt + id tie-break (stateless calls are 100% unchanged).
  */
 export function orderedObservedSessions(
   sessions: readonly ObservedSessionSummary[] | null | undefined,
@@ -671,6 +758,7 @@ export function orderedObservedSessions(
   failureAt: number;
   firstSeenAt: number;
   stableSince: number;
+  eventEpoch: number | null;
   clock: ResolvedObservedSessionClock;
 }> {
   if (!Array.isArray(sessions) || !Number.isFinite(now)) return [];
@@ -683,6 +771,7 @@ export function orderedObservedSessions(
     failureAt: number;
     firstSeenAt: number;
     stableSince: number;
+    eventEpoch: number | null;
     clock: ResolvedObservedSessionClock;
   }> = [];
   for (const session of sessions) {
@@ -697,6 +786,7 @@ export function orderedObservedSessions(
     const effectiveId = id ?? `session-${createdAt}`;
     const firstSeenAt = entry?.firstSeenLocalAt ?? createdAt;
     const stableSince = entry?.stableSince ?? createdAt;
+    const eventEpoch = entry?.failureEpoch ?? entry?.seenEpoch ?? null;
     out.push({
       session,
       id: effectiveId,
@@ -706,10 +796,16 @@ export function orderedObservedSessions(
       failureAt: clock.failureAt ?? createdAt,
       firstSeenAt,
       stableSince,
+      eventEpoch,
       clock,
     });
   }
-  out.sort((left, right) => left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  out.sort((left, right) => {
+    if (left.eventEpoch !== null && right.eventEpoch !== null && left.eventEpoch !== right.eventEpoch) {
+      return left.eventEpoch - right.eventEpoch;
+    }
+    return left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+  });
   return out;
 }
 
@@ -727,24 +823,28 @@ export function orderedObservedSessions(
  *    backoffUntil) being unstable: not yet running/idle, or stable for < central stable window;
  *  - errors with future target timestamps are clamped by resolveObservedSessionClock to failure
  *    at local now; they are never ignored;
- *  - r5 R4-01: a persisted recovery watermark consumes settled old slow/error events under the
- *    double condition (failureAt <= clearedFailureFloorAt AND firstSeenLocalAt <= recoveredAt);
- *    reset() additionally reports the highest cleared failure timestamp so advanceObservationMemory
- *    can persist the watermark symmetrically.
+ *  - r6 R5-01/R5-02: settled old slow/error events are consumed ONLY by the pure integer test
+ *    failureEpoch <= clearedFailureEpoch (zero wall-clock dependence); memory-mode folds order by
+ *    eventEpoch; reset() requires a never-slow witness whose seenEpoch is strictly greater than
+ *    every active failure epoch, and reports the cleared epoch so advanceObservationMemory can
+ *    persist it symmetrically; hot new errors back off from max(failureAt, errorObservedAt).
  */
 interface ObservedFoldResult {
   feedback: ObservedHostFeedback;
   /** Highest failure timestamp cleared by a half-open recovery reset() in this fold (null if none). */
   clearedFailureFloorAt: number | null;
+  /** Causal epoch watermark actually cleared by a real failures>0 -> reset() (null if none). */
+  clearedFailureEpoch: number | null;
 }
 
 function deriveObservedHostFeedbackCore(
   sessions: readonly ObservedSessionSummary[] | null | undefined,
   now: number,
   entries?: Record<string, ObservedSessionMemoryEntry> | null,
-  recovery?: HostRecoveryWatermark | null,
+  clearedFailureEpoch = 0,
 ): ObservedFoldResult {
-  if (!Number.isFinite(now)) return { feedback: healthyObservedFeedback(), clearedFailureFloorAt: null };
+  if (!Number.isFinite(now)) return { feedback: healthyObservedFeedback(), clearedFailureFloorAt: null, clearedFailureEpoch: null };
+  const memoryMode = entries !== null && entries !== undefined;
   let failures = 0;
   let latestFailureAt: number | null = null;
   let latestReason: string | null = null;
@@ -752,35 +852,36 @@ function deriveObservedHostFeedbackCore(
   let probeSessionId: string | undefined;
   let lastOutcome: ObservedHostFeedback["lastOutcome"] = "healthy";
   let clearedFailureFloorAt: number | null = null;
+  let latestActiveFailureEpoch = 0;
+  let nextClearedFailureEpoch: number | null = null;
   const durationFor = (count: number): number => HOST_BACKOFF_SCHEDULE_MS[Math.min(Math.max(1, count), HOST_BACKOFF_SCHEDULE_MS.length) - 1];
   const provisionalUntil = (): number | null => (failures > 0 && latestFailureAt !== null ? latestFailureAt + durationFor(failures) : null);
-  const recordFailure = (at: number, reasonText: string): void => {
+  const recordFailure = (at: number, reasonText: string, failureEpoch?: number | null): void => {
     if (!Number.isFinite(at)) return;
     failures += 1;
     if (latestFailureAt === null || at > latestFailureAt || (at === latestFailureAt && latestReason === null)) {
       latestFailureAt = at;
       latestReason = reasonText;
     }
+    if (typeof failureEpoch === "number" && failureEpoch > latestActiveFailureEpoch) {
+      latestActiveFailureEpoch = failureEpoch;
+    }
   };
-  // r5 R4-01: the ONLY consumption test for settled debts — both the failure watermark and the
-  // local first-sighting must precede the recovery, so same-millisecond new failures and
-  // brand-new sessions with lagging target clocks are never wrongly consumed.
-  const isConsumedByRecovery = (eventFailureAt: number, entryFirstSeenLocalAt?: number | null): boolean =>
-    recovery !== null
-    && recovery !== undefined
-    && Number.isFinite(recovery.recoveredAt)
-    && Number.isFinite(recovery.clearedFailureFloorAt)
-    && eventFailureAt <= recovery.clearedFailureFloorAt
-    && (entryFirstSeenLocalAt ?? eventFailureAt) <= recovery.recoveredAt;
+  // r6: the ONLY consumption authority — a pure integer epoch comparison, fully decoupled from
+  // wall clocks and target clocks. Rollback/lagging clocks can never mis-consume a new failure.
+  const isConsumedByRecovery = (failureEpoch: number | null | undefined): boolean =>
+    typeof failureEpoch === "number" && clearedFailureEpoch > 0 && failureEpoch <= clearedFailureEpoch;
   const reset = (): void => {
     if (latestFailureAt !== null) {
       clearedFailureFloorAt = Math.max(clearedFailureFloorAt ?? Number.NEGATIVE_INFINITY, latestFailureAt);
     }
+    nextClearedFailureEpoch = Math.max(nextClearedFailureEpoch ?? 0, latestActiveFailureEpoch);
     failures = 0;
     latestFailureAt = null;
     latestReason = null;
     probing = false;
     probeSessionId = undefined;
+    latestActiveFailureEpoch = 0;
   };
 
   for (const observed of orderedObservedSessions(sessions, now, entries)) {
@@ -790,9 +891,9 @@ function deriveObservedHostFeedbackCore(
       const slowStartAt = entry?.slowStartAt ?? null;
       const slowObservedAt = entry?.slowStartLastObservedAt ?? slowStartAt;
       if (slowObservedAt !== null && Number.isFinite(slowObservedAt)) {
-        // r5 R4-01: a settled slow debt stays consumed even after the recovery witness leaves or
-        // errors. It is skipped outright and can NEVER serve as a new healthy probe/reset().
-        if (isConsumedByRecovery(slowObservedAt, entry?.firstSeenLocalAt)) {
+        // r6: a settled slow debt stays consumed by its causal epoch even after the recovery
+        // witness leaves or errors. Skipped outright; can NEVER serve as a new probe/reset().
+        if (isConsumedByRecovery(entry?.failureEpoch)) {
           continue;
         }
         // R3-01 (r4): unified state machine — a recorded slow-start fact is unconditionally one
@@ -802,7 +903,7 @@ function deriveObservedHostFeedbackCore(
         // recovery reset() below, wiping the whole backoff 45s ahead of schedule. A formerly-slow
         // session must NEVER reach that probe/recovery branch.
         const observedSlowMs = entry?.slowStartDurationMs ?? Math.max(0, now - createdAt);
-        recordFailure(slowObservedAt, `上次启动${Math.round(observedSlowMs / 1000)}s`);
+        recordFailure(slowObservedAt, `上次启动${Math.round(observedSlowMs / 1000)}s`, entry?.failureEpoch ?? null);
         probing = false;
         probeSessionId = undefined;
         lastOutcome = "degraded";
@@ -817,28 +918,38 @@ function deriveObservedHostFeedbackCore(
       const until = provisionalUntil();
       if (until !== null && firstSeenAt >= until) {
         const stableFor = now - stableSince;
-        if (stableFor >= HOST_OBSERVATION_MEMORY_LIMITS.probeStableWindowMs) {
+        if (stableFor < HOST_OBSERVATION_MEMORY_LIMITS.probeStableWindowMs) {
+          // A new id that first appeared after the backoff expiry but has not been stably
+          // running/idle for the whole stability window still occupies the single probe slot.
+          probing = true;
+          probeSessionId = id;
+          lastOutcome = "probe_pending";
+          continue;
+        }
+        // r6 R5-01: in memory mode the witness must be causally strictly newer than EVERY active
+        // failure; an old witness can never wipe a newer failure (even if its target clock lagged).
+        if (!memoryMode || (entry?.seenEpoch ?? 0) > latestActiveFailureEpoch) {
           reset();
           lastOutcome = "recovered";
           continue;
         }
-        // A new id that first appeared after the backoff expiry but has not been stably
-        // running/idle for the whole stability window still occupies the single probe slot.
-        probing = true;
-        probeSessionId = id;
-        lastOutcome = "probe_pending";
         continue;
       }
       // Success of a task launched before the backoff expiry does not clear an active penalty.
       continue;
     }
     if (status === "error") {
-      // r5 R4-01: settled old errors stay consumed under the same double condition.
-      if (isConsumedByRecovery(failureAt, entry?.firstSeenLocalAt)) {
+      // r6: settled old errors stay consumed under the same pure integer epoch condition.
+      if (isConsumedByRecovery(entry?.failureEpoch)) {
         continue;
       }
-      // failureAt is already clamped by resolveObservedSessionClock (future updatedAt => now).
-      recordFailure(failureAt, classifyObservedErrorReason(session.lastError));
+      // failureAt is already clamped by resolveObservedSessionClock (future updatedAt => now);
+      // r6: a hot new error additionally anchors a real 45s backoff at its local observation.
+      const effectiveFailureAt =
+        entry?.errorObservedAt !== null && entry?.errorObservedAt !== undefined
+          ? Math.max(failureAt, entry.errorObservedAt)
+          : failureAt;
+      recordFailure(effectiveFailureAt, classifyObservedErrorReason(session.lastError), entry?.failureEpoch ?? null);
       probing = false;
       probeSessionId = undefined;
       lastOutcome = "degraded";
@@ -849,7 +960,7 @@ function deriveObservedHostFeedbackCore(
       if (age > HOST_STARTUP_SLOW_THRESHOLD_MS) {
         // Ongoing slow start is observed failure at local now; the memory entry records the
         // first detection time and max observed duration for persistence after running.
-        recordFailure(now, `上次启动${Math.round(age / 1000)}s`);
+        recordFailure(now, `上次启动${Math.round(age / 1000)}s`, entry?.failureEpoch ?? null);
         probing = false;
         probeSessionId = undefined;
         lastOutcome = "degraded";
@@ -866,7 +977,7 @@ function deriveObservedHostFeedbackCore(
     // `closed` or unknown states are neither success nor failure evidence.
   }
 
-  if (failures === 0 || latestFailureAt === null) return { feedback: healthyObservedFeedback(), clearedFailureFloorAt };
+  if (failures === 0 || latestFailureAt === null) return { feedback: healthyObservedFeedback(), clearedFailureFloorAt, clearedFailureEpoch: nextClearedFailureEpoch };
   // R2-02: one final computation from total failures and the latest failure timestamp.
   const backoffMs = HOST_BACKOFF_SCHEDULE_MS[Math.min(failures, HOST_BACKOFF_SCHEDULE_MS.length) - 1];
   const backoffUntil = latestFailureAt + backoffMs;
@@ -884,6 +995,7 @@ function deriveObservedHostFeedbackCore(
         lastOutcome,
       },
       clearedFailureFloorAt,
+      clearedFailureEpoch: nextClearedFailureEpoch,
     };
   }
   return {
@@ -900,6 +1012,7 @@ function deriveObservedHostFeedbackCore(
       lastOutcome,
     },
     clearedFailureFloorAt,
+    clearedFailureEpoch: nextClearedFailureEpoch,
   };
 }
 
@@ -914,7 +1027,7 @@ export function deriveObservedHostFeedback(
   context?: ObservedFeedbackContext | HostObservationMemory | null,
 ): ObservedHostFeedback {
   let entries: Record<string, ObservedSessionMemoryEntry> | undefined;
-  let recovery: HostRecoveryWatermark | null = null;
+  let clearedFailureEpoch = 0;
   if (context && typeof context === "object") {
     const directMemory = "hosts" in context && !("observationMemory" in context);
     const memory = directMemory ? (context as HostObservationMemory) : (context as ObservedFeedbackContext).observationMemory;
@@ -923,10 +1036,10 @@ export function deriveObservedHostFeedback(
       const reservations = directMemory ? null : ((context as ObservedFeedbackContext).reservations ?? null);
       const advanced = advanceObservationMemory(memory, [{ serverId, sessions }], now, reservations);
       entries = advanced.hosts[serverId] ?? {};
-      recovery = advanced.hostRecoveries?.[serverId] ?? null;
+      clearedFailureEpoch = advanced.hostEpochs?.[serverId]?.clearedFailureEpoch ?? 0;
     }
   }
-  return deriveObservedHostFeedbackCore(sessions, now, entries, recovery).feedback;
+  return deriveObservedHostFeedbackCore(sessions, now, entries, clearedFailureEpoch).feedback;
 }
 
 export const deriveHostFeedbackFromSessions = deriveObservedHostFeedback;
@@ -1030,7 +1143,7 @@ function notAdmitted(evaluation: MutableEvaluation, state: ElasticState, reason:
 
 function evaluateHost(
   host: ElasticHostInput,
-  context: { now: number; taskWeight: TaskWeight; reservations?: readonly HostDispatchReservation[] | null; memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null; recovery?: HostRecoveryWatermark | null },
+  context: { now: number; taskWeight: TaskWeight; reservations?: readonly HostDispatchReservation[] | null; memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null; clearedFailureEpoch?: number },
 ): MutableEvaluation {
   const serverId = typeof host.serverId === "string" ? host.serverId : "";
   const label = typeof host.label === "string" && host.label.trim().length > 0 ? host.label : serverId;
@@ -1090,7 +1203,7 @@ function evaluateHost(
   if (signal && signal.state === "paused") return notAdmitted(evaluation, "paused", "勿扰中");
 
   const sessions = Array.isArray(host.sessions) ? host.sessions : [];
-  const feedback = deriveObservedHostFeedbackCore(sessions, now, context.memoryEntries, context.recovery ?? null).feedback;
+  const feedback = deriveObservedHostFeedbackCore(sessions, now, context.memoryEntries, context.clearedFailureEpoch ?? 0).feedback;
 
   // Feedback backoff lock derived from real observed sessions is a hard gate.
   if (feedback.phase === "backing_off" && feedback.backoffUntil !== null) {
@@ -1222,7 +1335,7 @@ export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticSch
       taskWeight,
       reservations,
       memoryEntries: workingMemory ? workingMemory.hosts[host.serverId] ?? {} : undefined,
-      recovery: workingMemory ? workingMemory.hostRecoveries?.[host.serverId] ?? null : null,
+      clearedFailureEpoch: workingMemory ? workingMemory.hostEpochs?.[host.serverId]?.clearedFailureEpoch ?? 0 : 0,
     }),
   );
 

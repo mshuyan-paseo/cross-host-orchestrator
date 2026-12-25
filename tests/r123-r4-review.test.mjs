@@ -488,7 +488,7 @@ test("R123r4 scenario 5: with no new stable healthy probe, backoffUntil/consecut
   memory = scanMemory(memory, [err1, slowInit], T0 + 25_000); // slow age 20s
   memory = scanMemory(memory, [err1, slowRun, err2], T0 + 30_000);
   const sessions = [err1, slowRun, err2];
-  const expectedUntil = T0 + 28_000 + 180_000; // 3 failures, latest T0+28s, 180s tier
+  const expectedUntil = T0 + 30_000 + 180_000; // 3 failures; r6: err-2 hot-observed at T0+30s anchors errorObservedAt, 180s tier
 
   let prevUntil = null;
   let prevCount = 0;
@@ -499,7 +499,7 @@ test("R123r4 scenario 5: with no new stable healthy probe, backoffUntil/consecut
   for (const now of checkpoints) {
     const fb = feedbackAt(sessions, memory, now);
     assert.equal(fb.consecutiveDegradations, 3, `now=${now - T0}ms must keep all three failures`);
-    assert.equal(fb.lastFailureAt, T0 + 28_000);
+    assert.equal(fb.lastFailureAt, T0 + 30_000);
     assert.equal(fb.backoffMs, 180_000);
     assert.equal(fb.backoffUntil, expectedUntil, `now=${now - T0}ms deadline must never move`);
     assert.notEqual(fb.backoffUntil, null);

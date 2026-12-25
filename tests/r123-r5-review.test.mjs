@@ -289,7 +289,11 @@ test("R123r5 R4-01 adversarial E: the double consumption condition never eats a 
   const fb80 = feedbackAt([slowRun, behindErr], m80, T0 + 80_000);
   assert.equal(fb80.consecutiveDegradations, 1, "lagging-clock brand-new failure must count (double condition)");
   assert.equal(fb80.backoffMs, 45_000);
-  assert.equal(fb80.lastFailureAt, T0 - 20_000);
+  // r6 sync: a hot newly-observed error anchors its real 45s backoff at the local observation
+  // time (errorObservedAt), superseding the old clamped-target lastFailureAt expectation.
+  assert.equal(fb80.lastFailureAt, T0 + 80_000);
+  assert.equal(fb80.backoffUntil, T0 + 125_000);
+  assert.equal(fb80.phase, "backing_off");
 });
 
 /* --------------------------------------------------------------------------------------------- */
