@@ -46,6 +46,15 @@ import { sanitizeErrorText } from "./sanitize.ts";
  * failures restart at `failures=1` (45s). A formerly-slow session can never occupy the probe slot
  * nor reach the half-open recovery `reset()` branch.
  *
+ * Symmetric recovery watermark (r5 R4-01): the fold's reset() only clears per-fold locals, so the
+ * recovery result is ALSO persisted into `HostObservationMemory.hostRecoveries[serverId] =
+ * { recoveredAt, clearedFailureFloorAt }` by advanceObservationMemory (pure, bounded/evicted with
+ * the same maxHosts cap). The fold consumes a settled old slow/error event only when BOTH
+ * `eventFailureAt <= clearedFailureFloorAt` AND `(entryFirstSeenLocalAt ?? eventFailureAt) <=
+ * recoveredAt`, so a same-millisecond new failure or a brand-new session with a lagging target
+ * clock is never wrongly consumed; ongoing `initializing >15s` (failure at now) is never affected.
+ * After the recovery witness is archived away or itself errors, settled old debts never resurrect.
+ *
  * Local reservations (r2 M-03): `tryClaimDispatch` on the singleton HostLoadService records a
  * short-lived (45s) pending reservation. Active reservations count as pending memory buffers and
  * pacing locks so concurrent calls in one plugin instance cannot steal the same half-open probe.
@@ -133,9 +142,19 @@ export interface ObservedSessionMemoryEntry {
   reservationId?: string;
 }
 
+/** r5 R4-01: per-host half-open recovery watermark persisted symmetrically with the fold reset(). */
+export interface HostRecoveryWatermark {
+  /** Local time the brand-new healthy probe completed the stable window and triggered reset(). */
+  recoveredAt: number;
+  /** Highest failure timestamp cleared by that reset(); old debts at/below it are settled. */
+  clearedFailureFloorAt: number;
+}
+
 /** Bounded per-host local observation memory. Treated as immutable input/output by pure functions. */
 export interface HostObservationMemory {
   hosts: Record<string, Record<string, ObservedSessionMemoryEntry>>;
+  /** Optional for backward compatibility: absent/empty means no recorded recovery. */
+  hostRecoveries?: Record<string, HostRecoveryWatermark>;
 }
 
 export interface ObservedFeedbackContext {
@@ -439,7 +458,17 @@ export function cloneHostObservationMemory(memory: HostObservationMemory | null 
     }
     if (Object.keys(copy).length > 0) hosts[serverId] = copy;
   }
-  return { hosts };
+  const cloned: HostObservationMemory = { hosts };
+  if (memory.hostRecoveries && typeof memory.hostRecoveries === "object") {
+    const recoveries: Record<string, HostRecoveryWatermark> = {};
+    for (const [serverId, watermark] of Object.entries(memory.hostRecoveries)) {
+      if (!watermark || typeof watermark !== "object") continue;
+      if (!Number.isFinite(watermark.recoveredAt) || !Number.isFinite(watermark.clearedFailureFloorAt)) continue;
+      recoveries[serverId] = { recoveredAt: watermark.recoveredAt, clearedFailureFloorAt: watermark.clearedFailureFloorAt };
+    }
+    if (Object.keys(recoveries).length > 0) cloned.hostRecoveries = recoveries;
+  }
+  return cloned;
 }
 
 function memoryEntryFor(memory: HostObservationMemory | null | undefined, serverId: string, id: string): ObservedSessionMemoryEntry | undefined {
@@ -478,7 +507,10 @@ function matchedNewSessionId(reservation: HostDispatchReservation, sessions: rea
  * Pure transition of the bounded local observation memory. The service persists the returned
  * value; inputs are never mutated. Records first local observation anchors, running/idle stable
  * entry time, and slow-start facts; anchors converted reservations at claimedAt; TTL-expires and
- * caps entries per host and total hosts using HOST_OBSERVATION_MEMORY_LIMITS.
+ * caps entries per host and total hosts using HOST_OBSERVATION_MEMORY_LIMITS. r5 R4-01: also
+ * advances the per-host half-open recovery watermark (hostRecoveries) purely from a fold-core
+ * check over the updated entries; watermarks are retained while their host is retained and are
+ * evicted together with the maxHosts cap, so settled debts never resurrect after the witness goes.
  */
 export function advanceObservationMemory(
   memory: HostObservationMemory | null | undefined,
@@ -570,7 +602,30 @@ export function advanceObservationMemory(
     entry.firstObservedAt = reservation.claimedAt;
     if (reservation.id !== undefined) entry.reservationId = reservation.id;
   }
-  // Bounds: per-host entry caps, then global host cap.
+  // r5 R4-01: symmetric persistence of the half-open recovery watermark. For every serverId in
+  // this call's inputs, re-run the fold core against the UPDATED entries (incl. reservation
+  // anchors) and the host's persisted recovery. A triggered reset() raises the watermark
+  // monotonically; otherwise the existing record is retained as a fresh object (never the input).
+  const inputServerIds = Array.from(new Set(hostInputs.filter((host) => host && typeof host.serverId === "string" && host.serverId.length > 0).map((host) => host.serverId)));
+  if (inputServerIds.length > 0) {
+    const recoveries = next.hostRecoveries ?? {};
+    for (const serverId of inputServerIds) {
+      const host = hostInputs.find((candidate) => candidate?.serverId === serverId);
+      const sessions = host && Array.isArray(host.sessions) ? host.sessions : [];
+      const prevRecovery = recoveries[serverId];
+      const { clearedFailureFloorAt } = deriveObservedHostFeedbackCore(sessions, now, next.hosts[serverId] ?? {}, prevRecovery ?? null);
+      if (clearedFailureFloorAt !== null && Number.isFinite(clearedFailureFloorAt)) {
+        recoveries[serverId] = {
+          recoveredAt: Math.max(prevRecovery?.recoveredAt ?? Number.NEGATIVE_INFINITY, now),
+          clearedFailureFloorAt: Math.max(prevRecovery?.clearedFailureFloorAt ?? Number.NEGATIVE_INFINITY, clearedFailureFloorAt),
+        };
+      } else if (prevRecovery) {
+        recoveries[serverId] = { ...prevRecovery };
+      }
+    }
+    if (Object.keys(recoveries).length > 0) next.hostRecoveries = recoveries;
+  }
+  // Bounds: per-host entry caps, then global host cap over hosts AND recovery watermarks.
   for (const [serverId, entries] of Object.entries(next.hosts)) {
     const ids = Object.keys(entries);
     if (ids.length > limits.maxEntriesPerHost) {
@@ -579,12 +634,22 @@ export function advanceObservationMemory(
     }
     if (Object.keys(entries).length === 0) delete next.hosts[serverId];
   }
-  const hostIds = Object.keys(next.hosts);
+  const recoveryMap = next.hostRecoveries ?? {};
+  const hostIds = Array.from(new Set([...Object.keys(next.hosts), ...Object.keys(recoveryMap)]));
   if (hostIds.length > limits.maxHosts) {
-    const lastSeen = (serverId: string) => Math.max(...Object.values(next.hosts[serverId]).map((entry) => entry.lastSeenAt));
+    const lastSeen = (serverId: string): number => {
+      const entries = next.hosts[serverId];
+      const fromEntries = entries && Object.keys(entries).length > 0 ? Math.max(...Object.values(entries).map((entry) => entry.lastSeenAt)) : Number.NEGATIVE_INFINITY;
+      const watermark = recoveryMap[serverId];
+      return Math.max(fromEntries, watermark ? watermark.recoveredAt : Number.NEGATIVE_INFINITY);
+    };
     hostIds.sort((left, right) => lastSeen(right) - lastSeen(left));
-    for (const serverId of hostIds.slice(limits.maxHosts)) delete next.hosts[serverId];
+    for (const serverId of hostIds.slice(limits.maxHosts)) {
+      delete next.hosts[serverId];
+      delete recoveryMap[serverId];
+    }
   }
+  if (next.hostRecoveries && Object.keys(next.hostRecoveries).length === 0) delete next.hostRecoveries;
   return next;
 }
 
@@ -661,16 +726,32 @@ export function orderedObservedSessions(
  *  - half-open occupancy is based on a previously unseen id (actual local firstSeenAt >=
  *    backoffUntil) being unstable: not yet running/idle, or stable for < central stable window;
  *  - errors with future target timestamps are clamped by resolveObservedSessionClock to failure
- *    at local now; they are never ignored.
+ *    at local now; they are never ignored;
+ *  - r5 R4-01: a persisted recovery watermark consumes settled old slow/error events under the
+ *    double condition (failureAt <= clearedFailureFloorAt AND firstSeenLocalAt <= recoveredAt);
+ *    reset() additionally reports the highest cleared failure timestamp so advanceObservationMemory
+ *    can persist the watermark symmetrically.
  */
-function deriveObservedHostFeedbackCore(sessions: readonly ObservedSessionSummary[] | null | undefined, now: number, entries?: Record<string, ObservedSessionMemoryEntry> | null): ObservedHostFeedback {
-  if (!Number.isFinite(now)) return healthyObservedFeedback();
+interface ObservedFoldResult {
+  feedback: ObservedHostFeedback;
+  /** Highest failure timestamp cleared by a half-open recovery reset() in this fold (null if none). */
+  clearedFailureFloorAt: number | null;
+}
+
+function deriveObservedHostFeedbackCore(
+  sessions: readonly ObservedSessionSummary[] | null | undefined,
+  now: number,
+  entries?: Record<string, ObservedSessionMemoryEntry> | null,
+  recovery?: HostRecoveryWatermark | null,
+): ObservedFoldResult {
+  if (!Number.isFinite(now)) return { feedback: healthyObservedFeedback(), clearedFailureFloorAt: null };
   let failures = 0;
   let latestFailureAt: number | null = null;
   let latestReason: string | null = null;
   let probing = false;
   let probeSessionId: string | undefined;
   let lastOutcome: ObservedHostFeedback["lastOutcome"] = "healthy";
+  let clearedFailureFloorAt: number | null = null;
   const durationFor = (count: number): number => HOST_BACKOFF_SCHEDULE_MS[Math.min(Math.max(1, count), HOST_BACKOFF_SCHEDULE_MS.length) - 1];
   const provisionalUntil = (): number | null => (failures > 0 && latestFailureAt !== null ? latestFailureAt + durationFor(failures) : null);
   const recordFailure = (at: number, reasonText: string): void => {
@@ -681,7 +762,20 @@ function deriveObservedHostFeedbackCore(sessions: readonly ObservedSessionSummar
       latestReason = reasonText;
     }
   };
+  // r5 R4-01: the ONLY consumption test for settled debts — both the failure watermark and the
+  // local first-sighting must precede the recovery, so same-millisecond new failures and
+  // brand-new sessions with lagging target clocks are never wrongly consumed.
+  const isConsumedByRecovery = (eventFailureAt: number, entryFirstSeenLocalAt?: number | null): boolean =>
+    recovery !== null
+    && recovery !== undefined
+    && Number.isFinite(recovery.recoveredAt)
+    && Number.isFinite(recovery.clearedFailureFloorAt)
+    && eventFailureAt <= recovery.clearedFailureFloorAt
+    && (entryFirstSeenLocalAt ?? eventFailureAt) <= recovery.recoveredAt;
   const reset = (): void => {
+    if (latestFailureAt !== null) {
+      clearedFailureFloorAt = Math.max(clearedFailureFloorAt ?? Number.NEGATIVE_INFINITY, latestFailureAt);
+    }
     failures = 0;
     latestFailureAt = null;
     latestReason = null;
@@ -691,11 +785,16 @@ function deriveObservedHostFeedbackCore(sessions: readonly ObservedSessionSummar
 
   for (const observed of orderedObservedSessions(sessions, now, entries)) {
     const { session, id, status, createdAt, failureAt, firstSeenAt, stableSince } = observed;
+    const entry = entries?.[id];
     if (status === "running" || status === "idle") {
-      const entry = entries?.[id];
       const slowStartAt = entry?.slowStartAt ?? null;
       const slowObservedAt = entry?.slowStartLastObservedAt ?? slowStartAt;
       if (slowObservedAt !== null && Number.isFinite(slowObservedAt)) {
+        // r5 R4-01: a settled slow debt stays consumed even after the recovery witness leaves or
+        // errors. It is skipped outright and can NEVER serve as a new healthy probe/reset().
+        if (isConsumedByRecovery(slowObservedAt, entry?.firstSeenLocalAt)) {
+          continue;
+        }
         // R3-01 (r4): unified state machine — a recorded slow-start fact is unconditionally one
         // failure event at its last local observation time, whether the session is running or
         // idle and no matter how much time has passed. The old 45s truncation let stacked
@@ -734,6 +833,10 @@ function deriveObservedHostFeedbackCore(sessions: readonly ObservedSessionSummar
       continue;
     }
     if (status === "error") {
+      // r5 R4-01: settled old errors stay consumed under the same double condition.
+      if (isConsumedByRecovery(failureAt, entry?.firstSeenLocalAt)) {
+        continue;
+      }
       // failureAt is already clamped by resolveObservedSessionClock (future updatedAt => now).
       recordFailure(failureAt, classifyObservedErrorReason(session.lastError));
       probing = false;
@@ -763,34 +866,40 @@ function deriveObservedHostFeedbackCore(sessions: readonly ObservedSessionSummar
     // `closed` or unknown states are neither success nor failure evidence.
   }
 
-  if (failures === 0 || latestFailureAt === null) return healthyObservedFeedback();
+  if (failures === 0 || latestFailureAt === null) return { feedback: healthyObservedFeedback(), clearedFailureFloorAt };
   // R2-02: one final computation from total failures and the latest failure timestamp.
   const backoffMs = HOST_BACKOFF_SCHEDULE_MS[Math.min(failures, HOST_BACKOFF_SCHEDULE_MS.length) - 1];
   const backoffUntil = latestFailureAt + backoffMs;
   if (now < backoffUntil) {
     return {
+      feedback: {
+        consecutiveDegradations: failures,
+        backoffMs,
+        backoffUntil,
+        reason: latestReason,
+        phase: "backing_off",
+        halfOpen: false,
+        probeInFlight: false,
+        lastFailureAt: latestFailureAt,
+        lastOutcome,
+      },
+      clearedFailureFloorAt,
+    };
+  }
+  return {
+    feedback: {
       consecutiveDegradations: failures,
       backoffMs,
       backoffUntil,
       reason: latestReason,
-      phase: "backing_off",
-      halfOpen: false,
-      probeInFlight: false,
+      phase: "half_open",
+      halfOpen: true,
+      probeInFlight: probing,
+      ...(probeSessionId !== undefined ? { probeSessionId } : {}),
       lastFailureAt: latestFailureAt,
       lastOutcome,
-    };
-  }
-  return {
-    consecutiveDegradations: failures,
-    backoffMs,
-    backoffUntil,
-    reason: latestReason,
-    phase: "half_open",
-    halfOpen: true,
-    probeInFlight: probing,
-    ...(probeSessionId !== undefined ? { probeSessionId } : {}),
-    lastFailureAt: latestFailureAt,
-    lastOutcome,
+    },
+    clearedFailureFloorAt,
   };
 }
 
@@ -805,6 +914,7 @@ export function deriveObservedHostFeedback(
   context?: ObservedFeedbackContext | HostObservationMemory | null,
 ): ObservedHostFeedback {
   let entries: Record<string, ObservedSessionMemoryEntry> | undefined;
+  let recovery: HostRecoveryWatermark | null = null;
   if (context && typeof context === "object") {
     const directMemory = "hosts" in context && !("observationMemory" in context);
     const memory = directMemory ? (context as HostObservationMemory) : (context as ObservedFeedbackContext).observationMemory;
@@ -813,9 +923,10 @@ export function deriveObservedHostFeedback(
       const reservations = directMemory ? null : ((context as ObservedFeedbackContext).reservations ?? null);
       const advanced = advanceObservationMemory(memory, [{ serverId, sessions }], now, reservations);
       entries = advanced.hosts[serverId] ?? {};
+      recovery = advanced.hostRecoveries?.[serverId] ?? null;
     }
   }
-  return deriveObservedHostFeedbackCore(sessions, now, entries);
+  return deriveObservedHostFeedbackCore(sessions, now, entries, recovery).feedback;
 }
 
 export const deriveHostFeedbackFromSessions = deriveObservedHostFeedback;
@@ -919,7 +1030,7 @@ function notAdmitted(evaluation: MutableEvaluation, state: ElasticState, reason:
 
 function evaluateHost(
   host: ElasticHostInput,
-  context: { now: number; taskWeight: TaskWeight; reservations?: readonly HostDispatchReservation[] | null; memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null },
+  context: { now: number; taskWeight: TaskWeight; reservations?: readonly HostDispatchReservation[] | null; memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null; recovery?: HostRecoveryWatermark | null },
 ): MutableEvaluation {
   const serverId = typeof host.serverId === "string" ? host.serverId : "";
   const label = typeof host.label === "string" && host.label.trim().length > 0 ? host.label : serverId;
@@ -979,7 +1090,7 @@ function evaluateHost(
   if (signal && signal.state === "paused") return notAdmitted(evaluation, "paused", "勿扰中");
 
   const sessions = Array.isArray(host.sessions) ? host.sessions : [];
-  const feedback = deriveObservedHostFeedbackCore(sessions, now, context.memoryEntries);
+  const feedback = deriveObservedHostFeedbackCore(sessions, now, context.memoryEntries, context.recovery ?? null).feedback;
 
   // Feedback backoff lock derived from real observed sessions is a hard gate.
   if (feedback.phase === "backing_off" && feedback.backoffUntil !== null) {
@@ -1111,6 +1222,7 @@ export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticSch
       taskWeight,
       reservations,
       memoryEntries: workingMemory ? workingMemory.hosts[host.serverId] ?? {} : undefined,
+      recovery: workingMemory ? workingMemory.hostRecoveries?.[host.serverId] ?? null : null,
     }),
   );
 

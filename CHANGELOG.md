@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 派单 240-CHO-p1 r5 / R123 r5 根治 R4-01：对称持久化半开恢复水位线，恢复见证移出/自身报错后旧账绝不复活（基于 `84eba40` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
+
+- **R4-01（`server/elastic-scheduler.ts`）**：`HostObservationMemory` 新增可选 `hostRecoveries?: Record<string,{recoveredAt,clearedFailureFloorAt}>`（未传/空按无恢复记录，向后兼容既有纯函数调用）。折叠核心 `reset()` 除清空局部变量外记录本次清除的最高失败水位线 `clearedFailureFloorAt=max(旧值,latestFailureAt)` 并随折叠结果返回；核心接收该主机已持久化 `recovery`，按唯一双条件 `isConsumedByRecovery`（`eventFailureAt<=clearedFailureFloorAt` 且 `(entryFirstSeenLocalAt??eventFailureAt)<=recoveredAt`）消费已结清的旧慢启动事实与旧 error（命中不再 `recordFailure` 直接 continue，旧慢会话仍绝不当新健康试探/触发 reset()）；同毫秒新失败与目标时钟大幅落后的全新失败绝不误消费，持续 `initializing>15s`（失败时间为 now>水位线）不受影响。
+- **纯函数推进与有界淘汰（`advanceObservationMemory`）**：更新完每台主机 entries（含 reservation 锚点）后，对每个输入 serverId 用更新后 entries+既有 prevRecovery 跑折叠核心检查；触发恢复则不可变写入 `recoveredAt=max(prev,now)`、`clearedFailureFloorAt=max(prev,本次)`，否则原样保留既有记录（新对象，零原地变异）；`maxHosts=64` 淘汰最久未见主机时同步清理其 `hostRecoveries`，保留主机即使见证移出/entries 暂空仍保留水位线（受同一主机 TTL/64 上限约束）。`cloneHostObservationMemory` 同步深拷贝水位线。
+- **接线核查**：`deriveObservedHostFeedback` 从 `advanced.hostRecoveries?.[serverId]` 取水位线传入折叠核心；`evaluateElasticSchedule`/`evaluateHost` 同样传入；`HostLoadService` 每次扫描/只读查询/`tryClaimDispatch` 经 `observationMemory` 全链路携带，`getObservationMemory()` 克隆副本含 `hostRecoveries`（`server/host-load.ts` 零改动）。
+- **测试**：新增 `tests/r123-r5-review.test.mjs` 7 项（对抗 A 见证自身报错仅计 1 次 45s、B 见证归档移出保持 healthy/open 且后续新 error 45s、C 旧 error+慢启动见证移出均不复活、D 恢复后新慢启动记新账 45s、E 同毫秒新失败/落后 100s 时钟全新失败双条件不误消费、F 纯度深冻结+64 主机同步淘汰、服务端到端）在 `84eba40` 红基线 **7/7 失败 exit 1**（`logs/r5-red-baseline.log`）；修复后 r5 7/7、r4 6/6、r3 11/11、r2 20/20 定向 **44/44 绿**（`logs/r5-green-targeted-final.log`）。完整 `npm test` 与五项门禁全绿见 `logs/r5-final-npm-test.log`、`logs/r5-final-gates.log`；详版报告 `artifacts/work-240-cho-r123/report-240-CHO-r123-r5.md`。
+
 ### 派单 240-CHO-p1 r4 / R123 r4 止损收口：慢启动与错误退避统一状态机（删 45s 截断）+ 主控时钟回拨单调性 + Node 测试基线文档口径（基于 `4e837cb` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
 
 - **R3-01（`server/elastic-scheduler.ts`）**：删除 running/idle 慢启动分支的 `now < slowObservedAt + HOST_BACKOFF_BASE_MS` 45s 截断判断。只要缓存存在有限 `slowObservedAt = slowStartLastObservedAt ?? slowStartAt`，无论经过多久、running 或 idle，一律无条件记为发生在该观测时刻的一次失败（`上次启动Ns`，耗时取 `slowStartDurationMs ?? max(0, now-createdAt)`），曾慢启动会话绝不进入半开试探/恢复 `reset()` 分支。统一语义：单慢启动 45s、双慢启动 90s、旧 error+慢启动 90s、更多叠加 180s/300s，`now<backoffUntil` 一律 `backing_off` 拒派；到期 `half_open`（`admitted=true`）放 1 个全新未慢启动试探；新健康试探稳定满 `HOST_PROBE_STABLE_WINDOW_MS=5000` 才 `reset()` 恢复 `healthy/open`（自身 45s 节拍仍生效），恢复后创建的新失败从 `failures=1`（45s）重计。根治 r3 修复引入的“叠加档满 45s 提前抹掉整个退避”阻断（R3-01）。
