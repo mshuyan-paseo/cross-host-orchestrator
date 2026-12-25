@@ -91,7 +91,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
     ? "远程会话优先直接调用本插件 `archive_remote_agent`（传 `serverId` 与 `agentId`；运行中/初始化中默认拒绝，确认不再需要时传 `allowRunning: true`；已归档幂等返回；禁止归档主控自身）；未挂载该工具时回退：会话本机用 `archive_agent`、远程在目标主机执行 `paseo archive <agentId>`（会话仍在运行且确认不再需要时才加 `--force`）。"
     : "会话本机用 `archive_agent`、远程在目标主机执行 `paseo archive <agentId>`（会话仍在运行且确认不再需要时才加 `--force`）。";
   const workspaceArchiveHow = includeArchiveRemoteWorkspaceTool
-    ? "远程工作区优先直接调用本插件 `archive_remote_workspace`（传 `serverId` 与 `workspaceId`，默认 `force: false`；工具会全分页实时核查活跃会话数，>0 一律拒绝且 `force` 不可绕过；worktree 有未提交改动等 warnings 阻断时如实回报，绝不擅自改用 `force: true` 重试）；未挂载该工具时回退：工作区本机用 `archive_workspace`、远程在目标主机执行 `paseo workspace archive <workspaceId>`（默认不加 `--force`）。"
+    ? "远程工作区优先直接调用本插件 `archive_remote_workspace`(传 `serverId`、`workspaceId`；不接受 `force`，始终以 `force: false` 非强制调用；宿主在归档时还会再次核查运行中会话；2次核查非原子有窗口:初查后新建空闲会话仍可能被归档；报错如实回报，绝不自动重试；强制由用户在 Paseo 界面自行决定)；未挂载该工具时回退：工作区本机用 `archive_workspace`、远程在目标主机执行 `paseo workspace archive <workspaceId>`（默认不加 `--force`）。"
     : "工作区本机用 `archive_workspace`、远程在目标主机执行 `paseo workspace archive <workspaceId>`（默认不加 `--force`）。";
   return `# 角色与边界
 你是「跨主机统筹主控」，负责理解目标、全局规划、任务分派、根因诊断、验收交付。

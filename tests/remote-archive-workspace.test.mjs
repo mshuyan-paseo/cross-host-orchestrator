@@ -7,8 +7,10 @@ import { createArchiveRemoteWorkspaceTool } from "../server/remote-archive-tools
  * Paseo 0.22.1 SDK. The tool MUST page the full active-agent listing
  * (filter: { workspaceId, includeArchived: false, includeBackground: true }) and refuse
  * fail-closed on any truncation, repeated cursor, timeout or request error; any active
- * session forces refusal regardless of force; worktree warnings block without an
- * automatic force retry; force:true is passed through only when the caller opts in.
+ * session forces refusal. Dispatch 240-L: the tool no longer accepts `force` at all and
+ * always calls the host with `force: false`, so the host performs its own archive-time
+ * re-check; blocking warnings/errors are reported honestly without any automatic retry,
+ * and the user decides in the Paseo UI whether to force.
  */
 
 const BUDGET_MS = 50;
@@ -170,7 +172,7 @@ test("remote zero-active archive uses the remote API and disposes exactly once",
   assert.equal(local.state.disposed, 0);
 });
 
-// ---- active-session refusal (force can never bypass) ----
+// ---- active-session refusal ----
 
 test("any active session forces refusal with the id/title/status list", async () => {
   const local = makeApi({ pages: [page([agentEntry("a-1", { status: "running", title: "在跑任务" }), agentEntry("a-2")])] });
@@ -187,13 +189,16 @@ test("any active session forces refusal with the id/title/status list", async ()
   assert.equal(local.state.archiveCalls.length, 0);
 });
 
-test("force true cannot bypass the active-session refusal", async () => {
-  const local = makeApi({ pages: [page([agentEntry("a-1", { status: "running" })])] });
-  const { context } = makeContext({ local });
-  const result = await makeTool().execute({ workspaceId: "ws-target", force: true }, context);
-  assert.equal(result.isError, true);
-  assert.match(result.text, /force/);
-  assert.equal(local.state.archiveCalls.length, 0, "force must never bypass the zero-active guard");
+test("force is rejected by the strict input schema: no forced archive is offered", () => {
+  const tool = makeTool();
+  assert.equal(tool.input.safeParse({ workspaceId: "ws-target" }).success, true);
+  for (const value of [true, false, "true", 1]) {
+    assert.equal(
+      tool.input.safeParse({ workspaceId: "ws-target", force: value }).success,
+      false,
+      `force=${JSON.stringify(value)} must be rejected by the strict schema`,
+    );
+  }
 });
 
 test("an active session on the second page is still found and refused", async () => {
@@ -287,28 +292,48 @@ test("worktree warnings block the archive and are reported in full without a for
   assert.deepEqual(result.structuredContent.warnings, warnings);
   assert.equal(result.structuredContent.archivedAt, null);
   assert.deepEqual(local.state.archiveCalls, [{ id: "ws-target", options: { force: false } }], "exactly one call, never an automatic force retry");
+  assert.equal(result.structuredContent.forced, false);
+  assert.match(result.text, /用户/, "the blocked result tells the controller that the user decides");
+  assert.match(result.text, /界面/, "the user decision happens in the Paseo UI");
+  assert.doesNotMatch(result.text, /force: true|严禁自动改用/, "the tool no longer offers or discusses a force parameter");
 });
 
-test("force true is passed through explicitly when the caller opts in", async () => {
+test("a raw force:true handed directly to execute cannot force: one host call with force:false, reported as forced:false", async () => {
   const local = makeApi();
   const { context } = makeContext({ local });
   const result = await makeTool().execute({ workspaceId: "ws-target", force: true }, context);
   assert.equal(result.isError, undefined);
-  assert.equal(result.structuredContent.forced, true);
-  assert.deepEqual(local.state.archiveCalls, [{ id: "ws-target", options: { force: true } }]);
+  assert.equal(result.structuredContent.ok, true);
+  assert.equal(result.structuredContent.forced, false);
+  assert.deepEqual(local.state.archiveCalls, [{ id: "ws-target", options: { force: false } }]);
 });
 
-test("force true with warnings still reports failure without retrying", async () => {
-  const warnings = [{ message: "仍有插件警告" }];
+test("a session that starts running in the window is refused by the host at archive time and reported honestly without retrying", async () => {
+  const warnings = [{ code: "agents.running", params: { count: 1 }, message: "1 agent is still running and will be stopped." }];
   const local = makeApi({
-    archiveImpl: async () => ({ requestId: "r", workspaceId: "ws-target", archivedAt: null, error: null, warnings }),
+    archiveImpl: async () => ({
+      requestId: "r",
+      workspaceId: "ws-target",
+      archivedAt: null,
+      error: "1 agent is still running and will be stopped.",
+      warnings,
+    }),
   });
   const { context } = makeContext({ local });
-  const result = await makeTool().execute({ workspaceId: "ws-target", force: true }, context);
+  const result = await makeTool().execute({ workspaceId: "ws-target" }, context);
   assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.ok, false);
+  assert.equal(result.structuredContent.archivedAt, null);
+  assert.equal(result.structuredContent.forced, false);
+  assert.equal(result.structuredContent.error, "1 agent is still running and will be stopped.");
   assert.deepEqual(result.structuredContent.warnings, warnings);
-  assert.equal(local.state.archiveCalls.length, 1, "no second call after a blocked force archive");
-  assert.deepEqual(local.state.archiveCalls[0].options, { force: true });
+  assert.match(result.text, /1 agent is still running and will be stopped\./);
+  assert.match(result.text, /宿主/);
+  assert.match(result.text, /用户/);
+  assert.match(result.text, /界面/);
+  assert.doesNotMatch(result.text, /force: true|严禁自动改用/);
+  assert.deepEqual(local.state.archiveCalls, [{ id: "ws-target", options: { force: false } }], "the host re-check refused; the tool never retries and never forces");
+  assert.equal(local.state.listCursors.length, 1, "the pre-check saw zero active sessions; the refusal came from the host at archive time");
 });
 
 test("a missing workspace (refresh null) reports clearly and never archives", async () => {
@@ -518,24 +543,33 @@ test("agents.list errors are sanitized before reaching the caller", async () => 
 
 // ---- schema and description ----
 
-test("the input schema is strict and defaults force to false", () => {
+test("the input schema is strict and rejects force: only serverId and workspaceId are accepted", () => {
   const tool = makeTool();
   const parsed = tool.input.safeParse({ workspaceId: " ws-target " });
   assert.equal(parsed.success, true);
   assert.equal(parsed.data.workspaceId, "ws-target");
-  assert.equal(parsed.data.force, undefined);
+  assert.equal("force" in parsed.data, false);
+  assert.equal("forced" in parsed.data, false);
+  assert.equal(tool.input.safeParse({ workspaceId: "ws-target", serverId: " srv-remote " }).success, true);
   assert.equal(tool.input.safeParse({ workspaceId: "x", bogus: true }).success, false);
   assert.equal(tool.input.safeParse({}).success, false);
   assert.equal(tool.input.safeParse({ workspaceId: "   " }).success, false);
   assert.equal(tool.input.safeParse({ workspaceId: "x", force: "yes" }).success, false);
-  assert.equal(tool.input.safeParse({ workspaceId: "x", force: true }).success, true);
+  assert.equal(tool.input.safeParse({ workspaceId: "x", force: true }).success, false);
+  assert.equal(tool.input.safeParse({ workspaceId: "x", force: false }).success, false);
 });
 
-test("the tool description states the zero-active guard and the 25s default budget", () => {
+test("the tool description states the zero-active guard, fixed non-forced host re-check, user decision and the 25s default budget", () => {
   const tool = makeTool();
   assert.match(tool.description, /活跃会话/);
   assert.match(tool.description, /25/);
-  assert.match(tool.description, /force/);
+  assert.match(tool.description, /不接受\s*`?force`?|不支持强制|不再支持强制/, "the description says force is not an input");
+  assert.match(tool.description, /force:\s*false|非强制/, "the description says the host call is always non-forced");
+  assert.match(tool.description, /宿主/, "the description documents the host's own archive-time re-check");
+  assert.match(tool.description, /用户.*(?:界面|自行决定)|界面.*决定/, "the description leaves any force decision to the user in the UI");
+  assert.match(tool.description, /非原子|窗口/, "the description honestly states the remaining non-atomic window instead of claiming atomicity");
+  assert.doesNotMatch(tool.description, /默认\s*`?force:\s*false`?/);
+  assert.doesNotMatch(tool.description, /显式传入时透传|仅在调用方显式传入/);
   assert.match(tool.description, /missing_or_archived/, "CHO-02: description explains the honest structured not-active result");
   assert.match(tool.description, /无法区分/, "CHO-02: description no longer promises a distinguishable already-archived success");
   assert.doesNotMatch(tool.description, /已归档均清晰回报|已归档幂等/);

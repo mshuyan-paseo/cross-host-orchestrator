@@ -224,7 +224,7 @@ function createHarness(opts = {}) {
         if (index !== -1) hooks.splice(index, 1);
       };
     },
-    getSettings: () => values,
+    ...(opts.getSettings ? { getSettings: opts.getSettings } : { getSettings: () => values }),
     now: clock.now,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
@@ -1915,5 +1915,91 @@ test("G1-CHO-04: handle.refresh() returning { agent: null } fails closed and rec
   harness.clock.advance(0);
   await flush();
   assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "delivers once refresh returns a real root snapshot");
+  harness.delivery.dispose();
+});
+
+// ---- Dispatch 240-L: delivery is enabled only when settings are ready (null = loading/invalid) ----
+
+test("240-L readiness: null settings never arm a timer or interrupt overdue items and tool gaps, while registration/attach still happens; ready applies immediately", async () => {
+  let current = null;
+  const harness = createHarness({ getSettings: () => current });
+  const controller = await runningController(harness, "agent-1");
+  assert.equal(controller.counters.queueSubscribe, 1, "registration and subscription attach are lifecycle facts, independent of readiness");
+  assert.equal(controller.counters.timelineSubscribe, 1);
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  harness.clock.advance(200000);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(harness.clock.pending(), 0, "not-ready settings arm no delivery timer");
+  assert.equal(harness.promoteCalls.length, 0, "an overdue item plus a tool gap never interrupts while settings are not ready");
+  assert.equal(controller.listeners().queue, 1, "subscriptions stay attached while not ready");
+  assert.equal(controller.listeners().timeline, 1);
+  current = { notificationDeliveryEnabled: true, notificationForceWaitSeconds: 120 };
+  harness.delivery.settingsChanged();
+  await flush();
+  assert.ok(harness.clock.pending() > 0, "becoming ready recomputes and arms the deadline immediately");
+  harness.clock.advance(0);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"], "the past-due item interrupts as soon as real settings are applied");
+  harness.delivery.dispose();
+});
+
+test("240-L readiness: a ready 3600s wait is measured from enqueuedAt and does not interrupt at 120s", async () => {
+  let current = null;
+  const harness = createHarness({ getSettings: () => current });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("long", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  current = { notificationDeliveryEnabled: true, notificationForceWaitSeconds: 3600 };
+  harness.delivery.settingsChanged();
+  await flush();
+  harness.clock.advance(120000);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "the 120s schema default must not fire when the saved wait is 3600s");
+  harness.clock.advance(3600000 - 120000 - 1);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "still not due one millisecond before enqueuedAt + 3600s");
+  harness.clock.advance(1);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["long"]);
+  assert.equal(harness.promoteCalls[0].at, 3600000, "forced exactly at enqueuedAt + 3600s");
+  harness.delivery.dispose();
+});
+
+test("240-L readiness: ready but delivery disabled never arms a timer or interrupts overdue items/tool gaps, while registration/attach continues", async () => {
+  let current = { notificationDeliveryEnabled: false, notificationForceWaitSeconds: 30 };
+  const harness = createHarness({ getSettings: () => current });
+  const controller = await runningController(harness, "agent-1");
+  assert.equal(controller.counters.queueSubscribe, 1);
+  assert.equal(controller.counters.timelineSubscribe, 1);
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  harness.clock.advance(200000);
+  controller.emitTimeline(toolGap());
+  await flush();
+  assert.equal(harness.clock.pending(), 0);
+  assert.equal(harness.promoteCalls.length, 0, "a saved disabled switch is respected even for an overdue item");
+  harness.delivery.dispose();
+});
+
+test("240-L readiness: a ready switch saved before disable-to-enable still recomputes correctly (null -> disabled -> enabled)", async () => {
+  let current = null;
+  const harness = createHarness({ getSettings: () => current });
+  const controller = await runningController(harness, "agent-1");
+  controller.emitQueue({ held: false, items: [qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() })] });
+  await flush();
+  current = { notificationDeliveryEnabled: false, notificationForceWaitSeconds: 30 };
+  harness.delivery.settingsChanged();
+  await flush();
+  harness.clock.advance(200000);
+  await flush();
+  assert.equal(harness.promoteCalls.length, 0, "ready+disabled from a not-ready start never interrupts");
+  current = { notificationDeliveryEnabled: true, notificationForceWaitSeconds: 30 };
+  harness.delivery.settingsChanged();
+  await flush();
+  harness.clock.advance(0);
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["a"]);
   harness.delivery.dispose();
 });

@@ -81,7 +81,14 @@ type TimerHandle = unknown;
 
 export interface NotificationDeliveryDeps {
   addHook: PluginLifecycleRegistration["addHook"];
-  getSettings: () => CrossHostOrchestratorSettingsValues;
+  /**
+   * Dispatch 240-L: the saved settings ONLY while the plugin's settings state is `ready`.
+   * `null` while the initial read is pending or the state is `invalid` (broken/rejected):
+   * delivery then stays disabled instead of falling back to the schema defaults
+   * ("enabled, 120s"), which could override a user's saved off switch or longer wait.
+   * Registration/running/attach remain lifecycle facts and are never gated by this.
+   */
+  getSettings: () => CrossHostOrchestratorSettingsValues | null;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
   setTimer?: (callback: () => void, ms: number) => TimerHandle;
@@ -219,8 +226,9 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   const hookRemovers: Array<() => void> = [];
   let disposed = false;
 
-  const enabled = () => deps.getSettings().notificationDeliveryEnabled === true;
-  const forceWaitMs = () => deps.getSettings().notificationForceWaitSeconds * 1000;
+  const enabled = () => deps.getSettings()?.notificationDeliveryEnabled === true;
+  // Only consulted after enabled() confirmed a non-null ready configuration.
+  const forceWaitMs = () => (deps.getSettings()?.notificationForceWaitSeconds ?? Number.POSITIVE_INFINITY) * 1000;
   const busy = (state: ControllerState) => state.inFlight !== null || state.retryTimer !== null;
   const log = deps.log ?? ((line: string) => process.stdout.write(`${line}\n`));
   const logError = deps.logError ?? ((line: string) => process.stderr.write(`${line}\n`));

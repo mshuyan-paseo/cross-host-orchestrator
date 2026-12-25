@@ -32,7 +32,10 @@ export default function contribute(server: PluginServerContext) {
 
   const notificationDelivery = createNotificationDelivery({
     addHook: (name, handler) => server.addHook(name, handler),
-    getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
+    // Dispatch 240-L: delivery is enabled ONLY once the saved settings are authoritative.
+    // Loading/invalid never falls back to schema defaults ("enabled, 120s"); registration,
+    // running and attach still happen through the lifecycle hooks below.
+    getSettings: () => (state.status === "ready" ? state.values : null),
   });
 
   const unsubscribe = settings.subscribe((next) => {
@@ -49,6 +52,12 @@ export default function contribute(server: PluginServerContext) {
     (initial) => {
       if (!seenSubscribeUpdate && !disposed) {
         updateState(initial);
+        // Dispatch 240-L: a controller registered while the read was pending (e.g. a
+        // hot-reloaded turn.before) must pick up the real saved settings immediately; a
+        // ready value applies the saved off switch/wait, anything else stays disabled.
+        if (initial.status === "ready") {
+          notificationDelivery.settingsChanged();
+        }
       }
     },
     (err) => {

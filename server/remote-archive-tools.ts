@@ -16,7 +16,7 @@ import { sanitizeArchiveWarning, sanitizeErrorText } from "./sanitize.ts";
  * Native cross-host soft-archive tools (dispatch 106-B).
  *
  * Paseo's built-in MCP `archive_agent` / `archive_workspace` only act on the local host.
- * The public Paseo 0.22.2 SDK (`context.paseo.hosts.client(serverId)`) DOES expose
+ * The public Paseo 0.22.4 SDK (`context.paseo.hosts.client(serverId)`) exposes
  * `agents.ref(id).refresh()/archive()` and `workspaces.ref(id).refresh()` /
  * `workspaces.archive(id, { force })`, so these tools archive remote sessions/workspaces
  * natively — replacing the measured double-failure workaround where a remote executor
@@ -25,6 +25,13 @@ import { sanitizeArchiveWarning, sanitizeErrorText } from "./sanitize.ts";
  *
  * Single public contract: `cancelAgent` lives only on the internal DaemonClientCore, NOT
  * on the public PaseoApi, so it is never used here. Soft archive only — never hard delete.
+ * Dispatch 240-L: session archive resolves the caller's id/prefix/title to the canonical
+ * `agent.id` first and uses that id for the post-resolution self guard, the archive call and
+ * every report; an archive error (never cancellation/timeout) is reconciled by exactly one
+ * authoritative refresh within the remaining budget and never by retrying the archive.
+ * Workspace archive no longer accepts `force`: it always calls the host with `force: false`
+ * so the host re-checks at archive time; blocking results are reported for the user to decide.
+ *
  * Every call shares ONE budget (default 25s, strictly below the host's 30s RPC cap),
  * consumes the official `context.signal` cancellation channel, and releases the remote
  * client in a finally (exactly once, including a client that answers after the deadline).
@@ -184,9 +191,13 @@ async function listActiveAgentsFailClosed(
   };
 }
 
+const SELF_ARCHIVE_REFUSAL =
+  "禁止归档主控自身会话（自归档会中断当前任务且无法回报结果）。请只归档本任务派出的执行会话；本会话的回收由上层主控或用户处理。";
+
 /**
  * Soft-archive one agent on the local or a registered online remote host through the
- * public SDK. Guards: never self-archive the calling controller; idempotent on an
+ * public SDK. Guards: never self-archive the calling controller (checked on the raw exact
+ * id before any request AND again on the canonical id returned by refresh); idempotent on an
  * already-archived agent; running/initializing refused unless allowRunning:true.
  */
 export function createArchiveRemoteAgentTool({ timeoutMs = defaultArchiveTimeoutMs }: RemoteArchiveToolOptions = {}) {
@@ -194,7 +205,7 @@ export function createArchiveRemoteAgentTool({ timeoutMs = defaultArchiveTimeout
     name: "archive_remote_agent",
     title: "软归档本机或远端执行会话",
     description:
-      "软归档本机或指定在线远端主机上的一个执行会话（仅软删除、绝不硬删，历史记录保留；服务端自动取消在途回合）。省略 serverId 作用于本机；传 serverId 须为已登记且在线的远端主机。先 refresh 核查目标：已归档幂等返回；状态为 running/initializing 时默认拒绝，确认该会话不再需要后传 allowRunning: true；禁止归档主控自身会话。会话不存在、主机未登记或离线均返回清晰中文错误。整次调用共享一个时间预算（默认 25 秒，严格低于宿主 30 秒 RPC 上限），超时或宿主取消即止并释放远端连接。",
+      "软归档本机或指定在线远端主机上的一个执行会话（仅软删除、绝不硬删，历史记录保留；服务端自动取消在途回合）。省略 serverId 作用于本机；传 serverId 须为已登记且在线的远端主机。输入 agentId 可为完整 id、唯一短前缀或唯一标题：先 refresh 由宿主解析为规范完整 id，之后的自归档判定、归档调用与全部回报一律使用该规范 id（绝不用原始输入归档或回报）。已归档幂等返回；状态为 running/initializing 时默认拒绝，确认该会话不再需要后传 allowRunning: true；解析后的规范 id 若为主控自身一律拒绝归档。上游限制：状态检查与归档之间仍有时间窗口，公开 SDK 没有条件归档接口，无法保证原子性。归档调用抛出非取消、非超时的错误时，在剩余预算内 refresh 复查一次：若 archivedAt 已写入则按成功返回，并附经脱敏的 hostWarning（说明宿主清理阶段报过错、进程是否残留未经核实）；未写入或无法读取时仍报失败并保留原始错误。绝不自动重试归档。会话不存在、主机未登记或离线均返回清晰中文错误。整次调用共享一个时间预算（默认 25 秒，严格低于宿主 30 秒 RPC 上限），超时或宿主取消即止并释放远端连接。",
     input: z.object({
       serverId: z.string().trim().min(1).optional(),
       agentId: z.string().trim().min(1),
@@ -205,20 +216,24 @@ export function createArchiveRemoteAgentTool({ timeoutMs = defaultArchiveTimeout
         // Fail-closed self guard: archiving the calling controller would cut off its own
         // turn and report path. Checked before any request to the target.
         if (isSelf && input.agentId === context.agent.id) {
-          return {
-            isError: true,
-            text: "禁止归档主控自身会话（自归档会中断当前任务且无法回报结果）。请只归档本任务派出的执行会话；本会话的回收由上层主控或用户处理。",
-          };
+          return { isError: true, text: SELF_ARCHIVE_REFUSAL };
         }
-        const handle = targetApi.agents.ref(input.agentId);
-        const refetched: AgentRefetchLike = await deadline.race(handle.refresh());
-        if (!refetched) {
+        const resolutionHandle = targetApi.agents.ref(input.agentId);
+        const refetched: AgentRefetchLike = await deadline.race(resolutionHandle.refresh());
+        if (!refetched?.agent) {
           return {
             isError: true,
             text: `目标会话 "${input.agentId}" 在主机 "${hostLabel}" (${resolvedServerId}) 上不存在或已被删除。请用 list_agents 核对 agentId，不要猜测。`,
           };
         }
         const agent = refetched.agent;
+        // The host resolves a full id, a unique short prefix or a unique title in refresh().
+        // Everything after resolution is keyed by the authoritative canonical id returned there:
+        // a raw prefix/title can never bypass the self guard and can never address archive().
+        const canonicalAgentId = agent.id;
+        if (isSelf && canonicalAgentId === context.agent.id) {
+          return { isError: true, text: SELF_ARCHIVE_REFUSAL };
+        }
         if (agent.archivedAt != null) {
           const payload = {
             ok: true,
@@ -226,26 +241,76 @@ export function createArchiveRemoteAgentTool({ timeoutMs = defaultArchiveTimeout
             archivedAt: agent.archivedAt,
             serverId: resolvedServerId,
             hostLabel,
-            agentId: input.agentId,
+            agentId: canonicalAgentId,
           };
           return { text: JSON.stringify(payload, null, 2), structuredContent: payload };
         }
         if ((agent.status === "running" || agent.status === "initializing") && input.allowRunning !== true) {
           return {
             isError: true,
-            text: `目标会话 "${input.agentId}" 当前状态为 ${agent.status}，默认拒绝归档以免中断在途任务。确认该会话不再需要后，传 allowRunning: true 重试。`,
+            text: `目标会话 "${canonicalAgentId}" 当前状态为 ${agent.status}，默认拒绝归档以免中断在途任务。确认该会话不再需要后，传 allowRunning: true 重试。`,
           };
         }
+        // Paseo 0.22.4 agents.ref(id) binds the id on the handle; archiveAgentForClient does
+        // not resolve prefixes/titles. Reuse the resolving handle only when it already is canonical.
+        const handle = canonicalAgentId === input.agentId ? resolutionHandle : targetApi.agents.ref(canonicalAgentId);
         // Soft archive only: the public SDK archive() cancels any in-flight turn server-side
         // and keeps the history. Never a hard delete (kill_agent / agent delete).
-        const archived = await deadline.race(handle.archive());
+        let archived: Awaited<ReturnType<typeof handle.archive>>;
+        try {
+          archived = await deadline.race(handle.archive());
+        } catch (archiveError) {
+          // Cancellation and budget exhaustion keep their own contract: no reconciliation.
+          if (archiveError instanceof QueryCancelled || archiveError instanceof QueryDeadlineExceeded) throw archiveError;
+          const originalError = sanitizeErrorText(archiveError);
+          // Host order (agent-manager 0.22.4): archivedAt is persisted BEFORE closeAgentRuntime.
+          // A cleanup-stage throw can therefore leave the archive committed. Ask the authority
+          // exactly once within the remaining shared budget; never retry archive() itself.
+          let rechecked: AgentRefetchLike;
+          try {
+            rechecked = await deadline.race(handle.refresh());
+          } catch (recheckError) {
+            if (recheckError instanceof QueryCancelled) throw recheckError;
+            const recheckNote =
+              recheckError instanceof QueryDeadlineExceeded
+                ? "复查在剩余预算内未返回"
+                : `复查失败：${sanitizeErrorText(recheckError)}`;
+            return {
+              isError: true,
+              text: `归档会话 "${canonicalAgentId}" 失败：${originalError}。随后${recheckNote}，无法确认 archivedAt 是否已写入，归档结果未知；未自动重试归档，请先用 list_agents 或 get_agent_status 核实后再决定是否重试。`,
+            };
+          }
+          const recheckedAgent = rechecked?.agent;
+          const persistedArchivedAt = recheckedAgent?.archivedAt;
+          if (typeof persistedArchivedAt !== "string" || persistedArchivedAt.length === 0) {
+            const stateNote = recheckedAgent
+              ? "复查显示 archivedAt 尚未写入，归档未生效"
+              : "复查未能读到会话快照，无法确认 archivedAt 是否已写入";
+            return {
+              isError: true,
+              text: `归档会话 "${canonicalAgentId}" 失败：${originalError}。${stateNote}；未自动重试归档，请先用 list_agents 或 get_agent_status 核实后再决定是否重试。`,
+            };
+          }
+          const hostWarning = `宿主在归档后的清理阶段报错：${originalError}。随后复查确认 archivedAt 已写入，归档已生效；工具没有自动重试归档。进程是否仍有残留未经核实，请在目标主机上按需确认。`;
+          const payload = {
+            ok: true,
+            alreadyArchived: false,
+            archivedAt: persistedArchivedAt,
+            serverId: resolvedServerId,
+            hostLabel,
+            agentId: canonicalAgentId,
+            previousStatus: agent.status,
+            hostWarning,
+          };
+          return { text: JSON.stringify(payload, null, 2), structuredContent: payload };
+        }
         const payload = {
           ok: true,
           alreadyArchived: false,
           archivedAt: archived.archivedAt,
           serverId: resolvedServerId,
           hostLabel,
-          agentId: input.agentId,
+          agentId: canonicalAgentId,
           previousStatus: agent.status,
         };
         return { text: JSON.stringify(payload, null, 2), structuredContent: payload };
@@ -257,19 +322,20 @@ export function createArchiveRemoteAgentTool({ timeoutMs = defaultArchiveTimeout
 /**
  * Soft-archive one workspace on the local or a registered online remote host through the
  * public SDK. The full active-agent listing is checked first (fail-closed on any anomaly);
- * any active session forces refusal regardless of force; warnings/error block without an
- * automatic force retry; force:true is passed through only when the caller opts in.
+ * any active session is refused before calling the host. The tool accepts no `force` input
+ * and always calls `workspaces.archive(id, { force: false })`, so the host performs its own
+ * archive-time re-check; blocking warnings/errors are returned honestly with no automatic
+ * retry, and any force decision belongs to the user in the Paseo UI.
  */
 export function createArchiveRemoteWorkspaceTool({ timeoutMs = defaultArchiveTimeoutMs }: RemoteArchiveToolOptions = {}) {
   return defineAgentTool({
     name: "archive_remote_workspace",
     title: "软归档本机或远端工作区",
     description:
-      "软归档本机或指定在线远端主机上的一个工作区（仅软删除，local 隔离不删本地磁盘目录）。归档前先全分页实时核查该工作区活跃会话数（includeArchived: false、includeBackground: true）：活跃会话数 > 0 一律拒绝并附会话清单，无论 force 为何值均不可绕过；任何分页截断、重复游标、超时或请求报错一律 fail-closed 放弃归档。默认 force: false：worktree 有未提交改动等 warnings 阻断或返回 error 时如实回报完整结构化结果，绝不自动改用 force: true 重试；force: true 仅在调用方显式传入时透传。真实 Paseo 0.22.4 公开 SDK 的 workspaces.ref().refresh() 只查活跃工作区列表：返回空表示目标不在活跃列表（不存在或已被归档，两者无法区分），工具以 ok:false / reason:missing_or_archived 的结构化错误清晰回报，绝不误报已归档成功、也不自动重发归档。整次调用共享一个时间预算（默认 25 秒，严格低于宿主 30 秒 RPC 上限），超时或宿主取消即止并释放远端连接。",
+      "软归档本机或指定在线远端主机上的一个工作区（仅软删除，local 隔离不删本地磁盘目录）。本工具不接受 `force` 参数，始终以 `force: false`（非强制）调用宿主，不提供强制归档。归档前先全分页实时核查该工作区活跃会话数（includeArchived: false、includeBackground: true）：活跃会话数 > 0 一律拒绝并附会话清单；任何分页截断、重复游标、超时或请求报错一律 fail-closed 放弃归档。宿主在真正归档时还会自行复核：运行中会话（lifecycle 为 running、有在途回合或待认领回合）、Paseo 管理 worktree 的未提交改动、受管非空目录以及检查本身失败等都会阻断；初查之后才出现的运行中会话即由宿主在此拦下，工具把宿主的 warnings/error 脱敏后如实返回完整结构化结果，绝不自动重试，也绝不强制。两道核查并非原子、之间仍有窗口：初查通过后新出现且宿主复核时已空闲的会话不会触发运行中检查，会随工作区一起被归档；宿主复核通过后到实际回收之间新启动的运行中会话也不保证拦住，本工具不宣称原子性。如确有阻断、确需强制归档，只能由用户在 Paseo 界面自行决定，本工具不提供强制路径，也不自动改用强制重试。真实 Paseo 0.22.4 公开 SDK 的 workspaces.ref().refresh() 只查活跃工作区列表：返回空表示目标不在活跃列表（不存在或已被归档，两者无法区分），工具以 ok:false / reason:missing_or_archived 的结构化错误清晰回报，绝不误报已归档成功、也不自动重发归档。整次调用共享一个时间预算（默认 25 秒，严格低于宿主 30 秒 RPC 上限），超时或宿主取消即止并释放远端连接。",
     input: z.object({
       serverId: z.string().trim().min(1).optional(),
       workspaceId: z.string().trim().min(1),
-      force: z.boolean().optional(),
     }).strict(),
     async execute(input, context): Promise<AgentToolResult> {
       return runArchiveCall(input.serverId, context, timeoutMs, "archive_remote_workspace", async ({ targetApi, resolvedServerId, hostLabel }, deadline) => {
@@ -285,7 +351,7 @@ export function createArchiveRemoteWorkspaceTool({ timeoutMs = defaultArchiveTim
           };
           return {
             isError: true,
-            text: `工作区 "${input.workspaceId}" 在主机 "${hostLabel}" (${resolvedServerId}) 仍有 ${listing.agents.length} 个活跃会话，禁止归档（无论 force 为何值均不可绕过）。请先归档或迁移这些会话：${JSON.stringify(listing.agents)}。`,
+            text: `工作区 "${input.workspaceId}" 在主机 "${hostLabel}" (${resolvedServerId}) 仍有 ${listing.agents.length} 个活跃会话，禁止归档（本工具始终非强制且不提供强制归档）。请先归档或迁移这些会话：${JSON.stringify(listing.agents)}。`,
             structuredContent: payload,
           };
         }
@@ -308,12 +374,15 @@ export function createArchiveRemoteWorkspaceTool({ timeoutMs = defaultArchiveTim
             structuredContent: payload,
           };
         }
-        const forced = input.force === true;
+        // Dispatch 240-L: no force input at all. The host's own non-forced safety checks run
+        // again at archive time; the reported `forced` is therefore always false.
+        const forced = false;
         const outcome = await deadline.race(targetApi.workspaces.archive(input.workspaceId, { force: forced }));
         if (outcome.archivedAt === null) {
-          // Blocked (warnings) or failed (error): report the FULL structured result and
-          // never retry with force on our own — forcing past uncommitted worktree changes
-          // is a user decision, not a tool decision.
+          // Blocked by the host's own re-check (warnings, e.g. a session that started running
+          // in the window, uncommitted worktree changes, non-empty managed directory) or failed
+          // (error): report the FULL structured result and never retry. Forcing past such a
+          // block is a user decision made in the Paseo UI, not a tool decision.
           // Dispatch 109-B (F1): structuredContent is a host-facing exit too — error and
           // every warning string go through the same redaction authority as the text exit
           // BEFORE they reach the payload; code/plugin/numeric/boolean structure stays intact.
@@ -334,7 +403,7 @@ export function createArchiveRemoteWorkspaceTool({ timeoutMs = defaultArchiveTim
             : `存在 ${safeWarnings.length} 条阻断警告（详见 structuredContent.warnings）`;
           return {
             isError: true,
-            text: `归档工作区 "${input.workspaceId}" 未执行：${detail}。严禁自动改用 force: true 重试；如确需强制归档，须向用户说明风险并由用户显式决定。`,
+            text: `归档工作区 "${input.workspaceId}" 未执行（宿主拒绝或失败）：${detail}。本工具不接受 force 参数且绝不自动重试；如确需强制归档，只能由用户在 Paseo 界面自行决定。`,
             structuredContent: payload,
           };
         }

@@ -296,7 +296,7 @@ test("CHO01: functional fields rootPath, cwd, workspace/session ids and status c
         ref: (id) => {
           assert.equal(id, agentId);
           return {
-            refresh: async () => ({ agent: { archivedAt: null, status: "idle" } }),
+            refresh: async () => ({ agent: { id: agentId, archivedAt: null, status: "idle" } }),
             archive: async () => ({ archivedAt }),
           };
         },
@@ -441,7 +441,8 @@ test("CHO01: real tool exits keep host-offline, archive-failure and uncommitted-
   );
   assert.equal(blocked.isError, true);
   assert.match(blocked.text, /存在 1 条阻断警告/);
-  assert.match(blocked.text, /严禁自动改用 force: true/);
+  assert.match(blocked.text, /由用户在 Paseo 界面自行决定/, "dispatch 240-L: a blocked archive directs the user to decide in the UI");
+  assert.doesNotMatch(blocked.text, /force: true|严禁自动改用/);
   assertNoFragments(blocked.text, ["/home/cage", "O'Brien"], "blocked text");
   const safe = blocked.structuredContent.warnings[0];
   assert.equal(safe.code, "worktree.uncommitted_changes");
