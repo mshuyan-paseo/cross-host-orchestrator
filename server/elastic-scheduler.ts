@@ -294,6 +294,12 @@ export interface ElasticHostEvaluation {
   rank: number | null;
   reason: string;
   localBlocked?: boolean;
+  /**
+   * R124: exact local deadline of the current feedback backoff (ms). Present only while the host is
+   * `backing_off` or in the immediately following `half_open` probe epoch; the wake planner uses it
+   * to sleep silently until the 429/quota backoff expires and to identify a half-open cycle.
+   */
+  backoffUntil?: number;
 }
 
 export interface ElasticScheduleResult {
@@ -1414,6 +1420,7 @@ function evaluateHost(
   // Feedback backoff lock derived from real observed sessions is a hard gate.
   if (feedback.phase === "backing_off" && feedback.backoffUntil !== null) {
     const remainingSec = Math.max(1, Math.ceil((feedback.backoffUntil - now) / 1000));
+    evaluation.backoffUntil = feedback.backoffUntil;
     return notAdmitted(evaluation, "backing_off", `退避中(${feedback.reason ?? "上次异常"},剩${remainingSec}s)`);
   }
 
@@ -1482,6 +1489,7 @@ function evaluateHost(
 
   if (feedback.phase === "half_open") {
     evaluation.elasticState = "half_open";
+    if (feedback.backoffUntil !== null) evaluation.backoffUntil = feedback.backoffUntil;
     evaluation.admitted = true;
     evaluation.eligible = true;
     evaluation.capacityAdmitted = true;

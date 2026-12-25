@@ -54,6 +54,17 @@ export const lightTheme = {
   },
   fontSize: { sm: 12, base: 14, lg: 16, xl: 18 },
 };
+// R124: dark palette mirroring the host's ThemeContext surface/foreground scale so the real
+// settings screen and the one-click DND card can be verified in both light and dark themes.
+export const darkTheme = {
+  colors: {
+    surface0: '#0b0b0e', surface1: '#131318', surface2: '#1b1b22', surface3: '#2a2a33',
+    foreground: '#f4f4f5', foregroundMuted: '#a1a1aa', border: '#27272a',
+    borderAccent: '#52525b', accent: '#34d399', accentForeground: '#052e16',
+    statusDanger: '#f87171', statusSuccess: '#34d399', statusWarning: '#fbbf24',
+  },
+  fontSize: { sm: 12, base: 14, lg: 16, xl: 18 },
+};
 export const ThemeContext = createContext(lightTheme);
 export const CompactContext = createContext(false);
 

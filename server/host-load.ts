@@ -126,6 +126,12 @@ export interface HostLoadSnapshot {
    * fooled by other controllers changing total host counts.
    */
   controllerRunningSignature: string;
+  /**
+   * R124: per-controller own running sub-session signatures (serverId:agentId sorted, joined by |)
+   * for every parent id observed in this scan. Lets the local wake planner compare each managed
+   * controller's own children without extra RPCs/scans.
+   */
+  controllerSignatures: Record<string, string>;
   imbalanced: boolean;
   imbalanceKind: ImbalanceKind;
   warnings: string[];
@@ -602,7 +608,7 @@ export function toElasticHostInputs(raw: RawScan): ElasticHostInput[] {
 /** Pure derivation of the public snapshot from the cached controller-independent facts. */
 export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string | null | undefined, meta: HostLoadDerivationMeta): HostLoadSnapshot {
   const controllerId = typeof controllerAgentId === "string" && controllerAgentId.trim().length > 0 ? controllerAgentId.trim() : null;
-  const ownSignatures: string[] = [];
+  const signatureLists = new Map<string, string[]>();
   const hosts: HostLoadEntry[] = raw.hosts.map((entry) => {
     if (entry.status !== "ok") {
       return {
@@ -624,9 +630,12 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     }
     const totalRunning = entry.runningAgents.length;
     const controllerRunning = controllerId === null ? 0 : entry.runningAgents.filter((agent) => agent.parentAgentId === controllerId).length;
-    if (controllerId !== null) {
-      for (const agent of entry.runningAgents) {
-        if (agent.parentAgentId === controllerId) ownSignatures.push(`${entry.serverId}:${agent.id}`);
+    for (const agent of entry.runningAgents) {
+      const parent = agent.parentAgentId;
+      if (typeof parent === "string" && parent.length > 0) {
+        const list = signatureLists.get(parent) ?? [];
+        list.push(`${entry.serverId}:${agent.id}`);
+        signatureLists.set(parent, list);
       }
     }
     return {
@@ -698,6 +707,8 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
   const imbalanced = idleVsBusy || spread;
   const imbalanceKind: ImbalanceKind = idleVsBusy ? "idle_vs_busy" : spread ? "load_spread" : null;
   const evaluationByServerId = new Map(schedule.hosts.map((evaluation) => [evaluation.serverId, evaluation]));
+  const controllerSignatures: Record<string, string> = {};
+  for (const [parentId, list] of signatureLists) controllerSignatures[parentId] = list.sort().join("|");
   for (const host of hosts) {
     const evaluation = evaluationByServerId.get(host.serverId);
     if (!evaluation) continue;
@@ -732,7 +743,8 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     canAcceptTargets,
     hasSlack: hasRelativeSlack,
     loadGap: admittedCounts.length >= 2 ? maxAdmitted - minAdmitted : 0,
-    controllerRunningSignature: controllerId === null ? "" : ownSignatures.sort().join("|"),
+    controllerRunningSignature: controllerId === null ? "" : controllerSignatures[controllerId] ?? "",
+    controllerSignatures,
     imbalanced,
     imbalanceKind,
     warnings: [...raw.warnings],

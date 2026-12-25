@@ -79,6 +79,13 @@ export default function contribute(server: PluginServerContext) {
     // already-due deliveries instead of waiting for the next queue/timeline event.
     if (next.status === "ready") {
       notificationDelivery.settingsChanged();
+      // R124: the one-click paused / 暂不接单 switch must publish state:"paused" immediately,
+      // without waiting for the 15s sampling tick or the 30s CPU dead-band (and reversibly).
+      void hostTelemetryPublisher.onSettingsChanged();
+    } else {
+      // Settings loading/invalid => reminder is not applicable: cancel timers and actively
+      // release every SW yield lease (ready path above releases via notificationDelivery).
+      hostLoadReminder.settingsChanged();
     }
   });
 
@@ -91,12 +98,16 @@ export default function contribute(server: PluginServerContext) {
         // ready value applies the saved off switch/wait, anything else stays disabled.
         if (initial.status === "ready") {
           notificationDelivery.settingsChanged();
+          void hostTelemetryPublisher.onSettingsChanged();
+        } else {
+          hostLoadReminder.settingsChanged();
         }
       }
     },
     (err) => {
       if (!seenSubscribeUpdate && !disposed) {
         updateState({ status: "invalid", error: err instanceof Error ? err.message : String(err) });
+        hostLoadReminder.settingsChanged();
       }
     },
   );

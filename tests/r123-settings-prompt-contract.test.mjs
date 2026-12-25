@@ -19,7 +19,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 test("R123 settings: hostRole/paused/preferredTargetHost/telemetryWorkspaceDir have safe defaults and keep legacy settings compatible", () => {
   assert.equal(DEFAULT_CROSS_HOST_SETTINGS.hostRole, "interactive", "default role is the conservative interactive profile");
-  assert.equal(DEFAULT_CROSS_HOST_SETTINGS.paused, false, "reserved DND flag defaults off in phase 1");
+  assert.equal(DEFAULT_CROSS_HOST_SETTINGS.paused, false, "R124 one-click DND switch defaults off (single paused field)");
   assert.equal(DEFAULT_CROSS_HOST_SETTINGS.preferredTargetHost, "");
   assert.equal(DEFAULT_CROSS_HOST_SETTINGS.telemetryWorkspaceDir, "");
   const parsed = crossHostOrchestratorSettingsSchema.parse({});
@@ -93,12 +93,12 @@ test("R123 prompt: list_host_load guidance stays concise within the existing cha
   assert.ok(unmounted.length <= rendered.length);
 });
 
-test("R123 version red lines: package.json, package-lock.json and paseo-plugin.json stay on 0.7.10", () => {
+test("R123/R124 version red lines: package.json, package-lock.json and paseo-plugin.json stay on 0.8.0", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
   const manifest = JSON.parse(readFileSync(join(root, "paseo-plugin.json"), "utf8"));
-  assert.equal(pkg.version, "0.7.10");
-  assert.equal(lock.version, "0.7.10");
-  assert.equal(lock.packages[""].version, "0.7.10");
-  assert.match(manifest.description, /^v0\.7\.10 · /);
+  assert.equal(pkg.version, "0.8.0");
+  assert.equal(lock.version, "0.8.0");
+  assert.equal(lock.packages[""].version, "0.8.0");
+  assert.match(manifest.description, /^v0\.8\.0 · /);
 });

@@ -316,3 +316,25 @@ test("copy prompt: success and clipboard failure both give explicit toast feedba
   assert.match(failure.message, /复制失败/);
   await unmountStructure(renderer);
 });
+
+test("R124: one-click DND switch is wired to paused and the current-status row reflects the draft", async () => {
+  resetHarness();
+  harness.settingsOverride = ready({ ...fullValues, paused: true });
+  const renderer = await renderStructure(h(CrossHostOrchestratorSettings, props));
+  assertCleanStructure(renderer.toJSON());
+  const dnd = renderer.root.findByProps({ label: "勿扰 / 暂不接单" });
+  assert.equal(dnd.props.value, true, "persisted paused=true hydrates the switch on");
+  const statusOn = renderer.root.findByProps({ label: "当前勿扰状态" });
+  assert.match(String(statusOn.props.hint ?? ""), /勿扰中/);
+  assert.match(String(statusOn.props.hint ?? ""), /暂不接单/);
+  await act(async () => {
+    dnd.props.onValueChange(false);
+  });
+  const statusOff = renderer.root.findByProps({ label: "当前勿扰状态" });
+  assert.match(String(statusOff.props.hint ?? ""), /正常接单|可接单/);
+  assert.equal(String(statusOff.props.hint ?? "").includes("勿扰中"), false);
+  assertCleanStructure(renderer.toJSON());
+  // The old phase-1 placeholder row is gone; only the real one-click switch remains.
+  assert.equal(renderer.root.findAll((n: any) => n.props?.label === "暂勿扰标志（paused）").length, 0);
+  await unmountStructure(renderer);
+});

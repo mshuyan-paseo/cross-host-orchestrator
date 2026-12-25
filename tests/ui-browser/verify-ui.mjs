@@ -307,3 +307,116 @@ test('G1-CHO-05: reset() returning false shows conflict error toast and true sho
   await actionButton('恢复默认设置', '恢复默认').click();
   await page.waitForFunction(() => window.__toastShows.some((t) => t.message.includes('已恢复默认')));
 });
+
+/* ------------------------------------------------------------------------------------------------
+ * R124: one-click 「勿扰 / 暂不接单」 switch wired to the existing settings.paused field.
+ * Real headless browser, real clicks, zero mocked component internals, four layout/theme matrices.
+ * ---------------------------------------------------------------------------------------------- */
+const R124_SCENARIOS = [
+  { name: 'desktop light', width: 1200, height: 900, compact: false, themeName: 'light', expectedCardBackground: 'rgb(250, 250, 250)' },
+  { name: 'desktop dark', width: 1200, height: 900, compact: false, themeName: 'dark', expectedCardBackground: 'rgb(19, 19, 24)' },
+  { name: 'mobile light', width: 390, height: 844, compact: true, themeName: 'light', expectedCardBackground: 'rgb(250, 250, 250)' },
+  { name: 'mobile dark', width: 390, height: 844, compact: true, themeName: 'dark', expectedCardBackground: 'rgb(19, 19, 24)' },
+];
+
+async function mountR124Scenario(scenario) {
+  await page.setViewportSize({ width: scenario.width, height: scenario.height });
+  await fx((options) => {
+    window.fixture.reset();
+    window.fixture.mount({ compact: options.compact, theme: options.themeName === 'dark' ? window.fixture.darkTheme : window.fixture.lightTheme });
+  }, { compact: scenario.compact, themeName: scenario.themeName });
+  await page.getByRole('switch', { name: '勿扰 / 暂不接单' }).waitFor({ state: 'visible' });
+  await page.getByRole('switch', { name: '启用注入' }).waitFor({ state: 'visible' });
+}
+
+for (const scenario of R124_SCENARIOS) {
+  test(`R124 DND switch real browser (${scenario.name}): shows current status, toggles with one real click, saves immediately effective, and restores`, async () => {
+    await mountR124Scenario(scenario);
+    const evidenceDir = process.env.R124_UI_EVIDENCE_DIR?.trim();
+    const slug = scenario.name.replace(/\s+/g, '-');
+    const dndSwitch = page.getByRole('switch', { name: '勿扰 / 暂不接单' });
+    const statusRow = rowByLabel('当前勿扰状态');
+    const persistedBefore = await persisted();
+    assert.equal(persistedBefore.values.paused, false, 'paused defaults off');
+    assert.equal(await dndSwitch.getAttribute('aria-checked'), 'false');
+    const normalText = await statusRow.textContent();
+    assert.match(normalText, /正常接单|可接单/, `status row must visibly show accepting state: ${normalText}`);
+    assert.equal(normalText.includes('勿扰中'), false);
+    // Real layout pixels and host theme application.
+    const layout = await fx((options) => {
+      const section = document.querySelector('[data-settings-section]');
+      const card = document.querySelector('[data-settings-card]');
+      const switchRow = document.querySelector('[data-row-label="勿扰 / 暂不接单"]');
+      const status = document.querySelector('[data-row-label="当前勿扰状态"]');
+      const switchEl = switchRow?.querySelector('[role="switch"]');
+      const rect = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height, viewportW: window.innerWidth, viewportH: window.innerHeight }; };
+      return {
+        section: rect(section), card: rect(card), switchRow: rect(switchRow), status: rect(status), switchEl: rect(switchEl),
+        cardBackground: getComputedStyle(card).backgroundColor,
+        switchBackground: getComputedStyle(switchEl).backgroundColor,
+        statusColor: getComputedStyle(status.querySelector('span')).color,
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        dashboardCompact: window.fixture.persisted()?.values ? options.compact : options.compact,
+      };
+    }, { compact: scenario.compact });
+    assert.ok(layout.section.height > 0 && layout.section.width > 0, `section must have real pixels: ${JSON.stringify(layout.section)}`);
+    assert.ok(layout.card.height > 0 && layout.card.width > 0, `DND card must have real pixels: ${JSON.stringify(layout.card)}`);
+    assert.ok(layout.switchRow.height >= 52, `switch row must be tappable: ${JSON.stringify(layout.switchRow)}`);
+    assert.ok(layout.status.height >= 52, `status row must be visible: ${JSON.stringify(layout.status)}`);
+    assert.ok(layout.switchEl.width > 0 && layout.switchEl.height > 0, 'the real switch control has a clickable box');
+    assert.equal(layout.cardBackground, scenario.expectedCardBackground, `theme ${scenario.themeName} surface must be applied`);
+    assert.ok(layout.switchRow.right <= scenario.width + 1 && layout.status.right <= scenario.width + 1, 'DND rows must stay inside the mobile/desktop viewport');
+    assert.ok(layout.overflowX <= 1, `no horizontal overflow in ${scenario.name}: ${layout.overflowX}`);
+    if (scenario.compact) assert.ok(layout.card.width <= scenario.width, 'compact layout card fits mobile width');
+    if (evidenceDir) await page.screenshot({ path: join(evidenceDir, `dnd-${slug}-before.png`), fullPage: false });
+
+    // ONE real click enables the switch draft; the status text immediately reflects "勿扰中（暂不接单）".
+    await dndSwitch.click();
+    assert.equal(await dndSwitch.getAttribute('aria-checked'), 'true');
+    const dndText = await statusRow.textContent();
+    assert.match(dndText, /勿扰中/);
+    assert.match(dndText, /暂不接单/);
+    assert.equal((await persisted()).values.paused, false, 'draft toggle alone does not persist before save');
+    assert.equal(await dndSwitch.evaluate((el) => getComputedStyle(el).backgroundColor), await fx((themeName) => {
+      const colors = themeName === 'dark' ? window.fixture.darkTheme.colors : window.fixture.lightTheme.colors;
+      const probe = document.createElement('div');
+      probe.style.color = colors.accent;
+      document.body.append(probe);
+      const value = getComputedStyle(probe).color;
+      probe.remove();
+      return value;
+    }, scenario.themeName), 'active switch uses the theme accent color');
+    if (evidenceDir) await page.screenshot({ path: join(evidenceDir, `dnd-${slug}-draft-on.png`), fullPage: false });
+
+    // Save -> persisted paused=true immediately; hydration keeps the switch on and status visible.
+    const successToastsBefore = await fx(() => window.__toastShows.filter((t) => t.message === '已保存，立即生效。').length);
+    await saveButton().click();
+    await page.waitForFunction((before) => window.__toastShows.filter((t) => t.message === '已保存，立即生效。').length === before + 1, successToastsBefore);
+    await page.waitForFunction(() => window.fixture.persisted()?.values?.paused === true);
+    const saved = await persisted();
+    assert.equal(saved.values.paused, true);
+    assert.equal(saved.saving, false);
+    assert.equal(await dndSwitch.getAttribute('aria-checked'), 'true', 'hydrated persisted paused=true keeps the switch on');
+    const savedStatus = await statusRow.textContent();
+    assert.match(savedStatus, /勿扰中/);
+    assert.match(savedStatus, /暂不接单/);
+    assert.ok((await rowByLabel('本机角色画像').count()) === 1, 'other settings stay intact');
+    assert.ok(layout.status.height > 0);
+    if (evidenceDir) await page.screenshot({ path: join(evidenceDir, `dnd-${slug}-saved-on.png`), fullPage: false });
+
+    // One more click + save clears DND and immediately restores accepting state.
+    await dndSwitch.click();
+    assert.equal(await dndSwitch.getAttribute('aria-checked'), 'false');
+    assert.match(await statusRow.textContent(), /正常接单|可接单/);
+    await saveButton().click();
+    await page.waitForFunction((before) => window.__toastShows.filter((t) => t.message === '已保存，立即生效。').length === before + 1, successToastsBefore + 1);
+    await page.waitForFunction(() => window.fixture.persisted()?.values?.paused === false);
+    assert.equal((await persisted()).values.paused, false);
+    assert.equal(await dndSwitch.getAttribute('aria-checked'), 'false');
+    assert.match(await statusRow.textContent(), /正常接单|可接单/);
+    if (evidenceDir) await page.screenshot({ path: join(evidenceDir, `dnd-${slug}-saved-off.png`), fullPage: false });
+    assert.deepEqual(await fx(() => window.__toastErrors), []);
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  });
+}

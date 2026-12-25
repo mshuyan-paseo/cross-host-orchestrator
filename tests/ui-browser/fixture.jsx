@@ -7,11 +7,13 @@
  */
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { PageLayout, ThemeContext, CompactContext, lightTheme, controls } from 'browser-test-host';
+import { PageLayout, ThemeContext, CompactContext, lightTheme, darkTheme, controls } from 'browser-test-host';
 import { CrossHostOrchestratorSettings } from '../../client/settings.tsx';
 
 const host = { id: 'srv_local', label: '本机主控' };
 let root = null;
+controls.lightTheme = lightTheme;
+controls.darkTheme = darkTheme;
 
 controls.mount = ({ compact = false, theme = lightTheme } = {}) => {
   // Unmount the previous root FIRST so its effects never leak into the next

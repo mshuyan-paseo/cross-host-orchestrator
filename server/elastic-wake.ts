@@ -1,0 +1,504 @@
+import {
+  projectionSupportsEmptyWakeSuppression,
+  readRequirementWakeProjection,
+  type RequirementProjectionStatus,
+  type RequirementWakeProjection,
+} from "../shared/requirement-wake.ts";
+import type { ElasticHostEvaluation } from "./elastic-scheduler.ts";
+
+/**
+ * R124 — pure, deterministic wave planner for precise single-step controller wakes.
+ *
+ * This module has zero I/O, zero timers, zero randomness and never mutates its inputs. It replaces
+ * the old "session-count gap" reminder trigger with an asymmetric demand-side + supply-side gate:
+ *
+ *  - supply: the elastic scheduler engine must report at least one real `admitted === true` target;
+ *    paused and backing_off targets never count, and the exact backoff expiry is returned as the
+ *    next evaluation time so a 429 half_open opportunity wakes at most one controller once.
+ *  - demand: a managed controller must be verified, settled (idle/closed), not running, not paused,
+ *    have no pending user message/permission and publish a valid, fresh session-workbench
+ *    projection with `hasDispatchableWork === true`, non-empty `emptyIds` and `emptyWakeEligible`.
+ *  - delivery: at most ONE controller is selected per wake, least-recently-granted first (never
+ *    granted wins ties by rotation order), guarded by a local single-step lease (default 60s).
+ *  - empty spins: a woken controller that completes without adding its own child sessions releases
+ *    the lease early, hands over to the next waiting controller immediately and earns a bounded
+ *    escalating per-fact backoff, eventually deduped until the fact changes or real progress
+ *    happens. All state lives only in this plugin instance (restart resets it); no distributed lock.
+ */
+
+export const DEFAULT_SINGLE_STEP_WAKE_LEASE_MS = 60_000;
+export const WAKE_IDLE_BACKOFF_SCHEDULE_MS: readonly number[] = Object.freeze([30_000, 60_000, 120_000, 300_000]);
+export const WAKE_IDLE_MAX_CONSECUTIVE_SPINS = 3;
+
+export type WakeTargetKind = "normal" | "half_open_probe";
+
+export interface WakeSnapshotLike {
+  error?: string;
+  elasticSchedule?: { hosts?: readonly ElasticHostEvaluation[] | null } | null;
+  recommendedOrder?: readonly ElasticHostEvaluation[] | null;
+}
+
+export interface WakeTargetSummary {
+  hosts: ElasticHostEvaluation[];
+  admitted: ElasticHostEvaluation[];
+  normal: ElasticHostEvaluation[];
+  halfOpen: ElasticHostEvaluation[];
+  paused: ElasticHostEvaluation[];
+  backingOff: ElasticHostEvaluation[];
+  nextBackoffAt: number | null;
+  allCandidatesBlockedByPauseOrBackoff: boolean;
+}
+
+export type WakeControllerBlockReason =
+  | "eligible"
+  | "not_tracked"
+  | "not_verified"
+  | "running"
+  | "not_settled"
+  | "paused"
+  | "pending_user_message"
+  | "archived"
+  | "metadata_unavailable"
+  | "projection_missing"
+  | "projection_invalid"
+  | "projection_expired"
+  | "projection_future"
+  | "work_unknown"
+  | "no_dispatchable_work"
+  | "empty_ids_missing"
+  | "sw_wake_not_eligible";
+
+export interface WakeControllerInput {
+  agentId: string;
+  tracked: boolean;
+  verified: boolean;
+  running: boolean;
+  /** Settled (idle/closed) controller lifecycle; defaults to !running when omitted. */
+  settled?: boolean;
+  paused?: boolean;
+  hasPendingUserMessage?: boolean;
+  archived?: boolean;
+  /** A metadata refresh failed transiently; never treat as "missing SW" and never wake. */
+  metadataUnavailable?: boolean;
+  metadata?: unknown;
+  /** Reminder-local send failure backoff; controller is skipped until this timestamp. */
+  blockedUntil?: number;
+}
+
+export interface WakeControllerEvaluation {
+  agentId: string;
+  eligible: boolean;
+  work: boolean;
+  wakeable: boolean;
+  reason: WakeControllerBlockReason;
+  workKey: string | null;
+  projection: RequirementWakeProjection | null;
+  projectionStatus: RequirementProjectionStatus;
+  supportsSuppression: boolean;
+  emptyWakeEligible: boolean;
+}
+
+export interface IdleSpinState {
+  count: number;
+  backoffUntil: number;
+  factKey: string;
+  suppressed: boolean;
+}
+
+export interface ProbeWakeGate {
+  serverId: string;
+  cycleKey: string | null;
+  grantedAt: number;
+}
+
+export interface WakeLeaseState {
+  agentId: string;
+  grantedAt: number;
+  expiresAt: number;
+  grantSeq: number;
+  kind: WakeTargetKind;
+  targetServerId: string;
+  baselineOwnSignature: string;
+  factKey: string;
+  probeCycleKey?: string | null;
+}
+
+export interface ElasticWakeState {
+  lease: WakeLeaseState | null;
+  grantSeq: number;
+  lastGrantedSeq: Record<string, number>;
+  idle: Record<string, IdleSpinState>;
+  probeGate: ProbeWakeGate | null;
+}
+
+export interface WakeCandidate {
+  agentId: string;
+  kind: WakeTargetKind;
+  target: ElasticHostEvaluation;
+  targetServerIds: string[];
+  workKey: string;
+  probeCycleKey: string | null;
+}
+
+export interface WakePlan {
+  action: "wake" | "wait" | "silent";
+  reason: string;
+  state: ElasticWakeState;
+  candidate: WakeCandidate | null;
+  nextWakeAt: number | null;
+  controllers: WakeControllerEvaluation[];
+  targets: WakeTargetSummary;
+}
+
+export interface ElasticWakePlanInput {
+  now: number;
+  snapshot: WakeSnapshotLike | null | undefined;
+  controllers: readonly WakeControllerInput[];
+  rotation?: readonly string[];
+  state?: ElasticWakeState | null;
+  leaseTtlMs?: number;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+export function createElasticWakeState(): ElasticWakeState {
+  return { lease: null, grantSeq: 0, lastGrantedSeq: {}, idle: {}, probeGate: null };
+}
+
+export function cloneElasticWakeState(state: ElasticWakeState | null | undefined): ElasticWakeState {
+  const base = createElasticWakeState();
+  try {
+    if (!state || typeof state !== "object") return base;
+    base.grantSeq = Number.isSafeInteger(state.grantSeq) && state.grantSeq > 0 ? state.grantSeq : 0;
+    if (state.lease && typeof state.lease === "object" && typeof state.lease.agentId === "string") {
+      base.lease = {
+        agentId: state.lease.agentId,
+        grantedAt: state.lease.grantedAt,
+        expiresAt: state.lease.expiresAt,
+        grantSeq: state.lease.grantSeq,
+        kind: state.lease.kind === "half_open_probe" ? "half_open_probe" : "normal",
+        targetServerId: state.lease.targetServerId,
+        baselineOwnSignature: typeof state.lease.baselineOwnSignature === "string" ? state.lease.baselineOwnSignature : "",
+        factKey: typeof state.lease.factKey === "string" ? state.lease.factKey : "",
+        ...(state.lease.probeCycleKey !== undefined ? { probeCycleKey: state.lease.probeCycleKey } : {}),
+      };
+    }
+    for (const [agentId, seq] of Object.entries(state.lastGrantedSeq ?? {})) {
+      if (typeof agentId === "string" && typeof seq === "number" && Number.isFinite(seq)) base.lastGrantedSeq[agentId] = seq;
+    }
+    for (const [agentId, record] of Object.entries(state.idle ?? {})) {
+      if (!record || typeof record !== "object") continue;
+      base.idle[agentId] = { count: record.count, backoffUntil: record.backoffUntil, factKey: record.factKey, suppressed: record.suppressed === true };
+    }
+    if (state.probeGate && typeof state.probeGate === "object" && typeof state.probeGate.serverId === "string") {
+      base.probeGate = { serverId: state.probeGate.serverId, cycleKey: state.probeGate.cycleKey ?? null, grantedAt: state.probeGate.grantedAt };
+    }
+  } catch {
+    return createElasticWakeState();
+  }
+  return base;
+}
+
+function emptyTargetSummary(): WakeTargetSummary {
+  return { hosts: [], admitted: [], normal: [], halfOpen: [], paused: [], backingOff: [], nextBackoffAt: null, allCandidatesBlockedByPauseOrBackoff: false };
+}
+
+function backoffDeadline(host: ElasticHostEvaluation, now: number): number | null {
+  const explicit = (host as ElasticHostEvaluation & { backoffUntil?: unknown }).backoffUntil;
+  if (isFiniteNumber(explicit)) return explicit;
+  if (isFiniteNumber(now) && typeof host.reason === "string") {
+    const match = /剩\s*(\d+)s/.exec(host.reason);
+    if (match) return now + Number(match[1]) * 1000;
+  }
+  return null;
+}
+
+/**
+ * Supply-side classification. ONLY `elasticSchedule.hosts[].admitted === true` counts; legacy
+ * runningCount/recommendedTargets fields are never consulted as dispatch authority.
+ */
+export function analyzeWakeTargets(snapshot: WakeSnapshotLike | null | undefined, now: number): WakeTargetSummary {
+  try {
+    if (!snapshot || typeof snapshot !== "object" || snapshot.error !== undefined) return emptyTargetSummary();
+    const scheduleHosts = snapshot.elasticSchedule && Array.isArray(snapshot.elasticSchedule.hosts) ? snapshot.elasticSchedule.hosts : null;
+    const raw = scheduleHosts ?? (Array.isArray(snapshot.recommendedOrder) ? snapshot.recommendedOrder : []);
+    const hosts = raw.filter((host): host is ElasticHostEvaluation => Boolean(host && typeof host === "object" && typeof host.serverId === "string" && host.serverId.length > 0));
+    const admitted = hosts.filter((host) => host.admitted === true);
+    const normal = admitted.filter((host) => host.elasticState !== "half_open");
+    const halfOpen = admitted.filter((host) => host.elasticState === "half_open");
+    const paused = hosts.filter((host) => host.elasticState === "paused");
+    const backingOff = hosts.filter((host) => host.elasticState === "backing_off");
+    let nextBackoffAt: number | null = null;
+    if (isFiniteNumber(now)) {
+      for (const host of backingOff) {
+        const deadline = backoffDeadline(host, now);
+        if (deadline !== null && deadline > now && (nextBackoffAt === null || deadline < nextBackoffAt)) nextBackoffAt = deadline;
+      }
+    }
+    const allCandidatesBlockedByPauseOrBackoff = admitted.length === 0 && hosts.length > 0 && hosts.every((host) => host.elasticState === "paused" || host.elasticState === "backing_off");
+    return { hosts, admitted, normal, halfOpen, paused, backingOff, nextBackoffAt, allCandidatesBlockedByPauseOrBackoff };
+  } catch {
+    return emptyTargetSummary();
+  }
+}
+
+/** Pure per-controller demand gate with explicit fail-closed reasons. Never throws. */
+export function evaluateWakeController(controller: WakeControllerInput | null | undefined, now: number): WakeControllerEvaluation {
+  const agentId = controller && typeof controller.agentId === "string" ? controller.agentId : "";
+  const blocked = (reason: WakeControllerBlockReason, partial: Partial<WakeControllerEvaluation> = {}): WakeControllerEvaluation => ({
+    agentId,
+    eligible: false,
+    work: false,
+    wakeable: false,
+    reason,
+    workKey: null,
+    projection: null,
+    projectionStatus: "missing",
+    supportsSuppression: false,
+    emptyWakeEligible: false,
+    ...partial,
+  });
+  try {
+    if (!controller || typeof controller !== "object" || controller.tracked !== true) return blocked("not_tracked");
+    if (controller.verified !== true) return blocked("not_verified");
+    if (controller.running === true) return blocked("running");
+    if (controller.settled === false) return blocked("not_settled");
+    if (controller.paused === true) return blocked("paused");
+    if (controller.hasPendingUserMessage === true) return blocked("pending_user_message");
+    if (controller.archived === true) return blocked("archived");
+    if (controller.metadataUnavailable === true) return blocked("metadata_unavailable");
+    const read = readRequirementWakeProjection(controller.metadata, now);
+    if (read.status !== "valid") {
+      const reason: WakeControllerBlockReason =
+        read.status === "missing" ? "projection_missing" :
+        read.status === "expired" ? "projection_expired" :
+        read.status === "future" ? "projection_future" : "projection_invalid";
+      return blocked(reason, { projectionStatus: read.status });
+    }
+    const projection = read.projection;
+    const work = read.workReady === true;
+    const workKey = work ? (projection.fingerprint && projection.fingerprint.length > 0 ? projection.fingerprint : `empty:${projection.emptyIds.join(",")}`) : null;
+    const common: Partial<WakeControllerEvaluation> = {
+      work,
+      workKey,
+      projection,
+      projectionStatus: "valid",
+      supportsSuppression: projectionSupportsEmptyWakeSuppression(projection),
+      emptyWakeEligible: projection.emptyWakeEligible === true,
+    };
+    if (!work) {
+      const reason: WakeControllerBlockReason =
+        projection.hasDispatchableWork === null ? "work_unknown" :
+        projection.hasDispatchableWork === false ? "no_dispatchable_work" : "empty_ids_missing";
+      return blocked(reason, common);
+    }
+    if (projection.emptyWakeEligible !== true) return blocked("sw_wake_not_eligible", common);
+    return { ...blocked("eligible", common), eligible: true, wakeable: true, work: true };
+  } catch {
+    return blocked("projection_invalid");
+  }
+}
+
+export function evaluateWakeControllers(controllers: readonly WakeControllerInput[] | null | undefined, now: number): WakeControllerEvaluation[] {
+  try {
+    return (Array.isArray(controllers) ? controllers : []).map((controller) => evaluateWakeController(controller, now));
+  } catch {
+    return [];
+  }
+}
+
+export function halfOpenCycleKey(target: Pick<ElasticHostEvaluation, "backoffUntil"> & { backoffUntil?: unknown }): string | null {
+  return isFiniteNumber(target.backoffUntil) ? String(target.backoffUntil) : null;
+}
+
+function normalizeIdleState(state: ElasticWakeState, evaluations: readonly WakeControllerEvaluation[]): void {
+  const byId = new Map(evaluations.map((evaluation) => [evaluation.agentId, evaluation]));
+  for (const [agentId, record] of Object.entries(state.idle)) {
+    const evaluation = byId.get(agentId);
+    if (!evaluation || !evaluation.work || evaluation.workKey === null || !record || record.factKey !== evaluation.workKey) {
+      delete state.idle[agentId];
+    }
+  }
+}
+
+/** Pure deterministic single-step wake planner. Total over hostile/degenerate inputs. */
+export function planElasticWake(input: ElasticWakePlanInput): WakePlan {
+  let state = createElasticWakeState();
+  const fallbackTargets = emptyTargetSummary();
+  try {
+    const rawNow = input?.now;
+    const nowFinite = isFiniteNumber(rawNow);
+    const now = nowFinite ? (rawNow as number) : Number.NaN;
+    state = cloneElasticWakeState(input?.state);
+    if (state.lease && nowFinite && now >= state.lease.expiresAt) state.lease = null;
+    const controllers = Array.isArray(input?.controllers) ? input.controllers : [];
+    const evaluations = controllers.map((controller) => evaluateWakeController(controller, now));
+    normalizeIdleState(state, evaluations);
+    const targets = analyzeWakeTargets(input?.snapshot, now);
+    if (state.probeGate) {
+      const stillHalfOpen = targets.halfOpen.some((host) => host.serverId === state.probeGate!.serverId && halfOpenCycleKey(host) === state.probeGate!.cycleKey);
+      if (!stillHalfOpen) state.probeGate = null;
+    }
+    const base = { state, controllers: evaluations, targets };
+    if (!nowFinite) return { ...base, action: "silent", reason: "invalid_now", candidate: null, nextWakeAt: null };
+    if (state.lease) {
+      return { ...base, action: "wait", reason: "single_step_lease_active", candidate: null, nextWakeAt: Number.isFinite(state.lease.expiresAt) ? state.lease.expiresAt : null };
+    }
+    if (targets.admitted.length === 0) {
+      const snapshot = input?.snapshot;
+      let reason: string;
+      if (!snapshot || typeof snapshot !== "object") reason = "snapshot_unavailable";
+      else if (snapshot.error !== undefined) reason = "snapshot_error";
+      else if (targets.hosts.length === 0) reason = "no_registered_targets";
+      else if (targets.allCandidatesBlockedByPauseOrBackoff) reason = targets.backingOff.length === 0 ? "all_targets_paused" : "all_targets_paused_or_backing_off";
+      else reason = "no_admitted_target";
+      const nextWakeAt = targets.nextBackoffAt !== null ? targets.nextBackoffAt : targets.backingOff.length > 0 ? now + 1000 : null;
+      return { ...base, action: nextWakeAt !== null ? "wait" : "silent", reason, candidate: null, nextWakeAt };
+    }
+    let allowedTargets: ElasticHostEvaluation[];
+    let kind: WakeTargetKind;
+    if (targets.normal.length > 0) {
+      allowedTargets = targets.normal;
+      kind = "normal";
+    } else {
+      if (state.probeGate) return { ...base, action: "silent", reason: "half_open_probe_already_woken", candidate: null, nextWakeAt: null };
+      allowedTargets = targets.halfOpen;
+      kind = "half_open_probe";
+    }
+    let nextRetryAt: number | null = null;
+    const considerRetry = (at: number) => {
+      if (isFiniteNumber(at) && at > now && (nextRetryAt === null || at < nextRetryAt)) nextRetryAt = at;
+    };
+    const selectable: Array<{ evaluation: WakeControllerEvaluation; input: WakeControllerInput; order: number }> = [];
+    for (let index = 0; index < controllers.length; index++) {
+      const evaluation = evaluations[index];
+      const raw = controllers[index];
+      if (!evaluation.eligible || evaluation.workKey === null) continue;
+      if (isFiniteNumber(raw.blockedUntil) && now < raw.blockedUntil) {
+        considerRetry(raw.blockedUntil);
+        continue;
+      }
+      const idle = state.idle[evaluation.agentId];
+      if (idle) {
+        if (idle.suppressed === true) continue;
+        if (now < idle.backoffUntil) {
+          considerRetry(idle.backoffUntil);
+          continue;
+        }
+      }
+      selectable.push({ evaluation, input: raw, order: index });
+    }
+    if (selectable.length === 0) {
+      const reason = nextRetryAt !== null ? "controllers_backing_off" : "no_wakeable_controller";
+      return { ...base, action: nextRetryAt !== null ? "wait" : "silent", reason, candidate: null, nextWakeAt: nextRetryAt };
+    }
+    const rotation = Array.isArray(input?.rotation) ? input.rotation.filter((id): id is string => typeof id === "string") : [];
+    const rotationIndex = new Map<string, number>();
+    for (const id of rotation) if (!rotationIndex.has(id)) rotationIndex.set(id, rotationIndex.size);
+    for (const controller of controllers) if (!rotationIndex.has(controller.agentId)) rotationIndex.set(controller.agentId, rotationIndex.size);
+    const lastSeq = (agentId: string): number => (Number.isFinite(state.lastGrantedSeq[agentId]) ? state.lastGrantedSeq[agentId] : 0);
+    selectable.sort((left, right) => {
+      const seqDelta = lastSeq(left.evaluation.agentId) - lastSeq(right.evaluation.agentId);
+      if (seqDelta !== 0) return seqDelta;
+      const orderDelta = (rotationIndex.get(left.evaluation.agentId) ?? left.order) - (rotationIndex.get(right.evaluation.agentId) ?? right.order);
+      if (orderDelta !== 0) return orderDelta;
+      return left.evaluation.agentId < right.evaluation.agentId ? -1 : left.evaluation.agentId > right.evaluation.agentId ? 1 : 0;
+    });
+    const chosen = selectable[0];
+    const target = allowedTargets[0];
+    const candidate: WakeCandidate = {
+      agentId: chosen.evaluation.agentId,
+      kind,
+      target,
+      targetServerIds: allowedTargets.map((host) => host.serverId),
+      workKey: chosen.evaluation.workKey as string,
+      probeCycleKey: kind === "half_open_probe" ? halfOpenCycleKey(target) : null,
+    };
+    return {
+      ...base,
+      action: "wake",
+      reason: kind === "normal" ? "admitted_target_available" : "half_open_probe_opportunity",
+      candidate,
+      nextWakeAt: null,
+    };
+  } catch {
+    return { action: "silent", reason: "planner_error", state, candidate: null, nextWakeAt: null, controllers: [], targets: fallbackTargets };
+  }
+}
+
+export interface GrantWakeLeaseInput {
+  agentId: string;
+  now: number;
+  ttlMs?: number;
+  kind: WakeTargetKind;
+  targetServerId: string;
+  baselineOwnSignature: string;
+  factKey: string;
+  probeCycleKey?: string | null;
+}
+
+/** Pure grant transition: records the single-step lease, bumps grant seq and per-controller last grant. */
+export function grantWakeLease(state: ElasticWakeState | null | undefined, input: GrantWakeLeaseInput): ElasticWakeState {
+  const next = cloneElasticWakeState(state);
+  const ttl = isFiniteNumber(input?.ttlMs) && input.ttlMs > 0 ? input.ttlMs : DEFAULT_SINGLE_STEP_WAKE_LEASE_MS;
+  const now = input.now;
+  const seq = next.grantSeq + 1;
+  next.grantSeq = seq;
+  next.lastGrantedSeq[input.agentId] = seq;
+  next.lease = {
+    agentId: input.agentId,
+    grantedAt: now,
+    expiresAt: now + ttl,
+    grantSeq: seq,
+    kind: input.kind === "half_open_probe" ? "half_open_probe" : "normal",
+    targetServerId: input.targetServerId,
+    baselineOwnSignature: typeof input.baselineOwnSignature === "string" ? input.baselineOwnSignature : "",
+    factKey: typeof input.factKey === "string" ? input.factKey : "",
+    probeCycleKey: input.probeCycleKey ?? null,
+  };
+  if (next.lease.kind === "half_open_probe") {
+    next.probeGate = { serverId: input.targetServerId, cycleKey: input.probeCycleKey ?? null, grantedAt: now };
+  }
+  return next;
+}
+
+export function releaseWakeLease(state: ElasticWakeState | null | undefined): ElasticWakeState {
+  const next = cloneElasticWakeState(state);
+  next.lease = null;
+  return next;
+}
+
+export interface RecordIdleSpinInput {
+  agentId: string;
+  now: number;
+  factKey: string;
+  scheduleMs?: readonly number[];
+  maxConsecutive?: number;
+}
+
+/** Pure bounded idle-spin counter: escalating capped backoff, then same-fact suppression. */
+export function recordIdleSpin(state: ElasticWakeState | null | undefined, input: RecordIdleSpinInput): ElasticWakeState {
+  const next = cloneElasticWakeState(state);
+  const schedule = Array.isArray(input.scheduleMs) && input.scheduleMs.length > 0 ? input.scheduleMs.filter((ms) => isFiniteNumber(ms) && ms > 0) : WAKE_IDLE_BACKOFF_SCHEDULE_MS;
+  const effectiveSchedule = schedule.length > 0 ? schedule : WAKE_IDLE_BACKOFF_SCHEDULE_MS;
+  const maxConsecutive = isFiniteNumber(input.maxConsecutive) && input.maxConsecutive >= 1 ? Math.floor(input.maxConsecutive) : WAKE_IDLE_MAX_CONSECUTIVE_SPINS;
+  const previous = next.idle[input.agentId];
+  const count = previous && previous.factKey === input.factKey ? previous.count + 1 : 1;
+  const backoffMs = effectiveSchedule[Math.min(count - 1, effectiveSchedule.length - 1)];
+  next.idle[input.agentId] = {
+    count,
+    backoffUntil: input.now + backoffMs,
+    factKey: input.factKey,
+    suppressed: count >= maxConsecutive,
+  };
+  return next;
+}
+
+/** Clear bounded backoff/dedupe after real non-reminder progress or an own sub-session change. */
+export function clearControllerWakeProgress(state: ElasticWakeState | null | undefined, agentId: string): ElasticWakeState {
+  const next = cloneElasticWakeState(state);
+  if (typeof agentId === "string") delete next.idle[agentId];
+  return next;
+}

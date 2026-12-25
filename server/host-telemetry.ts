@@ -819,6 +819,12 @@ export interface HostTelemetryPublisher {
   onTurnStarted(agentId: string): void;
   onTurnEnded(agentId: string): void;
   sampleNow(): Promise<HostTelemetrySampleResult>;
+  /**
+   * R124: saved settings changed (notably the one-click paused / 暂不接单 switch). Immediately
+   * resamples with fresh settings so flipping paused publishes `state:"paused"` without waiting
+   * for the 15s sampling tick or the 30s CPU dead-band; unpausing also publishes promptly.
+   */
+  onSettingsChanged(): Promise<HostTelemetrySampleResult | null>;
   readonly state: HostCapacityState;
   readonly lastPublished: TelemetryPublishBaseline | null;
 }
@@ -904,11 +910,14 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
   let cachedServerId: string | undefined = options.serverId?.trim() || undefined;
   let cachedCpuCores: number | undefined = options.cpuCores;
   let state: HostCapacityState = "open";
+  /** Last non-paused effective state, used to resume after the reversible DND switch is turned off. */
+  let resumeState: HostCapacityState = "open";
   let lastPublished: TelemetryPublishBaseline | null = null;
   let started = false;
   let disposed = false;
   let timer: TimerHandle | null = null;
   let sampling: Promise<HostTelemetrySampleResult> | null = null;
+  let pendingImmediateSample = false;
 
   const resolveCpuCores = (): number => {
     if (cachedCpuCores !== undefined) return Math.max(1, Math.round(cachedCpuCores) || 1);
@@ -970,17 +979,40 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     const role: HostRole = settings?.hostRole === "worker" ? "worker" : "interactive";
     const paused = settings?.paused === true;
     if (!averager.ready) {
-      // Baseline/warm-up is UNKNOWN, never a real 0%. Keep the effective state non-admittable
-      // and publish nothing until the first full 60s average exists (controller degrades safely).
-      state = paused ? "paused" : "full";
-      return {
-        published: false,
-        signal: null,
-        decision: { publish: false, reasons: ["deadband"], elapsedMs: null },
-        skippedReason: "cpu_warmup",
-      };
+      if (!paused) {
+        const wasPaused = state === "paused";
+        // Baseline/warm-up is UNKNOWN, never a real 0%. Keep the effective state non-admittable
+        // and publish nothing until the first full 60s average exists (controller degrades safely).
+        state = "full";
+        resumeState = "full";
+        if (!wasPaused) {
+          return {
+            published: false,
+            signal: null,
+            decision: { publish: false, reasons: ["deadband"], elapsedMs: null },
+            skippedReason: "cpu_warmup",
+          };
+        }
+        // R124: we were explicitly paused and the operator just resumed while still warming up.
+        // Publish the conservative non-admittable state immediately so controllers stop seeing
+        // a fresh `paused` signal; the 0% baseline is still never published as open.
+      } else {
+        // R124: paused is never admissible, so it is safe (and required for the one-click switch)
+        // to publish `state:"paused"` immediately even before the 60s CPU baseline is ready.
+        if (state !== "paused") resumeState = state;
+        state = "paused";
+      }
+    } else if (paused) {
+      if ((state as HostCapacityState) !== "paused") resumeState = state as HostCapacityState;
+      state = "paused";
+    } else {
+      // The pure state machine treats an observed "paused" current state as absorbing. The
+      // one-click switch is reversible, so resume from the last non-paused state and recompute
+      // with the real thresholds; the pure helper's absorbing contract stays unchanged.
+      const baseState = (state as HostCapacityState) === "paused" ? (resumeState === "paused" ? "open" : resumeState) : (state as HostCapacityState);
+      state = nextHostCapacityState({ currentState: baseState, cpuAvg60s: cpuAvg, availMemMB: memory.availMemMB, role, paused: false });
+      resumeState = state;
     }
-    state = nextHostCapacityState({ currentState: state, cpuAvg60s: cpuAvg, availMemMB: memory.availMemMB, role, paused });
 
     const paseo = currentPaseo();
     const serverId = await resolveServerId(paseo);
@@ -1064,6 +1096,33 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     return sampling;
   };
 
+  /**
+   * R124: immediate settings-change sample. If a sample is already in flight it completes with the
+   * old settings first and this request is then re-run once with the fresh settings; repeated
+   * pokes while one immediate pass is pending coalesce into one extra pass (never a loop).
+   */
+  const onSettingsChanged = async (): Promise<HostTelemetrySampleResult | null> => {
+    if (disposed) return null;
+    pendingImmediateSample = true;
+    if (sampling) {
+      try {
+        await sampling;
+      } catch {
+        // sampleNow never rejects; defensive only.
+      }
+    }
+    let lastResult: HostTelemetrySampleResult | null = null;
+    while (pendingImmediateSample && !disposed) {
+      pendingImmediateSample = false;
+      try {
+        lastResult = await sampleNow();
+      } catch {
+        lastResult = null;
+      }
+    }
+    return lastResult;
+  };
+
   const schedule = () => {
     if (!started || disposed) return;
     timer = setTimer(() => {
@@ -1100,7 +1159,18 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
       disposeWindowsMemoryQueryWorker();
     },
     setPaseo(paseo) {
-      if (paseo) capturedPaseo = paseo;
+      if (paseo) {
+        capturedPaseo = paseo;
+        try {
+          const pausedNow = options.getSettings?.()?.paused === true;
+          if (pausedNow && started && !disposed && (lastPublished?.state !== "paused" || state !== "paused")) {
+            // A host saved as paused publishes paused as soon as a local Paseo handle is captured.
+            void onSettingsChanged();
+          }
+        } catch {
+          // best-effort immediate paused publish; never let a settings getter failure break hooks
+        }
+      }
     },
     onTurnStarted(agentId) {
       if (typeof agentId === "string" && agentId.length > 0) runningAgents.add(agentId);
@@ -1109,6 +1179,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
       if (typeof agentId === "string") runningAgents.delete(agentId);
     },
     sampleNow,
+    onSettingsChanged,
     get state() {
       return state;
     },

@@ -72,7 +72,13 @@ test("R115 contract: reminder uses only non-replacing queue follow-ups and never
   assert.match(reminderSource, /queue\.withdraw/, "a reminder queued while another wake raced in is withdrawn");
   assert.match(reminderSource, /outcomeKind\s*!==\s*"completed"/, "only completed turns can schedule an idle reminder");
   assert.match(hostLoadSource, /controllerRunningCount/, "eligibility requires this controller's own active sub-sessions");
-  assert.match(reminderSource, /isLoadReminderEligible/, "R115 follow-up: low-load slack (not only 0-vs-2+) drives the reminder");
+  // R124: the old session-count-gap trigger is replaced in place by the elastic single-step wake
+  // planner (real admitted target + SW dispatchable-work projection + local rotation/lease/backoff).
+  assert.match(reminderSource, /planElasticWake/, "R124: elastic single-step planner is the only wake authority");
+  assert.doesNotMatch(reminderSource, /isLoadReminderEligible/, "R115 runningCount-gap eligibility is no longer consulted by the reminder");
+  assert.match(reminderSource, /releaseWakeLease/);
+  assert.match(reminderSource, /recordIdleSpin/);
+  assert.match(reminderSource, /cross-host-orchestrator-requirement-wake-lease|REQUIREMENT_WAKE_LEASE_METADATA_KEY|writeLeaseMetadata/);
   assert.doesNotMatch(reminderSource, /isIdleSkewRemindable/, "the narrow idle-only predicate is gone");
   assert.match(hostLoadSource, /lowLoadTargets/, "aggregation exposes low-load takers");
   assert.match(hostLoadSource, /canAcceptTargets/, "aggregation exposes the union of idle and low-load takers");

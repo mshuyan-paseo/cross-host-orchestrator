@@ -303,6 +303,33 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
         />
       </SettingsCard>
 
+      {/* R124: one-click DND directly bound to the existing paused field (no parallel switch). */}
+      <SettingsCard>
+        <SettingsSwitch
+          label="勿扰 / 暂不接单"
+          hint="一键开启后，本机作为目标机立即上报 paused，不再接新派单（已在跑任务不受影响）；关闭并保存后立即恢复接单。"
+          value={paused}
+          onValueChange={(value) => {
+            setNotice("");
+            setPaused(value);
+          }}
+          disabled={settings.saving}
+        />
+        <SettingsRow
+          label="当前勿扰状态"
+          testID="dnd-status"
+          hint={
+            paused
+              ? paused === settings.values.paused
+                ? "当前状态：勿扰中（暂不接单）· 已生效。本机立即上报 paused，不再接收新派单；已在跑任务不受影响。"
+                : "当前状态：勿扰中（暂不接单）· 待保存。点击下方「保存」后本机立即上报 paused，不再接收新派单；已在跑任务不受影响。"
+              : paused === settings.values.paused
+                ? "当前状态：正常接单。本机按角色画像与硬件余量正常上报容量，可承接新派单。"
+                : "当前状态：正常接单（待保存）。点击下方「保存」后本机立即恢复接单。"
+          }
+        />
+      </SettingsCard>
+
       <SettingsCard>
         <SettingsSwitch
           label="启用子会话结果及时投递"
@@ -372,13 +399,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
             { label: "后台算力机 worker（CPU 准入 65%，停派 80%，保留 4096 MB）", value: "worker" },
           ]}
           onValueChange={(value) => setHostRole(value as CrossHostOrchestratorSettingsValues["hostRole"])}
-          disabled={settings.saving}
-        />
-        <SettingsSwitch
-          label="暂勿扰标志（paused）"
-          hint="为后续第二期预留，开启后本机对外恒报 paused，不接收加派。"
-          value={paused}
-          onValueChange={setPaused}
           disabled={settings.saving}
         />
         <SettingsInput

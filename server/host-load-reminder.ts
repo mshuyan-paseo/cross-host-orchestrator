@@ -4,44 +4,73 @@ import type { PaseoApiLike } from "./target-host-client.ts";
 import { describeError } from "./sanitize.ts";
 import {
   HOST_LOAD_REMINDER_CHAR_BUDGET,
-  buildLoadFingerprint,
   buildLoadReminderText,
   capReminderText,
-  isLoadReminderEligible,
   type HostLoadService,
   type HostLoadSnapshot,
 } from "./host-load.ts";
+import {
+  projectionSupportsEmptyWakeSuppression,
+  readRequirementWakeProjection,
+  type RequirementProjectionStatus,
+} from "../shared/requirement-wake.ts";
+import {
+  createRequirementWakeLeaseCoordinator,
+  type RequirementWakeLeaseCoordinator,
+  type RequirementWakeLeasePatch,
+} from "./requirement-wake-lease.ts";
+import {
+  DEFAULT_SINGLE_STEP_WAKE_LEASE_MS,
+  WAKE_IDLE_BACKOFF_SCHEDULE_MS,
+  WAKE_IDLE_MAX_CONSECUTIVE_SPINS,
+  clearControllerWakeProgress,
+  cloneElasticWakeState,
+  createElasticWakeState,
+  grantWakeLease,
+  planElasticWake,
+  recordIdleSpin,
+  releaseWakeLease,
+  type ElasticWakeState,
+  type WakeControllerInput,
+} from "./elastic-wake.ts";
 
 /**
- * R115 — 空闲/低负载可承接主机提醒状态机（严格防风暴、绝不误唤醒）。
+ * R124 — local elastic single-step wake orchestrator (replaces the R115 session-count reminder
+ * trigger in place).
  *
- * 公开契约核实结论（@getpaseo/plugin 0.22.4）：
- *  - `agent.turn.before` / `agent.turn.after` 是只观察的事件钩子（waits:false，返回值 void），
- *    不能向当前回合注入 appendSystemPrompt 或附加块；唯一能附带指令的是 `agent.open.before`，
- *    且只在会话打开时生效、不是每回合。
- *  - 公开 API 里把文字送进主控的唯一方式是 `paseo.agents.ref(id).send(text, options)`。
- *    对不支持 steer 的执行器直接 steer 会走 allowReplace 替换正在跑的回合；interrupt 会打断；
- *    只有 `{ activeTurnBehavior: "queue", messageId }` 是非替换、非打断的安全语义。
+ * The old "relative runningCount slack" eligibility is gone. A wake is sent only when ALL hold:
+ *  1. saved settings are ready, enabled and register >= 2 target hosts;
+ *  2. the elastic scheduler engine reports at least one real `admitted === true` target (never
+ *     paused/cruise/full/backing_off/offline; `half_open` only through the single-probe gate);
+ *  3. at least one managed controller is verified, tracked, settled/idle, not running, not paused,
+ *     has no pending user message/permission and publishes a valid, fresh session-workbench R126
+ *     projection with `hasDispatchableWork === true`, non-empty `emptyIds` and `emptyWakeEligible`;
+ *  4. no other single-step wake lease is active.
  *
- * 触发条件（缺一不可）：
- *  1. 被追踪的主控已通过 attach 的 refresh 身份确认（verifiedRoot），worker/子会话永不提醒；
- *  2. 主控回合正常以 completed 结束（canceled/failed 或 Stop 后 held 队列一律不提醒）；
- *     首回合在 refresh 确认前结束的合法 completed 回合记入 pendingEndedTurn，确认后补评估；
- *  3. 设置 ready 且 enabled，登记目标 >= 2；
- *  4. fresh 实时快照（仅统计计数完整的可达在线已登记主机；truncated 主机不参与）存在相对
- *     可承接余量（maxRunning > minRunning）且本主控仍有自己派出的在跑子会话；
- *  5. 防风暴：每回合最多 1 次、同事实指纹 TTL 去重、冷却时间、单会话最大真实发送次数上限；
- *     发送失败计入尝试并冷却；成功撤回不消耗真实提醒配额与指纹 TTL。
- *  6. M-02 “提醒空结束抑制”：由负载提醒自身唤醒的回合若正常结束且本主控自有在跑子会话签名
- *     未变化，立即进入抑制态；此后外部主机总计数即使持续波动也不再重复唤醒，直到本主控自有
- *     子会话集合变化或有新的真实（非提醒触发）正常回合完成才解除。
+ * Exactly ONE controller is woken per step. Selection is deterministic round-robin (least recently
+ * granted / never granted first) with an in-memory single-step lease (default 60s). If the woken
+ * controller's reminder-started turn completes without adding its own child sessions, the lease is
+ * released immediately and the next waiting controller is woken without waiting for the lease TTL;
+ * repeated empty spins for the same fact back off on a bounded schedule and are eventually deduped
+ * until the work fact changes or real progress occurs. Rotation/lease/backoff live only in this
+ * plugin instance — there is no cross-host distributed lock and restart clears everything.
+ *
+ * session-workbench coordination: for every managed controller with a valid projection advertising
+ * `suppress_empty_requirements`, this plugin writes/renews ONLY the exclusive top-level metadata
+ * key `cross-host-orchestrator-requirement-wake-lease` (half-TTL cadence) and actively deletes it on
+ * untrack/archive, settings-off or dispose, so SW immediately restores its pure standalone fallback.
+ *
+ * Controllers without session-workbench (or without a requirement list) fail closed: they are
+ * never auto-woken, never polled, never assumed to have work. A single gentle onboarding notice is
+ * available strictly on demand via `requestOnboarding(agentId)` and is deduped forever per instance.
  */
 
 export const HOST_LOAD_REMINDER_MAX_CHARS = HOST_LOAD_REMINDER_CHAR_BUDGET;
-export const DEFAULT_HOST_LOAD_REMINDER_COOLDOWN_MS = 120_000;
-export const DEFAULT_HOST_LOAD_REMINDER_MAX_PER_SESSION = 3;
-export const DEFAULT_HOST_LOAD_REMINDER_FINGERPRINT_TTL_MS = 600_000;
+export const DEFAULT_SINGLE_STEP_WAKE_LEASE_TTL_MS = DEFAULT_SINGLE_STEP_WAKE_LEASE_MS;
 export const DEFAULT_HOST_LOAD_REMINDER_WITHDRAW_BACKOFF_MS = 1000;
+export const WAKE_SEND_FAILURE_BACKOFF_MS: readonly number[] = Object.freeze([5_000, 15_000, 60_000, 300_000]);
+export const ONBOARDING_NOTICE_TEXT =
+  "[跨主机弹性调度] 未检测到 session-workbench 需求唤醒投影，本主控暂不会被自动唤醒，也不会反复催办。如希望接入跨主机精准单次唤醒：请启用或升级 session-workbench 并建立需求清单；登记完成后将自动按可推进需求与主机余量精准唤醒。此为一次性登记提示，不会重复发送。";
 
 type TimerHandle = unknown;
 
@@ -55,12 +84,32 @@ export type HostLoadReminderSendOutcome =
 
 export interface HostLoadReminderSendResult {
   outcome: HostLoadReminderSendOutcome;
-  /** Optional sanitized-on-log detail for failures. */
   detail?: string;
 }
 
+export type HostLoadReminderSendKind = "elastic_wake" | "half_open_probe" | "onboarding";
+
 export interface HostLoadReminderSendMeta {
   maxChars: number;
+  kind?: HostLoadReminderSendKind;
+  targetServerIds?: string[];
+  targetLabel?: string;
+  workKey?: string;
+}
+
+export interface ControllerAgentSnapshotLike {
+  status?: unknown;
+  metadata?: unknown;
+  nextTurnPending?: unknown;
+  activeTurn?: unknown;
+  pendingPermissions?: unknown;
+  archivedAt?: unknown;
+}
+
+export interface ControllerReadResult {
+  ok?: boolean;
+  metadata?: unknown;
+  agent?: ControllerAgentSnapshotLike | null;
 }
 
 export interface HostLoadReminderOptions {
@@ -69,11 +118,20 @@ export interface HostLoadReminderOptions {
   now?: () => number;
   setTimer?: (callback: () => void, ms: number) => TimerHandle;
   clearTimer?: (handle: TimerHandle) => void;
-  cooldownMs?: number;
-  maxPerSession?: number;
-  fingerprintTtlMs?: number;
+  /** Local single-step wake lease TTL (default 60000ms; 45s~60s is the intended range). */
+  leaseTtlMs?: number;
+  idleBackoffScheduleMs?: readonly number[];
+  maxIdleSpins?: number;
   withdrawBackoffMs?: number;
-  /** Injectable for tests; default sends a non-interrupting queue message and withdraws on a raced wake. */
+  /** SW suppression lease TTL (default 180000ms, <= 300000ms) and instance id. */
+  requirementLeaseTtlMs?: number;
+  requirementLeaseInstanceId?: string;
+  requirementLeaseRetryDelayMs?: number;
+  /** Injectable metadata reader; default uses public `handle.refresh()` and only reads metadata. */
+  readController?: (paseo: PaseoApiLike, agentId: string) => Promise<ControllerReadResult | null | undefined>;
+  /** Injectable metadata writer; default patches only the exclusive lease top-level key. */
+  writeLeaseMetadata?: (paseo: PaseoApiLike, agentId: string, patch: RequirementWakeLeasePatch) => Promise<void>;
+  /** Injectable sender; default sends a non-interrupting queued message and withdraws on raced wakes. */
   sendReminder?: (
     paseo: PaseoApiLike,
     agentId: string,
@@ -84,58 +142,63 @@ export interface HostLoadReminderOptions {
   logError?: (line: string) => void;
 }
 
+export interface OnboardingResult {
+  sent: boolean;
+  reason: string;
+}
+
 export interface HostLoadReminder {
-  /** agent.turn.before: the controller turn is now running; cancel any pending idle retry. */
   onTurnStarted(agentId: string, paseo: PaseoApiLike): void;
-  /** attach refresh confirmed this agent is a real root controller (non-worker / non-sub-session). */
   onVerified(agentId: string, paseo: PaseoApiLike): void;
-  /** agent.turn.after: evaluate an idle reminder only for a normally completed, non-held turn. */
   onTurnEnded(agentId: string, paseo: PaseoApiLike, info: { outcomeKind: string; held: boolean }): void;
-  /** Controller closed/archived/disposed or failed root verification: forget it and cancel timers. */
   untrack(agentId: string): void;
   settingsChanged(): void;
+  /** Explicit on-demand one-time registration notice for a controller without SW projection. */
+  requestOnboarding(agentId: string): Promise<OnboardingResult>;
+  getDiagnostics(): {
+    lease: ElasticWakeState["lease"];
+    grantSeq: number;
+    idle: ElasticWakeState["idle"];
+    controllers: Array<{ agentId: string; tracked: boolean; verified: boolean; running: boolean; settled: boolean; projectionStatus: RequirementProjectionStatus | "unknown"; onboardingSent: boolean }>;
+  };
   dispose(): void;
 }
 
-interface ReminderState {
+interface TurnEndFact {
+  outcomeKind: string;
+  held: boolean;
+  wasReminder: boolean;
+}
+
+interface ControllerState {
   agentId: string;
   paseo: PaseoApiLike;
   tracked: boolean;
   verified: boolean;
   running: boolean;
-  /** Incremented on every turn start/end, untrack, dispose and settings-off; dirties in-flight sends. */
-  generation: number;
-  timer: TimerHandle | null;
-  timerDueAt: number;
-  evaluating: boolean;
-  inFlight: boolean;
-  /** M-03: an evaluation was requested while one was already in flight (e.g. next turn ended). */
-  pendingReevaluate: boolean;
-  /** M-08: a completed turn ended before refresh confirmed root identity. */
+  settled: boolean;
   pendingEndedTurn: boolean;
-  /** Real reminders delivered (`sent`) only; drives the per-session reminder quota. */
-  attemptCount: number;
-  /** Failed / withdraw_failed attempts (separate bounded failure budget; never consumes sent quota). */
-  failureCount: number;
-  lastAttemptAt: number | null;
-  /** Fact fingerprints of actually delivered reminders, with the time they were sent. */
-  fingerprintSentAt: Map<string, number>;
-  /** M-02: true after a delivered reminder until the next turn starts (that turn is reminder-woken). */
+  runtimeGeneration: number;
+  metadata: unknown;
+  lastReadOk: boolean | null;
+  projectionStatus: RequirementProjectionStatus | "unknown";
+  hasLiveSnapshot: boolean;
+  liveStatus: string | null;
+  liveNextTurnPending: boolean;
+  liveActiveTurn: boolean;
+  livePendingPermissions: number;
+  liveArchived: boolean;
+  turnJustEnded: TurnEndFact | null;
   reminderArmedForTurn: boolean;
-  /** M-02: whether the currently running turn was started by our reminder message. */
   currentTurnWasReminder: boolean;
-  /** M-02: own running sub-session signature at the time the delivered reminder was sent. */
   signatureAtReminder: string | null;
-  /** M-02: set when a reminder-woken turn completed; evaluated against the fresh snapshot. */
-  postReminderCheckSignature: string | null;
-  /** M-02: while non-null, external count changes cannot wake until own signature changes / normal turn. */
-  suppressedOwnSignature: string | null;
-  /**
-   * R-01: while a send is in flight, remember whether a new turn started/ended inside it. A host may
-   * dispatch our queued reminder before handle.send resolves; the structured outcome then lets us
-   * bind the still-running turn to this reminder, or suppress immediately if it already ended empty.
-   */
+  /** Baseline captured when this controller was last granted a wake (kept for slow turns past lease TTL). */
+  lastWakeBaselineSignature: string | null;
+  lastWakeFactKey: string | null;
   sendTurnTracker: { started: boolean; ended: boolean; completedNonHeld: boolean } | null;
+  sendFailureCount: number;
+  blockedUntil: number;
+  degradedLogged: boolean;
 }
 
 function isApplicable(settings: CrossHostOrchestratorSettingsValues | null): settings is CrossHostOrchestratorSettingsValues {
@@ -144,14 +207,14 @@ function isApplicable(settings: CrossHostOrchestratorSettingsValues | null): set
 
 export function createHostLoadReminder(options: HostLoadReminderOptions): HostLoadReminder {
   const now = options.now ?? (() => Date.now());
-  const cooldownMs = Math.max(0, options.cooldownMs ?? DEFAULT_HOST_LOAD_REMINDER_COOLDOWN_MS);
-  const maxPerSession = Math.max(0, options.maxPerSession ?? DEFAULT_HOST_LOAD_REMINDER_MAX_PER_SESSION);
-  const fingerprintTtlMs = Math.max(0, options.fingerprintTtlMs ?? DEFAULT_HOST_LOAD_REMINDER_FINGERPRINT_TTL_MS);
+  const leaseTtlMs = typeof options.leaseTtlMs === "number" && Number.isFinite(options.leaseTtlMs) && options.leaseTtlMs > 0 ? options.leaseTtlMs : DEFAULT_SINGLE_STEP_WAKE_LEASE_TTL_MS;
+  const idleSchedule = Array.isArray(options.idleBackoffScheduleMs) && options.idleBackoffScheduleMs.length > 0 ? options.idleBackoffScheduleMs : WAKE_IDLE_BACKOFF_SCHEDULE_MS;
+  const maxIdleSpins = typeof options.maxIdleSpins === "number" && options.maxIdleSpins >= 1 ? Math.floor(options.maxIdleSpins) : WAKE_IDLE_MAX_CONSECUTIVE_SPINS;
   const withdrawBackoffMs = Math.max(0, options.withdrawBackoffMs ?? DEFAULT_HOST_LOAD_REMINDER_WITHDRAW_BACKOFF_MS);
   const defaultSetTimer = (callback: () => void, ms: number): TimerHandle => {
     const handle = setTimeout(callback, Math.max(0, ms));
-    if (typeof handle === "object" && handle !== null && "unref" in handle && typeof handle.unref === "function") {
-      handle.unref();
+    if (typeof handle === "object" && handle !== null && "unref" in handle && typeof (handle as { unref?: () => void }).unref === "function") {
+      (handle as { unref: () => void }).unref();
     }
     return handle;
   };
@@ -161,10 +224,53 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
   const logError = options.logError ?? ((line: string) => process.stderr.write(`${line}\n`));
   const log = options.log ?? (() => {});
 
-  const states = new Map<string, ReminderState>();
+  const states = new Map<string, ControllerState>();
+  const onboardedAgents = new Set<string>();
+  let wakeState: ElasticWakeState = createElasticWakeState();
   let disposed = false;
+  let evaluatorRunning = false;
+  let pendingReevaluate = false;
+  let timer: TimerHandle | null = null;
+  let timerDueAt = 0;
+  let lastPaseo: PaseoApiLike | null = null;
 
-  function getState(agentId: string, paseo: PaseoApiLike): ReminderState {
+  async function defaultReadController(paseo: PaseoApiLike, agentId: string): Promise<ControllerReadResult> {
+    try {
+      const handle = paseo?.agents?.ref?.(agentId);
+      if (!handle || typeof handle.refresh !== "function") return { ok: false };
+      const refreshed = await handle.refresh();
+      const agent = refreshed?.agent;
+      if (!agent || typeof agent !== "object") return { ok: false };
+      return { ok: true, metadata: (agent as { metadata?: unknown }).metadata, agent: agent as ControllerAgentSnapshotLike };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async function defaultWriteLeaseMetadata(paseo: PaseoApiLike, agentId: string, patch: RequirementWakeLeasePatch): Promise<void> {
+    const handle = paseo?.agents?.ref?.(agentId);
+    if (!handle || typeof handle.setMetadata !== "function") throw new Error("agent setMetadata unavailable");
+    await handle.setMetadata(patch as never);
+  }
+
+  const readController = options.readController ?? defaultReadController;
+  const writeLeaseMetadata = options.writeLeaseMetadata ?? defaultWriteLeaseMetadata;
+
+  const leaseCoordinator: RequirementWakeLeaseCoordinator = createRequirementWakeLeaseCoordinator({
+    instanceId: options.requirementLeaseInstanceId,
+    ttlMs: options.requirementLeaseTtlMs,
+    now,
+    writeMetadata: (agentId, patch) => {
+      const paseo = states.get(agentId)?.paseo ?? lastPaseo;
+      if (!paseo) return Promise.reject(new Error("no paseo handle for lease write"));
+      return writeLeaseMetadata(paseo, agentId, patch);
+    },
+    log,
+    logError,
+    retryDelayMs: options.requirementLeaseRetryDelayMs,
+  });
+
+  function getState(agentId: string, paseo: PaseoApiLike): ControllerState {
     let state = states.get(agentId);
     if (!state) {
       state = {
@@ -173,23 +279,28 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         tracked: true,
         verified: false,
         running: false,
-        generation: 0,
-        timer: null,
-        timerDueAt: 0,
-        evaluating: false,
-        inFlight: false,
-        pendingReevaluate: false,
+        settled: true,
         pendingEndedTurn: false,
-        attemptCount: 0,
-        failureCount: 0,
-        lastAttemptAt: null,
-        fingerprintSentAt: new Map(),
+        runtimeGeneration: 0,
+        metadata: undefined,
+        lastReadOk: null,
+        projectionStatus: "unknown",
+        hasLiveSnapshot: false,
+        liveStatus: null,
+        liveNextTurnPending: false,
+        liveActiveTurn: false,
+        livePendingPermissions: 0,
+        liveArchived: false,
+        turnJustEnded: null,
         reminderArmedForTurn: false,
         currentTurnWasReminder: false,
         signatureAtReminder: null,
-        postReminderCheckSignature: null,
-        suppressedOwnSignature: null,
+        lastWakeBaselineSignature: null,
+        lastWakeFactKey: null,
         sendTurnTracker: null,
+        sendFailureCount: 0,
+        blockedUntil: 0,
+        degradedLogged: false,
       };
       states.set(agentId, state);
     } else {
@@ -198,58 +309,79 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     return state;
   }
 
-  function clearStateTimer(state: ReminderState): void {
-    if (state.timer !== null) {
-      clearTimer(state.timer);
-      state.timer = null;
-      state.timerDueAt = 0;
+  function clearEvaluationTimer(): void {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+      timerDueAt = 0;
     }
   }
 
-  function hasReachedLimit(state: ReminderState): boolean {
-    return state.attemptCount >= maxPerSession || state.failureCount >= maxPerSession;
-  }
-
-  function scheduleEvaluation(agentId: string, delayMs: number): void {
+  function scheduleEvaluation(delayMs: number): void {
     if (disposed) return;
-    const state = states.get(agentId);
-    if (!state || !state.tracked) return;
-    const delay = Math.max(0, delayMs);
+    const delay = Math.max(0, Number.isFinite(delayMs) ? delayMs : 0);
     const dueAt = now() + delay;
-    if (state.timer !== null) {
-      if (state.timerDueAt <= dueAt) return;
-      clearTimer(state.timer);
-      state.timer = null;
+    if (timer !== null) {
+      if (timerDueAt <= dueAt) return;
+      clearTimer(timer);
+      timer = null;
     }
-    state.timerDueAt = dueAt;
-    state.timer = setTimer(() => {
-      const current = states.get(agentId);
-      if (!current || current.timer === null) return;
-      current.timer = null;
-      current.timerDueAt = 0;
-      void evaluate(agentId);
+    timerDueAt = dueAt;
+    timer = setTimer(() => {
+      const current = timer;
+      if (current === null) return;
+      timer = null;
+      timerDueAt = 0;
+      void evaluate();
     }, delay);
   }
 
-  /**
-   * M-04/M-07: default sender. Captures the handle and generation before sending; after send
-   * returns, if ANY turn started (even one that already ended), untrack, dispose or settings-off
-   * happened while in flight, it retracts the message with the captured handle and reports the
-   * real structured outcome instead of pretending it was cleanly delivered.
-   */
+  function armNext(at: number | null | undefined, current: number): void {
+    if (typeof at !== "number" || !Number.isFinite(at)) return;
+    scheduleEvaluation(Math.max(0, at - current));
+  }
+
+  function ownSignatureFor(snapshot: HostLoadSnapshot, agentId: string): string {
+    const signatures = (snapshot as HostLoadSnapshot & { controllerSignatures?: Record<string, string> }).controllerSignatures;
+    if (signatures && typeof signatures === "object" && !Array.isArray(signatures)) {
+      const value = signatures[agentId];
+      return typeof value === "string" ? value : "";
+    }
+    if (states.size === 1) return typeof snapshot.controllerRunningSignature === "string" ? snapshot.controllerRunningSignature : "";
+    return "";
+  }
+
+  async function bindReminderTurn(state: ControllerState, tracker: ControllerState["sendTurnTracker"]): Promise<void> {
+    if (tracker?.started && tracker.ended) {
+      state.currentTurnWasReminder = false;
+      state.reminderArmedForTurn = false;
+      if (tracker.completedNonHeld) {
+        state.turnJustEnded = { outcomeKind: "completed", held: false, wasReminder: true };
+        pendingReevaluate = true;
+      }
+      return;
+    }
+    if (tracker?.started || state.running) {
+      state.currentTurnWasReminder = true;
+      state.reminderArmedForTurn = false;
+    } else {
+      state.reminderArmedForTurn = true;
+    }
+  }
+
   async function defaultSend(paseo: PaseoApiLike, agentId: string, text: string): Promise<HostLoadReminderSendResult> {
     const stateAtSend = states.get(agentId);
-    const generationAtSend = stateAtSend?.generation ?? -1;
+    const generationAtSend = stateAtSend?.runtimeGeneration ?? -1;
     let handle: ReturnType<PaseoApiLike["agents"]["ref"]>;
     try {
       handle = paseo.agents.ref(agentId);
     } catch (error) {
       return { outcome: "failed", detail: describeError(error) };
     }
-    const boundedText = capReminderText(text, HOST_LOAD_REMINDER_MAX_CHARS);
-    const messageId = `cho-host-load-${randomUUID()}`;
+    const bounded = capReminderText(text, HOST_LOAD_REMINDER_CHAR_BUDGET);
+    const messageId = `cho-elastic-wake-${randomUUID()}`;
     try {
-      await handle.send(boundedText, { activeTurnBehavior: "queue", messageId });
+      await handle.send(bounded, { activeTurnBehavior: "queue", messageId });
     } catch (error) {
       return { outcome: "failed", detail: describeError(error) };
     }
@@ -260,7 +392,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       !current ||
       current !== stateAtSend ||
       !current.tracked ||
-      current.generation !== generationAtSend ||
+      current.runtimeGeneration !== generationAtSend ||
       !isApplicable(options.getSettings());
     if (!dirty) return { outcome: "sent" };
     const aliveAtReturn = () =>
@@ -278,18 +410,11 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       if (result?.withdrawn === true) return { outcome: "withdrawn" };
       const reason = typeof result?.reason === "string" ? result.reason : "";
       if (reason === "already_dispatching" || reason === "not_found") {
-        // R-01: the host accepted and dispatched/consumed OUR reminder before handle.send resolved.
-        // Both public @getpaseo/server@0.22.4 reasons mean delivery. Only treat it as delivered while
-        // the same controller state is alive and still applicable; a lifecycle termination/disable
-        // must leave a warn trace (B-01), never silently become a success.
         if (aliveAtReturn()) return { outcome: "already_dispatched" };
         return { outcome: "withdraw_failed", detail: `withdraw returned withdrawn=false reason=${reason} during lifecycle termination` };
       }
       const reasonText = reason.length > 0 ? ` reason=${reason}` : "";
       const detail = `withdraw returned withdrawn=${String(result?.withdrawn)}${reasonText}`;
-      // R-01 completion: an unknown false reason cannot prove the message was retracted. The host
-      // may already have consumed it, so an active state warns once but conservatively records it
-      // as possibly delivered (fingerprint + M-02 guard) and never schedules a cooldown re-wake.
       if (aliveAtReturn()) return { outcome: "withdraw_uncertain", detail };
       return { outcome: "withdraw_failed", detail };
     } catch (error) {
@@ -299,184 +424,344 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     }
   }
 
-  async function evaluate(agentId: string): Promise<void> {
-    const state = states.get(agentId);
-    if (disposed || !state) return;
-    if (state.evaluating || state.inFlight) {
-      // M-03: remember that a newer event arrived while the old evaluation/send is still in flight.
-      state.pendingReevaluate = true;
+  async function refreshControllers(at: number): Promise<void> {
+    for (const state of Array.from(states.values())) {
+      if (!state.tracked || !state.verified) continue;
+      let result: ControllerReadResult | null | undefined;
+      try {
+        result = await readController(state.paseo, state.agentId);
+      } catch {
+        result = { ok: false };
+      }
+      if (disposed || states.get(state.agentId) !== state) continue;
+      if (!result || result.ok === false) {
+        state.lastReadOk = false;
+        state.projectionStatus = "unknown";
+        continue;
+      }
+      state.lastReadOk = true;
+      const agent = result.agent && typeof result.agent === "object" ? result.agent : null;
+      let metadata: unknown;
+      if (result.metadata !== undefined) metadata = result.metadata;
+      else if (agent) metadata = agent.metadata;
+      state.metadata = metadata;
+      if (agent) {
+        state.hasLiveSnapshot = true;
+        state.liveStatus = typeof agent.status === "string" ? agent.status : null;
+        state.liveNextTurnPending = agent.nextTurnPending === true;
+        state.liveActiveTurn = agent.activeTurn !== undefined && agent.activeTurn !== null;
+        state.livePendingPermissions = Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : 0;
+        state.liveArchived = typeof agent.archivedAt === "string" && agent.archivedAt.length > 0;
+      } else {
+        state.hasLiveSnapshot = false;
+        state.liveStatus = null;
+        state.liveNextTurnPending = false;
+        state.liveActiveTurn = false;
+        state.livePendingPermissions = 0;
+        state.liveArchived = false;
+      }
+      const read = readRequirementWakeProjection(metadata, at);
+      state.projectionStatus = read.status;
+      if (read.status !== "valid") {
+        if (!state.degradedLogged) {
+          state.degradedLogged = true;
+          log(`[elastic-wake] degraded agent=${state.agentId} reason=${read.status}`);
+        }
+      } else {
+        state.degradedLogged = false;
+      }
+    }
+  }
+
+  function buildControllerInputs(at: number): WakeControllerInput[] {
+    const inputs: WakeControllerInput[] = [];
+    // The same one-click DND / 暂不接单 flag also makes local controllers non-wakeable: a paused
+    // machine is neither a dispatch target nor a machine whose controllers we chase autonomously.
+    const controllerPaused = options.getSettings()?.paused === true;
+    for (const state of states.values()) {
+      const hasLive = state.hasLiveSnapshot;
+      const liveBusy = hasLive && (state.liveStatus === "running" || state.liveStatus === "initializing");
+      const running = state.running || liveBusy;
+      const liveSettled = !hasLive
+        ? true
+        : (state.liveStatus === "idle" || state.liveStatus === "closed")
+          && state.liveNextTurnPending !== true
+          && state.liveActiveTurn !== true
+          && state.livePendingPermissions === 0;
+      const pendingUserMessage = hasLive && (state.liveNextTurnPending === true || state.liveActiveTurn === true || state.livePendingPermissions > 0);
+      const archived = hasLive && state.liveArchived === true;
+      inputs.push({
+        agentId: state.agentId,
+        tracked: state.tracked,
+        verified: state.verified,
+        running,
+        settled: state.settled && liveSettled && !running,
+        paused: controllerPaused,
+        hasPendingUserMessage: pendingUserMessage,
+        archived,
+        metadataUnavailable: state.lastReadOk !== true,
+        metadata: state.metadata,
+        ...(state.blockedUntil > at ? { blockedUntil: state.blockedUntil } : {}),
+      });
+    }
+    return inputs;
+  }
+
+  async function evaluate(): Promise<void> {
+    if (disposed) return;
+    if (evaluatorRunning) {
+      pendingReevaluate = true;
       return;
     }
-    if (!state.tracked || !state.verified || state.running) return;
     if (!isApplicable(options.getSettings())) return;
-    if (hasReachedLimit(state)) return;
-    state.evaluating = true;
-    const generation = state.generation;
+    const paseo = lastPaseo ?? Array.from(states.values())[0]?.paseo ?? null;
+    if (!paseo) return;
+    evaluatorRunning = true;
+    let wakeGrantedThisRound = false;
     try {
+      const startedAt = now();
+      await refreshControllers(startedAt);
+      if (disposed || !isApplicable(options.getSettings())) return;
+
+      // session-workbench R126 yield lease: only valid projection + suppression capability is active.
+      const leaseEntries: Array<{ agentId: string; status: "active" | "inactive" | "unknown" }> = [];
+      const syncAt = now();
+      for (const state of states.values()) {
+        if (!state.tracked || !state.verified) {
+          leaseEntries.push({ agentId: state.agentId, status: "inactive" });
+          continue;
+        }
+        if (state.lastReadOk !== true) {
+          leaseEntries.push({ agentId: state.agentId, status: "unknown" });
+          continue;
+        }
+        const read = readRequirementWakeProjection(state.metadata, syncAt);
+        leaseEntries.push({
+          agentId: state.agentId,
+          status: read.status === "valid" && projectionSupportsEmptyWakeSuppression(read.projection) ? "active" : "inactive",
+        });
+      }
+      await leaseCoordinator.sync(leaseEntries);
+      if (disposed || !isApplicable(options.getSettings())) return;
+
       let snapshot: HostLoadSnapshot;
       try {
-        snapshot = await options.service.getSnapshot(state.paseo, { controllerAgentId: agentId, fresh: true });
+        snapshot = await options.service.getSnapshot(paseo, { fresh: true });
       } catch {
-        // A failed/cancelled scan never wakes anyone and never leaks raw error text.
         return;
       }
-      const current = states.get(agentId);
-      if (disposed || !current || current !== state) return;
-      if (current.generation !== generation || !current.tracked || !current.verified || current.running) return;
-      if (!isApplicable(options.getSettings())) return;
-      if (hasReachedLimit(current)) return;
+      if (disposed || !isApplicable(options.getSettings())) return;
+      const at = now();
 
-      const signature = snapshot.controllerRunningSignature ?? "";
-      // M-02: was this completed turn started by our own reminder? If own running sub-sessions did
-      // not change at all, the controller looked and chose to stay in pure wait: suppress until
-      // own signature changes or a real non-reminder turn completes (external count drift ignored).
-      if (current.postReminderCheckSignature !== null) {
-        const signatureAtSend = current.postReminderCheckSignature;
-        current.postReminderCheckSignature = null;
-        if (signature === signatureAtSend) {
-          current.suppressedOwnSignature = signature;
-          log(`[host-load-reminder] suppressed agent=${agentId} own-signature-unchanged`);
-          return;
+      // ---- local single-step lease settlement (turn completion / idle spin / expiry) ----
+      let leaseProgressCompleted = false;
+      const leaseBefore = wakeState.lease;
+      if (leaseBefore) {
+        const holder = states.get(leaseBefore.agentId);
+        if (!holder || !holder.tracked) {
+          wakeState = releaseWakeLease(wakeState);
+          log(`[elastic-wake] early-release agent=${leaseBefore.agentId} reason=untracked`);
         }
-        current.suppressedOwnSignature = null;
       }
-      if (current.suppressedOwnSignature !== null) {
-        if (signature === current.suppressedOwnSignature) return;
-        current.suppressedOwnSignature = null;
-      }
-      if (!isLoadReminderEligible(snapshot)) return;
-
-      const t = now();
-      const fingerprint = buildLoadFingerprint(snapshot);
-      const sentAt = current.fingerprintSentAt.get(fingerprint);
-      if (sentAt !== undefined && t - sentAt < fingerprintTtlMs) return;
-      if (current.lastAttemptAt !== null && t - current.lastAttemptAt < cooldownMs) {
-        scheduleEvaluation(agentId, cooldownMs - (t - current.lastAttemptAt));
-        return;
-      }
-
-      const text = capReminderText(buildLoadReminderText(snapshot), HOST_LOAD_REMINDER_MAX_CHARS);
-      const send = options.sendReminder ?? defaultSend;
-      // R-01: bind a reminder-woken turn to this delivery so its empty end enters M-02 suppression.
-      // If the turn already ended before send resolved, cancel any timer/pending re-eval armed while
-      // it was still misclassified, then compare a truly current signature against signatureAtSend.
-      const bindReminderTurn = async (
-        current: ReminderState,
-        tracker: ReminderState["sendTurnTracker"],
-        signatureAtSend: string,
-      ) => {
-        if (tracker?.started && tracker.ended) {
-          current.currentTurnWasReminder = false;
-          if (tracker.completedNonHeld) {
-            clearStateTimer(current);
-            current.pendingReevaluate = false;
-            current.sendTurnTracker = null;
-            let currentSignature = signatureAtSend;
-            try {
-              const latestSnapshot = await options.service.getSnapshot(current.paseo, { controllerAgentId: agentId, fresh: true });
-              currentSignature = latestSnapshot.controllerRunningSignature ?? "";
-            } catch {
-              // A failed post-dispatch scan keeps the safe pre-send signature for suppression.
+      // Process every pending turn-end fact once. A woken turn that started while holding the
+      // lease but finished after the lease TTL expired still compares against its own captured
+      // baseline and earns the bounded idle-spin backoff; stale facts from other controllers are
+      // consumed harmlessly instead of lingering until they later acquire a lease.
+      for (const state of states.values()) {
+        const info = state.turnJustEnded;
+        if (!info) continue;
+        state.turnJustEnded = null;
+        const holdsLease = wakeState.lease !== null && wakeState.lease.agentId === state.agentId;
+        if (holdsLease && wakeState.lease) {
+          const lease = wakeState.lease;
+          if (info.outcomeKind !== "completed" || info.held) {
+            wakeState = releaseWakeLease(wakeState);
+            state.lastWakeBaselineSignature = null;
+            state.lastWakeFactKey = null;
+            log(`[elastic-wake] early-release agent=${state.agentId} reason=${info.outcomeKind}${info.held ? "-held" : ""}`);
+          } else if (info.wasReminder) {
+            const freshSignature = ownSignatureFor(snapshot, state.agentId);
+            if (freshSignature === lease.baselineOwnSignature) {
+              wakeState = recordIdleSpin(wakeState, { agentId: state.agentId, now: at, factKey: lease.factKey, scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
+              const count = wakeState.idle[state.agentId]?.count ?? 1;
+              wakeState = releaseWakeLease(wakeState);
+              state.lastWakeBaselineSignature = null;
+              state.lastWakeFactKey = null;
+              log(`[elastic-wake] idle-spin agent=${state.agentId} count=${count} -> early-release`);
+            } else {
+              wakeState = clearControllerWakeProgress(wakeState, state.agentId);
+              leaseProgressCompleted = true;
+              state.lastWakeBaselineSignature = null;
+              state.lastWakeFactKey = null;
+              log(`[elastic-wake] progress agent=${state.agentId} own-signature-changed -> early-release`);
             }
-            if (!disposed && states.get(agentId) === current && current.tracked && current.verified && !current.running) {
-              if (currentSignature === signatureAtSend) {
-                current.suppressedOwnSignature = signatureAtSend;
-                log(`[host-load-reminder] suppressed agent=${agentId} own-signature-unchanged`);
-              } else {
-                current.suppressedOwnSignature = null;
-                current.postReminderCheckSignature = null;
-              }
-            }
-          }
-        } else if (tracker?.started || current.running) {
-          // Still running: later normal empty completion must go through M-02 suppression.
-          current.currentTurnWasReminder = true;
-        } else {
-          // Defensive fallback when the host gave no turn event before send resolved.
-          current.reminderArmedForTurn = true;
-        }
-      };
-      current.inFlight = true;
-      current.sendTurnTracker = { started: false, ended: false, completedNonHeld: false };
-      let result: HostLoadReminderSendResult;
-      try {
-        const rawResult = await send(current.paseo, agentId, text, { maxChars: HOST_LOAD_REMINDER_MAX_CHARS });
-        result = rawResult && typeof rawResult === "object" && typeof rawResult.outcome === "string" ? rawResult : { outcome: "failed", detail: "send returned no structured outcome" };
-      } catch (error) {
-        result = { outcome: "failed", detail: describeError(error) };
-      }
-      const still = states.get(agentId);
-      const active = !disposed && still === current;
-      const failedOutcome = result.outcome === "failed" || result.outcome === "withdraw_failed" || result.outcome === "withdraw_uncertain";
-      // B-01: failure warnings are emitted OUTSIDE the lifecycle/state guard so a withdraw error that
-      // races dispose()/untrack() is never silently swallowed. Every failed outcome logs exactly once.
-      if (failedOutcome) {
-        const label = result.outcome === "failed" ? "send failed" : "withdraw failed";
-        logError(`[host-load-reminder] ${label} agent=${agentId}: ${describeError(result.detail ?? result.outcome)}`);
-      }
-      if (active) {
-        if (result.outcome === "sent" || result.outcome === "already_dispatched") {
-          const at = now();
-          current.attemptCount += 1;
-          current.lastAttemptAt = at;
-          current.fingerprintSentAt.set(fingerprint, at);
-          current.signatureAtReminder = signature;
-          current.postReminderCheckSignature = null;
-          if (result.outcome === "sent") {
-            current.reminderArmedForTurn = true;
-            log(`[host-load-reminder] sent agent=${agentId} chars=${text.length}`);
-            // Sustained-skew retry: cancelled by onTurnStarted when the reminder's own turn begins.
-            if (cooldownMs > 0 && !current.running) scheduleEvaluation(agentId, cooldownMs);
           } else {
-            // R-01: our own queued reminder was already accepted/dispatched by the host.
-            current.reminderArmedForTurn = false;
-            log(`[host-load-reminder] sent agent=${agentId} chars=${text.length} via=already_dispatched`);
-            await bindReminderTurn(current, current.sendTurnTracker, signature);
+            wakeState = clearControllerWakeProgress(wakeState, state.agentId);
+            wakeState = releaseWakeLease(wakeState);
+            state.lastWakeBaselineSignature = null;
+            state.lastWakeFactKey = null;
+            log(`[elastic-wake] early-release agent=${state.agentId} reason=real-turn`);
           }
-        } else if (result.outcome === "withdraw_uncertain") {
-          // R-01 completion: the warn was already emitted once above, but the host may have consumed
-          // the message. Conservatively record the fingerprint + bind the current turn to M-02, and
-          // never schedule a cooldown re-wake (nor consume sent/failure quotas or log sent).
-          const at = now();
-          current.lastAttemptAt = at;
-          current.fingerprintSentAt.set(fingerprint, at);
-          current.signatureAtReminder = signature;
-          current.postReminderCheckSignature = null;
-          current.reminderArmedForTurn = false;
-          await bindReminderTurn(current, current.sendTurnTracker, signature);
-        } else if (result.outcome === "withdrawn") {
-          // M-05: a successfully retracted reminder never happened from the controller's view:
-          // do not record its fingerprint, do not consume the real-reminder attempt quota.
-          log(`[host-load-reminder] withdrawn agent=${agentId} chars=${text.length}`);
-          if (current.tracked && current.verified && !current.running && withdrawBackoffMs > 0 && isApplicable(options.getSettings())) {
-            scheduleEvaluation(agentId, withdrawBackoffMs);
+        } else if (info.wasReminder && info.outcomeKind === "completed" && !info.held) {
+          if (state.lastWakeBaselineSignature !== null) {
+            const freshSignature = ownSignatureFor(snapshot, state.agentId);
+            if (freshSignature === state.lastWakeBaselineSignature) {
+              wakeState = recordIdleSpin(wakeState, { agentId: state.agentId, now: at, factKey: state.lastWakeFactKey ?? "", scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
+              log(`[elastic-wake] idle-spin agent=${state.agentId} reason=late-completion count=${wakeState.idle[state.agentId]?.count ?? 1}`);
+            } else {
+              wakeState = clearControllerWakeProgress(wakeState, state.agentId);
+            }
           }
-        } else {
-          // "failed" or "withdraw_failed" in a still-active state: bounded cooldown, never logged as sent.
-          current.failureCount += 1;
-          current.lastAttemptAt = now();
-          if (cooldownMs > 0 && !current.running && current.tracked && current.failureCount < maxPerSession) scheduleEvaluation(agentId, cooldownMs);
+          state.lastWakeBaselineSignature = null;
+          state.lastWakeFactKey = null;
+        } else if (!info.wasReminder && info.outcomeKind === "completed" && !info.held) {
+          state.lastWakeBaselineSignature = null;
+          state.lastWakeFactKey = null;
         }
       }
-    } finally {
-      state.sendTurnTracker = null;
-      state.evaluating = false;
-      state.inFlight = false;
-      if (state.pendingReevaluate) {
-        state.pendingReevaluate = false;
-        const latest = states.get(agentId);
-        if (
-          !disposed &&
-          latest === state &&
-          state.tracked &&
-          state.verified &&
-          !state.running &&
-          !hasReachedLimit(state) &&
-          isApplicable(options.getSettings())
-        ) {
-          // M-03: a newer completed turn arrived while the previous evaluation was in flight.
-          void evaluate(agentId);
+      if (wakeState.lease && at >= wakeState.lease.expiresAt) {
+        const expired = wakeState.lease;
+        const holder = states.get(expired.agentId);
+        if (holder && holder.tracked && !holder.running && holder.settled && ownSignatureFor(snapshot, expired.agentId) === expired.baselineOwnSignature) {
+          wakeState = recordIdleSpin(wakeState, { agentId: expired.agentId, now: at, factKey: expired.factKey, scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
+          log(`[elastic-wake] idle-spin agent=${expired.agentId} reason=lease-expired count=${wakeState.idle[expired.agentId]?.count ?? 1}`);
         }
+        if (holder && (!holder.running || holder.settled)) {
+          holder.lastWakeBaselineSignature = null;
+          holder.lastWakeFactKey = null;
+        }
+        wakeState = releaseWakeLease(wakeState);
+        log(`[elastic-wake] early-release agent=${expired.agentId} reason=lease-expired`);
+      }
+
+      // ---- build pure planner input ----
+      const controllers = buildControllerInputs(at);
+      const rotation = Array.from(states.keys());
+      if (leaseProgressCompleted && wakeState.lease) {
+        const holderId = wakeState.lease.agentId;
+        const dry = planElasticWake({
+          now: at,
+          snapshot,
+          controllers,
+          rotation,
+          state: { ...cloneElasticWakeState(wakeState), lease: null },
+          leaseTtlMs,
+        });
+        if (dry.action === "wake" && dry.candidate && dry.candidate.agentId !== holderId) {
+          wakeState = releaseWakeLease(wakeState);
+          log(`[elastic-wake] early-release agent=${holderId} reason=next-waiting-and-capacity`);
+        } else if (dry.targets.admitted.length === 0) {
+          wakeState = releaseWakeLease(wakeState);
+          log(`[elastic-wake] early-release agent=${holderId} reason=no-admitted-capacity`);
+        }
+      }
+      const plan = planElasticWake({ now: at, snapshot, controllers, rotation, state: wakeState, leaseTtlMs });
+      wakeState = plan.state;
+
+      if (plan.action === "wake" && plan.candidate && !disposed && isApplicable(options.getSettings())) {
+        const candidate = plan.candidate;
+        const targetState = states.get(candidate.agentId);
+        if (targetState && targetState.tracked && targetState.verified && !targetState.running) {
+          const text = capReminderText(buildLoadReminderText(snapshot), HOST_LOAD_REMINDER_CHAR_BUDGET);
+          const baselineSignature = ownSignatureFor(snapshot, candidate.agentId);
+          const meta: HostLoadReminderSendMeta = {
+            maxChars: HOST_LOAD_REMINDER_CHAR_BUDGET,
+            kind: candidate.kind === "half_open_probe" ? "half_open_probe" : "elastic_wake",
+            targetServerIds: [...candidate.targetServerIds],
+            targetLabel: candidate.target.label,
+            workKey: candidate.workKey,
+          };
+          targetState.sendTurnTracker = { started: false, ended: false, completedNonHeld: false };
+          const send = options.sendReminder ?? defaultSend;
+          let result: HostLoadReminderSendResult;
+          try {
+            const raw = await send(targetState.paseo, candidate.agentId, text, meta);
+            result = raw && typeof raw === "object" && typeof raw.outcome === "string" ? raw : { outcome: "failed", detail: "send returned no structured outcome" };
+          } catch (error) {
+            result = { outcome: "failed", detail: describeError(error) };
+          }
+          const tracker = targetState.sendTurnTracker;
+          targetState.sendTurnTracker = null;
+          const active = !disposed && states.get(candidate.agentId) === targetState && targetState.tracked && isApplicable(options.getSettings());
+          const failedOutcome = result.outcome === "failed" || result.outcome === "withdraw_failed" || result.outcome === "withdraw_uncertain";
+          if (failedOutcome) {
+            const label = result.outcome === "failed" ? "send failed" : "withdraw failed";
+            logError(`[host-load-reminder] ${label} agent=${candidate.agentId}: ${describeError(result.detail ?? result.outcome)}`);
+          }
+          if (active) {
+            if (result.outcome === "sent" || result.outcome === "already_dispatched") {
+              const sentAt = now();
+              wakeGrantedThisRound = true;
+              targetState.sendFailureCount = 0;
+              targetState.blockedUntil = 0;
+              wakeState = grantWakeLease(wakeState, {
+                agentId: candidate.agentId,
+                now: sentAt,
+                ttlMs: leaseTtlMs,
+                kind: candidate.kind,
+                targetServerId: candidate.target.serverId,
+                baselineOwnSignature: baselineSignature,
+                factKey: candidate.workKey,
+                probeCycleKey: candidate.probeCycleKey,
+              });
+              targetState.signatureAtReminder = baselineSignature;
+              targetState.lastWakeBaselineSignature = baselineSignature;
+              targetState.lastWakeFactKey = candidate.workKey;
+              await bindReminderTurn(targetState, tracker);
+              log(
+                `[elastic-wake] sent agent=${candidate.agentId} kind=${candidate.kind} target=${candidate.target.serverId} chars=${text.length}` +
+                `${result.outcome === "already_dispatched" ? " via=already_dispatched" : ""} leaseUntil=${wakeState.lease?.expiresAt ?? sentAt + leaseTtlMs} seq=${wakeState.lease?.grantSeq ?? wakeState.grantSeq}`,
+              );
+            } else if (result.outcome === "withdraw_uncertain") {
+              // The host may already have consumed the queued reminder: conservatively hold the
+              // single-step lease (no duplicate wake) and bind the raced turn for idle-spin logic.
+              const sentAt = now();
+              wakeGrantedThisRound = true;
+              wakeState = grantWakeLease(wakeState, {
+                agentId: candidate.agentId,
+                now: sentAt,
+                ttlMs: leaseTtlMs,
+                kind: candidate.kind,
+                targetServerId: candidate.target.serverId,
+                baselineOwnSignature: baselineSignature,
+                factKey: candidate.workKey,
+                probeCycleKey: candidate.probeCycleKey,
+              });
+              targetState.signatureAtReminder = baselineSignature;
+              targetState.lastWakeBaselineSignature = baselineSignature;
+              targetState.lastWakeFactKey = candidate.workKey;
+              await bindReminderTurn(targetState, tracker);
+            } else if (result.outcome === "withdrawn") {
+              log(`[elastic-wake] withdrawn agent=${candidate.agentId} chars=${text.length}`);
+              if (tracker?.started && tracker.ended && tracker.completedNonHeld) {
+                wakeState = clearControllerWakeProgress(wakeState, candidate.agentId);
+              }
+              if (withdrawBackoffMs > 0 && !disposed && isApplicable(options.getSettings())) scheduleEvaluation(withdrawBackoffMs);
+            } else {
+              targetState.sendFailureCount += 1;
+              const schedule = WAKE_SEND_FAILURE_BACKOFF_MS;
+              const backoff = schedule[Math.min(targetState.sendFailureCount - 1, schedule.length - 1)];
+              targetState.blockedUntil = now() + backoff;
+            }
+          }
+        }
+      }
+
+      // ---- arm the single local timer for the earliest future need ----
+      let nextAt: number | null = wakeGrantedThisRound && wakeState.lease ? wakeState.lease.expiresAt : plan.nextWakeAt;
+      const consider = (value: number | null | undefined) => {
+        if (typeof value !== "number" || !Number.isFinite(value)) return;
+        if (nextAt === null || value < nextAt) nextAt = value;
+      };
+      if (wakeState.lease) consider(wakeState.lease.expiresAt);
+      consider(leaseCoordinator.nextDueAt());
+      for (const state of states.values()) if (state.blockedUntil > at) consider(state.blockedUntil);
+      armNext(nextAt, now());
+    } finally {
+      evaluatorRunning = false;
+      if (pendingReevaluate) {
+        pendingReevaluate = false;
+        if (!disposed && isApplicable(options.getSettings())) scheduleEvaluation(0);
       }
     }
   }
@@ -484,21 +769,20 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
   return {
     onTurnStarted(agentId, paseo) {
       if (disposed) return;
+      lastPaseo = paseo;
       const state = getState(agentId, paseo);
       state.tracked = true;
-      // Notification-delivery may call onTurnStarted a second time for the same running turn via
-      // attach's refresh confirmation; only a real idle -> running transition starts a new turn.
       if (!state.running) {
         state.running = true;
-        state.generation += 1;
-        if (state.inFlight && state.sendTurnTracker !== null) {
+        state.settled = false;
+        state.runtimeGeneration += 1;
+        state.pendingEndedTurn = false;
+        state.turnJustEnded = null;
+        if (state.sendTurnTracker !== null) {
           state.sendTurnTracker.started = true;
           state.sendTurnTracker.ended = false;
           state.sendTurnTracker.completedNonHeld = false;
         }
-        clearStateTimer(state);
-        state.pendingEndedTurn = false;
-        state.postReminderCheckSignature = null;
         if (state.reminderArmedForTurn) {
           state.reminderArmedForTurn = false;
           state.currentTurnWasReminder = true;
@@ -509,92 +793,159 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     },
     onVerified(agentId, paseo) {
       if (disposed) return;
+      lastPaseo = paseo;
       const state = getState(agentId, paseo);
       state.tracked = true;
       state.verified = true;
-      // M-08: a completed turn that ended before refresh confirmed root identity is evaluated now.
       if (state.pendingEndedTurn && !state.running) {
         state.pendingEndedTurn = false;
-        if (!hasReachedLimit(state) && isApplicable(options.getSettings())) {
-          scheduleEvaluation(agentId, 0);
-        }
       }
+      if (isApplicable(options.getSettings())) scheduleEvaluation(0);
     },
     onTurnEnded(agentId, paseo, info) {
       if (disposed) return;
+      lastPaseo = paseo;
       const state = states.get(agentId);
       if (!state) return;
       state.paseo = paseo;
       const wasRunning = state.running;
       state.running = false;
-      state.generation += 1;
-      clearStateTimer(state);
-      if (!wasRunning) return;
-      if (state.inFlight && state.sendTurnTracker?.started) {
-        state.sendTurnTracker.ended = true;
-        state.sendTurnTracker.completedNonHeld = info.outcomeKind === "completed" && info.held !== true;
+      state.runtimeGeneration += 1;
+      const normalCompleted = info.outcomeKind === "completed" && info.held !== true;
+      state.settled = normalCompleted;
+      if (state.sendTurnTracker !== null) {
+        if (wasRunning) {
+          state.sendTurnTracker.ended = true;
+          state.sendTurnTracker.completedNonHeld = normalCompleted;
+        }
+        return;
       }
+      if (!wasRunning) return;
       const wasReminderTurn = state.currentTurnWasReminder;
       state.currentTurnWasReminder = false;
       if (!state.tracked) return;
-      if (info.outcomeKind !== "completed") {
-        state.pendingEndedTurn = false;
-        state.postReminderCheckSignature = null;
+      if (normalCompleted) {
+        if (!wasReminderTurn) wakeState = clearControllerWakeProgress(wakeState, agentId);
+        state.turnJustEnded = { outcomeKind: "completed", held: false, wasReminder: wasReminderTurn };
+        if (!state.verified) {
+          state.pendingEndedTurn = true;
+          state.turnJustEnded = null;
+          return;
+        }
+        if (isApplicable(options.getSettings())) scheduleEvaluation(0);
         return;
       }
-      if (info.held) {
-        state.pendingEndedTurn = false;
-        state.postReminderCheckSignature = null;
-        return;
+      // Canceled / failed / held never count as normal idle-spin progress, but a lease holder
+      // must release the single-step lease promptly so waiting controllers are not blocked.
+      if (wakeState.lease?.agentId === agentId || wasReminderTurn) {
+        state.turnJustEnded = { outcomeKind: info.outcomeKind, held: info.held === true, wasReminder: wasReminderTurn };
+        if (isApplicable(options.getSettings())) scheduleEvaluation(0);
       }
-      if (!state.verified) {
-        // M-08: keep the legitimate completed turn until refresh confirms whether this is a root.
-        state.pendingEndedTurn = true;
-        return;
-      }
-      state.pendingEndedTurn = false;
-      if (wasReminderTurn && state.signatureAtReminder !== null) {
-        state.postReminderCheckSignature = state.signatureAtReminder;
-      } else {
-        // A new real user/child-callback turn completed normally: lift any empty-ending suppression.
-        state.postReminderCheckSignature = null;
-        state.suppressedOwnSignature = null;
-      }
-      if (!isApplicable(options.getSettings())) return;
-      if (hasReachedLimit(state)) return;
-      scheduleEvaluation(agentId, 0);
     },
     untrack(agentId) {
       const state = states.get(agentId);
-      if (!state) return;
-      clearStateTimer(state);
-      state.tracked = false;
-      state.verified = false;
-      state.running = false;
-      state.generation += 1;
-      state.pendingReevaluate = false;
-      state.pendingEndedTurn = false;
-      states.delete(agentId);
+      if (state) {
+        state.tracked = false;
+        state.verified = false;
+        state.running = false;
+        state.runtimeGeneration += 1;
+        state.turnJustEnded = null;
+        state.pendingEndedTurn = false;
+        lastPaseo = state.paseo ?? lastPaseo;
+        if (wakeState.lease?.agentId === agentId) {
+          wakeState = releaseWakeLease(wakeState);
+          log(`[elastic-wake] early-release agent=${agentId} reason=untracked`);
+        }
+        states.delete(agentId);
+      }
+      void leaseCoordinator.release(agentId).catch(() => {});
     },
     settingsChanged() {
       if (disposed) return;
-      if (isApplicable(options.getSettings())) return;
-      for (const state of states.values()) {
-        clearStateTimer(state);
-        // M-04: disabling settings while a send is in flight makes that send dirty (must withdraw).
-        state.generation += 1;
+      if (!isApplicable(options.getSettings())) {
+        clearEvaluationTimer();
+        wakeState = createElasticWakeState();
+        for (const state of states.values()) {
+          state.runtimeGeneration += 1;
+          state.turnJustEnded = null;
+          state.reminderArmedForTurn = false;
+          state.currentTurnWasReminder = false;
+          state.blockedUntil = 0;
+          state.sendFailureCount = 0;
+        }
+        void leaseCoordinator.releaseAll().catch(() => {});
+        return;
       }
+      scheduleEvaluation(0);
+    },
+    async requestOnboarding(agentId) {
+      const state = states.get(agentId);
+      if (!state || !state.tracked) return { sent: false, reason: "not_tracked" };
+      if (!state.verified) return { sent: false, reason: "not_verified" };
+      if (state.running) return { sent: false, reason: "running" };
+      if (onboardedAgents.has(agentId)) return { sent: false, reason: "already_sent" };
+      if (!isApplicable(options.getSettings())) return { sent: false, reason: "not_applicable" };
+      try {
+        const read = await readController(state.paseo, agentId);
+        if (read && read.ok !== false) {
+          const metadata = read.metadata !== undefined ? read.metadata : read.agent?.metadata;
+          const projection = readRequirementWakeProjection(metadata, now());
+          if (projection.status === "valid") return { sent: false, reason: "projection_available" };
+        }
+      } catch {
+        // On-demand onboarding can still explain the missing projection.
+      }
+      if (disposed) return { sent: false, reason: "disposed" };
+      const text = capReminderText(ONBOARDING_NOTICE_TEXT, HOST_LOAD_REMINDER_CHAR_BUDGET);
+      const send = options.sendReminder ?? defaultSend;
+      let result: HostLoadReminderSendResult;
+      try {
+        const raw = await send(state.paseo, agentId, text, { maxChars: HOST_LOAD_REMINDER_CHAR_BUDGET, kind: "onboarding" });
+        result = raw && typeof raw === "object" && typeof raw.outcome === "string" ? raw : { outcome: "failed", detail: "send returned no structured outcome" };
+      } catch (error) {
+        result = { outcome: "failed", detail: describeError(error) };
+      }
+      if (result.outcome === "sent" || result.outcome === "already_dispatched") {
+        onboardedAgents.add(agentId);
+        log(`[elastic-wake] onboarding-notice agent=${agentId} chars=${text.length}`);
+        return { sent: true, reason: result.outcome };
+      }
+      if (result.outcome !== "withdrawn") {
+        logError(`[host-load-reminder] onboarding send failed agent=${agentId}: ${describeError(result.detail ?? result.outcome)}`);
+      }
+      return { sent: false, reason: result.outcome };
+    },
+    getDiagnostics() {
+      return {
+        lease: wakeState.lease ? { ...wakeState.lease } : null,
+        grantSeq: wakeState.grantSeq,
+        idle: Object.fromEntries(Object.entries(wakeState.idle).map(([id, record]) => [id, { ...record }])),
+        controllers: Array.from(states.values()).map((state) => ({
+          agentId: state.agentId,
+          tracked: state.tracked,
+          verified: state.verified,
+          running: state.running,
+          settled: state.settled,
+          projectionStatus: state.projectionStatus,
+          onboardingSent: onboardedAgents.has(state.agentId),
+        })),
+      };
     },
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearEvaluationTimer();
+      pendingReevaluate = false;
       for (const state of states.values()) {
-        clearStateTimer(state);
         state.tracked = false;
         state.running = false;
-        state.generation += 1;
+        state.runtimeGeneration += 1;
+        state.turnJustEnded = null;
       }
+      wakeState = createElasticWakeState();
+      // Coordinator cleanup uses lastPaseo as fallback after states are cleared.
       states.clear();
+      leaseCoordinator.dispose();
     },
   };
 }
