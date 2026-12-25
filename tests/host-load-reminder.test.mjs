@@ -818,6 +818,103 @@ test("R115 P3c (M-05): a withdrawn reminder never consumes fingerprint TTL or re
   h.reminder.dispose();
 });
 
+test("R115 P3d (R-01): own reminder dispatched before handle.send continuation is accepted as already_dispatched, never withdraw_failed, and empty end suppresses the 120s re-wake", async () => {
+  const snap = snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }, { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 });
+  for (const mode of ["still-running", "ended-before-return"]) {
+    const h = makeDefaultHandleReminder({
+      snapshotValue: snap,
+      onSend: ({ reminder, paseo }) => {
+        // The host accepts OUR queue reminder and emits its turn.before synchronously inside send.
+        reminder.onTurnStarted("ctrl-1", paseo);
+        if (mode === "ended-before-return") {
+          // The reminder-woken turn is already an empty normal completion before send resolves.
+          reminder.onTurnEnded("ctrl-1", paseo, { outcomeKind: "completed", held: false });
+        }
+      },
+      withdrawImpl: async () => ({ withdrawn: false, reason: "already_dispatching" }),
+    });
+    h.reminder.onTurnStarted("ctrl-1", h.paseo);
+    h.reminder.onVerified("ctrl-1", h.paseo);
+    h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+    await flush();
+    h.clock.advance(0);
+    await flush(30);
+    assert.equal(h.sends.length, 1, `${mode}: reminder sent once`);
+    assert.equal(h.withdrawals.length, 1, `${mode}: dirty send still probes withdraw with captured handle`);
+    assert.equal(h.logs.logError.length, 0, `${mode}: already_dispatching is NOT a withdraw_failed warning`);
+    assert.equal(h.logs.log.some((line) => line.includes("withdraw failed")), false, `${mode}: no withdraw failed log`);
+    assert.ok(h.logs.log.some((line) => /\bsent\b/.test(line) || line.includes("dispatched")), `${mode}: recorded as delivered/dispatched`);
+    if (mode === "still-running") {
+      assert.equal(h.clock.pending(), 0, `${mode}: no retry timer while the reminder-woken turn is running`);
+      h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+      await flush();
+      h.clock.advance(0);
+      await flush(30);
+    }
+    assert.equal(h.sends.length, 1, `${mode}: empty completion must not send a second reminder`);
+    assert.equal(h.clock.pending(), 0, `${mode}: empty completion arms no 120s cooldown/retry timer`);
+    h.clock.advance(600_000);
+    await flush(30);
+    assert.equal(h.sends.length, 1, `${mode}: advancing 600s still sends only once`);
+    assert.equal(h.withdrawals.length, 1, `${mode}: no later send attempt`);
+    assert.equal(h.logs.logError.length, 0, `${mode}: still zero withdraw_failed warnings`);
+    h.reminder.dispose();
+  }
+});
+
+test("R115 P3e (B-01): withdraw failure during dispose/untrack still emits exactly one sanitized warn outside the state guard", async () => {
+  const snap = snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }, { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 });
+  const cases = [
+    {
+      name: "dispose+throw",
+      trigger: "dispose",
+      withdraw: async () => {
+        throw new Error("withdraw pipe failed at C:\\Users\\alice\\private\\token.txt token=abc123456 alice@example.com");
+      },
+    },
+    {
+      name: "dispose+withdrawn:false",
+      trigger: "dispose",
+      withdraw: async () => ({ withdrawn: false, reason: "already_dispatching" }),
+    },
+    {
+      name: "untrack+withdrawn:false",
+      trigger: "untrack",
+      withdraw: async () => ({
+        withdrawn: false,
+        reason: "not_found at C:\\Users\\bob\\secret\\pipe.txt email=bob@example.com token=xyz987654",
+      }),
+    },
+  ];
+  for (const item of cases) {
+    const h = makeDefaultHandleReminder({
+      snapshotValue: snap,
+      onSend: ({ reminder }) => {
+        if (item.trigger === "dispose") reminder.dispose();
+        else reminder.untrack("ctrl-1");
+      },
+      withdrawImpl: item.withdraw,
+    });
+    h.reminder.onTurnStarted("ctrl-1", h.paseo);
+    h.reminder.onVerified("ctrl-1", h.paseo);
+    h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+    await flush();
+    h.clock.advance(0);
+    await flush(30);
+    assert.equal(h.sends.length, 1, item.name);
+    assert.equal(h.withdrawals.length, 1, `${item.name}: captured handle withdraw attempted after lifecycle cleanup`);
+    assert.equal(h.logs.logError.length, 1, `${item.name}: exactly one sanitized warn, never silently dropped`);
+    assert.match(h.logs.logError[0], /withdraw failed/, item.name);
+    assert.doesNotMatch(h.logs.logError[0], /alice|bob|abc123456|xyz987654|private|secret|token\.txt|pipe\.txt|example\.com/, `${item.name}: sensitive values redacted`);
+    assert.equal(h.logs.log.some((line) => /\bsent\b/.test(line) || line.includes("dispatched")), false, `${item.name}: not recorded sent`);
+    h.clock.advance(600_000);
+    await flush(30);
+    assert.equal(h.logs.logError.length, 1, `${item.name}: warn logged once, not duplicated after 600s`);
+    assert.equal(h.sends.length, 1, `${item.name}: terminated state never retries`);
+    assert.equal(h.withdrawals.length, 1, item.name);
+  }
+});
+
 test("R115 P5 (M-07): default sender hard-caps a 20-host long-label reminder at <=400 chars while keeping core instructions", async () => {
   const longLabel = (i) => `节点${String(i).padStart(2, "0")}`.padEnd(80, "长");
   const counts = Array.from({ length: 20 }, (_, i) => (i < 5 ? 0 : i < 7 ? 1 : i < 10 ? 2 : 3));

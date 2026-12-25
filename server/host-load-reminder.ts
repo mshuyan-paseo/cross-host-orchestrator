@@ -45,7 +45,7 @@ export const DEFAULT_HOST_LOAD_REMINDER_WITHDRAW_BACKOFF_MS = 1000;
 
 type TimerHandle = unknown;
 
-export type HostLoadReminderSendOutcome = "sent" | "withdrawn" | "withdraw_failed" | "failed";
+export type HostLoadReminderSendOutcome = "sent" | "already_dispatched" | "withdrawn" | "withdraw_failed" | "failed";
 
 export interface HostLoadReminderSendResult {
   outcome: HostLoadReminderSendOutcome;
@@ -124,6 +124,12 @@ interface ReminderState {
   postReminderCheckSignature: string | null;
   /** M-02: while non-null, external count changes cannot wake until own signature changes / normal turn. */
   suppressedOwnSignature: string | null;
+  /**
+   * R-01: while a send is in flight, remember whether a new turn started/ended inside it. A host may
+   * dispatch our queued reminder before handle.send resolves; the structured outcome then lets us
+   * bind the still-running turn to this reminder, or suppress immediately if it already ended empty.
+   */
+  sendTurnTracker: { started: boolean; ended: boolean; completedNonHeld: boolean } | null;
 }
 
 function isApplicable(settings: CrossHostOrchestratorSettingsValues | null): settings is CrossHostOrchestratorSettingsValues {
@@ -177,6 +183,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         signatureAtReminder: null,
         postReminderCheckSignature: null,
         suppressedOwnSignature: null,
+        sendTurnTracker: null,
       };
       states.set(agentId, state);
     } else {
@@ -256,8 +263,22 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     try {
       const result = await handle.queue.withdraw(messageId);
       if (result?.withdrawn === true) return { outcome: "withdrawn" };
-      const reason = typeof result?.reason === "string" && result.reason.length > 0 ? ` reason=${result.reason}` : "";
-      return { outcome: "withdraw_failed", detail: `withdraw returned withdrawn=${String(result?.withdrawn)}${reason}` };
+      const reason = typeof result?.reason === "string" ? result.reason : "";
+      if (reason === "already_dispatching") {
+        // R-01: the host accepted and dispatched OUR reminder before handle.send resolved. Only treat
+        // it as delivered while the same controller state is alive and still applicable; a lifecycle
+        // termination/disable must leave a warn trace (B-01), never silently become a success.
+        const alive =
+          !disposed &&
+          stateAtSend !== undefined &&
+          current === stateAtSend &&
+          current.tracked &&
+          isApplicable(options.getSettings());
+        if (alive) return { outcome: "already_dispatched" };
+        return { outcome: "withdraw_failed", detail: "withdraw returned withdrawn=false reason=already_dispatching during lifecycle termination" };
+      }
+      const reasonText = reason.length > 0 ? ` reason=${reason}` : "";
+      return { outcome: "withdraw_failed", detail: `withdraw returned withdrawn=${String(result?.withdrawn)}${reasonText}` };
     } catch (error) {
       return { outcome: "withdraw_failed", detail: describeError(error) };
     }
@@ -322,6 +343,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       const text = capReminderText(buildLoadReminderText(snapshot), HOST_LOAD_REMINDER_MAX_CHARS);
       const send = options.sendReminder ?? defaultSend;
       current.inFlight = true;
+      current.sendTurnTracker = { started: false, ended: false, completedNonHeld: false };
       let result: HostLoadReminderSendResult;
       try {
         const rawResult = await send(current.paseo, agentId, text, { maxChars: HOST_LOAD_REMINDER_MAX_CHARS });
@@ -330,18 +352,70 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         result = { outcome: "failed", detail: describeError(error) };
       }
       const still = states.get(agentId);
-      if (!disposed && still === current) {
-        if (result.outcome === "sent") {
+      const active = !disposed && still === current;
+      const failedOutcome = result.outcome === "failed" || result.outcome === "withdraw_failed";
+      // B-01: failure warnings are emitted OUTSIDE the lifecycle/state guard so a withdraw error that
+      // races dispose()/untrack() is never silently swallowed. Every failed outcome logs exactly once.
+      if (failedOutcome) {
+        const label = result.outcome === "withdraw_failed" ? "withdraw failed" : "send failed";
+        logError(`[host-load-reminder] ${label} agent=${agentId}: ${describeError(result.detail ?? result.outcome)}`);
+      }
+      if (active) {
+        if (result.outcome === "sent" || result.outcome === "already_dispatched") {
           const at = now();
           current.attemptCount += 1;
           current.lastAttemptAt = at;
           current.fingerprintSentAt.set(fingerprint, at);
           current.signatureAtReminder = signature;
-          current.reminderArmedForTurn = true;
           current.postReminderCheckSignature = null;
-          log(`[host-load-reminder] sent agent=${agentId} chars=${text.length}`);
-          // Sustained-skew retry: cancelled by onTurnStarted when the reminder's own turn begins.
-          if (cooldownMs > 0 && !current.running) scheduleEvaluation(agentId, cooldownMs);
+          if (result.outcome === "sent") {
+            current.reminderArmedForTurn = true;
+            log(`[host-load-reminder] sent agent=${agentId} chars=${text.length}`);
+            // Sustained-skew retry: cancelled by onTurnStarted when the reminder's own turn begins.
+            if (cooldownMs > 0 && !current.running) scheduleEvaluation(agentId, cooldownMs);
+          } else {
+            // R-01: our own queued reminder was already accepted/dispatched by the host.
+            const tracker = current.sendTurnTracker;
+            current.reminderArmedForTurn = false;
+            log(`[host-load-reminder] sent agent=${agentId} chars=${text.length} via=already_dispatched`);
+            if (tracker?.started && tracker.ended) {
+              // The reminder-woken turn finished before send returned. An empty completed end is
+              // suppressed right now and any timer/pending re-evaluation armed while we were still
+              // misclassified as a raced send is cancelled.
+              current.currentTurnWasReminder = false;
+              if (tracker.completedNonHeld) {
+                clearStateTimer(current);
+                current.pendingReevaluate = false;
+                current.sendTurnTracker = null;
+                // Compare against a truly current snapshot (not merely the pre-send one): only an
+                // unchanged own running signature means the reminder-woken turn ended empty.
+                let currentSignature = signature;
+                try {
+                  const latestSnapshot = await options.service.getSnapshot(current.paseo, { controllerAgentId: agentId, fresh: true });
+                  currentSignature = latestSnapshot.controllerRunningSignature ?? "";
+                } catch {
+                  // A failed post-dispatch scan keeps the safe pre-send signature for suppression.
+                }
+                if (!disposed && states.get(agentId) === current && current.tracked && current.verified && !current.running) {
+                  if (currentSignature === signature) {
+                    current.suppressedOwnSignature = signature;
+                    log(`[host-load-reminder] suppressed agent=${agentId} own-signature-unchanged`);
+                  } else {
+                    current.suppressedOwnSignature = null;
+                    current.postReminderCheckSignature = null;
+                  }
+                }
+              }
+            } else if (tracker?.started || current.running) {
+              // The reminder-woken turn is still running: bind it to this reminder so its normal
+              // empty completion goes through M-02 suppression instead of being treated as a user turn.
+              current.currentTurnWasReminder = true;
+            } else {
+              // Defensive fallback when the host gave no turn event before send resolved.
+              current.reminderArmedForTurn = true;
+              if (cooldownMs > 0 && !current.running) scheduleEvaluation(agentId, cooldownMs);
+            }
+          }
         } else if (result.outcome === "withdrawn") {
           // M-05: a successfully retracted reminder never happened from the controller's view:
           // do not record its fingerprint, do not consume the real-reminder attempt quota.
@@ -350,15 +424,14 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
             scheduleEvaluation(agentId, withdrawBackoffMs);
           }
         } else {
-          // "failed" or "withdraw_failed": bounded cooldown, sanitized warning, never logged as sent.
+          // "failed" or "withdraw_failed" in a still-active state: bounded cooldown, never logged as sent.
           current.failureCount += 1;
           current.lastAttemptAt = now();
-          const label = result.outcome === "withdraw_failed" ? "withdraw failed" : "send failed";
-          logError(`[host-load-reminder] ${label} agent=${agentId}: ${describeError(result.detail ?? result.outcome)}`);
           if (cooldownMs > 0 && !current.running && current.tracked && current.failureCount < maxPerSession) scheduleEvaluation(agentId, cooldownMs);
         }
       }
     } finally {
+      state.sendTurnTracker = null;
       state.evaluating = false;
       state.inFlight = false;
       if (state.pendingReevaluate) {
@@ -390,6 +463,11 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       if (!state.running) {
         state.running = true;
         state.generation += 1;
+        if (state.inFlight && state.sendTurnTracker !== null) {
+          state.sendTurnTracker.started = true;
+          state.sendTurnTracker.ended = false;
+          state.sendTurnTracker.completedNonHeld = false;
+        }
         clearStateTimer(state);
         state.pendingEndedTurn = false;
         state.postReminderCheckSignature = null;
@@ -424,6 +502,10 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       state.generation += 1;
       clearStateTimer(state);
       if (!wasRunning) return;
+      if (state.inFlight && state.sendTurnTracker?.started) {
+        state.sendTurnTracker.ended = true;
+        state.sendTurnTracker.completedNonHeld = info.outcomeKind === "completed" && info.held !== true;
+      }
       const wasReminderTurn = state.currentTurnWasReminder;
       state.currentTurnWasReminder = false;
       if (!state.tracked) return;

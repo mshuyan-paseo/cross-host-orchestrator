@@ -317,10 +317,10 @@ async function scanRegisteredTargets(
   },
   signal?: AbortSignal,
 ): Promise<RawScan> {
+  if (signal?.aborted) throw new QueryCancelled();
   if (targets.length === 0) {
     return { hosts: [], warnings: [] };
   }
-  if (signal?.aborted) return { hosts: [], warnings: [], error: "查询已取消" };
   const scanStart = Date.now();
   const overallDeadlineAt = scanStart + Math.max(1, config.overallTimeoutMs);
   const directoryBudget = Math.max(1, Math.min(config.directoryTimeoutMs, overallDeadlineAt - Date.now()));
@@ -330,7 +330,7 @@ async function scanRegisteredTargets(
     directory = await raceWithDeadline(directoryDeadline, () => paseo.hosts.list());
   } catch (error) {
     if (error instanceof QueryCancelled) {
-      return { hosts: [], warnings: [], error: "查询已取消" };
+      throw new QueryCancelled();
     }
     const detail = error instanceof QueryDeadlineExceeded ? createTimeoutError(directoryBudget).message : sanitizeErrorText(error);
     return { hosts: [], warnings: [], error: `读取主机目录失败：${detail}` };
@@ -416,7 +416,24 @@ async function scanRegisteredTargets(
   };
   const workerCount = Math.max(1, Math.min(config.maxConcurrency, pending.length));
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return { hosts: results.map((entry, index) => entry ?? { label: sanitizeLabel(targets[index].label, targets[index].serverId), serverId: targets[index].serverId, online: false, status: "offline" as const }), warnings };
+  // Defensive fail-closed: an aborted scan must never be returned (even as an error snapshot) to
+  // deriveHostLoadSnapshot. Its caller already received QueryCancelled; the shared tracker rejects.
+  if (signal?.aborted) throw new QueryCancelled();
+  // Array.from visits every index (unlike sparse Array.prototype.map), so the normal result is
+  // always a dense RawHostResult[] with no holes that could surface as null in the public snapshot.
+  return {
+    hosts: Array.from(
+      { length: targets.length },
+      (_, index): RawHostResult =>
+        results[index] ?? {
+          label: sanitizeLabel(targets[index].label, targets[index].serverId),
+          serverId: targets[index].serverId,
+          online: false,
+          status: "offline",
+        },
+    ),
+    warnings,
+  };
 }
 
 function settingsKey(targets: CrossHostOrchestratorSettingsValues["targetHosts"]): string {
@@ -566,8 +583,11 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         settled = true;
         cleanup();
         target.subscribers = Math.max(0, target.subscribers - 1);
-        if (target.subscribers === 0 && !target.controller.signal.aborted) {
-          target.controller.abort();
+        if (target.subscribers === 0) {
+          if (!target.controller.signal.aborted) target.controller.abort();
+          // R-02: detach synchronously in the same abort tick so an immediate retry can never join
+          // an aborted target whose worker pool has already stopped.
+          if (inflight === target) inflight = null;
         }
         reject(new QueryCancelled());
       };
@@ -619,7 +639,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       if (!fresh && cache && cache.key === key && now() - cache.at < cacheTtlMs) {
         raw = cache.scan;
         source = "cache";
-      } else if (inflight && inflight.key === key && inflight.epoch === epoch) {
+      } else if (inflight && !inflight.controller.signal.aborted && inflight.key === key && inflight.epoch === epoch) {
         raw = await subscribeToInflight(inflight, signal);
       } else {
         const myEpoch = epoch;

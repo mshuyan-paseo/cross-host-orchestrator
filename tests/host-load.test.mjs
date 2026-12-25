@@ -820,6 +820,121 @@ test("R115 P4 (M-06): one cancelled subscriber does not abort a shared scan stil
   assert.deepEqual([...new Set(calls.disposed)].sort(), ["srv-a", "srv-b"]);
 });
 
+function makeAbortRetryHarness() {
+  let aListCalls = 0;
+  let bListCalls = 0;
+  const disposed = [];
+  let releaseOldDispose;
+  const oldDisposeGate = new Promise((resolve) => {
+    releaseOldDispose = resolve;
+  });
+  const remotes = {};
+  for (const [serverId, label] of [["srv-a", "A"], ["srv-b", "B"]]) {
+    let clientCalls = 0;
+    remotes[serverId] = {
+      client: async () => {
+        clientCalls += 1;
+        const isOldClient = clientCalls === 1;
+        return {
+          agents: {
+            list: async () => {
+              if (serverId === "srv-a") {
+                aListCalls += 1;
+                // The old scan hangs on the first host; any fresh scan gets a complete dense page.
+                if (isOldClient) return new Promise(() => {});
+                return page([agent("a-fresh", "running")]);
+              }
+              bListCalls += 1;
+              return page([agent(isOldClient ? "b-old" : "b-fresh", "running")]);
+            },
+          },
+          dispose: async () => {
+            disposed.push(serverId);
+            // Keep the aborted old worker (and therefore the old inflight target) alive until the
+            // test explicitly lets it unwind; a real async dispose can legitimately take this long.
+            if (isOldClient && serverId === "srv-a") await oldDisposeGate;
+          },
+        };
+      },
+    };
+  }
+  const { paseo } = makePaseo({ hosts: [dirHost("srv-a", "A"), dirHost("srv-b", "B")], remotes });
+  const service = createHostLoadService({
+    getSettings: () => settings(["A", "srv-a"], ["B", "srv-b"]),
+    cacheTtlMs: 2500,
+    perHostTimeoutMs: 5000,
+    directoryTimeoutMs: 500,
+    overallTimeoutMs: 8000,
+    maxConcurrency: 2,
+  });
+  return {
+    paseo,
+    service,
+    disposed,
+    counts: () => ({ a: aListCalls, b: bListCalls }),
+    releaseOldDispose: () => releaseOldDispose(),
+  };
+}
+
+function assertDenseFreshRetrySnapshot(snapshot, counts) {
+  assert.equal(snapshot.source, "live");
+  assert.equal(counts.a, 2, "the retry started a brand-new scan and queried srv-a again");
+  assert.equal(counts.b, 2, "the retry started a brand-new scan and queried srv-b again");
+  assert.equal(snapshot.hosts.length, 2);
+  for (let i = 0; i < 2; i++) {
+    assert.ok(Object.prototype.hasOwnProperty.call(snapshot.hosts, i), `hosts index ${i} is dense, not a sparse hole`);
+    assert.ok(snapshot.hosts[i] && typeof snapshot.hosts[i] === "object", `hosts[${i}] is not null/undefined`);
+    assert.equal(snapshot.hosts[i].status, "ok");
+    assert.equal(snapshot.hosts[i].truncated, false);
+  }
+  assert.equal(snapshot.reachableRegisteredCount, 2);
+  assert.equal(snapshot.completeRegisteredCount, 2);
+  assert.deepEqual(snapshot.recommendedTargets.map((t) => t.serverId).sort(), ["srv-a", "srv-b"]);
+  assert.equal(snapshot.recommendedTargets.every((t) => t && typeof t.label === "string" && t.runningCount === 1), true);
+  assert.deepEqual(snapshot.idleTargets, []);
+  assert.deepEqual(snapshot.lowLoadTargets, []);
+  assert.equal(snapshot.hasSlack, false);
+  assert.equal(snapshot.imbalanced, false);
+  assert.equal(JSON.stringify(snapshot.hosts).includes("null"), false, "no null holes in structured snapshot");
+  const line = formatHostLoadLine(snapshot);
+  assert.match(line, /A: 1在跑/);
+  assert.match(line, /B: 1在跑/);
+  assert.doesNotMatch(line, /null|undefined|离线|不可用/, "summary is well-formed with both dense hosts");
+}
+
+test("R115 P4c (R-02): cancelling the last subscriber and retrying synchronously in the same tick starts a brand-new dense scan", async () => {
+  const h = makeAbortRetryHarness();
+  const controller = new AbortController();
+  const first = h.service.getSnapshot(h.paseo, { controllerAgentId: ctrl, fresh: true, signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(h.counts().a, 1);
+  controller.abort();
+  // No await between abort and retry: the old inflight reference must already be detached synchronously.
+  const retry = h.service.getSnapshot(h.paseo, { controllerAgentId: ctrl, fresh: true });
+  const firstRejected = assert.rejects(first, (error) => error?.name === "QueryCancelled");
+  h.releaseOldDispose();
+  await firstRejected;
+  const snapshot = await retry;
+  assertDenseFreshRetrySnapshot(snapshot, h.counts());
+  assert.ok(h.disposed.includes("srv-a"));
+});
+
+test("R115 P4d (R-02): immediately retrying after awaiting the cancellation rejection starts a brand-new dense scan", async () => {
+  const h = makeAbortRetryHarness();
+  const controller = new AbortController();
+  const first = h.service.getSnapshot(h.paseo, { controllerAgentId: ctrl, fresh: true, signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(h.counts().a, 1);
+  controller.abort();
+  await assert.rejects(first, (error) => error?.name === "QueryCancelled");
+  // The aborted old worker is deliberately still unwinding its slow client dispose here.
+  const retry = h.service.getSnapshot(h.paseo, { controllerAgentId: ctrl, fresh: true });
+  h.releaseOldDispose();
+  const snapshot = await retry;
+  assertDenseFreshRetrySnapshot(snapshot, h.counts());
+  assert.ok(h.disposed.includes("srv-a"));
+});
+
 test("R115 S-01/O-1: 2005-session pagination truncation is flagged and excluded from recommendations/reminders", async () => {
   const total = 2005;
   const bigList = async (options) => {
