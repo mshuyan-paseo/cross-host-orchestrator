@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.0（2026-12-25）
 
 ### 派单 240-CHO-p1 r9 / R123 r9 最终封箱：限定 `historicalOnFirstSight` 仅冷启动生效（R8-01）+ 预约单调/封顶抗回拨（W1）（基于 `88cc66e` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
 
