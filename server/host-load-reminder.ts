@@ -115,7 +115,12 @@ export interface ControllerReadResult {
 export interface HostLoadReminderOptions {
   service: Pick<HostLoadService, "getSnapshot">;
   getSettings: () => CrossHostOrchestratorSettingsValues | null;
+  /** Legacy wall-clock injection (alias of wallNow). Never used for local lease/backoff/timer durations. */
   now?: () => number;
+  /** r2 M-01: wall clock (ms) for external SW projection timestamps / target backoff deadlines. */
+  wallNow?: () => number;
+  /** r2 M-01: monotonic clock. ALL local lease/idle/send-failure durations and timer countdowns use this only. */
+  monotonicNow?: () => number;
   setTimer?: (callback: () => void, ms: number) => TimerHandle;
   clearTimer?: (handle: TimerHandle) => void;
   /** Local single-step wake lease TTL (default 60000ms; 45s~60s is the intended range). */
@@ -205,8 +210,14 @@ function isApplicable(settings: CrossHostOrchestratorSettingsValues | null): set
   return settings !== null && settings.enabled === true && Array.isArray(settings.targetHosts) && settings.targetHosts.length >= 2;
 }
 
+function isDeliveryAllowed(settings: CrossHostOrchestratorSettingsValues | null): settings is CrossHostOrchestratorSettingsValues {
+  return isApplicable(settings) && settings.paused !== true;
+}
+
 export function createHostLoadReminder(options: HostLoadReminderOptions): HostLoadReminder {
-  const now = options.now ?? (() => Date.now());
+  const wallNow = options.wallNow ?? options.now ?? (() => Date.now());
+  const injectedWall = options.wallNow !== undefined || options.now !== undefined;
+  const monotonicNow = options.monotonicNow ?? (injectedWall ? () => wallNow() : () => performance.now());
   const leaseTtlMs = typeof options.leaseTtlMs === "number" && Number.isFinite(options.leaseTtlMs) && options.leaseTtlMs > 0 ? options.leaseTtlMs : DEFAULT_SINGLE_STEP_WAKE_LEASE_TTL_MS;
   const idleSchedule = Array.isArray(options.idleBackoffScheduleMs) && options.idleBackoffScheduleMs.length > 0 ? options.idleBackoffScheduleMs : WAKE_IDLE_BACKOFF_SCHEDULE_MS;
   const maxIdleSpins = typeof options.maxIdleSpins === "number" && options.maxIdleSpins >= 1 ? Math.floor(options.maxIdleSpins) : WAKE_IDLE_MAX_CONSECUTIVE_SPINS;
@@ -259,7 +270,11 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
   const leaseCoordinator: RequirementWakeLeaseCoordinator = createRequirementWakeLeaseCoordinator({
     instanceId: options.requirementLeaseInstanceId,
     ttlMs: options.requirementLeaseTtlMs,
-    now,
+    now: wallNow,
+    wallNow,
+    monotonicNow,
+    setTimer,
+    clearTimer,
     writeMetadata: (agentId, patch) => {
       const paseo = states.get(agentId)?.paseo ?? lastPaseo;
       if (!paseo) return Promise.reject(new Error("no paseo handle for lease write"));
@@ -320,7 +335,8 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
   function scheduleEvaluation(delayMs: number): void {
     if (disposed) return;
     const delay = Math.max(0, Number.isFinite(delayMs) ? delayMs : 0);
-    const dueAt = now() + delay;
+    // r2 M-01: the reminder timer countdown lives exclusively in the monotonic clock domain.
+    const dueAt = monotonicNow() + delay;
     if (timer !== null) {
       if (timerDueAt <= dueAt) return;
       clearTimer(timer);
@@ -336,9 +352,14 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     }, delay);
   }
 
-  function armNext(at: number | null | undefined, current: number): void {
-    if (typeof at !== "number" || !Number.isFinite(at)) return;
-    scheduleEvaluation(Math.max(0, at - current));
+  function armNextMono(deadline: number | null | undefined, currentMono: number): void {
+    if (typeof deadline !== "number" || !Number.isFinite(deadline)) return;
+    scheduleEvaluation(Math.max(0, deadline - currentMono));
+  }
+
+  function armNextWall(deadline: number | null | undefined, currentWall: number): void {
+    if (typeof deadline !== "number" || !Number.isFinite(deadline)) return;
+    scheduleEvaluation(Math.max(0, deadline - currentWall));
   }
 
   function ownSignatureFor(snapshot: HostLoadSnapshot, agentId: string): string {
@@ -393,14 +414,14 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       current !== stateAtSend ||
       !current.tracked ||
       current.runtimeGeneration !== generationAtSend ||
-      !isApplicable(options.getSettings());
+      !isDeliveryAllowed(options.getSettings());
     if (!dirty) return { outcome: "sent" };
     const aliveAtReturn = () =>
       !disposed &&
       stateAtSend !== undefined &&
       current === stateAtSend &&
       current.tracked &&
-      isApplicable(options.getSettings());
+      isDeliveryAllowed(options.getSettings());
     if (typeof handle.queue?.withdraw !== "function") {
       if (aliveAtReturn()) return { outcome: "withdraw_uncertain", detail: "queue.withdraw unavailable" };
       return { outcome: "withdraw_failed", detail: "queue.withdraw unavailable" };
@@ -473,7 +494,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     }
   }
 
-  function buildControllerInputs(at: number): WakeControllerInput[] {
+  function buildControllerInputs(_wallAt: number, monoAt: number): WakeControllerInput[] {
     const inputs: WakeControllerInput[] = [];
     // The same one-click DND / 暂不接单 flag also makes local controllers non-wakeable: a paused
     // machine is neither a dispatch target nor a machine whose controllers we chase autonomously.
@@ -501,7 +522,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         archived,
         metadataUnavailable: state.lastReadOk !== true,
         metadata: state.metadata,
-        ...(state.blockedUntil > at ? { blockedUntil: state.blockedUntil } : {}),
+        ...(state.blockedUntil > monoAt ? { blockedUntil: state.blockedUntil } : {}),
       });
     }
     return inputs;
@@ -519,13 +540,13 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     evaluatorRunning = true;
     let wakeGrantedThisRound = false;
     try {
-      const startedAt = now();
+      const startedAt = wallNow();
       await refreshControllers(startedAt);
       if (disposed || !isApplicable(options.getSettings())) return;
 
       // session-workbench R126 yield lease: only valid projection + suppression capability is active.
       const leaseEntries: Array<{ agentId: string; status: "active" | "inactive" | "unknown" }> = [];
-      const syncAt = now();
+      const syncAt = wallNow();
       for (const state of states.values()) {
         if (!state.tracked || !state.verified) {
           leaseEntries.push({ agentId: state.agentId, status: "inactive" });
@@ -551,7 +572,10 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         return;
       }
       if (disposed || !isApplicable(options.getSettings())) return;
-      const at = now();
+      // r2 M-01: wallAt is ONLY for external projection/wall timestamps; at (monoAt) governs
+      // every local duration below (single-step stay, idle backoff, failure retry, lease grant).
+      const wallAt = wallNow();
+      const at = monotonicNow();
 
       // ---- local single-step lease settlement (turn completion / idle spin / expiry) ----
       let leaseProgressCompleted = false;
@@ -582,7 +606,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
           } else if (info.wasReminder) {
             const freshSignature = ownSignatureFor(snapshot, state.agentId);
             if (freshSignature === lease.baselineOwnSignature) {
-              wakeState = recordIdleSpin(wakeState, { agentId: state.agentId, now: at, factKey: lease.factKey, scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
+              wakeState = recordIdleSpin(wakeState, { agentId: state.agentId, now: wallAt, monotonicNow: at, factKey: lease.factKey, scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
               const count = wakeState.idle[state.agentId]?.count ?? 1;
               wakeState = releaseWakeLease(wakeState);
               state.lastWakeBaselineSignature = null;
@@ -606,7 +630,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
           if (state.lastWakeBaselineSignature !== null) {
             const freshSignature = ownSignatureFor(snapshot, state.agentId);
             if (freshSignature === state.lastWakeBaselineSignature) {
-              wakeState = recordIdleSpin(wakeState, { agentId: state.agentId, now: at, factKey: state.lastWakeFactKey ?? "", scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
+              wakeState = recordIdleSpin(wakeState, { agentId: state.agentId, now: wallAt, monotonicNow: at, factKey: state.lastWakeFactKey ?? "", scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
               log(`[elastic-wake] idle-spin agent=${state.agentId} reason=late-completion count=${wakeState.idle[state.agentId]?.count ?? 1}`);
             } else {
               wakeState = clearControllerWakeProgress(wakeState, state.agentId);
@@ -623,7 +647,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         const expired = wakeState.lease;
         const holder = states.get(expired.agentId);
         if (holder && holder.tracked && !holder.running && holder.settled && ownSignatureFor(snapshot, expired.agentId) === expired.baselineOwnSignature) {
-          wakeState = recordIdleSpin(wakeState, { agentId: expired.agentId, now: at, factKey: expired.factKey, scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
+          wakeState = recordIdleSpin(wakeState, { agentId: expired.agentId, now: wallAt, monotonicNow: at, factKey: expired.factKey, scheduleMs: idleSchedule, maxConsecutive: maxIdleSpins });
           log(`[elastic-wake] idle-spin agent=${expired.agentId} reason=lease-expired count=${wakeState.idle[expired.agentId]?.count ?? 1}`);
         }
         if (holder && (!holder.running || holder.settled)) {
@@ -635,12 +659,13 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       }
 
       // ---- build pure planner input ----
-      const controllers = buildControllerInputs(at);
+      const controllers = buildControllerInputs(wallAt, at);
       const rotation = Array.from(states.keys());
       if (leaseProgressCompleted && wakeState.lease) {
         const holderId = wakeState.lease.agentId;
         const dry = planElasticWake({
-          now: at,
+          now: wallAt,
+          monotonicNow: at,
           snapshot,
           controllers,
           rotation,
@@ -655,13 +680,13 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
           log(`[elastic-wake] early-release agent=${holderId} reason=no-admitted-capacity`);
         }
       }
-      const plan = planElasticWake({ now: at, snapshot, controllers, rotation, state: wakeState, leaseTtlMs });
+      const plan = planElasticWake({ now: wallAt, monotonicNow: at, snapshot, controllers, rotation, state: wakeState, leaseTtlMs });
       wakeState = plan.state;
 
-      if (plan.action === "wake" && plan.candidate && !disposed && isApplicable(options.getSettings())) {
+      if (plan.action === "wake" && plan.candidate && !disposed && isDeliveryAllowed(options.getSettings())) {
         const candidate = plan.candidate;
         const targetState = states.get(candidate.agentId);
-        if (targetState && targetState.tracked && targetState.verified && !targetState.running) {
+        if (targetState && targetState.tracked && targetState.verified && !targetState.running && leaseCoordinator.hasActiveLease(candidate.agentId)) {
           const text = capReminderText(buildLoadReminderText(snapshot), HOST_LOAD_REMINDER_CHAR_BUDGET);
           const baselineSignature = ownSignatureFor(snapshot, candidate.agentId);
           const meta: HostLoadReminderSendMeta = {
@@ -682,7 +707,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
           }
           const tracker = targetState.sendTurnTracker;
           targetState.sendTurnTracker = null;
-          const active = !disposed && states.get(candidate.agentId) === targetState && targetState.tracked && isApplicable(options.getSettings());
+          const active = !disposed && states.get(candidate.agentId) === targetState && targetState.tracked && isDeliveryAllowed(options.getSettings());
           const failedOutcome = result.outcome === "failed" || result.outcome === "withdraw_failed" || result.outcome === "withdraw_uncertain";
           if (failedOutcome) {
             const label = result.outcome === "failed" ? "send failed" : "withdraw failed";
@@ -690,13 +715,15 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
           }
           if (active) {
             if (result.outcome === "sent" || result.outcome === "already_dispatched") {
-              const sentAt = now();
+              const sentAt = wallNow();
+              const sentMono = monotonicNow();
               wakeGrantedThisRound = true;
               targetState.sendFailureCount = 0;
               targetState.blockedUntil = 0;
               wakeState = grantWakeLease(wakeState, {
                 agentId: candidate.agentId,
                 now: sentAt,
+                monotonicNow: sentMono,
                 ttlMs: leaseTtlMs,
                 kind: candidate.kind,
                 targetServerId: candidate.target.serverId,
@@ -715,11 +742,13 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
             } else if (result.outcome === "withdraw_uncertain") {
               // The host may already have consumed the queued reminder: conservatively hold the
               // single-step lease (no duplicate wake) and bind the raced turn for idle-spin logic.
-              const sentAt = now();
+              const sentAt = wallNow();
+              const sentMono = monotonicNow();
               wakeGrantedThisRound = true;
               wakeState = grantWakeLease(wakeState, {
                 agentId: candidate.agentId,
                 now: sentAt,
+                monotonicNow: sentMono,
                 ttlMs: leaseTtlMs,
                 kind: candidate.kind,
                 targetServerId: candidate.target.serverId,
@@ -736,27 +765,41 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
               if (tracker?.started && tracker.ended && tracker.completedNonHeld) {
                 wakeState = clearControllerWakeProgress(wakeState, candidate.agentId);
               }
-              if (withdrawBackoffMs > 0 && !disposed && isApplicable(options.getSettings())) scheduleEvaluation(withdrawBackoffMs);
+              if (withdrawBackoffMs > 0 && !disposed && isDeliveryAllowed(options.getSettings())) scheduleEvaluation(withdrawBackoffMs);
             } else {
               targetState.sendFailureCount += 1;
               const schedule = WAKE_SEND_FAILURE_BACKOFF_MS;
               const backoff = schedule[Math.min(targetState.sendFailureCount - 1, schedule.length - 1)];
-              targetState.blockedUntil = now() + backoff;
+              targetState.blockedUntil = monotonicNow() + backoff;
             }
           }
         }
       }
 
       // ---- arm the single local timer for the earliest future need ----
-      let nextAt: number | null = wakeGrantedThisRound && wakeState.lease ? wakeState.lease.expiresAt : plan.nextWakeAt;
-      const consider = (value: number | null | undefined) => {
-        if (typeof value !== "number" || !Number.isFinite(value)) return;
-        if (nextAt === null || value < nextAt) nextAt = value;
+      // r2 M-01: local deadlines are monotonic; ONLY the external target backoff deadline is wall.
+      // The delay itself is computed once and counted down by the monotonic-clock timer.
+      const currentWall = wallNow();
+      const currentMono = monotonicNow();
+      let nextDelayMs: number | null = null;
+      const considerDelay = (delay: number) => {
+        if (!Number.isFinite(delay)) return;
+        const bounded = Math.max(0, delay);
+        if (nextDelayMs === null || bounded < nextDelayMs) nextDelayMs = bounded;
       };
-      if (wakeState.lease) consider(wakeState.lease.expiresAt);
-      consider(leaseCoordinator.nextDueAt());
-      for (const state of states.values()) if (state.blockedUntil > at) consider(state.blockedUntil);
-      armNext(nextAt, now());
+      const considerMonoDeadline = (deadline: number | null | undefined) => {
+        if (typeof deadline === "number" && Number.isFinite(deadline)) considerDelay(deadline - currentMono);
+      };
+      const considerWallDeadline = (deadline: number | null | undefined) => {
+        if (typeof deadline === "number" && Number.isFinite(deadline)) considerDelay(deadline - currentWall);
+      };
+      if (wakeState.lease) considerMonoDeadline(wakeState.lease.expiresAt);
+      considerMonoDeadline(plan.nextWakeAtMonotonic);
+      considerWallDeadline(plan.nextTargetBackoffAt);
+      considerMonoDeadline(leaseCoordinator.nextDueAt());
+      for (const state of states.values()) if (state.blockedUntil > currentMono) considerMonoDeadline(state.blockedUntil);
+      if (nextDelayMs !== null) scheduleEvaluation(nextDelayMs);
+      else clearEvaluationTimer();
     } finally {
       evaluatorRunning = false;
       if (pendingReevaluate) {
@@ -876,6 +919,29 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         void leaseCoordinator.releaseAll().catch(() => {});
         return;
       }
+      if (options.getSettings()?.paused === true) {
+        // r2 M-09: paused:true uses the SAME generation invalidation channel as enabled:false so an
+        // in-flight defaultSend sees a dirty generation and withdraws instead of granting/sending.
+        clearEvaluationTimer();
+        pendingReevaluate = false;
+        wakeState = createElasticWakeState();
+        for (const state of states.values()) {
+          state.runtimeGeneration += 1;
+          state.turnJustEnded = null;
+          state.pendingEndedTurn = false;
+          state.reminderArmedForTurn = false;
+          state.currentTurnWasReminder = false;
+          state.signatureAtReminder = null;
+          state.lastWakeBaselineSignature = null;
+          state.lastWakeFactKey = null;
+          state.blockedUntil = 0;
+          state.sendFailureCount = 0;
+        }
+        // SW yield leases remain managed while DND (coordinator self-timer + paused refresh-only
+        // evaluations); local controllers are non-wakeable (paused) so no grant/send can occur.
+        scheduleEvaluation(0);
+        return;
+      }
       scheduleEvaluation(0);
     },
     async requestOnboarding(agentId) {
@@ -885,17 +951,29 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       if (state.running) return { sent: false, reason: "running" };
       if (onboardedAgents.has(agentId)) return { sent: false, reason: "already_sent" };
       if (!isApplicable(options.getSettings())) return { sent: false, reason: "not_applicable" };
+      if (options.getSettings()?.paused === true) return { sent: false, reason: "paused" };
+      const generationAtRead = state.runtimeGeneration;
+      const stillCurrentForRead = () => !disposed && states.get(agentId) === state && state.tracked && state.verified && state.runtimeGeneration === generationAtRead && isDeliveryAllowed(options.getSettings());
       try {
         const read = await readController(state.paseo, agentId);
+        // r2 可选-2: revalidate after the refresh await before dereferencing/sending.
+        if (!stillCurrentForRead()) {
+          return { sent: false, reason: disposed ? "disposed" : states.get(agentId) !== state || !state.tracked ? "stale" : isApplicable(options.getSettings()) && options.getSettings()?.paused === true ? "paused" : "not_applicable" };
+        }
         if (read && read.ok !== false) {
           const metadata = read.metadata !== undefined ? read.metadata : read.agent?.metadata;
-          const projection = readRequirementWakeProjection(metadata, now());
+          const projection = readRequirementWakeProjection(metadata, wallNow());
           if (projection.status === "valid") return { sent: false, reason: "projection_available" };
         }
       } catch {
         // On-demand onboarding can still explain the missing projection.
       }
       if (disposed) return { sent: false, reason: "disposed" };
+      if (!stillCurrentForRead()) {
+        return { sent: false, reason: states.get(agentId) !== state || !state.tracked ? "stale" : isApplicable(options.getSettings()) && options.getSettings()?.paused === true ? "paused" : "not_applicable" };
+      }
+      const generationAtSend = state.runtimeGeneration;
+      const stillCurrentAfterSend = () => !disposed && states.get(agentId) === state && state.tracked && state.verified && state.runtimeGeneration === generationAtSend && isDeliveryAllowed(options.getSettings());
       const text = capReminderText(ONBOARDING_NOTICE_TEXT, HOST_LOAD_REMINDER_CHAR_BUDGET);
       const send = options.sendReminder ?? defaultSend;
       let result: HostLoadReminderSendResult;
@@ -904,6 +982,17 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         result = raw && typeof raw === "object" && typeof raw.outcome === "string" ? raw : { outcome: "failed", detail: "send returned no structured outcome" };
       } catch (error) {
         result = { outcome: "failed", detail: describeError(error) };
+      }
+      // r2 可选-2 / M-09: another await boundary — paused/disabled/untracked/disposed during the
+      // in-flight send must NOT mark onboarded nor report sent.
+      if (!stillCurrentAfterSend()) {
+        if (result.outcome === "failed" || result.outcome === "withdraw_failed" || result.outcome === "withdraw_uncertain") {
+          logError(`[host-load-reminder] onboarding send failed agent=${agentId}: ${describeError(result.detail ?? result.outcome)}`);
+        }
+        return {
+          sent: false,
+          reason: disposed ? "disposed" : states.get(agentId) !== state || !state.tracked || !state.verified ? "stale" : isApplicable(options.getSettings()) && options.getSettings()?.paused === true ? "paused" : "not_applicable",
+        };
       }
       if (result.outcome === "sent" || result.outcome === "already_dispatched") {
         onboardedAgents.add(agentId);

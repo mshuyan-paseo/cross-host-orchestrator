@@ -21,6 +21,8 @@ export const REQUIREMENT_WAKE_PROJECTION_CAPABILITIES: readonly string[] = Objec
   REQUIREMENT_WAKE_PROJECTION_CAPABILITY,
   REQUIREMENT_WAKE_SUPPRESS_CAPABILITY,
 ]);
+/** R124 r2 M-05: exact known capability token whitelist (mirrors session-workbench R126). */
+export const REQUIREMENT_WAKE_KNOWN_CAPABILITIES: readonly string[] = REQUIREMENT_WAKE_PROJECTION_CAPABILITIES;
 export const REQUIREMENT_WAKE_PROJECTION_TTL_MS = 15 * 60_000;
 export const REQUIREMENT_WAKE_PROJECTION_MAX_FUTURE_SKEW_MS = 5_000;
 export const REQUIREMENT_WAKE_LEASE_MAX_TTL_MS = 5 * 60_000;
@@ -64,24 +66,95 @@ export type RequirementWakeLeaseRead =
 
 class StrictJsonShapeRejection extends Error {}
 
+type ProxyDetector = (value: unknown) => boolean;
+let cachedProxyDetector: ProxyDetector | null | undefined;
+
+/**
+ * r2 M-04: zero-trap Proxy detection without a static Node builtin import (the shared plugin
+ * bundle rejects `node:util/types` imports at build time). Node >=22 exposes
+ * `process.getBuiltinModule(id)` at runtime; the builtin's C++ `types.isProxy` inspects the
+ * internal slot and never runs a JavaScript trap. If that runtime facility is ever unavailable,
+ * every object is conservatively treated as hostile (fail-closed, never accepted as plain JSON).
+ */
+function isProxyObject(value: object): boolean {
+  if (cachedProxyDetector === undefined) {
+    cachedProxyDetector = null;
+    try {
+      const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+      if (proc && typeof proc.getBuiltinModule === "function") {
+        const utilTypes = proc.getBuiltinModule("node:util/types") as { isProxy?: (candidate: unknown) => boolean } | undefined;
+        const util = proc.getBuiltinModule("node:util") as { types?: { isProxy?: (candidate: unknown) => boolean } } | undefined;
+        const candidate = typeof utilTypes?.isProxy === "function" ? utilTypes.isProxy : util?.types?.isProxy;
+        if (typeof candidate === "function") cachedProxyDetector = (probe: unknown) => candidate(probe) === true;
+      }
+    } catch {
+      cachedProxyDetector = null;
+    }
+  }
+  if (cachedProxyDetector === null) return true; // fail-closed: cannot prove non-Proxy
+  return cachedProxyDetector(value);
+}
+
 function rejectStrictJson(): never {
   throw new StrictJsonShapeRejection("strict JSON shape rejected");
 }
 
+export interface StrictPlainJsonLimits {
+  /** Hard maximum nesting depth (root object/array = depth 0). */
+  maxDepth?: number;
+  /** Hard maximum length of any dense array, checked BEFORE descriptor traversal/cloning. */
+  maxArrayLength?: number;
+  /** Hard maximum own key count of any plain object, checked BEFORE descriptor traversal/cloning. */
+  maxObjectKeys?: number;
+}
+
+export const STRICT_PLAIN_JSON_DEFAULT_LIMITS = Object.freeze({
+  maxDepth: 16,
+  maxArrayLength: 4096,
+  maxObjectKeys: 256,
+});
+const PROJECTION_JSON_LIMITS: Required<StrictPlainJsonLimits> = Object.freeze({
+  maxDepth: 4,
+  maxArrayLength: 512,
+  maxObjectKeys: 64,
+});
+const LEASE_JSON_LIMITS: Required<StrictPlainJsonLimits> = Object.freeze({
+  maxDepth: 3,
+  maxArrayLength: 64,
+  maxObjectKeys: 16,
+});
+
+function resolveLimit(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
 /**
- * Graph validation before JSON normalization. Only null/boolean/string/finite numbers, dense plain
- * arrays without extra own properties and plain objects (Object.prototype or null prototype) with
- * enumerable data properties only are accepted. Own getters/accessors are never invoked. Cycles are
- * rejected via a recursion stack; shared references are allowed (JSON copy semantics).
+ * R124 r2 M-04 / 可选-1 — single-pass validation + defensive deep clone.
+ *
+ * The original raw graph is NEVER passed to JSON.stringify and no user-code trap/getter/toJSON is
+ * ever invoked:
+ *  - Node `util.types.isProxy(value)` rejects any Proxy before a single trap can run;
+ *  - arrays are length-checked against a hard cap BEFORE ownKeys/descriptor traversal; sparse
+ *    arrays, extra own properties, accessor elements and subclassed prototypes are rejected;
+ *  - plain objects are key-count-checked BEFORE descriptor traversal; only own enumerable data
+ *    properties on Object.prototype/null-prototype objects are copied; accessors/symbol keys/
+ *    non-enumerable properties are rejected;
+ *  - cycles are rejected with a recursion stack; shared non-cyclic references are cloned again
+ *    (JSON-copy semantics); depth is hard-capped;
+ *  - the fresh clone is built entirely from validated primitive values and freshly created
+ *    arrays/objects (never from raw references), so later consumers can never meet a hostile
+ *    prototype or lazily-executed getter.
  */
-function assertStrictJsonGraph(value: unknown, stack: Set<object>): void {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return;
+function cloneStrictJsonValue(value: unknown, stack: Set<object>, depth: number, limits: Required<StrictPlainJsonLimits>): unknown {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) rejectStrictJson();
-    return;
+    return value;
   }
   if (typeof value !== "object") rejectStrictJson(); // undefined / bigint / function / symbol
   const object = value as object;
+  if (isProxyObject(object)) rejectStrictJson();
+  if (depth > limits.maxDepth) rejectStrictJson();
   if (stack.has(object)) rejectStrictJson();
   let proto: object | null;
   try {
@@ -91,41 +164,55 @@ function assertStrictJsonGraph(value: unknown, stack: Set<object>): void {
   }
   if (Array.isArray(object)) {
     if (proto !== Array.prototype) rejectStrictJson();
+    const lengthDescriptor = Object.getOwnPropertyDescriptor(object, "length");
+    if (!lengthDescriptor || !("value" in lengthDescriptor)) rejectStrictJson();
+    const length = lengthDescriptor.value;
+    if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) rejectStrictJson();
+    if (length > limits.maxArrayLength) rejectStrictJson(); // 可选-1: fail before any traversal
     stack.add(object);
-    const keys = Reflect.ownKeys(object);
-    let length = -1;
+    let keys: (string | symbol)[];
+    try {
+      keys = Reflect.ownKeys(object);
+    } catch {
+      rejectStrictJson();
+    }
+    if (keys.length > length + 1) rejectStrictJson(); // extra own props (incl. non-enumerable/symbol/accessors)
+    const clone: unknown[] = new Array(length);
+    const seenIndices = new Set<number>();
     for (const key of keys) {
       if (typeof key !== "string") rejectStrictJson();
       const descriptor = Object.getOwnPropertyDescriptor(object, key);
       if (!descriptor || !("value" in descriptor)) rejectStrictJson();
-      if (key === "length") {
-        if (typeof descriptor.value !== "number" || !Number.isSafeInteger(descriptor.value) || descriptor.value < 0) rejectStrictJson();
-        length = descriptor.value;
-        continue;
-      }
+      if (key === "length") continue;
       if (!/^(0|[1-9]\d*)$/.test(key)) rejectStrictJson();
       const index = Number(key);
-      if (!Number.isSafeInteger(index) || index < 0 || descriptor.enumerable !== true) rejectStrictJson();
-      assertStrictJsonGraph(descriptor.value, stack);
+      if (!Number.isSafeInteger(index) || index < 0 || index >= length || descriptor.enumerable !== true) rejectStrictJson();
+      seenIndices.add(index);
+      clone[index] = cloneStrictJsonValue(descriptor.value, stack, depth + 1, limits);
     }
-    if (length < 0) rejectStrictJson();
-    for (let index = 0; index < length; index += 1) {
-      const descriptor = Object.getOwnPropertyDescriptor(object, String(index));
-      if (!descriptor || !("value" in descriptor)) rejectStrictJson();
-    }
+    if (seenIndices.size !== length) rejectStrictJson(); // sparse holes
     stack.delete(object);
-    return;
+    return clone;
   }
   if (proto !== Object.prototype && proto !== null) rejectStrictJson();
   stack.add(object);
-  for (const key of Reflect.ownKeys(object)) {
+  let keys: (string | symbol)[];
+  try {
+    keys = Reflect.ownKeys(object);
+  } catch {
+    rejectStrictJson();
+  }
+  if (keys.length > limits.maxObjectKeys) rejectStrictJson(); // 可选-1: key count limit before traversal
+  const clone: Record<string, unknown> = {};
+  for (const key of keys) {
     if (typeof key !== "string") rejectStrictJson();
     const descriptor = Object.getOwnPropertyDescriptor(object, key);
-    if (!descriptor || !("value" in descriptor)) rejectStrictJson();
-    if (descriptor.enumerable !== true) rejectStrictJson();
-    assertStrictJsonGraph(descriptor.value, stack);
+    if (!descriptor || !("value" in descriptor) || descriptor.enumerable !== true) rejectStrictJson();
+    const cloned = cloneStrictJsonValue(descriptor.value, stack, depth + 1, limits);
+    Object.defineProperty(clone, key, { value: cloned, enumerable: true, writable: true, configurable: true });
   }
   stack.delete(object);
+  return clone;
 }
 
 /**
@@ -133,16 +220,19 @@ function assertStrictJsonGraph(value: unknown, stack: Set<object>): void {
  * that throw from any trap, getters/accessors, non-enumerable/Symbol keys, class instances and
  * exotic prototypes, cycles, sparse arrays and non-JSON values. Never throws.
  */
-export function normalizeStrictPlainJsonObject(raw: unknown): Record<string, unknown> | null {
+export function normalizeStrictPlainJsonObject(raw: unknown, limits?: StrictPlainJsonLimits): Record<string, unknown> | null {
   try {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-    assertStrictJsonGraph(raw, new Set<object>());
-    const serialized = JSON.stringify(raw);
-    if (typeof serialized !== "string") return null;
-    const normalized: unknown = JSON.parse(serialized);
-    if (typeof normalized !== "object" || normalized === null || Array.isArray(normalized)) return null;
-    if (Object.getPrototypeOf(normalized) !== Object.prototype) return null;
-    return normalized as Record<string, unknown>;
+    if (isProxyObject(raw)) return null;
+    const resolved: Required<StrictPlainJsonLimits> = {
+      maxDepth: resolveLimit(limits?.maxDepth, STRICT_PLAIN_JSON_DEFAULT_LIMITS.maxDepth),
+      maxArrayLength: resolveLimit(limits?.maxArrayLength, STRICT_PLAIN_JSON_DEFAULT_LIMITS.maxArrayLength),
+      maxObjectKeys: resolveLimit(limits?.maxObjectKeys, STRICT_PLAIN_JSON_DEFAULT_LIMITS.maxObjectKeys),
+    };
+    const cloned = cloneStrictJsonValue(raw, new Set<object>(), 0, resolved);
+    if (typeof cloned !== "object" || cloned === null || Array.isArray(cloned)) return null;
+    if (Object.getPrototypeOf(cloned) !== Object.prototype) return null;
+    return cloned as Record<string, unknown>;
   } catch {
     return null;
   }
@@ -155,6 +245,7 @@ export function normalizeStrictPlainJsonObject(raw: unknown): Record<string, unk
 export function readSafeOwnDataProperty(container: unknown, key: string): unknown {
   try {
     if (container === null || typeof container !== "object") return undefined;
+    if (isProxyObject(container)) return undefined; // r2 M-04: zero-trap rejection before any reflective access
     const proto = Object.getPrototypeOf(container);
     if (proto !== Object.prototype && proto !== null) return undefined;
     const descriptor = Object.getOwnPropertyDescriptor(container, key);
@@ -211,7 +302,7 @@ export function readRequirementWakeProjection(metadata: unknown, now: number): R
     if (typeof now !== "number" || !Number.isFinite(now)) return invalidProjection("invalid_now");
     const raw = readSafeOwnDataProperty(metadata, REQUIREMENT_WAKE_PROJECTION_METADATA_KEY);
     if (raw === undefined || raw === null) return { status: "missing", workReady: false, reason: "missing_projection" };
-    const normalized = normalizeStrictPlainJsonObject(raw);
+    const normalized = normalizeStrictPlainJsonObject(raw, PROJECTION_JSON_LIMITS);
     if (!normalized || !hasExactlyAllowedKeys(normalized, PROJECTION_FIELDS)) return invalidProjection("malformed_projection");
     const value = normalized;
     if (value.schema !== REQUIREMENT_WAKE_PROJECTION_SCHEMA) return invalidProjection("schema_mismatch");
@@ -220,7 +311,7 @@ export function readRequirementWakeProjection(metadata: unknown, now: number): R
     if (typeof value.publishedAt !== "number" || !Number.isFinite(value.publishedAt) || value.publishedAt < 0) return invalidProjection("invalid_published_at");
     if (typeof value.validUntil !== "number" || !Number.isFinite(value.validUntil) || value.validUntil <= value.publishedAt) return invalidProjection("invalid_valid_until");
     if (value.validUntil - value.publishedAt > REQUIREMENT_WAKE_PROJECTION_TTL_MS) return invalidProjection("validity_window_too_long");
-    if (!Array.isArray(value.capabilities) || value.capabilities.length === 0 || value.capabilities.length > 64 || !value.capabilities.every((item) => typeof item === "string" && item.length > 0 && item.length <= 160)) {
+    if (!isValidCapabilityTokens(value.capabilities, true)) {
       return invalidProjection("invalid_capabilities");
     }
     if (value.hasDispatchableWork !== null && typeof value.hasDispatchableWork !== "boolean") return invalidProjection("invalid_has_dispatchable_work");
@@ -276,10 +367,30 @@ export function isRequirementWakeProjectionWorkReady(projection: RequirementWake
 
 export function projectionSupportsEmptyWakeSuppression(projection: RequirementWakeProjection | null | undefined): boolean {
   try {
-    return Boolean(projection && Array.isArray(projection.capabilities) && projection.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY));
+    return Boolean(projection && isValidCapabilityTokens(projection.capabilities, true));
   } catch {
     return false;
   }
+}
+
+const KNOWN_CAPABILITY_SET: ReadonlySet<string> = new Set(REQUIREMENT_WAKE_KNOWN_CAPABILITIES);
+
+/**
+ * R124 r2 M-05 — exact defined-token capability whitelist: non-empty bounded array, every token
+ * must be one of the defined R126 tokens with no whitespace padding, duplicates forbidden, and
+ * when `requireSuppress` the valid yield capability must be present. Unknown tokens fail closed.
+ */
+function isValidCapabilityTokens(value: unknown, requireSuppress: boolean): value is string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 64) return false;
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string" || item.length === 0 || item.length > 160) return false;
+    if (item.trim() !== item) return false;
+    if (!KNOWN_CAPABILITY_SET.has(item)) return false;
+    if (seen.has(item)) return false;
+    seen.add(item);
+  }
+  return !requireSuppress || seen.has(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY);
 }
 
 export interface BuildRequirementWakeLeaseInput {
@@ -332,14 +443,14 @@ export function readRequirementWakeLeaseValue(raw: unknown, expectedAgentId: str
   try {
     if (typeof now !== "number" || !Number.isFinite(now)) return { active: false, reason: "invalid_now" };
     if (raw === undefined || raw === null) return { active: false, reason: "missing" };
-    const normalized = normalizeStrictPlainJsonObject(raw);
+    const normalized = normalizeStrictPlainJsonObject(raw, LEASE_JSON_LIMITS);
     if (!normalized || !hasExactlyAllowedKeys(normalized, LEASE_FIELDS)) return { active: false, reason: "malformed" };
     const value = normalized;
     if (value.schema !== REQUIREMENT_WAKE_LEASE_SCHEMA) return { active: false, reason: "schema" };
     if (value.producer !== REQUIREMENT_WAKE_LEASE_PRODUCER) return { active: false, reason: "producer" };
     if (!isNonEmptyBoundedString(value.instanceId, 240)) return { active: false, reason: "instance_id" };
     if (!isNonEmptyBoundedString(expectedAgentId, 256) || typeof value.agentId !== "string" || value.agentId !== expectedAgentId) return { active: false, reason: "agent_id" };
-    if (!Array.isArray(value.capabilities) || value.capabilities.length > 64 || !value.capabilities.every((item) => typeof item === "string" && item.length > 0 && item.length <= 160) || !value.capabilities.includes(REQUIREMENT_WAKE_SUPPRESS_CAPABILITY)) {
+    if (!isValidCapabilityTokens(value.capabilities, true)) {
       return { active: false, reason: "capabilities" };
     }
     if (typeof value.heartbeatAt !== "number" || !Number.isFinite(value.heartbeatAt) || value.heartbeatAt < 0) return { active: false, reason: "heartbeat_at" };

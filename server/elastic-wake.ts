@@ -100,6 +100,7 @@ export interface WakeControllerEvaluation {
 
 export interface IdleSpinState {
   count: number;
+  /** r2 M-01: monotonic deadline (monotonicNow clock domain), never wall time. */
   backoffUntil: number;
   factKey: string;
   suppressed: boolean;
@@ -113,6 +114,7 @@ export interface ProbeWakeGate {
 
 export interface WakeLeaseState {
   agentId: string;
+  /** r2 M-01: monotonic timestamps (monotonicNow clock domain), immune to wall clock jumps. */
   grantedAt: number;
   expiresAt: number;
   grantSeq: number;
@@ -145,13 +147,25 @@ export interface WakePlan {
   reason: string;
   state: ElasticWakeState;
   candidate: WakeCandidate | null;
+  /** Compatibility deadline: wall deadline for target backoff, or wall-estimated local deadline. */
   nextWakeAt: number | null;
+  /** r2 M-01: earliest local deadline in the monotonic clock domain (lease/idle backoff/send block). */
+  nextWakeAtMonotonic: number | null;
+  /** r2 M-01: earliest external target (engine) wall-clock backoff deadline, if any. */
+  nextTargetBackoffAt: number | null;
   controllers: WakeControllerEvaluation[];
   targets: WakeTargetSummary;
 }
 
 export interface ElasticWakePlanInput {
+  /** Wall clock now (ms). Used ONLY for external SW projection timestamps and target backoff deadlines. */
   now: number;
+  /**
+   * r2 M-01: monotonic now. ALL local durations (single-step lease expiry, idle-spin backoff,
+   * send-failure blockedUntil) use this clock exclusively. When omitted (legacy callers/tests)
+   * it falls back to `now`.
+   */
+  monotonicNow?: number;
   snapshot: WakeSnapshotLike | null | undefined;
   controllers: readonly WakeControllerInput[];
   rotation?: readonly string[];
@@ -215,9 +229,32 @@ function backoffDeadline(host: ElasticHostEvaluation, now: number): number | nul
   return null;
 }
 
+const AUTHORITATIVE_ADMITTED_STATES: ReadonlySet<string> = new Set(["open", "degraded", "half_open"]);
+
 /**
- * Supply-side classification. ONLY `elasticSchedule.hosts[].admitted === true` counts; legacy
- * runningCount/recommendedTargets fields are never consulted as dispatch authority.
+ * 可选-3 (r2): fail-closed authoritative admission predicate. `admitted: true` alone is not
+ * trusted when the same evaluation contradicts itself: only open/degraded/half_open may be
+ * admitted, and an admitted host may not be offline/unreachable/truncated or explicitly marked
+ * ineligible / not capacity-admitted. Unknown/future states are rejected.
+ */
+export function isAuthoritativeAdmittedTarget(host: ElasticHostEvaluation | null | undefined): boolean {
+  try {
+    if (!host || typeof host !== "object") return false;
+    if (host.admitted !== true) return false;
+    if (typeof host.elasticState !== "string" || !AUTHORITATIVE_ADMITTED_STATES.has(host.elasticState)) return false;
+    if (host.online === false || host.reachable === false || host.truncated === true) return false;
+    if ((host as { eligible?: unknown }).eligible === false) return false;
+    if ((host as { capacityAdmitted?: unknown }).capacityAdmitted === false) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Supply-side classification. ONLY an authoritative `admitted === true` evaluation counts (see
+ * isAuthoritativeAdmittedTarget); legacy runningCount/recommendedTargets fields are never
+ * consulted as dispatch authority and contradictory states fail closed.
  */
 export function analyzeWakeTargets(snapshot: WakeSnapshotLike | null | undefined, now: number): WakeTargetSummary {
   try {
@@ -225,7 +262,7 @@ export function analyzeWakeTargets(snapshot: WakeSnapshotLike | null | undefined
     const scheduleHosts = snapshot.elasticSchedule && Array.isArray(snapshot.elasticSchedule.hosts) ? snapshot.elasticSchedule.hosts : null;
     const raw = scheduleHosts ?? (Array.isArray(snapshot.recommendedOrder) ? snapshot.recommendedOrder : []);
     const hosts = raw.filter((host): host is ElasticHostEvaluation => Boolean(host && typeof host === "object" && typeof host.serverId === "string" && host.serverId.length > 0));
-    const admitted = hosts.filter((host) => host.admitted === true);
+    const admitted = hosts.filter((host) => isAuthoritativeAdmittedTarget(host));
     const normal = admitted.filter((host) => host.elasticState !== "half_open");
     const halfOpen = admitted.filter((host) => host.elasticState === "half_open");
     const paused = hosts.filter((host) => host.elasticState === "paused");
@@ -263,38 +300,58 @@ export function evaluateWakeController(controller: WakeControllerInput | null | 
   try {
     if (!controller || typeof controller !== "object" || controller.tracked !== true) return blocked("not_tracked");
     if (controller.verified !== true) return blocked("not_verified");
-    if (controller.running === true) return blocked("running");
-    if (controller.settled === false) return blocked("not_settled");
-    if (controller.paused === true) return blocked("paused");
-    if (controller.hasPendingUserMessage === true) return blocked("pending_user_message");
-    if (controller.archived === true) return blocked("archived");
-    if (controller.metadataUnavailable === true) return blocked("metadata_unavailable");
-    const read = readRequirementWakeProjection(controller.metadata, now);
-    if (read.status !== "valid") {
-      const reason: WakeControllerBlockReason =
-        read.status === "missing" ? "projection_missing" :
-        read.status === "expired" ? "projection_expired" :
-        read.status === "future" ? "projection_future" : "projection_invalid";
-      return blocked(reason, { projectionStatus: read.status });
-    }
-    const projection = read.projection;
-    const work = read.workReady === true;
-    const workKey = work ? (projection.fingerprint && projection.fingerprint.length > 0 ? projection.fingerprint : `empty:${projection.emptyIds.join(",")}`) : null;
+    // r2 M-07: parse the projection/work fact even while the controller is running so idle-spin
+    // normalization can distinguish "busy" from "work really gone / fact changed".
+    const fact = controller.metadataUnavailable === true
+      ? { status: "missing" as RequirementProjectionStatus, work: false, workKey: null as string | null, projection: null as RequirementWakeProjection | null, supportsSuppression: false, emptyWakeEligible: false }
+      : (() => {
+          const read = readRequirementWakeProjection(controller.metadata, now);
+          if (read.status !== "valid") {
+            return { status: read.status, work: false, workKey: null as string | null, projection: null as RequirementWakeProjection | null, supportsSuppression: false, emptyWakeEligible: false };
+          }
+          const projection = read.projection;
+          const work = read.workReady === true;
+          const workKey = work ? (projection.fingerprint && projection.fingerprint.length > 0 ? projection.fingerprint : `empty:${projection.emptyIds.join(",")}`) : null;
+          return {
+            status: "valid" as RequirementProjectionStatus,
+            work,
+            workKey,
+            projection,
+            supportsSuppression: projectionSupportsEmptyWakeSuppression(projection),
+            emptyWakeEligible: projection.emptyWakeEligible === true,
+          };
+        })();
     const common: Partial<WakeControllerEvaluation> = {
-      work,
-      workKey,
-      projection,
-      projectionStatus: "valid",
-      supportsSuppression: projectionSupportsEmptyWakeSuppression(projection),
-      emptyWakeEligible: projection.emptyWakeEligible === true,
+      work: fact.work,
+      workKey: fact.workKey,
+      projection: fact.projection,
+      projectionStatus: fact.status,
+      supportsSuppression: fact.supportsSuppression,
+      emptyWakeEligible: fact.emptyWakeEligible,
     };
-    if (!work) {
+    if (controller.running === true) return blocked("running", common);
+    if (controller.settled === false) return blocked("not_settled", common);
+    if (controller.paused === true) return blocked("paused", common);
+    if (controller.hasPendingUserMessage === true) return blocked("pending_user_message", common);
+    if (controller.archived === true) return blocked("archived", common);
+    if (controller.metadataUnavailable === true) return blocked("metadata_unavailable");
+    if (fact.status !== "valid" || fact.projection === null) {
+      const status = fact.status;
+      const reason: WakeControllerBlockReason =
+        status === "missing" ? "projection_missing" :
+        status === "expired" ? "projection_expired" :
+        status === "future" ? "projection_future" : "projection_invalid";
+      return blocked(reason, common);
+    }
+    const projection = fact.projection;
+    if (!fact.work) {
       const reason: WakeControllerBlockReason =
         projection.hasDispatchableWork === null ? "work_unknown" :
         projection.hasDispatchableWork === false ? "no_dispatchable_work" : "empty_ids_missing";
       return blocked(reason, common);
     }
-    if (projection.emptyWakeEligible !== true) return blocked("sw_wake_not_eligible", common);
+    if (fact.emptyWakeEligible !== true) return blocked("sw_wake_not_eligible", common);
+    if (fact.supportsSuppression !== true) return blocked("projection_invalid", common);
     return { ...blocked("eligible", common), eligible: true, wakeable: true, work: true };
   } catch {
     return blocked("projection_invalid");
@@ -313,14 +370,79 @@ export function halfOpenCycleKey(target: Pick<ElasticHostEvaluation, "backoffUnt
   return isFiniteNumber(target.backoffUntil) ? String(target.backoffUntil) : null;
 }
 
-function normalizeIdleState(state: ElasticWakeState, evaluations: readonly WakeControllerEvaluation[]): void {
-  const byId = new Map(evaluations.map((evaluation) => [evaluation.agentId, evaluation]));
+/**
+ * r2 M-07 — bounded idle-spin history retention.
+ *
+ * The old rule dropped idle records whenever `evaluation.work` was false, which includes a busy
+ * running controller (early `running` gate), so slow >TTL empty spins always restarted at count=1
+ * and could retry forever. New rule:
+ *  - controlled controller running (busy): PRESERVE the record; only clear when a valid projection
+ *    proves the dispatchable-work fact key changed (new fingerprint/emptyIds);
+ *  - not busy: clear on tracked/verified loss, on valid work fact key change, or on settled idle
+ *    with CONFIRMED no dispatchable work (`hasDispatchableWork === false`, or contradictory true
+ *    with an empty id list). Incomplete `null`, missing/invalid/expired/future projections are not
+ *    "confirmed no work" and never erase bounded history;
+ *  - otherwise same fact while wakeable/backing off/not eligible: PRESERVE.
+ */
+function normalizeIdleState(state: ElasticWakeState, controllers: readonly WakeControllerInput[], evaluations: readonly WakeControllerEvaluation[]): void {
+  const byId = new Map<string, { controller: WakeControllerInput; evaluation: WakeControllerEvaluation }>();
+  for (let index = 0; index < controllers.length; index++) {
+    const controller = controllers[index];
+    const evaluation = evaluations[index];
+    if (controller && evaluation && typeof controller.agentId === "string") byId.set(controller.agentId, { controller, evaluation });
+  }
   for (const [agentId, record] of Object.entries(state.idle)) {
-    const evaluation = byId.get(agentId);
-    if (!evaluation || !evaluation.work || evaluation.workKey === null || !record || record.factKey !== evaluation.workKey) {
+    const pair = byId.get(agentId);
+    if (!pair || !record) {
       delete state.idle[agentId];
+      continue;
+    }
+    const { controller, evaluation } = pair;
+    if (controller.tracked !== true || controller.verified !== true) {
+      delete state.idle[agentId];
+      continue;
+    }
+    const busy = controller.running === true;
+    if (busy) {
+      // Running controller: preserve bounded history; clear only when a valid projection shows a
+      // genuinely different dispatchable-work fact. Transient invalid/missing/null while busy keeps it.
+      if (evaluation.projectionStatus === "valid" && evaluation.work === true && evaluation.workKey !== null && evaluation.workKey !== record.factKey) {
+        delete state.idle[agentId];
+      }
+      continue;
+    }
+    if (evaluation.projectionStatus === "valid") {
+      if (evaluation.work === true) {
+        if (evaluation.workKey !== null && evaluation.workKey !== record.factKey) delete state.idle[agentId];
+        continue;
+      }
+      const projection = evaluation.projection;
+      const confirmedNoWork = projection !== null && (projection.hasDispatchableWork === false || (projection.hasDispatchableWork === true && projection.emptyIds.length === 0));
+      if (confirmedNoWork) delete state.idle[agentId];
+      // null (incomplete observation) or other non-work reasons are not "confirmed no work": preserve.
+      continue;
+    }
+    // Not busy but projection invalid/missing/expired/future: not confirmed no work; preserve.
+  }
+}
+
+/** r2 M-06: probe gate is revoked ONLY by authoritative terminal facts, never by transient states. */
+function isProbeGateAuthoritativelyRevoked(gate: ProbeWakeGate, targets: WakeTargetSummary): boolean {
+  const previousCycle = gate.cycleKey !== null && gate.cycleKey !== "" ? Number(gate.cycleKey) : Number.NaN;
+  for (const host of targets.hosts) {
+    if (!host || host.serverId !== gate.serverId) continue;
+    // 1) Target explicitly recovered to healthy/open admitted.
+    if (host.elasticState === "open" && isAuthoritativeAdmittedTarget(host)) return true;
+    // 2) Target entered a NEWER backoff cycle (backoffUntil advanced). The engine attaches this
+    // optional field to backing_off / half_open, but any authoritative numeric advancement is a
+    // terminal new-cycle signal; equal/stale or transient snapshots without it never clear.
+    const nextBackoff = (host as ElasticHostEvaluation & { backoffUntil?: unknown }).backoffUntil;
+    if (isFiniteNumber(nextBackoff)) {
+      if (!Number.isFinite(previousCycle)) return true;
+      if (nextBackoff > previousCycle) return true;
     }
   }
+  return false;
 }
 
 /** Pure deterministic single-step wake planner. Total over hostile/degenerate inputs. */
@@ -330,21 +452,24 @@ export function planElasticWake(input: ElasticWakePlanInput): WakePlan {
   try {
     const rawNow = input?.now;
     const nowFinite = isFiniteNumber(rawNow);
-    const now = nowFinite ? (rawNow as number) : Number.NaN;
+    const wallNow = nowFinite ? (rawNow as number) : Number.NaN;
+    const rawMono = input?.monotonicNow;
+    const monoFinite = nowFinite && (rawMono === undefined || isFiniteNumber(rawMono));
+    const monoNow = monoFinite ? (rawMono === undefined ? wallNow : (rawMono as number)) : Number.NaN;
     state = cloneElasticWakeState(input?.state);
-    if (state.lease && nowFinite && now >= state.lease.expiresAt) state.lease = null;
+    if (state.lease && monoFinite && monoNow >= state.lease.expiresAt) state.lease = null;
     const controllers = Array.isArray(input?.controllers) ? input.controllers : [];
-    const evaluations = controllers.map((controller) => evaluateWakeController(controller, now));
-    normalizeIdleState(state, evaluations);
-    const targets = analyzeWakeTargets(input?.snapshot, now);
-    if (state.probeGate) {
-      const stillHalfOpen = targets.halfOpen.some((host) => host.serverId === state.probeGate!.serverId && halfOpenCycleKey(host) === state.probeGate!.cycleKey);
-      if (!stillHalfOpen) state.probeGate = null;
-    }
+    const evaluations = controllers.map((controller) => evaluateWakeController(controller, wallNow));
+    normalizeIdleState(state, controllers, evaluations);
+    const targets = analyzeWakeTargets(input?.snapshot, wallNow);
+    if (state.probeGate && isProbeGateAuthoritativelyRevoked(state.probeGate, targets)) state.probeGate = null;
     const base = { state, controllers: evaluations, targets };
-    if (!nowFinite) return { ...base, action: "silent", reason: "invalid_now", candidate: null, nextWakeAt: null };
+    if (!nowFinite || !monoFinite) {
+      return { ...base, action: "silent", reason: "invalid_now", candidate: null, nextWakeAt: null, nextWakeAtMonotonic: null, nextTargetBackoffAt: null };
+    }
     if (state.lease) {
-      return { ...base, action: "wait", reason: "single_step_lease_active", candidate: null, nextWakeAt: Number.isFinite(state.lease.expiresAt) ? state.lease.expiresAt : null };
+      const expires = Number.isFinite(state.lease.expiresAt) ? state.lease.expiresAt : null;
+      return { ...base, action: "wait", reason: "single_step_lease_active", candidate: null, nextWakeAt: expires, nextWakeAtMonotonic: expires, nextTargetBackoffAt: null };
     }
     if (targets.admitted.length === 0) {
       const snapshot = input?.snapshot;
@@ -354,8 +479,8 @@ export function planElasticWake(input: ElasticWakePlanInput): WakePlan {
       else if (targets.hosts.length === 0) reason = "no_registered_targets";
       else if (targets.allCandidatesBlockedByPauseOrBackoff) reason = targets.backingOff.length === 0 ? "all_targets_paused" : "all_targets_paused_or_backing_off";
       else reason = "no_admitted_target";
-      const nextWakeAt = targets.nextBackoffAt !== null ? targets.nextBackoffAt : targets.backingOff.length > 0 ? now + 1000 : null;
-      return { ...base, action: nextWakeAt !== null ? "wait" : "silent", reason, candidate: null, nextWakeAt };
+      const nextTargetBackoffAt = targets.nextBackoffAt !== null ? targets.nextBackoffAt : targets.backingOff.length > 0 ? wallNow + 1000 : null;
+      return { ...base, action: nextTargetBackoffAt !== null ? "wait" : "silent", reason, candidate: null, nextWakeAt: nextTargetBackoffAt, nextWakeAtMonotonic: null, nextTargetBackoffAt };
     }
     let allowedTargets: ElasticHostEvaluation[];
     let kind: WakeTargetKind;
@@ -363,36 +488,39 @@ export function planElasticWake(input: ElasticWakePlanInput): WakePlan {
       allowedTargets = targets.normal;
       kind = "normal";
     } else {
-      if (state.probeGate) return { ...base, action: "silent", reason: "half_open_probe_already_woken", candidate: null, nextWakeAt: null };
+      if (state.probeGate) {
+        return { ...base, action: "silent", reason: "half_open_probe_already_woken", candidate: null, nextWakeAt: null, nextWakeAtMonotonic: null, nextTargetBackoffAt: null };
+      }
       allowedTargets = targets.halfOpen;
       kind = "half_open_probe";
     }
-    let nextRetryAt: number | null = null;
-    const considerRetry = (at: number) => {
-      if (isFiniteNumber(at) && at > now && (nextRetryAt === null || at < nextRetryAt)) nextRetryAt = at;
+    let nextMonoRetry: number | null = null;
+    const considerMonoRetry = (at: number) => {
+      if (isFiniteNumber(at) && at > monoNow && (nextMonoRetry === null || at < nextMonoRetry)) nextMonoRetry = at;
     };
     const selectable: Array<{ evaluation: WakeControllerEvaluation; input: WakeControllerInput; order: number }> = [];
     for (let index = 0; index < controllers.length; index++) {
       const evaluation = evaluations[index];
       const raw = controllers[index];
       if (!evaluation.eligible || evaluation.workKey === null) continue;
-      if (isFiniteNumber(raw.blockedUntil) && now < raw.blockedUntil) {
-        considerRetry(raw.blockedUntil);
+      if (isFiniteNumber(raw.blockedUntil) && monoNow < raw.blockedUntil) {
+        considerMonoRetry(raw.blockedUntil);
         continue;
       }
       const idle = state.idle[evaluation.agentId];
       if (idle) {
         if (idle.suppressed === true) continue;
-        if (now < idle.backoffUntil) {
-          considerRetry(idle.backoffUntil);
+        if (monoNow < idle.backoffUntil) {
+          considerMonoRetry(idle.backoffUntil);
           continue;
         }
       }
       selectable.push({ evaluation, input: raw, order: index });
     }
     if (selectable.length === 0) {
-      const reason = nextRetryAt !== null ? "controllers_backing_off" : "no_wakeable_controller";
-      return { ...base, action: nextRetryAt !== null ? "wait" : "silent", reason, candidate: null, nextWakeAt: nextRetryAt };
+      const reason = nextMonoRetry !== null ? "controllers_backing_off" : "no_wakeable_controller";
+      const wallEstimate = nextMonoRetry !== null ? wallNow + (nextMonoRetry - monoNow) : null;
+      return { ...base, action: nextMonoRetry !== null ? "wait" : "silent", reason, candidate: null, nextWakeAt: wallEstimate, nextWakeAtMonotonic: nextMonoRetry, nextTargetBackoffAt: null };
     }
     const rotation = Array.isArray(input?.rotation) ? input.rotation.filter((id): id is string => typeof id === "string") : [];
     const rotationIndex = new Map<string, number>();
@@ -422,15 +550,19 @@ export function planElasticWake(input: ElasticWakePlanInput): WakePlan {
       reason: kind === "normal" ? "admitted_target_available" : "half_open_probe_opportunity",
       candidate,
       nextWakeAt: null,
+      nextWakeAtMonotonic: null,
+      nextTargetBackoffAt: null,
     };
   } catch {
-    return { action: "silent", reason: "planner_error", state, candidate: null, nextWakeAt: null, controllers: [], targets: fallbackTargets };
+    return { action: "silent", reason: "planner_error", state, candidate: null, nextWakeAt: null, nextWakeAtMonotonic: null, nextTargetBackoffAt: null, controllers: [], targets: fallbackTargets };
   }
 }
 
 export interface GrantWakeLeaseInput {
   agentId: string;
   now: number;
+  /** r2 M-01: monotonic timestamp used for grantedAt/expiresAt/probeGate.grantedAt (fallback now). */
+  monotonicNow?: number;
   ttlMs?: number;
   kind: WakeTargetKind;
   targetServerId: string;
@@ -443,7 +575,7 @@ export interface GrantWakeLeaseInput {
 export function grantWakeLease(state: ElasticWakeState | null | undefined, input: GrantWakeLeaseInput): ElasticWakeState {
   const next = cloneElasticWakeState(state);
   const ttl = isFiniteNumber(input?.ttlMs) && input.ttlMs > 0 ? input.ttlMs : DEFAULT_SINGLE_STEP_WAKE_LEASE_MS;
-  const now = input.now;
+  const now = isFiniteNumber(input.monotonicNow) ? input.monotonicNow : input.now;
   const seq = next.grantSeq + 1;
   next.grantSeq = seq;
   next.lastGrantedSeq[input.agentId] = seq;
@@ -473,6 +605,8 @@ export function releaseWakeLease(state: ElasticWakeState | null | undefined): El
 export interface RecordIdleSpinInput {
   agentId: string;
   now: number;
+  /** r2 M-01: monotonic timestamp used for backoffUntil (fallback now). */
+  monotonicNow?: number;
   factKey: string;
   scheduleMs?: readonly number[];
   maxConsecutive?: number;
@@ -487,9 +621,10 @@ export function recordIdleSpin(state: ElasticWakeState | null | undefined, input
   const previous = next.idle[input.agentId];
   const count = previous && previous.factKey === input.factKey ? previous.count + 1 : 1;
   const backoffMs = effectiveSchedule[Math.min(count - 1, effectiveSchedule.length - 1)];
+  const baseNow = isFiniteNumber(input.monotonicNow) ? input.monotonicNow : input.now;
   next.idle[input.agentId] = {
     count,
-    backoffUntil: input.now + backoffMs,
+    backoffUntil: baseNow + backoffMs,
     factKey: input.factKey,
     suppressed: count >= maxConsecutive,
   };

@@ -808,7 +808,7 @@ export interface HostTelemetrySampleResult {
   published: boolean;
   signal: HostTelemetrySignal | null;
   decision: TelemetryPublishDecision | null;
-  skippedReason?: "missing_server_id" | "transport_skipped" | "no_paseo" | "cpu_warmup" | "sample_error";
+  skippedReason?: "missing_server_id" | "transport_skipped" | "no_paseo" | "cpu_warmup" | "sample_error" | "superseded";
 }
 
 export interface HostTelemetryPublisher {
@@ -918,6 +918,13 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
   let timer: TimerHandle | null = null;
   let sampling: Promise<HostTelemetrySampleResult> | null = null;
   let pendingImmediateSample = false;
+  /**
+   * r2 建议-1: monotonically increasing publish generation. Every onSettingsChanged() bumps it
+   * synchronously, so any older in-flight sample that resumes after an await observes the mismatch
+   * and is discarded ("superseded") instead of writing a stale state/envelope over newer saved
+   * settings (notably a late `open` overriding `paused`).
+   */
+  let publishGeneration = 0;
 
   const resolveCpuCores = (): number => {
     if (cachedCpuCores !== undefined) return Math.max(1, Math.round(cachedCpuCores) || 1);
@@ -954,6 +961,9 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
   };
 
   const doSampleInner = async (): Promise<HostTelemetrySampleResult> => {
+    const sampleGeneration = publishGeneration;
+    const superseded = (): HostTelemetrySampleResult => ({ published: false, signal: null, decision: null, skippedReason: "superseded" });
+    const isStale = (): boolean => disposed || sampleGeneration !== publishGeneration;
     const sampledAt = now();
     let cpuAvg = averager.average;
     try {
@@ -970,6 +980,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     } catch {
       memory = fallbackMemory({});
     }
+    if (isStale()) return superseded(); // await sampleMemory boundary
     let settings: { hostRole?: HostRole | string | null; paused?: boolean | null } | null | undefined;
     try {
       settings = options.getSettings?.();
@@ -1016,6 +1027,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
 
     const paseo = currentPaseo();
     const serverId = await resolveServerId(paseo);
+    if (isStale()) return superseded(); // await identity-resolution boundary (old settings/state computed)
     if (!serverId) return { published: false, signal: null, decision: null, skippedReason: "missing_server_id" };
 
     const signal = buildHostTelemetrySignal({
@@ -1053,6 +1065,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     } catch {
       // keep tracked values on activity provider failure
     }
+    if (isStale()) return superseded(); // await local activity enumeration boundary
     const working = runningCount > 0;
     const decision = evaluateTelemetryDeadband({ signal, lastPublished, working });
     if (!decision.publish) return { published: false, signal, decision };
@@ -1064,6 +1077,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
       preferredDirectory = options.preferredWorkspaceDirectory;
     }
     let written = false;
+    if (isStale()) return superseded(); // never even start a stale transport write
     try {
       const transport = options.transport as HostTelemetryTransport & { publish?: HostTelemetryTransport["write"] };
       const write = typeof transport.write === "function" ? transport.write.bind(transport) : typeof transport.publish === "function" ? transport.publish.bind(transport) : null;
@@ -1071,6 +1085,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     } catch {
       written = false;
     }
+    if (isStale()) return superseded(); // a newer settings generation won while the write promise was in flight
     if (!written) return { published: false, signal, decision, skippedReason: "transport_skipped" };
     lastPublished = { sampledAt: signal.sampledAt, state: signal.state, netFreeMemBucketGB: signal.netFreeMemBucketGB, cpuAvg60s: signal.cpuAvg60s };
     return { published: true, signal, decision };
@@ -1103,6 +1118,7 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
    */
   const onSettingsChanged = async (): Promise<HostTelemetrySampleResult | null> => {
     if (disposed) return null;
+    publishGeneration += 1; // r2 建议-1: synchronously invalidate every older in-flight sample
     pendingImmediateSample = true;
     if (sampling) {
       try {
