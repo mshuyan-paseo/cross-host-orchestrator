@@ -13,20 +13,35 @@ import { describeError } from "./sanitize.ts";
  * R124 — writer-side coordinator for the cross-plugin SW yield lease
  * `agent.metadata["cross-host-orchestrator-requirement-wake-lease"]`.
  *
- * r2 hardening (M-02 / M-08 / 建议-3) retained below; r3 final closure adds:
- *  - P-01 bounded monotonic write timeout (default 5000ms): a hung setMetadata can never pin
- *    `passRunning`/`evaluatorRunning`. Timeout is treated as a bounded failed write; the worker
- *    releases immediately and continues other controllers. The timed-out underlying promise is
- *    tracked: a late resolve on an invalidated controller (untrack/disable/dispose/newer seq)
- *    automatically triggers a bounded `{[KEY]:null}` ghost compensation, while a newer confirmed
- *    seq is never erased (it is restored/idempotently re-asserted instead).
- *  - P-02 `hasActiveLease(agentId, wallNow?, monotonicNow?)` validates BOTH clocks: local monotonic
- *    lifetime plus the exact shared `readRequirementWakeLeaseValue` rules used by the real SW
- *    reader (including future-skew rejection after a wall rollback). A lease the SW would reject
- *    is never treated as an active yield gate.
- *  - R-01 two-level generations: globalGeneration changes only on releaseAll/disable/dispose;
- *    per-controller `controllerGenerations` change on single release/untrack/sync invalidation of
- *    that controller only. Untracking B never invalidates healthy peers A/C.
+ * r4 stop-loss redesign (R3-REGRESSION-01 / R3-REGRESSION-02 / 可选 W-03): the r3
+ * `pendingGhosts` + `resolveStaleGhosts` synchronous-recursion patch is fully removed and
+ * replaced by a monotonic write-sequence (`opId`) + asynchronous event-driven unified
+ * convergence state machine:
+ *  - Every underlying `setMetadata` call is assigned a strictly increasing `opId` and tracked
+ *    in `inFlightOps` until its promise actually settles (including writes that already timed
+ *    out at the bounded outer layer). `kind:"set"` carries `seq/lease`, `kind:"clear"` is a
+ *    `{[KEY]:null}` cleanup; both snapshot the two-level generation at issue.
+ *  - Core anti-split-brain invariant: whenever ANY underlying write finally settles (normal,
+ *    late-after-timeout resolve, or reject) the op is removed from `inFlightOps` and:
+ *      * a resolved `clear` that finds a confirmed `active` record with `op.opId < active.opId`
+ *        may have physically wiped the newer lease -> the record is immediately marked dirty
+ *        (`hasActiveLease` drops to false at once) and a single asynchronous convergence pass is
+ *        scheduled to rewrite the newest seq back and confirm durability;
+ *      * a late-resolved `set` on an invalidated controller (untrack/disable/dispose) is never
+ *        adopted; it only marks a ghost and wakes the unified worker, which issues one bounded
+ *        `{[KEY]:null}` unless a newer clear already committed after it;
+ *      * a late-resolved `set` still in desired with matching generation and `seq >= active.seq`
+ *        and a still-valid dual-clock lease is safely adopted as the newest active (W-03: never
+ *        null out a valid lease); an older late `set` (`op.opId < active.opId`) marks the newer
+ *        record dirty and schedules a rewrite instead of erasing it.
+ *  - NO synchronous self-recursion anywhere: every late-settle follow-up only mutates state and
+ *    wakes the single worker loop through one microtask (`scheduleWorker()`), so even many
+ *    consecutive hung/timed-out writes keep O(1) stack depth (R3-REGRESSION-02).
+ *
+ * Retained r2/r3 contracts: P-01 bounded monotonic write timeout (default 5000ms, never pins
+ * `passRunning`/`evaluatorRunning`; cleanup itself is bounded), P-02 dual-clock same-source
+ * `hasActiveLease`, R-01 global/per-controller two-level generations, R-02 write-failure rotation
+ * to healthy peers, M-08 no ghost writes, 建议-3 overlapping `sync` folded into a single write.
  */
 
 export type RequirementWakeLeaseSyncStatus = "active" | "inactive" | "unknown";
@@ -87,6 +102,7 @@ export interface RequirementWakeLeaseCoordinator {
    * r3 P-02: true only when a successful, current-global/current-controller-generation,
    * monotonically unexpired lease is ALSO accepted by the shared SW-equivalent wall reader at the
    * supplied (or current) wall time. Optional explicit wall/monotonic timestamps aid deterministic tests.
+   * r4: a record marked dirty by a late stale write is never reported active until reconverged.
    */
   hasActiveLease(agentId: string, wallNow?: number, monotonicNow?: number): boolean;
   /** Global generation (only releaseAll/disable/dispose bump it). */
@@ -110,23 +126,33 @@ interface ActiveLeaseRecord {
   controllerGeneration: number;
   /** Full validated lease object used for same-source wall validity checks / restoration. */
   lease: RequirementWakeLease;
+  /** r4: monotonic write opId of the underlying write that confirmed this record. */
+  opId: number;
 }
 
-interface TimedOutAttempt {
+/** r4: one underlying setMetadata call, tracked until its promise actually settles. */
+interface WriteOp {
+  opId: number;
   agentId: string;
+  kind: "set" | "clear";
+  /** Lease seq for kind:"set"; 0 for kind:"clear". */
   seq: number;
+  lease: RequirementWakeLease | null;
   globalGeneration: number;
   controllerGeneration: number;
-  lease: RequirementWakeLease;
   writtenMonotonic: number;
 }
 
 type WriteOutcome =
-  | { status: "ok" }
-  | { status: "error"; error: unknown }
-  | { status: "timeout" };
+  | { status: "ok"; opId: number }
+  | { status: "error"; error: unknown; opId: number }
+  | { status: "timeout"; opId: number };
 
-type LateOutcome = { kind: "resolved" } | { kind: "rejected"; error: unknown };
+interface WriteSpec {
+  kind: "set" | "clear";
+  seq: number;
+  lease: RequirementWakeLease | null;
+}
 
 export const DEFAULT_REQUIREMENT_LEASE_WALL_CHECK_INTERVAL_MS = 1000;
 export const DEFAULT_REQUIREMENT_LEASE_CLOCK_JUMP_MS = 5000;
@@ -180,11 +206,23 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
   let globalGeneration = 0;
   /** r3 R-01: per-controller invalidation for untrack/release(agentId)/that controller's sync drop. */
   const controllerGenerations = new Map<string, number>();
-  /** Underlying writes (including timed-out ones) still unsettled, keyed by agent -> issued seq set. */
-  const outstandingSeqWrites = new Map<string, Set<number>>();
-  /** Timed-out old seqs that resolved late while newer writes were outstanding; resolved on later settle. */
-  const staleGhostSeqs = new Map<string, Set<number>>();
-  const staleGhostResolving = new Set<string>();
+
+  /** r4: strictly increasing id assigned to every underlying setMetadata call. */
+  let nextOpId = 0;
+  /** r4: strictly increasing tick assigned when an underlying write actually settles. */
+  let settleTick = 0;
+  /** r4: underlying writes (including timed-out ones) still unsettled, agentId -> opId -> op. */
+  const inFlightOps = new Map<string, Map<number, WriteOp>>();
+  /** r4: confirmed records whose physical durability is suspect after a late stale write. */
+  const dirtyActive = new Set<string>();
+  /** r4: settleTick of the most recent resolved set / clear per agent (ghost detection). */
+  const lastSetCommitTick = new Map<string, number>();
+  const lastClearCommitTick = new Map<string, number>();
+  /** r4: lastSetCommitTick covered by the most recently issued ghost clear (dedupe). */
+  const lastClearIssueAtSetTick = new Map<string, number>();
+  /** r4: single microtask wake flag for the unified worker (no synchronous recursion). */
+  let workerWakeScheduled = false;
+
   let disposed = false;
   let syncRequestSeq = 0;
   let processedSeq = 0;
@@ -214,36 +252,27 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
     return true;
   }
 
-  function addOutstanding(agentId: string, seq: number): void {
-    let set = outstandingSeqWrites.get(agentId);
-    if (!set) {
-      set = new Set();
-      outstandingSeqWrites.set(agentId, set);
+  function registerInFlight(op: WriteOp): void {
+    let map = inFlightOps.get(op.agentId);
+    if (!map) {
+      map = new Map();
+      inFlightOps.set(op.agentId, map);
     }
-    set.add(seq);
+    map.set(op.opId, op);
   }
 
-  function removeOutstanding(agentId: string, seq: number): void {
-    const set = outstandingSeqWrites.get(agentId);
-    if (!set) return;
-    set.delete(seq);
-    if (set.size === 0) outstandingSeqWrites.delete(agentId);
+  function removeInFlight(op: WriteOp): void {
+    const map = inFlightOps.get(op.agentId);
+    if (!map) return;
+    map.delete(op.opId);
+    if (map.size === 0) inFlightOps.delete(op.agentId);
   }
 
-  function hasOutstandingNewer(agentId: string, seq: number): boolean {
-    const set = outstandingSeqWrites.get(agentId);
-    if (!set) return false;
-    for (const candidate of set) if (candidate > seq) return true;
+  function hasInFlightKind(agentId: string, kind: "set" | "clear"): boolean {
+    const map = inFlightOps.get(agentId);
+    if (!map) return false;
+    for (const op of map.values()) if (op.kind === kind) return true;
     return false;
-  }
-
-  function addStaleGhost(agentId: string, seq: number): void {
-    let set = staleGhostSeqs.get(agentId);
-    if (!set) {
-      set = new Set();
-      staleGhostSeqs.set(agentId, set);
-    }
-    set.add(seq);
   }
 
   function isRecordDue(record: ActiveLeaseRecord, wall: number, mono: number): boolean {
@@ -257,6 +286,16 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
     if (wall >= record.leaseUntil) return true;
     if (Math.abs(wallElapsed - monoElapsed) > clockJumpThresholdMs) return true;
     return false;
+  }
+
+  /** r4: dual-clock same-source validity used to decide whether a late set may be adopted. */
+  function isLeaseClockValid(agentId: string, lease: RequirementWakeLease, writtenMonotonic: number): boolean {
+    const wall = wallNow();
+    const mono = monotonicNow();
+    if (!Number.isFinite(wall) || !Number.isFinite(mono)) return false;
+    if (mono < writtenMonotonic) return false;
+    if (mono - writtenMonotonic >= lease.ttlMs) return false;
+    return readRequirementWakeLeaseValue(lease, agentId, wall).active === true;
   }
 
   function clearCheckTimer(): void {
@@ -326,43 +365,146 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
   }
 
   /**
-   * r3 P-01 bounded write primitive. The underlying promise is always observed (no unhandled
-   * rejection). A settled-before-timeout call clears its timeout timer. If timeout fires first,
-   * the outer promise resolves `{status:"timeout"}` immediately, and a later underlying settle is
-   * delivered to `onLate` so the coordinator can compensate stale ghosts without blocking the pass.
+   * r4: the single asynchronous wake for the unified worker. Late settles only set state and call
+   * this; it queues ONE microtask that kicks the worker (a no-op if a pass is already running —
+   * the running pass re-checks convergence before exiting). Never recurses synchronously.
    */
-  function writeMetadataBounded(
-    agentId: string,
-    patch: RequirementWakeLeasePatch,
-    hooks?: { onLate?: (late: LateOutcome) => void; trackedSeq?: number },
-  ): Promise<WriteOutcome> {
+  function scheduleWorker(): void {
+    if (workerWakeScheduled) return;
+    workerWakeScheduled = true;
+    queueMicrotask(() => {
+      workerWakeScheduled = false;
+      kick();
+    });
+  }
+
+  /**
+   * r4: central settle handler for EVERY underlying write (normal or late-after-timeout). It only
+   * mutates state and schedules the async worker; it never awaits or recurses, keeping O(1) stack.
+   */
+  function settleOp(op: WriteOp, resolved: boolean, late: boolean, error?: unknown): void {
+    removeInFlight(op);
+    const tick = ++settleTick;
+    if (resolved) {
+      if (op.kind === "set") {
+        lastSetCommitTick.set(op.agentId, tick);
+      } else {
+        lastClearCommitTick.set(op.agentId, tick);
+        // Core anti-split-brain invariant (applies to normal AND late clears): a clear that lands
+        // while a newer confirmed record exists may have physically wiped it -> invalidate now.
+        const rec = active.get(op.agentId);
+        if (rec && op.opId < rec.opId) {
+          dirtyActive.add(op.agentId);
+          log(`[requirement-wake-lease] stale clear invalidated newer lease agent=${op.agentId} seq=${rec.seq}`);
+          scheduleWorker();
+        }
+      }
+    }
+    if (!late) return; // normal path: the awaiting worker owns the outcome.
+
+    if (op.kind === "clear") {
+      if (resolved && !active.has(op.agentId) && !hasInFlightKind(op.agentId, "set")) {
+        attempted.delete(op.agentId);
+        retryAt.delete(op.agentId);
+      }
+      scheduleWorker();
+      return;
+    }
+
+    // kind === "set" late settle.
+    if (!resolved) {
+      logError(`[requirement-wake-lease] late write rejected agent=${op.agentId} seq=${op.seq}: ${describeError(error)}`);
+      scheduleWorker();
+      return;
+    }
+    const current = !disposed
+      && desired.get(op.agentId) === "active"
+      && op.globalGeneration === globalGeneration
+      && op.controllerGeneration === getControllerGeneration(op.agentId);
+    const rec = active.get(op.agentId);
+    if (!current) {
+      // Invalidated controller: the late durable write is a ghost. Mark it and let the unified
+      // worker issue one bounded {KEY:null} (unless a newer clear already committed after it).
+      attempted.add(op.agentId);
+      retryAt.delete(op.agentId);
+      scheduleWorker();
+      return;
+    }
+    if (rec && op.opId < rec.opId && op.seq <= rec.seq) {
+      // An older late commit may have overwritten the newer confirmed lease back to an older seq:
+      // mark dirty and reconverge by rewriting the newest lease (never null it).
+      dirtyActive.add(op.agentId);
+      log(`[requirement-wake-lease] stale late set invalidated newer lease agent=${op.agentId} seq=${rec.seq}`);
+      scheduleWorker();
+      return;
+    }
+    if (op.lease && op.seq >= (rec?.seq ?? 0) && isLeaseClockValid(op.agentId, op.lease, op.writtenMonotonic)) {
+      // W-03: still desired, matching generation, newest seq and dual-clock valid -> safely adopt.
+      active.set(op.agentId, {
+        agentId: op.agentId,
+        seq: op.seq,
+        heartbeatAt: op.lease.heartbeatAt,
+        ttlMs: op.lease.ttlMs,
+        leaseUntil: op.lease.leaseUntil,
+        writtenMonotonic: op.writtenMonotonic,
+        globalGeneration: op.globalGeneration,
+        controllerGeneration: op.controllerGeneration,
+        lease: op.lease,
+        opId: op.opId,
+      });
+      dirtyActive.delete(op.agentId);
+      retryAt.delete(op.agentId);
+      log(`[requirement-wake-lease] late-write-adopted agent=${op.agentId} seq=${op.seq}`);
+      scheduleCheck();
+      return;
+    }
+    // Still desired but the late lease is not adoptable (expired/older): force a prompt renewal.
+    retryAt.set(op.agentId, monotonicNow());
+    scheduleCheck();
+    scheduleWorker();
+  }
+
+  /**
+   * r3 P-01 bounded write primitive, r4 opId-tracked. The underlying promise is always observed
+   * (no unhandled rejection) and registered in inFlightOps until it actually settles. A
+   * settled-before-timeout call clears its timeout timer; if timeout fires first the outer promise
+   * resolves `{status:"timeout"}` immediately and the later underlying settle is delivered to
+   * `settleOp` as a late event for the convergence state machine.
+   */
+  function writeMetadataBounded(agentId: string, patch: RequirementWakeLeasePatch, spec: WriteSpec): Promise<WriteOutcome> {
+    const opId = ++nextOpId;
+    const op: WriteOp = {
+      opId,
+      agentId,
+      kind: spec.kind,
+      seq: spec.seq,
+      lease: spec.lease,
+      globalGeneration,
+      controllerGeneration: getControllerGeneration(agentId),
+      writtenMonotonic: monotonicNow(),
+    };
+    registerInFlight(op);
     let finished = false;
     let timer: TimerHandle | null = null;
     let resolveOuter!: (outcome: WriteOutcome) => void;
     const outer = new Promise<WriteOutcome>((resolve) => { resolveOuter = resolve; });
-    const trackedSeq = hooks?.trackedSeq;
-    if (trackedSeq !== undefined) addOutstanding(agentId, trackedSeq);
     const underlying = Promise.resolve().then(() => options.writeMetadata(agentId, patch));
     underlying.then(
       () => {
-        if (trackedSeq !== undefined) removeOutstanding(agentId, trackedSeq);
-        if (finished) {
-          try { hooks?.onLate?.({ kind: "resolved" }); } catch { /* compensation is best-effort async */ }
-          return;
-        }
+        const late = finished;
+        settleOp(op, true, late);
+        if (finished) return;
         finished = true;
         if (timer !== null) { clearTimer(timer); timer = null; }
-        resolveOuter({ status: "ok" });
+        resolveOuter({ status: "ok", opId });
       },
       (error) => {
-        if (trackedSeq !== undefined) removeOutstanding(agentId, trackedSeq);
-        if (finished) {
-          try { hooks?.onLate?.({ kind: "rejected", error }); } catch { /* already logged at timeout */ }
-          return;
-        }
+        const late = finished;
+        settleOp(op, false, late, error);
+        if (finished) return;
         finished = true;
         if (timer !== null) { clearTimer(timer); timer = null; }
-        resolveOuter({ status: "error", error });
+        resolveOuter({ status: "error", error, opId });
       },
     );
     const armTimeout = (): void => {
@@ -371,157 +513,166 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
         if (finished) return;
         finished = true;
         timer = null;
-        resolveOuter({ status: "timeout" });
+        resolveOuter({ status: "timeout", opId });
       }, writeTimeoutMs);
     };
     // Arm the timeout in a microtask: real Node microtasks run before any future timer, while
     // synchronous fake-clock advance loops finish their current tick before the timer is inserted.
-    // Immediate microtask-settled writes therefore clear it before it can ever fire (same ordering
-    // as a real immediately-resolved setMetadata promise vs. a later macrotask timeout).
+    // Immediate microtask-settled writes therefore clear it before it can ever fire.
     queueMicrotask(armTimeout);
     return outer;
   }
 
-  async function restoreLatestLease(agentId: string, record: ActiveLeaseRecord): Promise<boolean> {
-    // Re-assert the newer confirmed lease object (same seq, never a new/incremented lease and
-    // never {KEY:null}) if an older timed-out write committed after it.
-    const outcome = await writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: record.lease }, {
-      onLate: (late) => {
-        if (late.kind !== "resolved") return;
-        const latest = active.get(agentId);
-        if (latest && latest.seq > record.seq && isRecordCurrent(agentId, latest)) void restoreLatestLease(agentId, latest);
-      },
+  /** r4: fire-and-forget bounded rewrite of a dirty-but-current confirmed lease (same seq). */
+  function rewriteDirtyLease(agentId: string, record: ActiveLeaseRecord): void {
+    void writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: record.lease }, { kind: "set", seq: record.seq, lease: record.lease }).then((outcome) => {
+      const cur = active.get(agentId);
+      if (outcome.status === "ok") {
+        if (cur === record) {
+          record.opId = outcome.opId;
+          dirtyActive.delete(agentId);
+          log(`[requirement-wake-lease] re-asserted newer lease agent=${agentId} seq=${record.seq}`);
+        }
+      } else if (cur === record) {
+        // Fail closed: the physical lease may be stale; force a normal renewal/retry.
+        active.delete(agentId);
+        dirtyActive.delete(agentId);
+        retryAt.set(agentId, monotonicNow() + retryDelayMs);
+        if (outcome.status === "timeout") {
+          logError(`[requirement-wake-lease] re-assert timed out agent=${agentId} seq=${record.seq} timeoutMs=${writeTimeoutMs}`);
+        } else {
+          logError(`[requirement-wake-lease] re-assert failed agent=${agentId} seq=${record.seq}: ${describeError(outcome.error)}`);
+        }
+        scheduleCheck();
+      }
+      scheduleWorker();
     });
-    if (outcome.status === "ok") {
-      log(`[requirement-wake-lease] restored newer lease agent=${agentId} seq=${record.seq}`);
+  }
+
+  /** r4: fire-and-forget bounded ghost {KEY:null} cleanup for an invalidated controller. */
+  function clearGhost(agentId: string): void {
+    lastClearIssueAtSetTick.set(agentId, lastSetCommitTick.get(agentId) ?? 0);
+    void writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: null }, { kind: "clear", seq: 0, lease: null }).then((outcome) => {
+      if (outcome.status === "ok") {
+        log(`[requirement-wake-lease] cleared ghost agent=${agentId}`);
+        const cur = active.get(agentId);
+        if (!cur || cur.opId <= outcome.opId) {
+          active.delete(agentId);
+          dirtyActive.delete(agentId);
+        }
+        if (desired.get(agentId) !== "active" && !hasInFlightKind(agentId, "set")) {
+          attempted.delete(agentId);
+          retryAt.delete(agentId);
+        }
+      } else {
+        retryAt.set(agentId, monotonicNow() + retryDelayMs);
+        const reason = outcome.status === "timeout"
+          ? `timed out timeoutMs=${writeTimeoutMs}`
+          : `failed: ${describeError(outcome.error)}`;
+        logError(`[requirement-wake-lease] ghost cleanup ${reason} agent=${agentId}`);
+        scheduleCheck();
+      }
+      scheduleWorker();
+    });
+  }
+
+  /**
+   * r4: one synchronous convergence step. It issues at most one fire-and-forget bounded write and
+   * returns whether it issued work; it never awaits, so a hung convergence write can never block
+   * the sync pass. The issued write's settle/outcome re-wakes the worker for further convergence.
+   */
+  function convergenceStep(): boolean {
+    // 1) Dirty confirmed records: rewrite the newest lease, or drop if no longer current.
+    for (const [agentId, record] of active) {
+      if (!dirtyActive.has(agentId)) continue;
+      if (!isRecordCurrent(agentId, record)) {
+        active.delete(agentId);
+        dirtyActive.delete(agentId);
+        attempted.add(agentId);
+        continue;
+      }
+      if (hasInFlightKind(agentId, "set")) continue; // a rewrite/renewal already in flight
+      rewriteDirtyLease(agentId, record);
       return true;
     }
-    // Fail closed: the physical lease may be the stale older one; force a normal renewal/retry.
-    active.delete(agentId);
-    retryAt.set(agentId, monotonicNow() + retryDelayMs);
-    if (outcome.status === "timeout") {
-      logError(`[requirement-wake-lease] restore timed out agent=${agentId} seq=${record.seq} timeoutMs=${writeTimeoutMs}`);
-    } else {
-      logError(`[requirement-wake-lease] restore failed agent=${agentId} seq=${record.seq}: ${describeError(outcome.error)}`);
+    // 2) Ghost cleanup for non-desired agents with a committed-but-uncleared ghost.
+    const mono = monotonicNow();
+    for (const agentId of attempted) {
+      const status = desired.get(agentId);
+      // active: renewal handled by sync/retry path; unknown: transient refresh failure keeps the lease.
+      if (!disposed && (status === "active" || status === "unknown")) continue;
+      const setTick = lastSetCommitTick.get(agentId) ?? 0;
+      const clearTick = lastClearCommitTick.get(agentId) ?? 0;
+      if (setTick <= clearTick) {
+        if (!hasInFlightKind(agentId, "set")) {
+          attempted.delete(agentId);
+          retryAt.delete(agentId);
+        }
+        continue;
+      }
+      const issuedAt = lastClearIssueAtSetTick.get(agentId) ?? 0;
+      const newGhost = setTick > issuedAt;
+      if (!newGhost) {
+        if (hasInFlightKind(agentId, "clear")) continue;
+        const retry = retryAt.get(agentId);
+        if (retry !== undefined && mono < retry) continue;
+      }
+      clearGhost(agentId);
+      return true;
     }
     return false;
   }
 
-  async function cleanupGhostBounded(agentId: string, staleSeq: number): Promise<void> {
-    const outcome = await writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: null }, {
-      onLate: (late) => {
-        if (late.kind !== "resolved") return;
-        const latest = active.get(agentId);
-        if (latest && isRecordCurrent(agentId, latest)) void restoreLatestLease(agentId, latest);
-      },
-    });
-    if (outcome.status === "ok") {
-      log(`[requirement-wake-lease] cleared ghost agent=${agentId} seq=${staleSeq}`);
-      const latest = active.get(agentId);
-      if (!latest || latest.seq <= staleSeq || !isRecordCurrent(agentId, latest)) active.delete(agentId);
-      if (!latest || latest.seq <= staleSeq) attempted.delete(agentId);
-      return;
+  /** r4: cheap sync predicate mirroring convergenceStep, used to re-kick after a pass exits. */
+  function convergencePending(): boolean {
+    for (const [agentId, record] of active) {
+      if (dirtyActive.has(agentId)) return true;
+      if (!isRecordCurrent(agentId, record)) return true;
     }
-    const reason = outcome.status === "timeout"
-      ? `timed out timeoutMs=${writeTimeoutMs}`
-      : `failed: ${describeError(outcome.error)}`;
-    if (latestStillReferenced(agentId, staleSeq)) retryAt.set(agentId, monotonicNow() + retryDelayMs);
-    logError(`[requirement-wake-lease] ghost cleanup ${reason} agent=${agentId} seq=${staleSeq}`);
-  }
-
-  function latestStillReferenced(agentId: string, staleSeq: number): boolean {
-    const latest = active.get(agentId);
-    return !latest || latest.seq <= staleSeq;
-  }
-
-  async function resolveStaleGhosts(agentId: string): Promise<void> {
-    if (staleGhostResolving.has(agentId)) return;
-    const pendingGhosts = staleGhostSeqs.get(agentId);
-    if (!pendingGhosts || pendingGhosts.size === 0) return;
-    staleGhostResolving.add(agentId);
-    try {
-      const ghosts = staleGhostSeqs.get(agentId);
-      if (!ghosts || ghosts.size === 0) return;
-      const maxGhost = Math.max(...ghosts);
-      if (hasOutstandingNewer(agentId, maxGhost)) return; // newer write still in flight; wait for its settle
-      ghosts.clear();
-      staleGhostSeqs.delete(agentId);
-      const latest = active.get(agentId);
-      if (latest && latest.seq > maxGhost && isRecordCurrent(agentId, latest)) {
-        // The newer write settled/resolved after the old ghost and already superseded it physically.
-        return;
+    const mono = monotonicNow();
+    for (const agentId of attempted) {
+      const status = desired.get(agentId);
+      if (!disposed && (status === "active" || status === "unknown")) continue;
+      const setTick = lastSetCommitTick.get(agentId) ?? 0;
+      const clearTick = lastClearCommitTick.get(agentId) ?? 0;
+      if (setTick <= clearTick) continue;
+      const issuedAt = lastClearIssueAtSetTick.get(agentId) ?? 0;
+      if (setTick <= issuedAt) {
+        if (hasInFlightKind(agentId, "clear")) continue;
+        const retry = retryAt.get(agentId);
+        if (retry !== undefined && mono < retry) continue;
       }
-      await cleanupGhostBounded(agentId, maxGhost);
-    } finally {
-      staleGhostResolving.delete(agentId);
-      if (staleGhostSeqs.get(agentId)?.size) void resolveStaleGhosts(agentId);
+      return true;
     }
-  }
-
-  async function handleTimedOutLateResolve(attempt: TimedOutAttempt): Promise<void> {
-    const latestActive = active.get(attempt.agentId);
-    const currentController = !disposed
-      && attempt.globalGeneration === globalGeneration
-      && attempt.controllerGeneration === getControllerGeneration(attempt.agentId)
-      && desired.get(attempt.agentId) === "active";
-    const newerIssued = (seqCounters.get(attempt.agentId) ?? 0) > attempt.seq;
-    if (currentController && !newerIssued && !latestActive) {
-      // No newer attempt was issued and the controller is still current: the late durable write
-      // is actually the latest lease, so adopt it instead of leaving a ghost or forcing churn.
-      const record: ActiveLeaseRecord = {
-        agentId: attempt.agentId,
-        seq: attempt.seq,
-        heartbeatAt: attempt.lease.heartbeatAt,
-        ttlMs: attempt.lease.ttlMs,
-        leaseUntil: attempt.lease.leaseUntil,
-        writtenMonotonic: attempt.writtenMonotonic,
-        globalGeneration: attempt.globalGeneration,
-        controllerGeneration: attempt.controllerGeneration,
-        lease: attempt.lease,
-      };
-      active.set(attempt.agentId, record);
-      retryAt.delete(attempt.agentId);
-      log(`[requirement-wake-lease] late-write-adopted agent=${attempt.agentId} seq=${attempt.seq}`);
-      scheduleCheck();
-      return;
-    }
-    if (latestActive && latestActive.seq > attempt.seq && isRecordCurrent(attempt.agentId, latestActive)) {
-      // Never send {KEY:null} over a newer confirmed lease; compensate stale late commit by
-      // re-asserting the newer lease object (same seq) under the bounded write timeout.
-      await restoreLatestLease(attempt.agentId, latestActive);
-      return;
-    }
-    if (hasOutstandingNewer(attempt.agentId, attempt.seq)) {
-      // A newer seq is still physically in flight. Do not null now (would race it); remember the
-      // ghost and decide once the newer write settles.
-      addStaleGhost(attempt.agentId, attempt.seq);
-      return;
-    }
-    await cleanupGhostBounded(attempt.agentId, attempt.seq);
+    return false;
   }
 
   async function cleanup(agentId: string): Promise<void> {
     if (!attempted.has(agentId)) {
       active.delete(agentId);
+      dirtyActive.delete(agentId);
       retryAt.delete(agentId);
       return;
     }
-    const outcome = await writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: null }, {
-      onLate: (late) => {
-        if (late.kind !== "resolved") return;
-        const latest = active.get(agentId);
-        if (latest && isRecordCurrent(agentId, latest)) void restoreLatestLease(agentId, latest);
-      },
-    });
+    lastClearIssueAtSetTick.set(agentId, lastSetCommitTick.get(agentId) ?? 0);
+    const outcome = await writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: null }, { kind: "clear", seq: 0, lease: null });
     if (outcome.status === "ok") {
       log(`[requirement-wake-lease] cleared agent=${agentId}`);
-      active.delete(agentId);
+      const cur = active.get(agentId);
+      if (!cur || cur.opId <= outcome.opId) {
+        active.delete(agentId);
+        dirtyActive.delete(agentId);
+      }
       retryAt.delete(agentId);
-      attempted.delete(agentId);
+      if (!hasInFlightKind(agentId, "set")) attempted.delete(agentId);
       return;
     }
     // Never leave a stale active record: the gate fails closed until cleanup succeeds.
-    active.delete(agentId);
+    const cur = active.get(agentId);
+    if (!cur || cur.opId <= outcome.opId) {
+      active.delete(agentId);
+      dirtyActive.delete(agentId);
+    }
     retryAt.set(agentId, monotonicNow() + retryDelayMs);
     if (outcome.status === "timeout") {
       logError(`[requirement-wake-lease] cleanup timed out agent=${agentId} timeoutMs=${writeTimeoutMs}`);
@@ -550,31 +701,18 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
       || globalGeneration !== startGlobalGeneration
       || getControllerGeneration(agentId) !== startControllerGeneration
       || desired.get(agentId) !== "active";
-    const attempt: TimedOutAttempt = { agentId, seq, globalGeneration: startGlobalGeneration, controllerGeneration: startControllerGeneration, lease, writtenMonotonic: monoIssued };
-    const outcome = await writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: lease }, {
-      trackedSeq: seq,
-      onLate: (late) => {
-        if (late.kind === "resolved") {
-          void handleTimedOutLateResolve(attempt);
-        } else {
-          logError(`[requirement-wake-lease] late write rejected agent=${agentId} seq=${seq}: ${describeError(late.error)}`);
-          void resolveStaleGhosts(agentId);
-        }
-      },
-    });
+    const outcome = await writeMetadataBounded(agentId, { [REQUIREMENT_WAKE_LEASE_METADATA_KEY]: lease }, { kind: "set", seq, lease });
     if (outcome.status === "timeout") {
       const invalid = invalidNow();
       if (!invalid) retryAt.set(agentId, monotonicNow() + retryDelayMs);
       logError(`[requirement-wake-lease] write timed out agent=${agentId} seq=${seq} timeoutMs=${writeTimeoutMs}`);
       if (!invalid) scheduleCheck();
-      void resolveStaleGhosts(agentId);
       return invalid ? "stale" : "failed";
     }
     if (outcome.status === "error") {
       if (invalidNow()) return "stale";
       retryAt.set(agentId, monotonicNow() + retryDelayMs);
       logError(`[requirement-wake-lease] write failed agent=${agentId}: ${describeError(outcome.error)}`);
-      void resolveStaleGhosts(agentId);
       return "failed";
     }
     const stale = invalidNow();
@@ -582,8 +720,9 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
       // M-08: the write left the host while a global or per-controller invalidation happened in
       // flight. Compensate with a bounded {KEY:null}; never mark active or continue later agents.
       active.delete(agentId);
+      dirtyActive.delete(agentId);
       retryAt.delete(agentId);
-      await cleanupGhostBounded(agentId, seq);
+      await cleanup(agentId);
       return "stale";
     }
     active.set(agentId, {
@@ -596,72 +735,80 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
       globalGeneration: startGlobalGeneration,
       controllerGeneration: startControllerGeneration,
       lease,
+      opId: outcome.opId,
     });
+    dirtyActive.delete(agentId);
     retryAt.delete(agentId);
     log(`[requirement-wake-lease] set agent=${agentId} seq=${lease.seq} leaseUntil=${lease.leaseUntil}`);
-    // A late older timed-out write might have adopted or physically preceded this success.
-    void resolveStaleGhosts(agentId);
     return "written";
   }
 
   async function runPasses(): Promise<void> {
-    while (processedSeq < syncRequestSeq) {
-      const targetSeq = syncRequestSeq;
-      const startGlobalGeneration = globalGeneration;
-      const snapshot = new Map(desired);
-      const ids = new Set<string>([...attempted, ...snapshot.keys()]);
-      let aborted = false;
-      for (const agentId of ids) {
-        if (syncRequestSeq !== targetSeq) {
-          aborted = true;
-          break;
-        }
-        const status = snapshot.get(agentId) ?? "inactive";
-        if (status === "active" && activeWritesPaused) continue;
-        const wall = wallNow();
-        const mono = monotonicNow();
-        if (status === "inactive") {
-          lastStatus.set(agentId, "inactive");
-          if (attempted.has(agentId)) {
-            const retry = retryAt.get(agentId);
-            if (retry !== undefined && mono < retry) continue;
-            await cleanup(agentId);
+    for (;;) {
+      if (processedSeq < syncRequestSeq) {
+        const targetSeq = syncRequestSeq;
+        const startGlobalGeneration = globalGeneration;
+        const snapshot = new Map(desired);
+        const ids = new Set<string>([...attempted, ...snapshot.keys()]);
+        let aborted = false;
+        for (const agentId of ids) {
+          if (syncRequestSeq !== targetSeq) {
+            aborted = true;
+            break;
           }
-          continue;
-        }
-        if (status === "unknown") {
-          lastStatus.set(agentId, "unknown");
+          const status = snapshot.get(agentId) ?? "inactive";
+          if (status === "active" && activeWritesPaused) continue;
+          const wall = wallNow();
+          const mono = monotonicNow();
+          if (status === "inactive") {
+            lastStatus.set(agentId, "inactive");
+            if (attempted.has(agentId)) {
+              const retry = retryAt.get(agentId);
+              if (retry !== undefined && mono < retry) continue;
+              await cleanup(agentId);
+            }
+            continue;
+          }
+          if (status === "unknown") {
+            lastStatus.set(agentId, "unknown");
+            const record = active.get(agentId);
+            if (record) {
+              const retry = retryAt.get(agentId);
+              if (isRecordDue(record, wall, mono) && (retry === undefined || mono >= retry)) retryAt.set(agentId, mono + retryDelayMs);
+            }
+            continue;
+          }
+          // active desired
+          if (disposed || globalGeneration !== startGlobalGeneration) {
+            aborted = true;
+            break;
+          }
+          const startControllerGeneration = getControllerGeneration(agentId);
+          lastStatus.set(agentId, "active");
           const record = active.get(agentId);
-          if (record) {
-            const retry = retryAt.get(agentId);
-            if (isRecordDue(record, wall, mono) && (retry === undefined || mono >= retry)) retryAt.set(agentId, mono + retryDelayMs);
+          // r4: a dirty record is owned by the convergence rewrite, not the renewal path.
+          if (dirtyActive.has(agentId)) continue;
+          const retry = retryAt.get(agentId);
+          if (retry !== undefined && mono < retry) continue;
+          const retryDue = retry !== undefined && mono >= retry;
+          if (record && !retryDue && !isRecordDue(record, wall, mono)) continue;
+          const outcome = await writeLeaseGuarded(agentId, startGlobalGeneration, startControllerGeneration, targetSeq);
+          if (outcome === "stale") {
+            aborted = true;
+            break;
           }
-          continue;
         }
-        // active desired
-        if (disposed || globalGeneration !== startGlobalGeneration) {
-          aborted = true;
-          break;
-        }
-        const startControllerGeneration = getControllerGeneration(agentId);
-        lastStatus.set(agentId, "active");
-        const record = active.get(agentId);
-        const retry = retryAt.get(agentId);
-        if (retry !== undefined && mono < retry) continue;
-        const retryDue = retry !== undefined && mono >= retry;
-        if (record && !retryDue && !isRecordDue(record, wall, mono)) continue;
-        const outcome = await writeLeaseGuarded(agentId, startGlobalGeneration, startControllerGeneration, targetSeq);
-        if (outcome === "stale") {
-          aborted = true;
-          break;
-        }
+        if (aborted) continue;
+        processedSeq = targetSeq;
+        // Arm the monotonic short-check before resolving callers so `await sync()` guarantees the
+        // self-renewal/wall-health timer is live immediately on return.
+        scheduleCheck();
+        resolveWaiters();
+        continue;
       }
-      if (aborted) continue;
-      processedSeq = targetSeq;
-      // Arm the monotonic short-check before resolving callers so `await sync()` guarantees the
-      // self-renewal/wall-health timer is live immediately on return.
-      scheduleCheck();
-      resolveWaiters();
+      // No pending sync request: run one fire-and-forget convergence step (never blocks the pass).
+      const issued = convergenceStep();
+      if (!issued) break;
     }
   }
 
@@ -674,7 +821,7 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
         passRunning = false;
         resolveWaiters();
         scheduleCheck();
-        if (processedSeq < syncRequestSeq) kick();
+        if (processedSeq < syncRequestSeq || convergencePending()) kick();
       });
   }
 
@@ -695,6 +842,7 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
         if (next.get(agentId) !== "active") {
           bumpControllerGeneration(agentId);
           active.delete(agentId);
+          dirtyActive.delete(agentId);
           // An explicit inactive/untrack transition must clean immediately; do not wait for a
           // failed active-write retry deadline to expire before sending {KEY:null}.
           if (next.get(agentId) === "inactive") retryAt.delete(agentId);
@@ -732,6 +880,7 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
       // r3 R-01: invalidate ONLY this controller's generation; healthy peers keep their records.
       bumpControllerGeneration(agentId);
       active.delete(agentId);
+      dirtyActive.delete(agentId);
       retryAt.delete(agentId);
       activeWritesPaused = true;
       desired.set(agentId, "inactive");
@@ -747,6 +896,7 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
       globalGeneration += 1;
       activeWritesPaused = false;
       active.clear();
+      dirtyActive.clear();
       desired = new Map();
       syncRequestSeq += 1;
       const seq = syncRequestSeq;
@@ -757,6 +907,8 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
     hasActiveLease(agentId, wallNowOverride, monotonicNowOverride) {
       const record = active.get(agentId);
       if (!record) return false;
+      // r4: a record invalidated by a late stale write is never an active gate until reconverged.
+      if (dirtyActive.has(agentId)) return false;
       if (!isRecordCurrent(agentId, record)) return false;
       const wall = wallNowOverride === undefined ? wallNow() : wallNowOverride;
       const mono = monotonicNowOverride === undefined ? monotonicNow() : monotonicNowOverride;
@@ -773,18 +925,20 @@ export function createRequirementWakeLeaseCoordinator(options: RequirementWakeLe
     getControllerGeneration(agentId) { return getControllerGeneration(agentId); },
     getLeaseRecord(agentId) {
       const record = active.get(agentId);
-      return record ? { seq: record.seq, heartbeatAt: record.heartbeatAt, ttlMs: record.ttlMs, leaseUntil: record.leaseUntil, written: true } : undefined;
+      if (!record || dirtyActive.has(agentId)) return undefined;
+      return { seq: record.seq, heartbeatAt: record.heartbeatAt, ttlMs: record.ttlMs, leaseUntil: record.leaseUntil, written: true };
     },
     dispose() {
       if (disposed) return;
       disposed = true;
       globalGeneration += 1;
       active.clear();
+      dirtyActive.clear();
       desired = new Map();
       syncRequestSeq += 1;
       clearCheckTimer();
       // A pass/failed retry worker will clean attempted leases with bounded timeouts; an
-      // in-flight write compensates itself on late resolve without blocking pass release.
+      // in-flight write compensates itself on late settle without blocking pass release.
       kick();
     },
   };

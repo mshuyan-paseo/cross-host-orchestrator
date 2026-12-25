@@ -43,6 +43,8 @@ export const HOST_TELEMETRY_TIMING = Object.freeze({
   localActivityTimeoutMs: 750,
   localActivityPageLimit: 200,
   localActivityMaxPages: 8,
+  /** r4 Z-01: bounded physical transport.write so a hung old write can never head-block newer generations. */
+  transportWriteTimeoutMs: 5_000,
 });
 export const DEFAULT_TELEMETRY_TTL_MS = HOST_TELEMETRY_TIMING.ttlMs;
 export const TELEMETRY_CPU_SAMPLE_INTERVAL_MS = HOST_TELEMETRY_TIMING.cpuSampleIntervalMs;
@@ -53,6 +55,7 @@ export const TELEMETRY_IDLE_HEARTBEAT_MS = HOST_TELEMETRY_TIMING.idleHeartbeatMs
 export const TELEMETRY_CPU_PUBLISH_DELTA = HOST_TELEMETRY_TIMING.cpuPublishDelta;
 export const TELEMETRY_MAX_FUTURE_SKEW_MS = HOST_TELEMETRY_TIMING.maxFutureSkewMs;
 export const TELEMETRY_LOCAL_ACTIVITY_TIMEOUT_MS = HOST_TELEMETRY_TIMING.localActivityTimeoutMs;
+export const TELEMETRY_TRANSPORT_WRITE_TIMEOUT_MS = HOST_TELEMETRY_TIMING.transportWriteTimeoutMs;
 export const TELEMETRY_MEM_BUCKET_MB = 2048;
 export const DEFAULT_HOST_ROLE = "interactive" as const;
 export const DEFAULT_WINDOWS_MEMORY_QUERY_TIMEOUT_MS = 1500;
@@ -782,12 +785,48 @@ type TimerHandle = unknown;
  * same transport (hot reload window): a newer paused write can never enter transport.write while
  * an older open write is still physically in flight, and queued stale work is re-checked right
  * before invocation so it is skipped instead of ever being issued out of order.
+ *
+ * r4 Z-01: the physical write is additionally bounded by an injectable monotonic timeout
+ * (`writeTimeoutMs`, default 5000ms). If an old `transport.write` never settles, the timeout
+ * releases the serial chain AND resolves the caller with `timeoutValue` so the newest generation's
+ * `paused` publish proceeds immediately instead of being permanently head-blocked. The timed-out
+ * underlying write is left to settle on its own (its result is ignored); a sanitized timeout line
+ * is emitted via `onTimeout`. Queued work that became stale while waiting is still skipped by the
+ * task's own last-moment generation check.
  */
 const telemetryTransportWriteChains = new WeakMap<object, Promise<void>>();
 
-function enqueueTelemetryTransportWrite<T>(transport: object, task: () => Promise<T>): Promise<T> {
+interface TelemetryTransportWriteBounds<T> {
+  writeTimeoutMs: number;
+  setTimer: (callback: () => void, ms: number) => TimerHandle;
+  clearTimer: (handle: TimerHandle) => void;
+  timeoutValue: T;
+  onTimeout?: () => void;
+}
+
+function enqueueTelemetryTransportWrite<T>(transport: object, task: () => Promise<T>, bounds: TelemetryTransportWriteBounds<T>): Promise<T> {
   const previous = telemetryTransportWriteChains.get(transport) ?? Promise.resolve();
-  const run = previous.then(task, task);
+  const boundedTask = (): Promise<T> => new Promise<T>((resolve) => {
+    let settled = false;
+    let timer: TimerHandle | null = null;
+    const done = (value: T): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) { bounds.clearTimer(timer); timer = null; }
+      resolve(value);
+    };
+    // Arm the physical-write timeout as the task actually enters (after any older write settled).
+    timer = bounds.setTimer(() => {
+      if (settled) return;
+      bounds.onTimeout?.();
+      done(bounds.timeoutValue);
+    }, bounds.writeTimeoutMs);
+    Promise.resolve().then(task).then(
+      (value) => done(value),
+      () => done(bounds.timeoutValue),
+    );
+  });
+  const run = previous.then(boundedTask, boundedTask);
   const tail = run.then(() => undefined, () => undefined);
   telemetryTransportWriteChains.set(transport, tail);
   void tail.then(() => {
@@ -822,6 +861,10 @@ export interface HostTelemetryPublisherOptions {
   localActivityPageLimit?: number;
   localActivityMaxPages?: number;
   resolveServerId?: (paseo: PaseoApiLike | null) => Promise<string | undefined>;
+  /** r4 Z-01: bounded physical transport.write timeout (default 5000ms) to avoid serial-chain head-blocking. */
+  writeTimeoutMs?: number;
+  /** r4 Z-01: sanitized sink for transport-write timeout diagnostics (never raw error text). */
+  logError?: (line: string) => void;
 }
 
 export interface HostTelemetrySampleResult {
@@ -923,6 +966,11 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
   const defaultClearTimer = (handle: TimerHandle) => clearTimeout(handle as ReturnType<typeof setTimeout>);
   const setTimer = options.setTimer ?? defaultSetTimer;
   const clearTimer = options.clearTimer ?? defaultClearTimer;
+  const requestedWriteTimeout = options.writeTimeoutMs;
+  const writeTimeoutMs = typeof requestedWriteTimeout === "number" && Number.isFinite(requestedWriteTimeout) && requestedWriteTimeout > 0
+    ? Math.max(1, Math.floor(requestedWriteTimeout))
+    : TELEMETRY_TRANSPORT_WRITE_TIMEOUT_MS;
+  const logError = options.logError ?? (() => {});
 
   const averager = createCpuRollingAverager({ windowSize: TELEMETRY_CPU_WINDOW_SIZE });
   const runningAgents = new Set<string>();
@@ -1114,6 +1162,12 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
           } catch {
             return "failed";
           }
+        }, {
+          writeTimeoutMs,
+          setTimer,
+          clearTimer,
+          timeoutValue: "failed",
+          onTimeout: () => logError(`[host-telemetry] transport write timed out timeoutMs=${writeTimeoutMs}`),
         });
       }
     } catch {
