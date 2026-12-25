@@ -205,7 +205,7 @@ export function createArchiveRemoteAgentTool({ timeoutMs = defaultArchiveTimeout
     name: "archive_remote_agent",
     title: "软归档本机或远端执行会话",
     description:
-      "软归档本机或指定在线远端主机上的一个执行会话（仅软删除、绝不硬删，历史记录保留；服务端自动取消在途回合）。省略 serverId 作用于本机；传 serverId 须为已登记且在线的远端主机。输入 agentId 可为完整 id、唯一短前缀或唯一标题：先 refresh 由宿主解析为规范完整 id，之后的自归档判定、归档调用与全部回报一律使用该规范 id（绝不用原始输入归档或回报）。已归档幂等返回；状态为 running/initializing 时默认拒绝，确认该会话不再需要后传 allowRunning: true；解析后的规范 id 若为主控自身一律拒绝归档。上游限制：状态检查与归档之间仍有时间窗口，公开 SDK 没有条件归档接口，无法保证原子性。归档调用抛出非取消、非超时的错误时，在剩余预算内 refresh 复查一次：若 archivedAt 已写入则按成功返回，并附经脱敏的 hostWarning（说明宿主清理阶段报过错、进程是否残留未经核实）；未写入或无法读取时仍报失败并保留原始错误。绝不自动重试归档。会话不存在、主机未登记或离线均返回清晰中文错误。整次调用共享一个时间预算（默认 25 秒，严格低于宿主 30 秒 RPC 上限），超时或宿主取消即止并释放远端连接。",
+      "软归档本机或指定在线远端主机上的一个执行会话（仅软删除、绝不硬删，历史记录保留；服务端自动取消在途回合）。省略 serverId 作用于本机；传 serverId 须为已登记且在线的远端主机。输入 agentId 可为完整 id、唯一短前缀或唯一标题：先 refresh 由宿主解析为规范完整 id，之后的自归档判定、归档调用与全部回报一律使用该规范 id（绝不用原始输入归档或回报）。已归档幂等返回；状态为 running/initializing 时默认拒绝，确认该会话不再需要后传 allowRunning: true；解析后的规范 id 若为主控自身一律拒绝归档。上游限制：状态检查与归档之间仍有时间窗口，公开 SDK 没有条件归档接口，无法保证原子性。归档调用抛出非取消、非超时的错误时，在剩余预算内 refresh 复查一次：若复查快照的 archivedAt 已写入（非空字符串）则按成功返回，并附经脱敏的 hostWarning（说明宿主清理阶段报过错、进程是否残留未经核实）；若复查仍返回 live 会话但 archivedAt 为 null，绝不据此断言未归档——运行时仍在且持久化归档状态可能已提交（状态未知/不一致），工具仍报失败、保留原始脱敏错误且不自动重试，请核实后再决定后续操作；复查无快照、失败或超时同样报失败并说明状态未知。绝不自动重试归档。会话不存在、主机未登记或离线均返回清晰中文错误。整次调用共享一个时间预算（默认 25 秒，严格低于宿主 30 秒 RPC 上限），超时或宿主取消即止并释放远端连接。",
     input: z.object({
       serverId: z.string().trim().min(1).optional(),
       agentId: z.string().trim().min(1),
@@ -281,21 +281,26 @@ export function createArchiveRemoteAgentTool({ timeoutMs = defaultArchiveTimeout
             };
           }
           const recheckedAgent = rechecked?.agent;
-          const persistedArchivedAt = recheckedAgent?.archivedAt;
-          if (typeof persistedArchivedAt !== "string" || persistedArchivedAt.length === 0) {
+          const recheckedArchivedAt = recheckedAgent?.archivedAt;
+          if (typeof recheckedArchivedAt !== "string" || recheckedArchivedAt.length === 0) {
+            // A live projection still showing archivedAt=null does NOT prove the archive was not
+            // persisted: host 0.22.4 persists archivedAt BEFORE closing the runtime, and if close
+            // throws before the live entry is removed the projection stays stale while the
+            // persisted archive may already be committed. Report the honest unknown/inconsistent
+            // state instead of asserting "not written / not effective".
             const stateNote = recheckedAgent
-              ? "复查显示 archivedAt 尚未写入，归档未生效"
-              : "复查未能读到会话快照，无法确认 archivedAt 是否已写入";
+              ? "复查仍返回该 live 会话且 archivedAt 为 null：归档调用报错，运行时仍在且持久化归档状态可能已提交（状态未知/不一致）"
+              : "复查未能读到会话快照，无法确认运行时是否仍在或持久化归档状态是否已写入（状态未知）";
             return {
               isError: true,
-              text: `归档会话 "${canonicalAgentId}" 失败：${originalError}。${stateNote}；未自动重试归档，请先用 list_agents 或 get_agent_status 核实后再决定是否重试。`,
+              text: `归档会话 "${canonicalAgentId}" 失败：${originalError}。${stateNote}；工具未自动重试归档，请核实后再决定后续操作。`,
             };
           }
           const hostWarning = `宿主在归档后的清理阶段报错：${originalError}。随后复查确认 archivedAt 已写入，归档已生效；工具没有自动重试归档。进程是否仍有残留未经核实，请在目标主机上按需确认。`;
           const payload = {
             ok: true,
             alreadyArchived: false,
-            archivedAt: persistedArchivedAt,
+            archivedAt: recheckedArchivedAt,
             serverId: resolvedServerId,
             hostLabel,
             agentId: canonicalAgentId,

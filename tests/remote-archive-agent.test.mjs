@@ -522,7 +522,7 @@ test("archive throws after archivedAt was persisted: one refresh confirms succes
   assert.equal(local.state.disposed, 0);
 });
 
-test("archive throws and archivedAt was not persisted: one recheck still reports failure with the sanitized original error, no retry", async () => {
+test("archive throws while the rechecked live agent still shows archivedAt null: report unknown/inconsistent persisted state honestly, keep the sanitized original error and never retry", async () => {
   const local = makeApi({
     archiveImpl: async () => { throw new Error("archive transport closed for user@example.com"); },
   });
@@ -530,7 +530,12 @@ test("archive throws and archivedAt was not persisted: one recheck still reports
   const result = await makeTool().execute({ agentId: "agent-target" }, context);
   assert.equal(result.isError, true);
   assert.match(result.text, /archive transport closed/);
-  assert.match(result.text, /未写入|未归档|尚未/);
+  assert.match(result.text, /归档调用报错/);
+  assert.match(result.text, /运行时仍在/, "the live projection still exists, so say the runtime is still present");
+  assert.match(result.text, /持久化归档状态可能已提交（状态未知\/不一致）/, "a null live archivedAt must not be treated as proof that nothing was persisted");
+  assert.match(result.text, /工具未自动重试归档/);
+  assert.match(result.text, /请核实后再决定后续操作/);
+  assert.doesNotMatch(result.text, /尚未写入|归档未生效|未写入|归档未发生|确认未归档/, "must never assert the archive had no effect from the live projection alone");
   assert.ok(result.text.includes("<REDACTED_EMAIL>"));
   assert.ok(!result.text.includes("user@example.com"));
   assert.equal(local.state.archiveCalls, 1, "never retried");
@@ -683,4 +688,7 @@ test("the tool description states canonical id resolution, post-error reconcilia
   assert.match(tool.description, /不自动重试|绝不自动重试|不会自动重试/, "the description states archive is never retried automatically");
   assert.match(tool.description, /窗口/, "upstream limitation: the description honestly states the gap between the status check and archive");
   assert.match(tool.description, /条件归档|原子/, "upstream limitation: no conditional/atomic archive exists in the public interface");
+  assert.match(tool.description, /运行时仍在/, "a null rechecked live archivedAt is described as runtime still present, not proof of no archive");
+  assert.match(tool.description, /持久化归档状态可能已提交/, "the description states persisted archive state may already be committed");
+  assert.doesNotMatch(tool.description, /未写入或无法读取时仍报失败/, "the stale claim that null live archivedAt means not written must be gone");
 });

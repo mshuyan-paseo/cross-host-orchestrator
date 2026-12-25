@@ -219,6 +219,19 @@ test("派单240-C/R93/240-L追加R105：并行派单条逐字锁定完整渲染�
   assert.ok(Buffer.byteLength(BASE_RENDERED, "utf8") <= BASELINE_231C_RENDERED_BYTES, `基准渲染 UTF-8 字节不得增加：${BASELINE_231C_RENDERED_BYTES} → ${Buffer.byteLength(BASE_RENDERED, "utf8")}`);
 });
 
+test("派单240-L-r2：会话归属不可复用阈值保持原文零缩水——报错无法恢复、上下文接近上限、需要跨执行器切换与从现场续做全部保留，绝不放宽为报错难恢复", () => {
+  const sectionThree = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
+  const restoreLine = "仅当原会话不可复用（已归档/删除、额度耗尽、网络持续失败、上下文接近上限、报错无法恢复、需要跨执行器切换、用户当次明确指定其他模型或按第四节第 3 条难题升级）时新建会话，并要求新会话先读交接说明从现场续做。";
+  assert.ok(sectionThree.includes(restoreLine), "第三节第 3 条恢复原阈值全文：报错无法恢复与从现场续做不得缩水");
+  assert.ok(BASE_RENDERED.includes(restoreLine), "基准渲染同样携带恢复后的原阈值全文");
+  assert.ok(sectionThree.includes("报错无法恢复"), "explicitly require the original unrecoverable-error threshold");
+  assert.ok(sectionThree.includes("从现场续做"), "explicitly require resuming from the scene after reading the handoff");
+  assert.ok(!sectionThree.includes("报错难恢复"), "the weakened phrasing must be absent");
+  const itemThree = sectionThree.split("3. **会话归属与复用**")[1].split("4. **执行会话权限")[0];
+  assert.ok(itemThree.includes("报错无法恢复"), "the threshold lives in section 3 item 3 (session ownership/reuse)");
+  assert.ok(itemThree.includes("从现场续做"), "resume-from-the-scene lives in section 3 item 3");
+});
+
 test("派单240-L追加/R105：并行派单条按四类要点扩展多机合理分担——比较全部在线目标主机余量、五类独立工作可分担、跨机开发从远端仓库取指定提交并在独立分支开发推送、依赖共享目录/专属环境/登录态的任务留对应主机，不写死主机名并保留全部原约束", () => {
   for (const [label, text] of [["核心规则", ORCHESTRATOR_CORE_RULES], ["基准渲染", BASE_RENDERED]]) {
     const line = text.split("\n").find((l) => l.includes("远程/非 dsh-orchestrator：并行不限")) ?? "";
