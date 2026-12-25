@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.0（2026-12-26）
 
 ### 派单 240-CHO-r124 r6 / R124 r6 止损升级最终封箱：根治 F-03（遥测迟到补偿动态复核与防 dispose 后幽灵写）与 F-04（租约结算统一物理落盘不变量）（父 `cdbd8d05fe232faf5707e1d89973365e49c53630` 追加新提交不 amend，基线 `origin/main` v0.8.0 `e111f1bf1a8bba7a3e0c49ed300956c1e6c1839c`，分支 `feat/r124-elastic-wake-p2`，版本保持 `0.8.0`，Unreleased 开发线）
 
