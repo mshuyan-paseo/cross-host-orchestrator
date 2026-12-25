@@ -802,30 +802,36 @@ interface TelemetryTransportWriteBounds<T> {
   clearTimer: (handle: TimerHandle) => void;
   timeoutValue: T;
   onTimeout?: () => void;
+  /** Optional last-moment gate evaluated right as the queued task enters the serial chain (before arming timers or physical writes). */
+  shouldSkip?: () => boolean;
+  skipValue?: T;
 }
 
 function enqueueTelemetryTransportWrite<T>(transport: object, task: () => Promise<T>, bounds: TelemetryTransportWriteBounds<T>): Promise<T> {
   const previous = telemetryTransportWriteChains.get(transport) ?? Promise.resolve();
-  const boundedTask = (): Promise<T> => new Promise<T>((resolve) => {
-    let settled = false;
-    let timer: TimerHandle | null = null;
-    const done = (value: T): void => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) { bounds.clearTimer(timer); timer = null; }
-      resolve(value);
-    };
-    // Arm the physical-write timeout as the task actually enters (after any older write settled).
-    timer = bounds.setTimer(() => {
-      if (settled) return;
-      bounds.onTimeout?.();
-      done(bounds.timeoutValue);
-    }, bounds.writeTimeoutMs);
-    Promise.resolve().then(task).then(
-      (value) => done(value),
-      () => done(bounds.timeoutValue),
-    );
-  });
+  const boundedTask = (): Promise<T> => {
+    if (bounds.shouldSkip?.()) return Promise.resolve(bounds.skipValue as T);
+    return new Promise<T>((resolve) => {
+      let settled = false;
+      let timer: TimerHandle | null = null;
+      const done = (value: T): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) { bounds.clearTimer(timer); timer = null; }
+        resolve(value);
+      };
+      // Arm the physical-write timeout as the task actually enters (after any older write settled).
+      timer = bounds.setTimer(() => {
+        if (settled) return;
+        bounds.onTimeout?.();
+        done(bounds.timeoutValue);
+      }, bounds.writeTimeoutMs);
+      Promise.resolve().then(task).then(
+        (value) => done(value),
+        () => done(bounds.timeoutValue),
+      );
+    });
+  };
   const run = previous.then(boundedTask, boundedTask);
   const tail = run.then(() => undefined, () => undefined);
   telemetryTransportWriteChains.set(transport, tail);
@@ -835,20 +841,37 @@ function enqueueTelemetryTransportWrite<T>(transport: object, task: () => Promis
   return run;
 }
 
+interface TelemetryTransportCompensationConfig {
+  writeTimeoutMs: number;
+  setTimer: (callback: () => void, ms: number) => TimerHandle;
+  clearTimer: (handle: TimerHandle) => void;
+  logError: (line: string) => void;
+}
+
 /**
- * r5 F-02: per-transport ledger of physical writes, mirroring the lease coordinator's late-write
- * compensation invariant. A write that was bypassed by the bounded timeout may still physically
- * commit its OLD signal after a newer authoritative signal has already been written. When such a
- * bypassed write finally resolves, we re-assert the newest successfully-committed signal through the
- * same serial chain (singleflight, bounded) so the physical store converges back to the authoritative
- * state instead of being left overwritten by the stale late write.
+ * r5 F-02 / r6 F-03: per-transport ledger of physical writes, mirroring the lease coordinator's
+ * late-write compensation invariant. Tracks monotonic `completionSeq` across every real physical
+ * transport.write settlement (`latestOkCompletionSeq` vs `staleLateCompletionSeq`). Compensation
+ * NEVER captures a stale `rewrite` closure at enqueue time: at the exact instant the serial chain
+ * enters the compensation task (before arming timers or invoking `transport.write`), it dynamically
+ * re-checks liveness (`latestOkIsLive()`), checks whether a newer authoritative physical write
+ * already completed after the stale late commit (`latestOkCompletionSeq > staleLateCompletionSeq`),
+ * and only if still needed executes the current `latestOkRewrite` once under the live publisher's
+ * bounds.
  */
 interface TelemetryTransportWriteLedger {
   nextWriteOpId: number;
-  /** Highest writeOpId whose physical write successfully committed (the authoritative signal). */
+  /** Monotonic counter incremented each time an underlying physical transport.write settles. */
+  completionSeq: number;
+  /** Highest writeOpId whose physical write successfully committed as authoritative. */
   latestOkOpId: number;
+  /** completionSeq at which the latest authoritative physical write completed. */
+  latestOkCompletionSeq: number;
+  /** Highest completionSeq at which a bypassed stale physical write late-settled. */
+  staleLateCompletionSeq: number;
   latestOkRewrite: (() => Promise<unknown>) | null;
   latestOkIsLive: (() => boolean) | null;
+  latestOkConfig: TelemetryTransportCompensationConfig | null;
   compensating: boolean;
   compensationQueued: boolean;
 }
@@ -858,30 +881,81 @@ const telemetryTransportWriteLedgers = new WeakMap<object, TelemetryTransportWri
 function getTelemetryTransportWriteLedger(transport: object): TelemetryTransportWriteLedger {
   let ledger = telemetryTransportWriteLedgers.get(transport);
   if (!ledger) {
-    ledger = { nextWriteOpId: 0, latestOkOpId: 0, latestOkRewrite: null, latestOkIsLive: null, compensating: false, compensationQueued: false };
+    ledger = {
+      nextWriteOpId: 0,
+      completionSeq: 0,
+      latestOkOpId: 0,
+      latestOkCompletionSeq: 0,
+      staleLateCompletionSeq: 0,
+      latestOkRewrite: null,
+      latestOkIsLive: null,
+      latestOkConfig: null,
+      compensating: false,
+      compensationQueued: false,
+    };
     telemetryTransportWriteLedgers.set(transport, ledger);
   }
   return ledger;
 }
 
-function scheduleTelemetryWriteCompensation(
-  transport: object,
-  ledger: TelemetryTransportWriteLedger,
-  bounds: TelemetryTransportWriteBounds<"ok" | "failed" | "stale">,
-): void {
+function shouldSkipTelemetryCompensation(ledger: TelemetryTransportWriteLedger): boolean {
+  if (!ledger.latestOkRewrite) return true;
+  if (!ledger.latestOkIsLive || !ledger.latestOkIsLive()) return true;
+  if (ledger.latestOkCompletionSeq > ledger.staleLateCompletionSeq) return true;
+  return false;
+}
+
+function scheduleTelemetryWriteCompensation(transport: object, ledger: TelemetryTransportWriteLedger): void {
+  if (shouldSkipTelemetryCompensation(ledger)) return;
   if (ledger.compensating) { ledger.compensationQueued = true; return; }
-  const rewrite = ledger.latestOkRewrite;
-  if (!rewrite) return;
-  if (ledger.latestOkIsLive && !ledger.latestOkIsLive()) return;
+  const config = ledger.latestOkConfig;
+  if (!config) return;
   ledger.compensating = true;
+  let compBypassed = false;
+  const compBounds: TelemetryTransportWriteBounds<"ok" | "failed" | "stale"> = {
+    writeTimeoutMs: config.writeTimeoutMs,
+    setTimer: config.setTimer,
+    clearTimer: config.clearTimer,
+    timeoutValue: "failed",
+    shouldSkip: () => shouldSkipTelemetryCompensation(ledger),
+    skipValue: "stale",
+    onTimeout: () => {
+      compBypassed = true;
+      config.logError(`[host-telemetry] transport write timed out timeoutMs=${config.writeTimeoutMs}`);
+    },
+  };
   void enqueueTelemetryTransportWrite<"ok" | "failed" | "stale">(transport, async () => {
-    try { await rewrite(); } catch { /* best-effort physical re-assert of the authoritative signal */ }
-    return "ok";
-  }, bounds).then(() => {
+    // r6 F-03: dynamically re-verify liveness, completion order, and current authoritative rewrite
+    // at the exact moment this queued compensation begins executing (never use an enqueue-time snapshot).
+    if (shouldSkipTelemetryCompensation(ledger)) return "stale";
+    const rewrite = ledger.latestOkRewrite;
+    if (!rewrite) return "stale";
+    const startedForOpId = ledger.latestOkOpId;
+    const startedStaleSeq = ledger.staleLateCompletionSeq;
+    try {
+      const ok = (await rewrite()) === true;
+      const doneSeq = ++ledger.completionSeq;
+      if (ok && !compBypassed && ledger.latestOkOpId === startedForOpId && ledger.staleLateCompletionSeq === startedStaleSeq) {
+        ledger.latestOkCompletionSeq = doneSeq;
+      }
+      if (compBypassed && ledger.latestOkOpId > startedForOpId) {
+        ledger.staleLateCompletionSeq = Math.max(ledger.staleLateCompletionSeq, doneSeq);
+        scheduleTelemetryWriteCompensation(transport, ledger);
+      }
+      return ok ? "ok" : "failed";
+    } catch {
+      const doneSeq = ++ledger.completionSeq;
+      if (compBypassed && ledger.latestOkOpId > startedForOpId) {
+        ledger.staleLateCompletionSeq = Math.max(ledger.staleLateCompletionSeq, doneSeq);
+        scheduleTelemetryWriteCompensation(transport, ledger);
+      }
+      return "failed";
+    }
+  }, compBounds).then(() => {
     ledger.compensating = false;
     if (ledger.compensationQueued) {
       ledger.compensationQueued = false;
-      scheduleTelemetryWriteCompensation(transport, ledger, bounds);
+      scheduleTelemetryWriteCompensation(transport, ledger);
     }
   });
 }
@@ -1204,42 +1278,52 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
         const transportKey = (typeof transport === "object" && transport !== null) || typeof transport === "function"
           ? transport as unknown as object
           : options.transport as unknown as object;
-        // r5 F-02: track this physical write's monotonic opId and whether the bounded timeout
-        // bypassed it, so a late resolve of a bypassed old write can be compensated.
+        // r5 F-02 / r6 F-03: track monotonic writeOpId, physical completionSeq, and whether timeout
+        // bypassed this write so late-settling stale writes trigger dynamic, liveness-checked
+        // compensation without ever overwriting newer authoritative commits or writing after dispose.
         const ledger = getTelemetryTransportWriteLedger(transportKey);
         const writeOpId = ++ledger.nextWriteOpId;
         let bypassed = false;
         const rewriteThis = () => write(paseo, signal, preferredDirectory ? { preferredDirectory } : undefined);
+        const compConfig: TelemetryTransportCompensationConfig = { writeTimeoutMs, setTimer, clearTimer, logError };
         const writeBounds: TelemetryTransportWriteBounds<"ok" | "failed" | "stale"> = {
           writeTimeoutMs,
           setTimer,
           clearTimer,
           timeoutValue: "failed",
+          shouldSkip: () => isStale(),
+          skipValue: "stale",
           onTimeout: () => {
             bypassed = true;
             logError(`[host-telemetry] transport write timed out timeoutMs=${writeTimeoutMs}`);
           },
         };
         writeOutcome = await enqueueTelemetryTransportWrite<"ok" | "failed" | "stale">(transportKey, async () => {
-          // Final last-moment publishGeneration check immediately before physical transport entry:
-          // a task that became stale while queued behind an older write is skipped entirely.
+          // Final last-moment liveness + publishGeneration check immediately before physical
+          // transport entry: a task that became stale or disposed while queued is skipped entirely.
           if (isStale()) return "stale";
           try {
             const ok = (await rewriteThis()) === true;
+            const doneSeq = ++ledger.completionSeq;
             if (ok && !bypassed && writeOpId > ledger.latestOkOpId) {
               ledger.latestOkOpId = writeOpId;
+              ledger.latestOkCompletionSeq = doneSeq;
               ledger.latestOkRewrite = rewriteThis;
               ledger.latestOkIsLive = () => !disposed;
+              ledger.latestOkConfig = compConfig;
             }
-            // F-02: a bypassed old write that late-commits may have overwritten a newer authoritative
-            // signal -> re-assert the newest committed signal through the serial chain (singleflight).
+            // F-02/F-03: a bypassed old write that late-commits may have overwritten a newer
+            // authoritative signal -> record its completionSeq and trigger dynamic compensation.
             if (bypassed && ledger.latestOkOpId > writeOpId) {
-              scheduleTelemetryWriteCompensation(transportKey, ledger, writeBounds);
+              ledger.staleLateCompletionSeq = Math.max(ledger.staleLateCompletionSeq, doneSeq);
+              scheduleTelemetryWriteCompensation(transportKey, ledger);
             }
             return ok ? "ok" : "failed";
           } catch {
+            const doneSeq = ++ledger.completionSeq;
             if (bypassed && ledger.latestOkOpId > writeOpId) {
-              scheduleTelemetryWriteCompensation(transportKey, ledger, writeBounds);
+              ledger.staleLateCompletionSeq = Math.max(ledger.staleLateCompletionSeq, doneSeq);
+              scheduleTelemetryWriteCompensation(transportKey, ledger);
             }
             return "failed";
           }
