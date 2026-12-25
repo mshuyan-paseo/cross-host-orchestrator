@@ -72,6 +72,12 @@ test("R115 contract: reminder uses only non-replacing queue follow-ups and never
   assert.match(reminderSource, /queue\.withdraw/, "a reminder queued while another wake raced in is withdrawn");
   assert.match(reminderSource, /outcomeKind\s*!==\s*"completed"/, "only completed turns can schedule an idle reminder");
   assert.match(reminderSource, /controllerRunningCount/, "requires this controller's own active sub-sessions");
+  assert.match(reminderSource, /isLoadReminderEligible/, "R115 follow-up: low-load slack (not only 0-vs-2+) drives the reminder");
+  assert.doesNotMatch(reminderSource, /isIdleSkewRemindable/, "the narrow idle-only predicate is gone");
+  assert.match(hostLoadSource, /lowLoadTargets/, "aggregation exposes low-load takers");
+  assert.match(hostLoadSource, /canAcceptTargets/, "aggregation exposes the union of idle and low-load takers");
+  assert.match(hostLoadSource, /hasSlack/, "aggregation exposes whether relative slack exists");
+  assert.match(hostLoadSource, /任务空等、主机空转/, "tool summary drives immediate dispatch of waiting work");
   // index.server only registers the open hook itself; turn hooks are registered inside notification-delivery.
   assert.doesNotMatch(indexSource, /addHook\(\s*"agent\.turn\./);
   assert.doesNotMatch(indexSource, /agent\.turn\.before[\s\S]{0,200}appendSystemPrompt/, "no pretend turn-time prompt injection");

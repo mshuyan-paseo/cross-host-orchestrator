@@ -79,6 +79,13 @@ function snapshot(counts, controllerCounts = counts) {
   const values = reachable.map((h) => h.runningCount);
   const min = Math.min(...values);
   const max = Math.max(...values);
+  const toTarget = (h) => ({ label: h.label, serverId: h.serverId, runningCount: h.runningCount });
+  const slack = reachable.length >= 2 && max > min;
+  const threshold = slack ? Math.min(max - 1, min + 1) : -1;
+  const recommendedTargets = reachable.filter((h) => h.runningCount === min).map(toTarget);
+  const idleTargets = reachable.filter((h) => h.runningCount === 0).map(toTarget);
+  const lowLoadTargets = threshold >= 0 ? reachable.filter((h) => h.runningCount <= threshold).map(toTarget) : [];
+  const canAcceptTargets = reachable.filter((h) => h.runningCount === 0 || (threshold >= 0 && h.runningCount <= threshold)).map(toTarget);
   const idleVsBusy = reachable.some((h) => h.runningCount === 0) && reachable.some((h) => h.runningCount >= 2);
   const imbalanced = reachable.length >= 2 && max >= 2 && max - min >= 2;
   const snap = {
@@ -87,7 +94,12 @@ function snapshot(counts, controllerCounts = counts) {
     onlineRegisteredCount: hosts.length,
     reachableRegisteredCount: reachable.length,
     hosts,
-    recommendedTargets: reachable.filter((h) => h.runningCount === min).map((h) => ({ label: h.label, serverId: h.serverId, runningCount: h.runningCount })),
+    recommendedTargets,
+    idleTargets,
+    lowLoadTargets,
+    canAcceptTargets,
+    hasSlack: slack,
+    loadGap: reachable.length >= 2 ? max - min : 0,
     imbalanced,
     imbalanceKind: idleVsBusy ? "idle_vs_busy" : imbalanced ? "load_spread" : null,
     warnings: [],
@@ -97,7 +109,9 @@ function snapshot(counts, controllerCounts = counts) {
 
 const IMBALANCED = snapshot({ "srv-laptop": 0, "srv-home": 2, "srv-company": 3 });
 const ALL_IDLE = snapshot({ "srv-laptop": 0, "srv-home": 0, "srv-company": 0 });
-const BALANCED = snapshot({ "srv-laptop": 1, "srv-home": 2, "srv-company": 2 });
+const BALANCED = snapshot({ "srv-laptop": 2, "srv-home": 2, "srv-company": 2 });
+const LOW_LOAD = snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 });
+const ZERO_VS_ONE = snapshot({ "srv-laptop": 0, "srv-home": 1, "srv-company": 1 });
 
 function setup(options = {}) {
   const clock = createClock();
@@ -176,10 +190,53 @@ test("R115 reminder: all hosts idle (task finished / waiting for user) never wak
   assert.equal(h.calls.length, 0);
 });
 
-test("R115 reminder: balanced hosts never trigger a reminder", async () => {
+test("R115 reminder: evenly loaded hosts (no relative slack) never trigger a reminder", async () => {
   const h = setup({ snapshot: BALANCED });
   await completeTurn(h);
   assert.equal(h.calls.length, 0);
+});
+
+test("R115 reminder: low-load hosts below the busiest host are reminded even with no idle host or hard imbalance", async () => {
+  // [1,3,3]: no idle host, no old narrow "0-vs-2+" trigger; the 1-running host is still a low-load
+  // taker for waiting work and must be promoted immediately.
+  const h = setup({ snapshot: LOW_LOAD });
+  assert.equal(LOW_LOAD.idleTargets.length, 0);
+  assert.equal(LOW_LOAD.imbalanceKind, "load_spread");
+  assert.equal(LOW_LOAD.hasSlack, true);
+  await completeTurn(h);
+  assert.equal(h.calls.length, 1);
+  const text = h.calls[0].text;
+  assert.match(text, /^\[跨主机实时负载\]/);
+  assert.match(text, /公司-笔记本: 1在跑/);
+  assert.match(text, /家-pc: 3在跑/);
+  assert.match(text, /公司-pc: 3在跑/);
+  assert.match(text, /【可承接主机提醒】/);
+  assert.match(text, /推荐立即派给：公司-笔记本\(1在跑\)/);
+  assert.match(text, /低负载可承接：公司-笔记本\(1在跑\)/);
+  assert.match(text, /立即派出/);
+  assert.match(text, /任务空等/);
+  assert.match(text, /主机空转/);
+  assert.doesNotMatch(text, /公司-笔记本\(1在跑，空闲\)/, "one running task is low-load, never called idle");
+  assert.ok(text.length <= 280, `low-load reminder stays very short: ${text.length}`);
+});
+
+test("R115 reminder: low-load slack of a single task (1 vs 2) and an idle host below one task (0 vs 1) both remind", async () => {
+  // [1,2,2] - only one task lower than the busiest; still a low-load taker (old rules never fired).
+  const slight = setup({ snapshot: snapshot({ "srv-laptop": 1, "srv-home": 2, "srv-company": 2 }) });
+  await completeTurn(slight);
+  assert.equal(slight.calls.length, 1);
+  assert.match(slight.calls[0].text, /推荐立即派给：公司-笔记本\(1在跑\)/);
+  assert.doesNotMatch(slight.calls[0].text, /\(空闲\)/);
+  // [0,1,1] contains an idle host while one task runs elsewhere: idle capacity must not sit empty.
+  const idle = setup({ snapshot: ZERO_VS_ONE });
+  assert.equal(ZERO_VS_ONE.imbalanceKind, null, "old hard-imbalance flag stays false for 0-vs-1");
+  assert.equal(ZERO_VS_ONE.hasSlack, true);
+  await completeTurn(idle);
+  assert.equal(idle.calls.length, 1);
+  assert.match(idle.calls[0].text, /公司-笔记本: 0在跑\(空闲\)/);
+  assert.match(idle.calls[0].text, /家-pc: 1在跑/);
+  assert.match(idle.calls[0].text, /推荐立即派给：公司-笔记本\(0在跑，空闲\)/);
+  assert.match(idle.calls[0].text, /立即派出/);
 });
 
 test("R115 reminder: at most one reminder per turn (duplicate turn-end signals are ignored)", async () => {
@@ -206,7 +263,9 @@ test("R115 reminder: idle-vs-busy skew while the controller still owns running c
   assert.match(call.text, /公司-笔记本: 0在跑\(空闲\)/);
   assert.match(call.text, /家-pc: 2在跑/);
   assert.match(call.text, /公司-pc: 3在跑/);
-  assert.match(call.text, /空闲主机/);
+  assert.match(call.text, /【可承接主机提醒】空闲\/低负载主机可直接承接任务/);
+  assert.match(call.text, /推荐立即派给：公司-笔记本\(0在跑，空闲\)/);
+  assert.match(call.text, /立即派出/);
   assert.ok(call.text.length <= 280, `reminder is very short: ${call.text.length}`);
   assert.equal(h.snapshotCalls.length, 1);
   assert.deepEqual(h.snapshotCalls[0].opts, { controllerAgentId: "ctrl-1", fresh: true });

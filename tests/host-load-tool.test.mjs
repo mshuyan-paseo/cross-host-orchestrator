@@ -103,7 +103,12 @@ test("R115 list_host_load returns the full unified snapshot and explicitly bypas
   const sc = first.structuredContent;
   assert.equal(sc.imbalanced, true);
   assert.equal(sc.imbalanceKind, "idle_vs_busy");
+  assert.equal(sc.hasSlack, true);
+  assert.equal(sc.loadGap, 3);
   assert.deepEqual(sc.recommendedTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
+  assert.deepEqual(sc.idleTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
+  assert.deepEqual(sc.lowLoadTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
+  assert.deepEqual(sc.canAcceptTargets, sc.lowLoadTargets);
   assert.deepEqual(sc.hosts.map((h) => [h.label, h.runningCount, h.controllerRunningCount, h.totalRunningCount]), [
     ["公司-笔记本", 0, 0, 0],
     ["家-pc", 2, 1, 2],
@@ -111,7 +116,13 @@ test("R115 list_host_load returns the full unified snapshot and explicitly bypas
   ]);
   assert.match(first.text, /\[跨主机实时负载\]/);
   assert.match(first.text, /公司-笔记本: 0在跑\(空闲\)/);
+  assert.match(first.text, /【可承接主机】推荐立即派给：公司-笔记本\(0在跑，空闲\)/);
+  assert.match(first.text, /当轮立即派出/);
+  assert.match(first.text, /勿让任务空等、主机空转/);
   assert.match(first.text, /"recommendedTargets"/);
+  assert.match(first.text, /"idleTargets"/);
+  assert.match(first.text, /"lowLoadTargets"/);
+  assert.match(first.text, /"canAcceptTargets"/);
   assert.deepEqual([...new Set(disposed)].sort(), ["srv-company", "srv-home", "srv-laptop"]);
   assert.equal(disposed.length, 3, "every remote client released exactly once");
 
@@ -121,6 +132,9 @@ test("R115 list_host_load returns the full unified snapshot and explicitly bypas
   const second = await tool.execute({}, contextFor(paseo));
   assert.equal(second.isError, undefined);
   assert.equal(second.structuredContent.imbalanced, false);
+  assert.equal(second.structuredContent.hasSlack, false, "all 1-running hosts are evenly loaded");
+  assert.deepEqual(second.structuredContent.lowLoadTargets, []);
+  assert.deepEqual(second.structuredContent.canAcceptTargets, []);
   assert.deepEqual(second.structuredContent.hosts.map((h) => h.runningCount), [1, 1, 1]);
   assert.equal(lists["srv-company"], 2, "tool explicit query bypassed the warm cache");
   assert.equal(disposed.length, 6, "released again after the fresh scan");
@@ -164,7 +178,58 @@ test("R115 list_host_load reports offline hosts without recommending them and ne
   assert.doesNotMatch(byLabel.Throw.error, /secret|token\.txt|abcd1234/);
   assert.deepEqual(result.structuredContent.recommendedTargets.map((t) => t.label), ["A"]);
   assert.equal(result.structuredContent.imbalanced, false);
+  assert.equal(result.structuredContent.hasSlack, false, "only one reachable host: no relative low-load candidate");
+  assert.deepEqual(result.structuredContent.lowLoadTargets, []);
   assert.doesNotMatch(result.text, /secret|token\.txt|abcd1234/);
+});
+
+test("R115 list_host_load exposes low-load takers even when no host is idle or hard-imbalanced", async () => {
+  const counts = { "srv-laptop": 1, "srv-home": 3, "srv-company": 3 };
+  const paseo = {
+    hosts: {
+      list: async () => ({
+        self: { serverId: SELF, label: "本机" },
+        hosts: [host("srv-laptop", "公司-笔记本"), host("srv-home", "家-pc"), host("srv-company", "公司-pc")],
+      }),
+      client: async (serverId) => ({
+        agents: {
+          list: async () =>
+            api(
+              Array.from({ length: counts[serverId] }, (_, i) =>
+                agent(`${serverId}-${i}`, "running", i === 0 ? { "paseo.parent-agent-id": ctrl } : {}),
+              ),
+            ),
+        },
+        dispose: async () => {},
+      }),
+    },
+    agents: { list: async () => api([]) },
+  };
+  const service = createHostLoadService({
+    getSettings: () => settings(["公司-笔记本", "srv-laptop"], ["家-pc", "srv-home"], ["公司-pc", "srv-company"]),
+    cacheTtlMs: 2500,
+    perHostTimeoutMs: 250,
+    directoryTimeoutMs: 250,
+    overallTimeoutMs: 1500,
+    maxConcurrency: 4,
+  });
+  const tool = createListHostLoadTool({ service });
+  const result = await tool.execute({}, contextFor(paseo));
+  assert.equal(result.isError, undefined);
+  const sc = result.structuredContent;
+  assert.deepEqual(Object.fromEntries(sc.hosts.map((h) => [h.label, h.runningCount])), { "公司-笔记本": 1, "家-pc": 3, "公司-pc": 3 });
+  assert.deepEqual(sc.hosts.map((h) => h.runningCount), [1, 3, 3], "still sorted ascending by runningCount");
+  assert.equal(sc.hasSlack, true);
+  assert.equal(sc.loadGap, 2);
+  assert.equal(sc.imbalanced, true, "spread >=2 with busy host >=2 still reports the strong skew signal");
+  assert.equal(sc.imbalanceKind, "load_spread");
+  assert.deepEqual(sc.idleTargets, [], "no host is idle");
+  assert.deepEqual(sc.recommendedTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 1 }]);
+  assert.deepEqual(sc.lowLoadTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 1 }]);
+  assert.deepEqual(sc.canAcceptTargets, sc.lowLoadTargets);
+  assert.match(result.text, /推荐立即派给：公司-笔记本\(1在跑\)/);
+  assert.match(result.text, /立即派出/);
+  assert.doesNotMatch(result.text, /公司-笔记本\(1在跑，空闲\)/);
 });
 
 test("R115 list_host_load fails clearly and safely when settings are not ready or directory fails", async () => {

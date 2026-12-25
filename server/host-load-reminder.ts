@@ -5,7 +5,7 @@ import { describeError } from "./sanitize.ts";
 import {
   buildLoadFingerprint,
   buildLoadReminderText,
-  isIdleSkewRemindable,
+  isLoadReminderEligible,
   type HostLoadService,
   type HostLoadSnapshot,
 } from "./host-load.ts";
@@ -29,8 +29,9 @@ import {
  *  1. 被追踪的主控已通过 attach 的 refresh 身份确认（verifiedRoot），worker/子会话永不提醒；
  *  2. 主控回合刚以 `completed` 正常结束（canceled/failed 或 Stop 后 held 队列一律不提醒）；
  *  3. 设置 ready 且 enabled，登记目标 >= 2；
- *  4. fresh 实时快照：>=2 台可达在线已登记主机中，至少 1 台 runningCount === 0 且至少 1 台 >= 2，
- *     且本主控仍有自己派出的在跑子会话（controllerRunningCount 合计 > 0）——全机 0 在跑绝不发；
+ *  4. fresh 实时快照：>=2 台可达在线已登记主机中存在相对可承接余量（最空闲主机严格低于最忙主机；
+ *     空闲机或有空闲/低负载可承接主机，不再局限 0-vs-2+ 的窄倾斜——例如 [1,3,3]、[1,2,2]、[0,1]
+ *     都在范围），且本主控仍有自己派出的在跑子会话（controllerRunningCount 合计 > 0）——全机 0 在跑绝不发；
  *  5. 防风暴四道闸：同回合最多 1 次（仅 turn end 触发一次）、同事实指纹 TTL 去重、冷却时间、
  *     单会话最大次数上限；发送失败也计入尝试并进入冷却，绝不紧循环重试。
  */
@@ -210,7 +211,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       if (current.generation !== generation || !current.tracked || !current.verified || current.running) return;
       if (!isApplicable(options.getSettings())) return;
       if (current.attemptCount >= maxPerSession) return;
-      if (!isIdleSkewRemindable(snapshot)) return;
+      if (!isLoadReminderEligible(snapshot)) return;
 
       const t = now();
       const fingerprint = buildLoadFingerprint(snapshot);

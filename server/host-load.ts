@@ -60,7 +60,22 @@ export interface HostLoadSnapshot {
   onlineRegisteredCount: number;
   reachableRegisteredCount: number;
   hosts: HostLoadEntry[];
+  /** Least-loaded reachable online registered hosts (runningCount === min), all tied min hosts listed. */
   recommendedTargets: RecommendedTarget[];
+  /** Reachable online registered hosts with runningCount === 0. */
+  idleTargets: RecommendedTarget[];
+  /**
+   * Low-load hosts that can take over waiting work, not only idle ones. Threshold is
+   * min(maxRunning - 1, minRunning + 1): least-loaded hosts and hosts clearly below the busiest
+   * host (at most one above the minimum). Empty when all reachable hosts are equally loaded.
+   */
+  lowLoadTargets: RecommendedTarget[];
+  /** Union of idleTargets and lowLoadTargets: every host with relative slack that can accept work. */
+  canAcceptTargets: RecommendedTarget[];
+  /** Any relative slack among >=2 reachable hosts: the least-loaded host is below the busiest. */
+  hasSlack: boolean;
+  /** maxRunningCount - minRunningCount among reachable hosts (0 when fewer than 2). */
+  loadGap: number;
   imbalanced: boolean;
   imbalanceKind: ImbalanceKind;
   warnings: string[];
@@ -428,6 +443,17 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
   const recommendedTargets: RecommendedTarget[] = reachable
     .filter((host) => host.runningCount === minRunning)
     .map((host) => ({ label: host.label, serverId: host.serverId, runningCount: host.runningCount ?? 0 }));
+  const hasRelativeSlack = reachable.length >= 2 && maxRunning > minRunning;
+  // Low-load / can-take-over threshold: the least-loaded hosts plus hosts at most one task above
+  // the minimum, capped at one below the busiest host. Examples: [0,2,3] -> {0}; [0,1,3] -> {0,1};
+  // [1,2,2] -> {1}; [2,3,3] -> {2}; [2,2,2] -> {} (evenly loaded, no relative slack).
+  const lowLoadThreshold = hasRelativeSlack ? Math.min(maxRunning - 1, minRunning + 1) : -1;
+  const toTarget = (host: HostLoadEntry): RecommendedTarget => ({ label: host.label, serverId: host.serverId, runningCount: host.runningCount ?? 0 });
+  const idleTargets: RecommendedTarget[] = reachable.filter((host) => host.runningCount === 0).map(toTarget);
+  const lowLoadTargets: RecommendedTarget[] = lowLoadThreshold >= 0 ? reachable.filter((host) => (host.runningCount ?? 0) <= lowLoadThreshold).map(toTarget) : [];
+  const canAcceptTargets: RecommendedTarget[] = reachable
+    .filter((host) => host.runningCount === 0 || (lowLoadThreshold >= 0 && (host.runningCount ?? 0) <= lowLoadThreshold))
+    .map(toTarget);
   const hasIdleHost = reachable.some((host) => host.runningCount === 0);
   const hasBusyHost = reachable.some((host) => (host.runningCount ?? 0) >= 2);
   const idleVsBusy = reachable.length >= 2 && hasIdleHost && hasBusyHost;
@@ -441,6 +467,11 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     reachableRegisteredCount: reachable.length,
     hosts,
     recommendedTargets,
+    idleTargets,
+    lowLoadTargets,
+    canAcceptTargets,
+    hasSlack: hasRelativeSlack,
+    loadGap: reachable.length >= 2 ? maxRunning - minRunning : 0,
     imbalanced,
     imbalanceKind,
     warnings: [...raw.warnings],
@@ -532,7 +563,8 @@ function shortenLabel(label: string, maxChars: number): string {
 
 /**
  * One-line snapshot for the `list_host_load` tool text (and docs). Shows offline/error targets
- * explicitly so an unavailable host never looks idle.
+ * explicitly so an unavailable host never looks idle, always names the recommended host(s), and
+ * whenever idle/low-load hosts have relative slack points them out as ready to take waiting work.
  */
 export function formatHostLoadLine(snapshot: HostLoadSnapshot, options: { maxLabelChars?: number } = {}): string {
   if (snapshot.error !== undefined && snapshot.hosts.length === 0) {
@@ -552,20 +584,28 @@ export function formatHostLoadLine(snapshot: HostLoadSnapshot, options: { maxLab
     return `${label}: 不可用(查询失败)`;
   });
   let line = `[跨主机实时负载] ${parts.join(" | ")}`;
-  if (snapshot.imbalanceKind === "idle_vs_busy") {
-    const recommended = snapshot.recommendedTargets.map((target) => shortenLabel(target.label, maxChars)).join("、");
-    line += `；【负载倾斜】存在空闲/低负载主机（${recommended}），有可独立推进任务时优先分担，勿继续堆向高负载主机。`;
-  } else if (snapshot.imbalanceKind === "load_spread") {
-    const recommended = snapshot.recommendedTargets.map((target) => shortenLabel(target.label, maxChars)).join("、");
-    line += `；【负载倾斜】各主机在跑数差距≥2（最空闲：${recommended}），有可独立推进任务时优先分担，勿继续堆向高负载主机。`;
+  const measured = snapshot.hosts.filter((host) => host.status === "ok");
+  if (measured.length === 0) return line;
+  const describe = (target: RecommendedTarget) =>
+    `${shortenLabel(target.label, maxChars)}(${target.runningCount}在跑${target.runningCount === 0 ? "，空闲" : ""})`;
+  const recommended = snapshot.recommendedTargets.map(describe).join("、");
+  if (snapshot.hasSlack) {
+    const lowLoad = snapshot.lowLoadTargets.map(describe).join("、");
+    line += `；【可承接主机】推荐立即派给：${recommended}；低负载可承接：${lowLoad}`;
+    line += "；若有未开工、可拆分或原本在等忙机而可改派的任务，当轮立即派出，勿让任务空等、主机空转。";
+  } else if (snapshot.idleTargets.length === measured.length) {
+    line += `；当前全部在线主机空闲，新任务可立即派给：${recommended}。`;
+  } else {
+    line += `；当前无相对低负载主机（单机或各机负载均衡），新任务可选：${recommended}。`;
   }
   return line;
 }
 
 /**
- * The idle-host reminder text. Deliberately very short: only measured online hosts, only when the
- * snapshot is an idle-vs-busy skew. The caller (host-load-reminder.ts) has already checked the
- * controller still owns running sub-sessions and the rate limits.
+ * The idle/low-load host reminder text. Deliberately very short: only measured online hosts, only
+ * when there is relative slack (an idle or low-load host below the busiest host). The caller
+ * (host-load-reminder.ts) has already checked the controller still owns running sub-sessions and
+ * the anti-storm limits.
  */
 export function buildLoadReminderText(snapshot: HostLoadSnapshot): string {
   const measured = snapshot.hosts.filter((host) => host.status === "ok");
@@ -575,21 +615,34 @@ export function buildLoadReminderText(snapshot: HostLoadSnapshot): string {
     return `${label}: ${count}在跑${count === 0 ? "(空闲)" : ""}`;
   });
   const base = `[跨主机实时负载] ${parts.join(" | ")}`;
-  if (snapshot.imbalanceKind !== "idle_vs_busy") return base;
-  const recommended = snapshot.recommendedTargets.map((target) => shortenLabel(target.label, 24)).join("、");
-  return `${base}；【空闲主机提醒】有可独立推进任务时优先派给最空闲主机（${recommended}），勿继续堆向高负载主机；若无待派任务可忽略本提醒。`;
+  if (!snapshot.hasSlack || snapshot.lowLoadTargets.length === 0) return base;
+  const describe = (target: RecommendedTarget) => `${shortenLabel(target.label, 24)}(${target.runningCount}在跑${target.runningCount === 0 ? "，空闲" : ""})`;
+  const recommended = snapshot.recommendedTargets.map(describe).join("、");
+  const lowLoad = snapshot.lowLoadTargets.map(describe).join("、");
+  return (
+    `${base}；【可承接主机提醒】空闲/低负载主机可直接承接任务，推荐立即派给：${recommended}；低负载可承接：${lowLoad}。` +
+    "请检查未开工、可拆分或原本在等忙机而可改派的任务，能跑就当轮立即派出，勿让任务空等、主机空转；若无待派任务可忽略本提醒。"
+  );
 }
 
-/** True only for the idle-host-vs-busy-host skew while this controller still owns running sub-sessions. */
-export function isIdleSkewRemindable(snapshot: HostLoadSnapshot): boolean {
+/**
+ * True whenever there is relative slack among >=2 measured hosts (an idle host, or a low-load host
+ * strictly below the busiest host — not limited to 0-vs-2+ skew) AND this controller still owns
+ * running sub-sessions so the reminder cannot wake an idle session with no work in flight.
+ */
+export function isLoadReminderEligible(snapshot: HostLoadSnapshot): boolean {
   if (snapshot.error !== undefined) return false;
-  if (snapshot.imbalanceKind !== "idle_vs_busy") return false;
   const measured = snapshot.hosts.filter((host) => host.status === "ok");
   if (measured.length < 2) return false;
-  const hasIdle = measured.some((host) => host.runningCount === 0);
-  const hasBusy = measured.some((host) => (host.runningCount ?? 0) >= 2);
+  const counts = measured.map((host) => host.runningCount ?? 0);
+  const minRunning = Math.min(...counts);
+  const maxRunning = Math.max(...counts);
+  if (maxRunning <= minRunning) return false;
+  const lowLoadThreshold = Math.min(maxRunning - 1, minRunning + 1);
+  const hasIdleOrLowLoad = measured.some((host) => (host.runningCount ?? 0) <= lowLoadThreshold || host.runningCount === 0);
+  if (!hasIdleOrLowLoad) return false;
   const ownRunning = measured.reduce((sum, host) => sum + (host.controllerRunningCount ?? 0), 0);
-  return hasIdle && hasBusy && ownRunning > 0;
+  return ownRunning > 0;
 }
 
 /** Stable fact fingerprint for anti-storm dedupe: measured host loads + this controller's share. */

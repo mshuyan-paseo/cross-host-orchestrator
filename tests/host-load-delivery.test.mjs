@@ -73,6 +73,9 @@ function makeSnapshot(counts) {
   const min = Math.min(...values);
   const max = Math.max(...values);
   const idle = hosts.some((h) => h.runningCount === 0);
+  const toTarget = (h) => ({ label: h.label, serverId: h.serverId, runningCount: h.runningCount });
+  const slack = hosts.length >= 2 && max > min;
+  const threshold = slack ? Math.min(max - 1, min + 1) : -1;
   const imbalanced = hosts.length >= 2 && max >= 2 && max - min >= 2;
   return {
     generatedAt: "2026-12-26T00:00:00.000Z",
@@ -80,7 +83,12 @@ function makeSnapshot(counts) {
     onlineRegisteredCount: hosts.length,
     reachableRegisteredCount: hosts.length,
     hosts,
-    recommendedTargets: hosts.filter((h) => h.runningCount === min).map((h) => ({ label: h.label, serverId: h.serverId, runningCount: h.runningCount })),
+    recommendedTargets: hosts.filter((h) => h.runningCount === min).map(toTarget),
+    idleTargets: hosts.filter((h) => h.runningCount === 0).map(toTarget),
+    lowLoadTargets: threshold >= 0 ? hosts.filter((h) => h.runningCount <= threshold).map(toTarget) : [],
+    canAcceptTargets: hosts.filter((h) => h.runningCount === 0 || (threshold >= 0 && h.runningCount <= threshold)).map(toTarget),
+    hasSlack: slack,
+    loadGap: hosts.length >= 2 ? max - min : 0,
     imbalanced,
     imbalanceKind: idle && hosts.some((h) => h.runningCount >= 2) ? "idle_vs_busy" : imbalanced ? "load_spread" : null,
     warnings: [],
@@ -197,7 +205,9 @@ test("R115 integration: notification-delivery turn-end chain wakes an idle verif
     assert.match(text, /^\[跨主机实时负载\]/);
     assert.match(text, /srv-laptop: 0在跑\(空闲\)/);
     assert.match(text, /srv-company: 3在跑/);
-    assert.match(text, /空闲主机/);
+    assert.match(text, /【可承接主机提醒】/);
+    assert.match(text, /推荐立即派给：srv-laptop\(0在跑，空闲\)/);
+    assert.match(text, /立即派出/);
     assert.equal(options.activeTurnBehavior, "queue", "only the non-replacing, non-interrupting queue behavior is used");
     assert.equal(typeof options.messageId, "string");
     assert.ok(options.messageId.length > 0);
@@ -215,6 +225,34 @@ test("R115 integration: notification-delivery turn-end chain wakes an idle verif
 
 test("R115 integration: all hosts idle at turn end never sends or wakes", async () => {
   const { mock, reminder, delivery } = await scenario({ snapshot: makeSnapshot({ "srv-laptop": 0, "srv-home": 0, "srv-company": 0 }) });
+  try {
+    assert.equal(mock.sends.length, 0);
+  } finally {
+    delivery.dispose();
+    reminder.dispose();
+  }
+});
+
+test("R115 integration: a low-load host (1 vs 3, no idle host) wakes the idle verified controller to take waiting work", async () => {
+  const { mock, reminder, delivery } = await scenario({ snapshot: makeSnapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }) });
+  try {
+    assert.equal(mock.sends.length, 1);
+    const { text, options } = mock.sends[0];
+    assert.match(text, /srv-laptop: 1在跑/);
+    assert.match(text, /srv-home: 3在跑/);
+    assert.doesNotMatch(text, /\(空闲\)/, "no host is idle here; the reminder is driven by low-load slack");
+    assert.match(text, /推荐立即派给：srv-laptop\(1在跑\)/);
+    assert.match(text, /低负载可承接：srv-laptop\(1在跑\)/);
+    assert.match(text, /能跑就当轮立即派出，勿让任务空等、主机空转/);
+    assert.equal(options.activeTurnBehavior, "queue");
+  } finally {
+    delivery.dispose();
+    reminder.dispose();
+  }
+});
+
+test("R115 integration: evenly loaded hosts never send or wake", async () => {
+  const { mock, reminder, delivery } = await scenario({ snapshot: makeSnapshot({ "srv-laptop": 2, "srv-home": 2, "srv-company": 2 }) });
   try {
     assert.equal(mock.sends.length, 0);
   } finally {
