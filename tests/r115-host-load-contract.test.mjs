@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ORCHESTRATOR_CORE_RULES } from "../shared/prompt.ts";
+import { ORCHESTRATOR_CORE_RULES, renderOrchestratorCoreRules, formatForceWaitLabel } from "../shared/prompt.ts";
 
 /**
  * R115 contract regression lock against the installed public @getpaseo/plugin 0.22.4 declarations.
@@ -71,7 +71,7 @@ test("R115 contract: reminder uses only non-replacing queue follow-ups and never
   assert.deepEqual([...new Set(behaviors)], ["queue"], "never steer (can replace non-steering turns) or interrupt");
   assert.match(reminderSource, /queue\.withdraw/, "a reminder queued while another wake raced in is withdrawn");
   assert.match(reminderSource, /outcomeKind\s*!==\s*"completed"/, "only completed turns can schedule an idle reminder");
-  assert.match(reminderSource, /controllerRunningCount/, "requires this controller's own active sub-sessions");
+  assert.match(hostLoadSource, /controllerRunningCount/, "eligibility requires this controller's own active sub-sessions");
   assert.match(reminderSource, /isLoadReminderEligible/, "R115 follow-up: low-load slack (not only 0-vs-2+) drives the reminder");
   assert.doesNotMatch(reminderSource, /isIdleSkewRemindable/, "the narrow idle-only predicate is gone");
   assert.match(hostLoadSource, /lowLoadTargets/, "aggregation exposes low-load takers");
@@ -84,9 +84,13 @@ test("R115 contract: reminder uses only non-replacing queue follow-ups and never
   assert.match(hostLoadSource, /agent\.turn\.before|只读|list_host_load/);
 });
 
-test("R115 contract: shared prompt budget is untouched (15399 chars / 33812 UTF-8 bytes core rules)", () => {
+test("R115 M-01/P1 contract: mounted prompt names list_host_load, unmounted never does, strict budget not exceeded", () => {
   assert.equal(ORCHESTRATOR_CORE_RULES.length, 15399);
-  assert.equal(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8"), 33812);
+  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 33812);
+  assert.match(ORCHESTRATOR_CORE_RULES, /派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐\/低负载可承接主机，勿自行轮询 `list_agents`/);
+  const unmounted = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
+  assert.equal(unmounted.includes("list_host_load"), false);
+  assert.match(unmounted, /派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台/);
   const promptSource = readFileSync(join(root, "shared", "prompt.ts"), "utf8");
-  assert.equal(promptSource.includes("list_host_load"), false, "R115 adds no prompt text; the strict budget stays untouched");
+  assert.match(promptSource, /includeListHostLoadTool\?: boolean/, "CrossHostPromptOptions exposes the tool-mounted switch");
 });

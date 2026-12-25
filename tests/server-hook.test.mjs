@@ -477,6 +477,7 @@ test("W5: tools=false keeps the orchestrator rules but attaches no tool and no t
   assert.doesNotMatch(result.appendSystemPrompt[1], /list_target_projects/);
   assert.doesNotMatch(result.appendSystemPrompt[1], /archive_remote_agent/);
   assert.doesNotMatch(result.appendSystemPrompt[1], /archive_remote_workspace/);
+  assert.doesNotMatch(result.appendSystemPrompt[1], /list_host_load/);
   assert.doesNotMatch(result.appendSystemPrompt[1], /recommendedFallback/);
   assert.match(result.appendSystemPrompt[1], /角色与边界/);
   assert.match(result.appendSystemPrompt[1], /含空项目/);
@@ -680,4 +681,10 @@ test("R115: list_host_load is gated independently by provider tool policy", asyn
   assert.equal(typeof loadTool.execute, "function");
   assert.equal(loadTool.input.safeParse({}).success, true);
   assert.equal(loadTool.input.safeParse({ serverId: "srv-x" }).success, false);
+
+  const withLoadPrompt = await hook.handler(
+    { request: openCapabilityRequest({ tools: true, disabledTools: [], appendSystemPrompt: true }) },
+    { paseo: {} },
+  );
+  assert.match(withLoadPrompt.appendSystemPrompt[1], /派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐\/低负载可承接主机，勿自行轮询 `list_agents`/);
 });

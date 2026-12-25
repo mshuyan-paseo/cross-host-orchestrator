@@ -50,6 +50,13 @@ export interface CrossHostPromptOptions {
    */
   includeListTargetProjectsTool?: boolean;
   /**
+   * False when this open did not receive the `list_host_load` tool (R115 / M-01). Mounted opens
+   * are explicitly told to call it before dispatching and never to poll `list_agents` themselves;
+   * unmounted opens keep only the original "compare every registered online target" rule and never
+   * name a tool they cannot call.
+   */
+  includeListHostLoadTool?: boolean;
+  /**
    * False when this open did not receive the `archive_remote_agent` tool (dispatch 106-B).
    * The rules then degrade to the accurate CLI fallback wording and never name the tool.
    */
@@ -75,6 +82,10 @@ const FALLBACK_HINT_WITHOUT_TOOL = "（推荐兜底目录见「本机环境与�
 export function renderOrchestratorCoreRules(forceWaitLabel: string, options: CrossHostPromptOptions = {}): string {
   const includeListTargetProjectsTool = options.includeListTargetProjectsTool !== false;
   const listProjectsLookup = includeListTargetProjectsTool ? LIST_PROJECTS_LOOKUP_WITH_TOOL : LIST_PROJECTS_LOOKUP_WITHOUT_TOOL;
+  const includeListHostLoadTool = options.includeListHostLoadTool !== false;
+  const listHostLoadRule = includeListHostLoadTool
+    ? "派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；"
+    : "";
   const fallbackHint = includeListTargetProjectsTool ? FALLBACK_HINT_WITH_TOOL : FALLBACK_HINT_WITHOUT_TOOL;
   // Dispatch 106-B: native remote archive guidance renders only for the tools this open actually
   // received; a disabled tool is never named, and the wording degrades to the accurate CLI fallback.
@@ -121,18 +132,18 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
      - 仅适用于通过本插件 \`create_agent\` 派单时：提交 DSH 派单时必须显式传目标主机该模型实时声明的 \`thinkingOptionId\`，不得省略或传 \`auto\`（本插件创建的 dsh-managed 是手动会话，省略/auto 会落到该模型最高档而非 high）。
      - 只按任务复杂度选档：先给与任务匹配的档位，不预先一律拉满；拿不准用 high；返工未到最高档只提高推理等级，升档见第四节第 3 条。
      - 理由只解释为何选该推理等级，不写模型自选/更强/更快/擅长；难题升级写明换模型原因。
-   - **调用契约**：在目标主机执行 \`paseo provider models dsh-managed --json\` 获取可用条目，\`id\` 形如 \`["<供应商>","<模型名>"]\`，\`create_agent\` 的 \`provider\` 传 \`dsh-managed/["<供应商>","<模型名>"]\`。**默认必须选实时条目中的 DeepSeek 系列模型**（只认模型名中独立的 deepseek 族标识，大小写不敏感，允许路径/供应商前缀，不把 notdeepseek 之类误判为 DeepSeek）：有多个 DeepSeek 版本时按确定规则取最新——与 dsh \`shared/suppliers.ts\` 的 \`compareDeepSeekModelNames\` 比较器一致：取整个模型名、大小写不敏感，按连续数字段与连续非数字段交替分词后逐段比较；连续数字段去掉前导零后按数值比较（数值大者优先，如 v4.10 新于 v4.9、-1214 新于 -1017；前导零不改变数值，-01017 与 -1017 数值相等），连续非数字段按字典序比较（如 pro 先于 flash），更长的段序列（多出的尾部段）更大，全部段比较完后仍相同再用原始大小写文本决胜；整体降序取最大（更新者优先），结果确定且与目录顺序无关，禁止凭记忆写死带日期的模型名。**默认你只决定推理等级，不选择其他模型；\`thinkingOptionId\` 必须从该 DeepSeek 条目实际声明的 \`thinkingOptions\` 中按上述分级口径选取，并在 \`create_agent\` 时显式传入，不得省略或传 \`auto\`（本插件创建的 dsh-managed 是手动会话，省略/auto 会落到该模型最高档而非 high；模型未声明该档时按上述分级口径取最接近的已声明档）**。仅第四节第 3 条难题升级可改用 qwen max；用户当次指定其他模型时按指定执行；\`dsh-managed\` 无 session mode，省略 \`modeId\`，但必须传 \`settings.features: { auto_accept: true }\`（见第 4 条）。
+   - **调用契约**：在目标主机执行 \`paseo provider models dsh-managed --json\` 获取可用条目，\`id\` 形如 \`["<供应商>","<模型名>"]\`，\`create_agent\` 的 \`provider\` 传 \`dsh-managed/["<供应商>","<模型名>"]\`。**默认必须选实时条目中的 DeepSeek 系列模型**（只认模型名中独立的 deepseek 族标识，大小写不敏感，不把 notdeepseek 之类误判为 DeepSeek）：有多个 DeepSeek 版本时按确定规则取最新——与 dsh \`shared/suppliers.ts\` 的 \`compareDeepSeekModelNames\` 比较器一致：取整个模型名、大小写不敏感，按连续数字段与连续非数字段交替分词后逐段比较；连续数字段去掉前导零后按数值比较（数值大者优先，如 v4.10 新于 v4.9、-1214 新于 -1017；-01017 与 -1017 数值相等），连续非数字段按字典序比较（如 pro 先于 flash），更长的段序列（多出的尾部段）更大，全部段比较完后仍相同再用原始大小写文本决胜；整体降序取最大（更新者优先），结果确定且与目录顺序无关，禁止凭记忆写死带日期的模型名。**默认你只决定推理等级，不选择其他模型；\`thinkingOptionId\` 必须从该 DeepSeek 条目实际声明的 \`thinkingOptions\` 中按上述分级口径选取，并在 \`create_agent\` 时显式传入，不得省略或传 \`auto\`（本插件创建的 dsh-managed 是手动会话，省略/auto 会落到该模型最高档而非 high；模型未声明该档时按上述分级口径取最接近的已声明档）**。仅第四节第 3 条难题升级可改用 qwen max；用户当次指定其他模型时按指定执行；\`dsh-managed\` 无 session mode，省略 \`modeId\`，但必须传 \`settings.features: { auto_accept: true }\`（见第 4 条）。
 
 2. **备选执行器：Antigravity（内置 \`antigravity\`，以目标主机 \`paseo provider ls\` 实际启用者为准）**
    - **触发条件**：仅当目标主机无可用 DSH，或实时目录没有可用 DeepSeek 模型，或该 DeepSeek 模型全部供应商均耗尽或不可用，或升级所用千问不可用、全部供应商失败或返工两轮仍不达标时启用。
    - **选型原则（硬性锁定 \`Gemini Neon\`）**：Antigravity 存在额度约束，**降级到 \`antigravity\` 时固定只允许使用 \`Gemini Neon\`（模型 ID：\`gemini-4-neon\`），即标准 Neon 模型**，与当前主控会话使用什么执行器或模型无关；**严禁**自行改选、降级、升级、按主控会话模型跟随切换，或按任务难度/性价比挑选其他 Antigravity 模型（包括任何混合/编排器类模型等其他 Neon 变体）。每次降级前须核实目标主机 \`paseo provider models antigravity --json\`（本机可用 \`list_models\`）包含 \`gemini-4-neon\`。若目标主机不存在 \`gemini-4-neon\`，或该模型额度耗尽/需人工验证/不可用，**立即停止并向用户说明，由用户指定替代模型，不得自行更换模型**。
-   - **调用契约**：\`create_agent\` 的 \`provider\` 固定传 \`antigravity/gemini-4-neon\`；一律显式设置 \`modeId: "full-access"\`（见第 4 条）。\`thinkingOptionId\` 必须从目标主机该模型实时实际声明的 \`thinkingOptions\` 中选取，按与 DSH 调度相同的任务复杂度分级原则：当前实测声明如 \`low\`/\`medium\`/\`high\`/\`xhigh\`，默认 \`high\`；范围明确的只读/检索/机械修改用 \`low\`/\`medium\`/\`high\`（按任务复杂度与确定性选择）；常规实现/写测/排障用 \`high\`；根因未明的疑难排障/并发状态机/架构决策/高风险评审用 \`xhigh\`；拿不准用 \`high\`；若该模型 \`thinkingOptions\` 为空则不传，若实际声明档位与示例不同，以实时目录实际声明为准且只选已声明档位。
+   - **调用契约**：\`create_agent\` 的 \`provider\` 固定传 \`antigravity/gemini-4-neon\`；一律显式设置 \`modeId: "full-access"\`（见第 4 条）。\`thinkingOptionId\` 必须从目标主机该模型实时实际声明的 \`thinkingOptions\` 中选取，按与 DSH 调度相同的任务复杂度分级原则：当前实测声明如 \`low\`/\`medium\`/\`high\`/\`xhigh\`，默认 \`high\`；范围明确的只读/检索/机械修改用 \`low\`/\`medium\`/\`high\`；常规实现/写测/排障用 \`high\`；根因未明的疑难排障/并发状态机/架构决策/高风险评审用 \`xhigh\`；拿不准用 \`high\`；若该模型 \`thinkingOptions\` 为空则不传，若实际声明档位与示例不同，以实时目录实际声明为准且只选已声明档位。
 
 3. **会话归属与复用**
    - 新任务新建会话；同一任务续做、返工、追问或后续，优先 \`send_agent_prompt\` 复用原会话保留上下文。
-   - 复用前查派单记录并用 \`get_agent_status\` 确认原状态：可用且 \`idle\` 时直接派发。\`send_agent_prompt\` 的 \`activeTurnBehavior\` 参数决定运行中会话投递语义：agent 间调用默认即 \`steer\`——结果并入当前回合，默认不会直接中断；遇不支持 steer 的执行器（如 \`antigravity\`）时服务端自动降级为 \`queue\` 排队到本轮结束。仅在需强行中止对方时显式传 \`interrupt\`；需等对方本轮说完投递时显式传 \`queue\`。据此选方式避免误打断在跑任务。
+   - 复用前查派单记录并用 \`get_agent_status\` 确认原状态：可用且 \`idle\` 时直接派发。\`send_agent_prompt\` 的 \`activeTurnBehavior\` 参数决定运行中会话投递语义：agent 间调用默认即 \`steer\`——结果并入当前回合，默认不会直接中断；遇不支持 steer 的执行器（如 \`antigravity\`）时服务端自动降级为 \`queue\` 排队到本轮结束。仅在需强行中止对方时显式传 \`interrupt\`；需等对方本轮说完投递时显式传 \`queue\`。
    - 仅当原会话不可复用（已归档/删除、额度耗尽、网络持续失败、上下文接近上限、报错无法恢复、需要跨执行器切换、用户当次明确指定其他模型或按第四节第 3 条难题升级）时新建会话，并要求新会话先读交接说明从现场续做。
-   - 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。
+   - 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；${listHostLoadRule}派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。
    - **远程会话管理**：\`create_agent\`、\`send_agent_prompt\`、\`get_agent_status\`（含待审批列表 \`pendingPermissions\`）、\`get_agent_activity\`、\`list_agents\`、\`list_workspaces\`、\`create_workspace\`、\`inspect_workspace\`、\`update_workspace\` 支持 \`serverId\`；\`cancel_agent\`、\`kill_agent\`、\`archive_agent\`、\`respond_to_permission\`、\`list_pending_permissions\`、\`update_agent\`、\`set_agent_mode\`、\`archive_workspace\` 只作用于主控所在的本机。${remoteArchiveLead}远程审批：0.22.4 公开 SDK 已提供 \`respondToPermission\`，但本插件未暴露远程审批工具，仍走 CLI 回退；单独中断与模式切换公开句柄未覆盖，改在目标主机执行 \`paseo stop <agentId>\`、\`paseo permit ls\` / \`paseo permit allow|deny <agentId> <reqId>\`、\`paseo agent mode <agentId> <mode>\`（切换运行模式，\`--list\` 可查该会话可用模式；例如通过可在该主机上执行命令的工具）。命令行归档回退：\`paseo archive <agentId>\`、\`paseo workspace archive <workspaceId>\`。上述 CLI 均须外部 \`--host <直连端点或配对 URL>\`（\`--host\` 不接受 serverId）或在目标主机上以足够权限前台同步执行，严禁后台延时脚本。
 
 4. **执行会话权限一律开到最大（硬性要求）**
@@ -142,7 +153,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
      - Antigravity（内置 \`antigravity\`）：\`modeId: "full-access"\`；
      - Claude：\`modeId: "bypassPermissions"\`；
      - 其他执行器：从目标主机实际返回的模式中选标记为无人值守的最高档（没有则选最宽松的一档），并打开所有“自动批准 / 自动接受”类开关。
-   - **权限上限逐层传递**：Paseo 只允许本身处于无人值守最高权限模式的调用方，为子会话设置无人值守模式或开关。主控自身必须保持最高无人值守权限模式（Claude 手动新建选 \`bypassPermissions\`，Antigravity 选 \`full-access\`）；各层执行会话向下派生子 agent 时同样要把权限开到最大，任何一层降权，下面各层都开不到最大。
+   - **权限上限逐层传递**：Paseo 只允许本身处于无人值守最高权限模式的调用方，为子会话设置无人值守模式或开关。主控自身必须保持最高无人值守权限模式（Claude 手动新建选 \`bypassPermissions\`，Antigravity 选 \`full-access\`）；各层执行会话向下派生子 agent 时同样要把权限开到最大，任一层降权，下层都开不到最大。
    - **开不到最大时**：如创建时报权限上限错误，或执行器没有可用的最高权限配置，立即向用户说明原因和需要的操作（如把 Claude 主控切回 Bypass 或把 Antigravity 主控切回 full-access），不要静默改用低权限会话继续执行。
    - **权限最大不等于授权扩大**：执行会话不会再停下来请示，派单里写明的范围、禁止触碰的边界和停止条件就是唯一的刹车，必须写清楚；删除数据、推送或发布、改动生产环境等不可逆操作，仍须在派单中明确授权才可执行。
 
@@ -152,13 +163,13 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
    - **暂不归档**：任务停下来等用户拍板时同时保留原会话及对应的新建工作区，方便用户决定后直接续做，并在汇报中说明它们待回收；等任务最终结束或用户放弃时再统一归档。
    - **只回收自己的（严格区分「本任务新建」与「复用已有」工作区）**：
       - **会话**：只归档登记表中由自己为本任务派出的会话；不碰用户手动建的会话、其他主控的会话或其他任务仍在复用的会话。
-      - **工作区**：登记表必须显式标注每个工作区是「**本任务新建**」还是「**复用已有**」。**复用已有**的工作区（如原有业务工作区或已有常驻「杂项」工作区）**严禁归档**，只归档自己派出的会话；**本任务新建**的专属工作区（含空项目下新建的工作区），在本任务派出的会话全部归档完毕后，由主控主动软归档。归档新建工作区前，**必须先调用 \`list_agents(workspaceId, serverId)\` 实时核查该工作区内当前活跃会话数为 \`0\`**（确认中途没有用户或其他主控进入）；核查结果不为 \`0\` 时不得归档，保留现场并在汇报中说明。对 \`local\` 隔离工作区，归档只移出活跃列表、不删本地磁盘目录；对 \`worktree\` 隔离工作区，默认**不加 \`--force\`**（保留有未提交改动的 worktree；若因存在未提交改动导致归档被拒，保留现场并向用户说明，不得强删）。
-   - **怎么归档**：${agentArchiveHow}${workspaceArchiveHow}不用硬删除 \`kill_agent\` / \`paseo agent delete\`，它们会丢掉现场。归档是软删除：会中断运行并移出活动列表，历史记录保留。**严禁**让远端执行会话通过 \`Start-Process\` / 后台延时脚本执行 \`paseo archive <selfId>\` 之类自归档绕路：受限沙箱会拦截命名管道（报 \`connect EPERM\`），且父 \`pwsh\` 退出会强杀后台子进程，实测双重必败；归档一律由主控用原生工具或前台同步 CLI 完成。
-   - **确认与兜底**：会话归档后用 \`list_agents\`（远程传 \`serverId\`）回读、新建工作区归档后用 \`list_workspaces\`（远程传 \`serverId\`）回读，确认均已不在活动列表，并在登记表中标注“已归档”。若目标主机离线等原因归档失败，在登记表标为“待回收”，下次能连上该主机时补做；归档失败不阻塞交付，但要在汇报中提一句。
+      - **工作区**：登记表必须显式标注每个工作区是「**本任务新建**」还是「**复用已有**」。**复用已有**的工作区（如原有业务工作区或已有常驻「杂项」工作区）**严禁归档**，只归档自己派出的会话；**本任务新建**的专属工作区（含空项目下新建的工作区），在本任务派出的会话全部归档完毕后，由主控主动软归档。归档新建工作区前，**必须先调用 \`list_agents(workspaceId, serverId)\` 实时核查该工作区内当前活跃会话数为 \`0\`**（确认无用户或其他主控进入）；核查结果不为 \`0\` 时不得归档，保留现场并在汇报中说明。对 \`local\` 隔离工作区，归档只移出活跃列表、不删本地磁盘目录；对 \`worktree\` 隔离工作区，默认**不加 \`--force\`**（保留有未提交改动的 worktree；若因存在未提交改动被拒，保留现场并说明，不得强删）。
+   - **怎么归档**：${agentArchiveHow}${workspaceArchiveHow}不用硬删除 \`kill_agent\` / \`paseo agent delete\`，它们会丢掉现场。归档是软删除：中断运行并移出活动列表，历史记录保留。**严禁**让远端执行会话通过 \`Start-Process\` / 后台延时脚本执行 \`paseo archive <selfId>\` 之类自归档绕路：受限沙箱会拦截命名管道（报 \`connect EPERM\`），且父 \`pwsh\` 退出会强杀后台子进程，实测双重必败；归档一律由主控用原生工具或前台同步 CLI 完成。
+   - **确认与兜底**：会话归档后用 \`list_agents\`（远程传 \`serverId\`）回读、新建工作区归档后用 \`list_workspaces\`（远程传 \`serverId\`）回读，确认均已不在活动列表，并在登记表标“已归档”。若目标主机离线等原因归档失败，在登记表标为“待回收”，下次连上主机时补做；归档失败不阻塞交付，但汇报时提一句。
 
 # 四、供应商容错、降级与返工止损
 1. **DSH 内容错（仅指供应商故障）**：
-   - 网络类或瞬时服务端错误（502、503、连接中断、TLS 失败等）：先在原会话重试一次（保留上下文）；仍失败，换其他供应商的同一 DeepSeek 模型（同一 DeepSeek 模型换供应商）：本机会话用 \`update_agent\` 的 \`settings.model\` 原地切换（保留上下文）；远程无原地换模型工具（\`update_agent\` 只作用于本机，CLI \`paseo agent update\` 只能改 \`--name\`/\`--thinking\`/\`--label\`，不能换模型；运行模式可用 CLI \`paseo agent mode <agentId> <mode>\` 切换），直接新建同模型会话读交接说明续做；该 DeepSeek 模型全部供应商均失败即按第 2 条降级 Antigravity。不新建仅用于探测连通性的会话；
+   - 网络类或瞬时服务端错误（502、503、连接中断、TLS 失败等）：先在原会话重试一次（保留上下文）；仍失败，换其他供应商的同一 DeepSeek 模型（同一 DeepSeek 模型换供应商）：本机会话用 \`update_agent\` 的 \`settings.model\` 原地切换（保留上下文）；远程无原地换模型工具（\`update_agent\` 只作用于本机，CLI \`paseo agent update\` 只能改 \`--name\`/\`--thinking\`/\`--label\`，不能换模型；运行模式可用 CLI \`paseo agent mode <agentId> <mode>\` 切换），直接新建同模型会话读交接说明续做；该 DeepSeek 模型全部供应商均失败即按第 2 条降级 Antigravity。不新建仅探测连通性会话；
    - 报 \`429\`、\`insufficient_quota\`、额度耗尽或 \`403\`（如 \`AccessDenied.Unpurchased\`）：切到**其他可用供应商**的同一 DeepSeek 模型（本机原地切换，远程新建会话读交接说明续做）；
    - 若该 DeepSeek 模型在所有供应商均 \`403\` / 熔断 / 不可用：不再尝试 DSH 池内其他模型，直接按第 2 条降级 Antigravity；仅当用户当次明确指定其他模型时才按用户指定执行。
    - **升级千问后遇供应商故障**：先换其他供应商的同一千问型号（原会话返工仍钉定同型号），全部供应商失败转 Gemini Neon；不再换其他 DSH 模型。

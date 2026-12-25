@@ -58,9 +58,9 @@ const BASELINE_231C_RENDERED_BYTES = 34429;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
 /** 派单 240-L 追加/R105 扩展后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
-const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。";
-const PARALLEL_RULE_CHARS_R105 = 371;
-const PARALLEL_RULE_BYTES_R105 = 997;
+const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。";
+const PARALLEL_RULE_CHARS_R105 = 443;
+const PARALLEL_RULE_BYTES_R105 = 1147;
 const BASE_RENDERED = buildCrossHostPrompt(baseValues);
 const SECTION_THREE = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
 /** 派单 188（R50 配套）唯一获批新增的单行；剔除它后，其余文本仍不得比 v0.7.3 更长。 */
@@ -274,6 +274,24 @@ test("派单240-L追加/R105：并行派单条按四类要点扩展多机合理�
       assert.ok(line.includes(preserved), `${label}丢失原并行派单约束：${preserved}`);
     }
   }
+});
+
+test("R115 M-01/P1：挂载 list_host_load 时并行派单条显式先调用它并按实时负载派单且禁止自行轮询 list_agents；未挂载时保持原比较规则且不出现该工具，总预算不增", () => {
+  const mounted = parallelRuleItemOf(ORCHESTRATOR_CORE_RULES);
+  assert.ok(mounted.includes("每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量"));
+  assert.ok(mounted.indexOf("list_host_load") < mounted.indexOf("派单前比较设置中登记的全部在线目标主机余量"), "新工具指引位于原余量比较规则之前");
+  const unmountedPrompt = buildCrossHostPrompt(baseValues, { includeListHostLoadTool: false });
+  const unmountedRule = parallelRuleItemOf(unmountedPrompt);
+  assert.equal(unmountedPrompt.includes("list_host_load"), false, "未挂载工具时提示词不得点名 list_host_load");
+  assert.ok(unmountedRule.includes("派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台"), "未挂载时保留原比较规则");
+  assert.equal(unmountedRule.includes("派单前先调用 `list_host_load`"), false);
+  assert.ok(unmountedPrompt.length <= BASE_RENDERED.length, "未挂载渲染不超出基准预算");
+  // 挂载版总预算仍不超过既有严格上限（字符保持 231-C 精确基线，字节不得增加）。
+  assert.equal(ORCHESTRATOR_CORE_RULES.length, BASELINE_231C_CORE_CHARS);
+  assert.equal(BASE_RENDERED.length, BASELINE_231C_RENDERED_CHARS);
+  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= BASELINE_231C_CORE_BYTES);
+  assert.ok(Buffer.byteLength(BASE_RENDERED, "utf8") <= BASELINE_231C_RENDERED_BYTES);
+  console.log(`[R115-M01-METRIC] core=${ORCHESTRATOR_CORE_RULES.length}/${Buffer.byteLength(ORCHESTRATOR_CORE_RULES)} rendered=${BASE_RENDERED.length}/${Buffer.byteLength(BASE_RENDERED)} rule=${mounted.length}/${Buffer.byteLength(mounted)}`);
 });
 
 test("R66/R50/207B 长度：剔除派单188批准的R50待确认卡片规则单行后，核心规则与基准渲染等于派单207B获批实测值（较 v0.7.3 仅获批的 +59 字校正，仍不超派单166既有 15096 字上限）；总长度恰为该基线加 R50 单行", () => {

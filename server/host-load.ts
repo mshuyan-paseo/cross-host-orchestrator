@@ -45,6 +45,8 @@ export interface HostLoadEntry {
   totalRunningCount: number | null;
   /** Running/initializing sessions whose `paseo.parent-agent-id` equals the calling controller id. */
   controllerRunningCount: number | null;
+  /** True when pagination was truncated or malformed: the numeric counts are incomplete lower bounds. */
+  truncated?: boolean;
   error?: string;
 }
 
@@ -60,6 +62,8 @@ export interface HostLoadSnapshot {
   onlineRegisteredCount: number;
   reachableRegisteredCount: number;
   hosts: HostLoadEntry[];
+  /** Number of reachable online hosts whose counts are complete (status ok and not truncated). */
+  completeRegisteredCount: number;
   /** Least-loaded reachable online registered hosts (runningCount === min), all tied min hosts listed. */
   recommendedTargets: RecommendedTarget[];
   /** Reachable online registered hosts with runningCount === 0. */
@@ -76,6 +80,12 @@ export interface HostLoadSnapshot {
   hasSlack: boolean;
   /** maxRunningCount - minRunningCount among reachable hosts (0 when fewer than 2). */
   loadGap: number;
+  /**
+   * Stable signature of this controller's own running sub-sessions (serverId:agentId sorted).
+   * Used by the reminder state machine to detect "reminder-woken turn ended empty" without being
+   * fooled by other controllers changing total host counts.
+   */
+  controllerRunningSignature: string;
   imbalanced: boolean;
   imbalanceKind: ImbalanceKind;
   warnings: string[];
@@ -107,6 +117,8 @@ export interface HostLoadService {
   getSnapshot(paseo: PaseoApiLike, options?: HostLoadSnapshotOptions): Promise<HostLoadSnapshot>;
   /** Drop the warm cache (settings changed / plugin dispose). */
   invalidate(): void;
+  /** Abort any in-flight shared scan (plugin dispose) and drop the warm cache. */
+  dispose(): void;
 }
 
 export const DEFAULT_HOST_LOAD_CACHE_TTL_MS = 2500;
@@ -114,12 +126,14 @@ export const DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS = 2500;
 export const DEFAULT_HOST_LOAD_DIRECTORY_TIMEOUT_MS = 1500;
 export const DEFAULT_HOST_LOAD_OVERALL_TIMEOUT_MS = 8000;
 export const DEFAULT_HOST_LOAD_MAX_CONCURRENCY = 4;
+export const HOST_LOAD_REMINDER_CHAR_BUDGET = 400;
 const DEFAULT_PAGE_LIMIT = 200;
 const DEFAULT_MAX_PAGES = 10;
 
 const PARENT_AGENT_LABEL = "paseo.parent-agent-id";
 
 interface RunningAgentFact {
+  id: string;
   parentAgentId: string | null;
 }
 
@@ -147,6 +161,14 @@ interface RawScan {
   error?: string;
 }
 
+interface InflightScan {
+  key: string;
+  epoch: number;
+  promise: Promise<RawScan>;
+  controller: AbortController;
+  subscribers: number;
+}
+
 function sanitizeLabel(rawLabel: string, serverId: string): string {
   const value = firstNonBlank(rawLabel, serverId).trim();
   const safe = sanitizeErrorText(value);
@@ -157,28 +179,6 @@ function createTimeoutError(timeoutMs: number): Error {
   return new Error(`查询超时（${timeoutMs} 毫秒）`);
 }
 
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    void promise.then(undefined, () => {});
-    return Promise.reject(new QueryCancelled());
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new QueryCancelled());
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 async function raceWithDeadline<T>(deadline: QueryDeadline, factory: () => Promise<T> | T): Promise<T> {
   return deadline.race(Promise.resolve().then(factory));
 }
@@ -187,12 +187,14 @@ interface MeasuredAgents {
   runningAgents: RunningAgentFact[];
   idleCount: number;
   truncated: boolean;
+  truncationReason: "page_cap" | "missing_cursor" | "cursor_loop" | null;
 }
 
 async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLimit: number, maxPages: number): Promise<MeasuredAgents> {
   const runningAgents: RunningAgentFact[] = [];
   let idleCount = 0;
   let truncated = false;
+  let truncationReason: MeasuredAgents["truncationReason"] = null;
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < maxPages; page++) {
@@ -211,7 +213,8 @@ async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLim
       if (status === "running" || status === "initializing") {
         const rawParent = agent.labels?.[PARENT_AGENT_LABEL];
         const parent = typeof rawParent === "string" && rawParent.trim().length > 0 ? rawParent.trim() : null;
-        runningAgents.push({ parentAgentId: parent });
+        const id = typeof agent.id === "string" && agent.id.length > 0 ? agent.id : `anonymous-${runningAgents.length}`;
+        runningAgents.push({ id, parentAgentId: parent });
       } else if (status === "idle") {
         idleCount += 1;
       }
@@ -219,23 +222,30 @@ async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLim
     const pageInfo = result?.pageInfo;
     const hasMore = pageInfo?.hasMore === true;
     const next = typeof pageInfo?.nextCursor === "string" && pageInfo.nextCursor.length > 0 ? pageInfo.nextCursor : null;
-    if (!hasMore || !next) break;
+    if (!hasMore) break;
+    if (!next) {
+      truncated = true;
+      truncationReason = "missing_cursor";
+      break;
+    }
     if (seenCursors.has(next)) {
       truncated = true;
+      truncationReason = "cursor_loop";
       break;
     }
     if (page === maxPages - 1) {
       truncated = true;
+      truncationReason = "page_cap";
       break;
     }
     seenCursors.add(next);
     cursor = next;
   }
-  return { runningAgents, idleCount, truncated };
+  return { runningAgents, idleCount, truncated, truncationReason };
 }
 
-async function measureSelf(paseo: PaseoApiLike, budgetMs: number, pageLimit: number, maxPages: number): Promise<MeasuredAgents> {
-  const deadline = new QueryDeadline(Math.max(1, budgetMs));
+async function measureSelf(paseo: PaseoApiLike, budgetMs: number, pageLimit: number, maxPages: number, signal?: AbortSignal): Promise<MeasuredAgents> {
+  const deadline = new QueryDeadline(Math.max(1, budgetMs), signal);
   try {
     return await measureAgents(paseo, deadline, pageLimit, maxPages);
   } finally {
@@ -249,9 +259,11 @@ async function measureRemote(
   budgetMs: number,
   pageLimit: number,
   maxPages: number,
+  signal?: AbortSignal,
 ): Promise<MeasuredAgents> {
   const timeoutMs = Math.max(1, budgetMs);
-  const deadline = new QueryDeadline(timeoutMs);
+  if (signal?.aborted) throw new QueryCancelled();
+  const deadline = new QueryDeadline(timeoutMs, signal);
   const pendingClient = Promise.resolve().then(() => paseo.hosts.client(serverId));
   let client: PaseoApiLike | null = null;
   let released = false;
@@ -268,9 +280,10 @@ async function measureRemote(
     try {
       client = await deadline.race(pendingClient);
     } catch (error) {
-      if (error instanceof QueryDeadlineExceeded) {
+      if (error instanceof QueryDeadlineExceeded || error instanceof QueryCancelled) {
         // The client may still arrive later: release it on arrival, never leave it dangling.
         void pendingClient.then((late) => release(late), () => {});
+        if (error instanceof QueryCancelled) throw error;
         throw createTimeoutError(timeoutMs);
       }
       throw error;
@@ -302,18 +315,23 @@ async function scanRegisteredTargets(
     pageLimit: number;
     maxPages: number;
   },
+  signal?: AbortSignal,
 ): Promise<RawScan> {
   if (targets.length === 0) {
     return { hosts: [], warnings: [] };
   }
+  if (signal?.aborted) return { hosts: [], warnings: [], error: "查询已取消" };
   const scanStart = Date.now();
   const overallDeadlineAt = scanStart + Math.max(1, config.overallTimeoutMs);
   const directoryBudget = Math.max(1, Math.min(config.directoryTimeoutMs, overallDeadlineAt - Date.now()));
-  const directoryDeadline = new QueryDeadline(directoryBudget);
+  const directoryDeadline = new QueryDeadline(directoryBudget, signal);
   let directory: Awaited<ReturnType<PaseoApiLike["hosts"]["list"]>>;
   try {
     directory = await raceWithDeadline(directoryDeadline, () => paseo.hosts.list());
   } catch (error) {
+    if (error instanceof QueryCancelled) {
+      return { hosts: [], warnings: [], error: "查询已取消" };
+    }
     const detail = error instanceof QueryDeadlineExceeded ? createTimeoutError(directoryBudget).message : sanitizeErrorText(error);
     return { hosts: [], warnings: [], error: `读取主机目录失败：${detail}` };
   } finally {
@@ -346,6 +364,7 @@ async function scanRegisteredTargets(
   let next = 0;
   const worker = async () => {
     for (;;) {
+      if (signal?.aborted) return;
       const slot = next++;
       if (slot >= pending.length) return;
       const index = pending[slot];
@@ -361,10 +380,16 @@ async function scanRegisteredTargets(
       const budget = Math.max(1, Math.min(config.perHostTimeoutMs, remaining));
       try {
         const measured = isSelf
-          ? await measureSelf(paseo, budget, config.pageLimit, config.maxPages)
-          : await measureRemote(paseo, serverId, budget, config.pageLimit, config.maxPages);
+          ? await measureSelf(paseo, budget, config.pageLimit, config.maxPages, signal)
+          : await measureRemote(paseo, serverId, budget, config.pageLimit, config.maxPages, signal);
         if (measured.truncated) {
-          warnings.push(`主机 "${label}" 的会话列表超过分页上限，计数可能不完整。`);
+          const reason =
+            measured.truncationReason === "missing_cursor"
+              ? "分页信息异常（hasMore=true 但缺少 nextCursor）"
+              : measured.truncationReason === "cursor_loop"
+                ? "分页游标回环"
+                : "超过分页上限";
+          warnings.push(`主机 "${label}" 的会话列表${reason}，计数不完整，已排除出推荐与可承接判定。`);
         }
         results[index] = {
           label,
@@ -376,8 +401,13 @@ async function scanRegisteredTargets(
           truncated: measured.truncated,
         };
       } catch (error) {
+        if (error instanceof QueryCancelled) {
+          if (signal?.aborted) return;
+          results[index] = { label, serverId, online: true, status: "error", error: "查询已取消" };
+          continue;
+        }
         const message =
-          error instanceof QueryDeadlineExceeded || error instanceof QueryCancelled
+          error instanceof QueryDeadlineExceeded
             ? createTimeoutError(budget).message
             : sanitizeErrorText(error);
         results[index] = { label, serverId, online: true, status: "error", error: message };
@@ -396,6 +426,7 @@ function settingsKey(targets: CrossHostOrchestratorSettingsValues["targetHosts"]
 /** Pure derivation of the public snapshot from the cached controller-independent facts. */
 export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string | null | undefined, meta: { generatedAt: string; source: "live" | "cache" }): HostLoadSnapshot {
   const controllerId = typeof controllerAgentId === "string" && controllerAgentId.trim().length > 0 ? controllerAgentId.trim() : null;
+  const ownSignatures: string[] = [];
   const hosts: HostLoadEntry[] = raw.hosts.map((entry) => {
     if (entry.status !== "ok") {
       return {
@@ -408,11 +439,17 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
         idleCount: null,
         totalRunningCount: null,
         controllerRunningCount: null,
+        truncated: false,
         ...(entry.error !== undefined ? { error: sanitizeErrorText(entry.error) } : {}),
       };
     }
     const totalRunning = entry.runningAgents.length;
     const controllerRunning = controllerId === null ? 0 : entry.runningAgents.filter((agent) => agent.parentAgentId === controllerId).length;
+    if (controllerId !== null) {
+      for (const agent of entry.runningAgents) {
+        if (agent.parentAgentId === controllerId) ownSignatures.push(`${entry.serverId}:${agent.id}`);
+      }
+    }
     return {
       label: entry.label,
       serverId: entry.serverId,
@@ -423,6 +460,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
       idleCount: entry.idleCount,
       totalRunningCount: totalRunning,
       controllerRunningCount: controllerRunning,
+      truncated: entry.truncated,
     };
   });
   hosts.sort((left, right) => {
@@ -437,27 +475,30 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     return byLabel !== 0 ? byLabel : left.serverId.localeCompare(right.serverId);
   });
   const reachable = hosts.filter((host) => host.status === "ok");
-  const counts = reachable.map((host) => host.runningCount ?? 0);
+  // Truncated/malformed pagination gives only an incomplete lower bound: such hosts are shown in
+  // `hosts` with truncated:true, but never used as exact numbers for recommendations or reminders.
+  const complete = reachable.filter((host) => host.truncated !== true);
+  const counts = complete.map((host) => host.runningCount ?? 0);
   const minRunning = counts.length > 0 ? Math.min(...counts) : 0;
   const maxRunning = counts.length > 0 ? Math.max(...counts) : 0;
-  const recommendedTargets: RecommendedTarget[] = reachable
+  const recommendedTargets: RecommendedTarget[] = complete
     .filter((host) => host.runningCount === minRunning)
     .map((host) => ({ label: host.label, serverId: host.serverId, runningCount: host.runningCount ?? 0 }));
-  const hasRelativeSlack = reachable.length >= 2 && maxRunning > minRunning;
+  const hasRelativeSlack = complete.length >= 2 && maxRunning > minRunning;
   // Low-load / can-take-over threshold: the least-loaded hosts plus hosts at most one task above
   // the minimum, capped at one below the busiest host. Examples: [0,2,3] -> {0}; [0,1,3] -> {0,1};
   // [1,2,2] -> {1}; [2,3,3] -> {2}; [2,2,2] -> {} (evenly loaded, no relative slack).
   const lowLoadThreshold = hasRelativeSlack ? Math.min(maxRunning - 1, minRunning + 1) : -1;
   const toTarget = (host: HostLoadEntry): RecommendedTarget => ({ label: host.label, serverId: host.serverId, runningCount: host.runningCount ?? 0 });
-  const idleTargets: RecommendedTarget[] = reachable.filter((host) => host.runningCount === 0).map(toTarget);
-  const lowLoadTargets: RecommendedTarget[] = lowLoadThreshold >= 0 ? reachable.filter((host) => (host.runningCount ?? 0) <= lowLoadThreshold).map(toTarget) : [];
-  const canAcceptTargets: RecommendedTarget[] = reachable
+  const idleTargets: RecommendedTarget[] = complete.filter((host) => host.runningCount === 0).map(toTarget);
+  const lowLoadTargets: RecommendedTarget[] = lowLoadThreshold >= 0 ? complete.filter((host) => (host.runningCount ?? 0) <= lowLoadThreshold).map(toTarget) : [];
+  const canAcceptTargets: RecommendedTarget[] = complete
     .filter((host) => host.runningCount === 0 || (lowLoadThreshold >= 0 && (host.runningCount ?? 0) <= lowLoadThreshold))
     .map(toTarget);
-  const hasIdleHost = reachable.some((host) => host.runningCount === 0);
-  const hasBusyHost = reachable.some((host) => (host.runningCount ?? 0) >= 2);
-  const idleVsBusy = reachable.length >= 2 && hasIdleHost && hasBusyHost;
-  const spread = reachable.length >= 2 && maxRunning >= 2 && maxRunning - minRunning >= 2;
+  const hasIdleHost = complete.some((host) => host.runningCount === 0);
+  const hasBusyHost = complete.some((host) => (host.runningCount ?? 0) >= 2);
+  const idleVsBusy = complete.length >= 2 && hasIdleHost && hasBusyHost;
+  const spread = complete.length >= 2 && maxRunning >= 2 && maxRunning - minRunning >= 2;
   const imbalanced = idleVsBusy || spread;
   const imbalanceKind: ImbalanceKind = idleVsBusy ? "idle_vs_busy" : spread ? "load_spread" : null;
   return {
@@ -465,13 +506,15 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     source: meta.source,
     onlineRegisteredCount: hosts.filter((host) => host.online).length,
     reachableRegisteredCount: reachable.length,
+    completeRegisteredCount: complete.length,
     hosts,
     recommendedTargets,
     idleTargets,
     lowLoadTargets,
     canAcceptTargets,
     hasSlack: hasRelativeSlack,
-    loadGap: reachable.length >= 2 ? maxRunning - minRunning : 0,
+    loadGap: complete.length >= 2 ? maxRunning - minRunning : 0,
+    controllerRunningSignature: controllerId === null ? "" : ownSignatures.sort().join("|"),
     imbalanced,
     imbalanceKind,
     warnings: [...raw.warnings],
@@ -498,7 +541,8 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
   let epoch = 0;
   let currentKey: string | null = null;
   let cache: { key: string; at: number; scan: RawScan } | null = null;
-  let inflight: { key: string; epoch: number; promise: Promise<RawScan> } | null = null;
+  let inflight: InflightScan | null = null;
+  let disposed = false;
 
   const ensureKey = (key: string) => {
     if (currentKey !== key) {
@@ -508,9 +552,54 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
     }
   };
 
+  /**
+   * M-06: every caller subscribes to the shared live scan with its own AbortSignal. A cancelled
+   * caller rejects immediately; the scan's internal AbortController is aborted only when the last
+   * subscriber has gone away (or the plugin disposes), so a still-waiting caller keeps its result.
+   */
+  const subscribeToInflight = (target: InflightScan, signal?: AbortSignal): Promise<RawScan> => {
+    return new Promise<RawScan>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => signal?.removeEventListener("abort", onAbort);
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        target.subscribers = Math.max(0, target.subscribers - 1);
+        if (target.subscribers === 0 && !target.controller.signal.aborted) {
+          target.controller.abort();
+        }
+        reject(new QueryCancelled());
+      };
+      target.subscribers += 1;
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      target.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error);
+        },
+      );
+    });
+  };
+
   return {
     async getSnapshot(paseo, snapshotOptions = {}) {
       const generatedAt = new Date(now()).toISOString();
+      if (disposed) {
+        return notReadySnapshot("插件已停用，无法读取跨主机实时负载。", generatedAt);
+      }
       const settings = options.getSettings();
       if (!settings) {
         return notReadySnapshot("设置尚未就绪，无法读取跨主机实时负载，请稍后重试。", generatedAt);
@@ -531,26 +620,44 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         raw = cache.scan;
         source = "cache";
       } else if (inflight && inflight.key === key && inflight.epoch === epoch) {
-        raw = await awaitWithSignal(inflight.promise, signal);
+        raw = await subscribeToInflight(inflight, signal);
       } else {
         const myEpoch = epoch;
-        const scanPromise = scanRegisteredTargets(paseo, targets, config);
-        const tracked: Promise<RawScan> = scanPromise
+        const controller = new AbortController();
+        const target: InflightScan = {
+          key,
+          epoch: myEpoch,
+          promise: Promise.resolve({ hosts: [], warnings: [] }),
+          controller,
+          subscribers: 0,
+        };
+        const tracked: Promise<RawScan> = scanRegisteredTargets(paseo, targets, config, controller.signal)
           .then((scan) => {
-            if (epoch === myEpoch) cache = { key, at: now(), scan };
+            if (epoch === myEpoch && !controller.signal.aborted) cache = { key, at: now(), scan };
             return scan;
           })
           .finally(() => {
-            if (inflight?.promise === tracked) inflight = null;
+            if (inflight === target) inflight = null;
           });
-        inflight = { key, epoch: myEpoch, promise: tracked };
-        raw = await awaitWithSignal(tracked, signal);
+        target.promise = tracked;
+        inflight = target;
+        raw = await subscribeToInflight(target, signal);
       }
       return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, { generatedAt, source });
     },
     invalidate() {
       cache = null;
       epoch += 1;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      cache = null;
+      epoch += 1;
+      if (inflight) {
+        if (!inflight.controller.signal.aborted) inflight.controller.abort();
+        inflight = null;
+      }
     },
   };
 }
@@ -578,14 +685,21 @@ export function formatHostLoadLine(snapshot: HostLoadSnapshot, options: { maxLab
     const label = shortenLabel(host.label, maxChars);
     if (host.status === "ok") {
       const count = host.runningCount ?? 0;
+      if (host.truncated === true) return `${label}: ${count}在跑(计数截断)`;
       return `${label}: ${count}在跑${count === 0 ? "(空闲)" : ""}`;
     }
     if (host.status === "offline") return `${label}: 离线`;
     return `${label}: 不可用(查询失败)`;
   });
   let line = `[跨主机实时负载] ${parts.join(" | ")}`;
-  const measured = snapshot.hosts.filter((host) => host.status === "ok");
-  if (measured.length === 0) return line;
+  const complete = snapshot.hosts.filter((host) => host.status === "ok" && host.truncated !== true);
+  const hasTruncated = snapshot.hosts.some((host) => host.status === "ok" && host.truncated === true);
+  const truncatedTail = hasTruncated && snapshot.warnings.length > 0 ? `；截断告警：${snapshot.warnings.map((warning) => sanitizeErrorText(warning)).join("；")}` : "";
+  if (complete.length === 0) {
+    if (hasTruncated) return `${line}；主机会话计数被截断/不完整，暂无可用于推荐的完整实时数据${truncatedTail}`;
+    return line;
+  }
+  const hasUnreachableOnline = snapshot.hosts.some((host) => host.online === true && host.reachable === false);
   const describe = (target: RecommendedTarget) =>
     `${shortenLabel(target.label, maxChars)}(${target.runningCount}在跑${target.runningCount === 0 ? "，空闲" : ""})`;
   const recommended = snapshot.recommendedTargets.map(describe).join("、");
@@ -593,36 +707,80 @@ export function formatHostLoadLine(snapshot: HostLoadSnapshot, options: { maxLab
     const lowLoad = snapshot.lowLoadTargets.map(describe).join("、");
     line += `；【可承接主机】推荐立即派给：${recommended}；低负载可承接：${lowLoad}`;
     line += "；若有未开工、可拆分或原本在等忙机而可改派的任务，当轮立即派出，勿让任务空等、主机空转。";
-  } else if (snapshot.idleTargets.length === measured.length) {
-    line += `；当前全部在线主机空闲，新任务可立即派给：${recommended}。`;
+  } else if (snapshot.idleTargets.length === complete.length) {
+    const allIdleWording = hasTruncated ? "当前全部计数完整的可达主机空闲" : hasUnreachableOnline ? "当前全部可达主机空闲" : "当前全部在线主机空闲";
+    line += `；${allIdleWording}，新任务可立即派给：${recommended}。`;
   } else {
     line += `；当前无相对低负载主机（单机或各机负载均衡），新任务可选：${recommended}。`;
   }
-  return line;
+  return `${line}${truncatedTail}`;
 }
 
+/** Hard JS-string-length character cap used by both the builder and the default sender. */
+export function capReminderText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 0) return "";
+  let cut = text.slice(0, maxChars - 1);
+  const lastUnit = cut.charCodeAt(cut.length - 1);
+  // Do not leave a lone high surrogate when a cut lands inside an astral character.
+  if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) cut = cut.slice(0, -1);
+  return `${cut}…`;
+}
+
+const REMINDER_ACTION_TAIL =
+  "。请检查未开工、可拆分或原本在等忙机而可改派的任务，能跑就当轮立即派出，勿让任务空等、主机空转；若无待派任务可忽略本提醒。";
+
 /**
- * The idle/low-load host reminder text. Deliberately very short: only measured online hosts, only
- * when there is relative slack (an idle or low-load host below the busiest host). The caller
- * (host-load-reminder.ts) has already checked the controller still owns running sub-sessions and
- * the anti-storm limits.
+ * The idle/low-load host reminder text. Deliberately very short and hard-capped at
+ * HOST_LOAD_REMINDER_CHAR_BUDGET characters even for 20 hosts with 80-character labels: when the
+ * full per-host detail does not fit, it degrades to a compact count summary plus up to two
+ * recommended and two low-load hosts per list followed by `等N台`, always preserving the core
+ * recommendation and the immediate-dispatch instruction.
  */
 export function buildLoadReminderText(snapshot: HostLoadSnapshot): string {
-  const measured = snapshot.hosts.filter((host) => host.status === "ok");
-  const parts = measured.map((host) => {
+  const complete = snapshot.hosts.filter((host) => host.status === "ok" && host.truncated !== true);
+  if (complete.length === 0) {
+    return capReminderText("[跨主机实时负载] 暂无可用的完整主机计数。", HOST_LOAD_REMINDER_CHAR_BUDGET);
+  }
+  const parts = complete.map((host) => {
     const label = shortenLabel(host.label, 24);
     const count = host.runningCount ?? 0;
     return `${label}: ${count}在跑${count === 0 ? "(空闲)" : ""}`;
   });
   const base = `[跨主机实时负载] ${parts.join(" | ")}`;
-  if (!snapshot.hasSlack || snapshot.lowLoadTargets.length === 0) return base;
+  if (!snapshot.hasSlack || snapshot.lowLoadTargets.length === 0) {
+    if (base.length <= HOST_LOAD_REMINDER_CHAR_BUDGET) return base;
+    const counts = complete.map((host) => host.runningCount ?? 0);
+    const idleCount = counts.filter((count) => count === 0).length;
+    return capReminderText(
+      `[跨主机实时负载] 共${complete.length}台可达在线主机：空闲${idleCount}台、最少${Math.min(...counts)}在跑、最多${Math.max(...counts)}在跑。`,
+      HOST_LOAD_REMINDER_CHAR_BUDGET,
+    );
+  }
   const describe = (target: RecommendedTarget) => `${shortenLabel(target.label, 24)}(${target.runningCount}在跑${target.runningCount === 0 ? "，空闲" : ""})`;
   const recommended = snapshot.recommendedTargets.map(describe).join("、");
   const lowLoad = snapshot.lowLoadTargets.map(describe).join("、");
-  return (
-    `${base}；【可承接主机提醒】空闲/低负载主机可直接承接任务，推荐立即派给：${recommended}；低负载可承接：${lowLoad}。` +
-    "请检查未开工、可拆分或原本在等忙机而可改派的任务，能跑就当轮立即派出，勿让任务空等、主机空转；若无待派任务可忽略本提醒。"
-  );
+  const full = `${base}；【可承接主机提醒】空闲/低负载主机可直接承接任务，推荐立即派给：${recommended}；低负载可承接：${lowLoad}${REMINDER_ACTION_TAIL}`;
+  if (full.length <= HOST_LOAD_REMINDER_CHAR_BUDGET) return full;
+
+  const counts = complete.map((host) => host.runningCount ?? 0);
+  const idleCount = counts.filter((count) => count === 0).length;
+  const minRunning = Math.min(...counts);
+  const maxRunning = Math.max(...counts);
+  let compact = "";
+  for (let labelChars = 16; labelChars >= 2; labelChars -= 1) {
+    const compactTarget = (target: RecommendedTarget) =>
+      `${shortenLabel(target.label, labelChars)}(${target.runningCount}在跑${target.runningCount === 0 ? "，空闲" : ""})`;
+    const recTotal = snapshot.recommendedTargets.length;
+    const lowTotal = snapshot.lowLoadTargets.length;
+    const recList = snapshot.recommendedTargets.slice(0, 2).map(compactTarget).join("、") + (recTotal > 2 ? `等${recTotal}台` : "");
+    const lowList = snapshot.lowLoadTargets.slice(0, 2).map(compactTarget).join("、") + (lowTotal > 2 ? `等${lowTotal}台` : "");
+    compact =
+      `[跨主机实时负载] 共${complete.length}台可达在线主机：空闲${idleCount}台、最少${minRunning}在跑、最多${maxRunning}在跑；` +
+      `【可承接主机提醒】空闲/低负载主机可直接承接任务，推荐立即派给：${recList}；低负载可承接：${lowList}${REMINDER_ACTION_TAIL}`;
+    if (compact.length <= HOST_LOAD_REMINDER_CHAR_BUDGET) break;
+  }
+  return capReminderText(compact, HOST_LOAD_REMINDER_CHAR_BUDGET);
 }
 
 /**
@@ -632,7 +790,9 @@ export function buildLoadReminderText(snapshot: HostLoadSnapshot): string {
  */
 export function isLoadReminderEligible(snapshot: HostLoadSnapshot): boolean {
   if (snapshot.error !== undefined) return false;
-  const measured = snapshot.hosts.filter((host) => host.status === "ok");
+  // M-07/S-01: truncated hosts only provide incomplete lower bounds and never participate in the
+  // exact min/max comparison that could wake the controller.
+  const measured = snapshot.hosts.filter((host) => host.status === "ok" && host.truncated !== true);
   if (measured.length < 2) return false;
   const counts = measured.map((host) => host.runningCount ?? 0);
   const minRunning = Math.min(...counts);
@@ -648,7 +808,7 @@ export function isLoadReminderEligible(snapshot: HostLoadSnapshot): boolean {
 /** Stable fact fingerprint for anti-storm dedupe: measured host loads + this controller's share. */
 export function buildLoadFingerprint(snapshot: Pick<HostLoadSnapshot, "hosts">): string {
   return snapshot.hosts
-    .filter((host) => host.status === "ok")
+    .filter((host) => host.status === "ok" && host.truncated !== true)
     .map((host) => `${host.serverId}:${host.runningCount ?? 0}:${host.controllerRunningCount ?? 0}`)
     .sort()
     .join("|");

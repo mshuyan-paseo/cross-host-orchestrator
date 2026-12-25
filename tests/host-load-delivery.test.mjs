@@ -62,6 +62,7 @@ function hostEntry(label, serverId, running, controllerRunning = running) {
     idleCount: 0,
     totalRunningCount: running,
     controllerRunningCount: controllerRunning,
+    truncated: false,
   };
 }
 
@@ -77,11 +78,17 @@ function makeSnapshot(counts) {
   const slack = hosts.length >= 2 && max > min;
   const threshold = slack ? Math.min(max - 1, min + 1) : -1;
   const imbalanced = hosts.length >= 2 && max >= 2 && max - min >= 2;
+  const controllerRunningSignature = hosts
+    .filter((h) => h.controllerRunningCount > 0)
+    .map((h) => `${h.serverId}:own${h.controllerRunningCount}`)
+    .sort()
+    .join("|");
   return {
     generatedAt: "2026-12-26T00:00:00.000Z",
     source: "live",
     onlineRegisteredCount: hosts.length,
     reachableRegisteredCount: hosts.length,
+    completeRegisteredCount: hosts.length,
     hosts,
     recommendedTargets: hosts.filter((h) => h.runningCount === min).map(toTarget),
     idleTargets: hosts.filter((h) => h.runningCount === 0).map(toTarget),
@@ -89,6 +96,7 @@ function makeSnapshot(counts) {
     canAcceptTargets: hosts.filter((h) => h.runningCount === 0 || (threshold >= 0 && h.runningCount <= threshold)).map(toTarget),
     hasSlack: slack,
     loadGap: hosts.length >= 2 ? max - min : 0,
+    controllerRunningSignature,
     imbalanced,
     imbalanceKind: idle && hosts.some((h) => h.runningCount >= 2) ? "idle_vs_busy" : imbalanced ? "load_spread" : null,
     warnings: [],
@@ -144,11 +152,25 @@ function createMockAgent(agentId, options = {}) {
   };
 }
 
-async function scenario({ snapshot, cancelled = false, labels = {} }) {
+async function scenario({ snapshot, cancelled = false, labels = {}, deferRefresh = false }) {
   const clock = createClock();
   const hooks = [];
   const agentId = "ctrl-integration";
   const mock = createMockAgent(agentId, { labels });
+  let releaseRefreshGate = null;
+  if (deferRefresh) {
+    const originalRefresh = mock.handle.refresh;
+    let first = true;
+    mock.handle.refresh = async () => {
+      if (first) {
+        first = false;
+        await new Promise((resolve) => {
+          releaseRefreshGate = resolve;
+        });
+      }
+      return originalRefresh();
+    };
+  }
   const paseo = { agents: { ref: (id) => mock.handle } };
   const service = {
     getSnapshot: async () => snapshot,
@@ -194,7 +216,20 @@ async function scenario({ snapshot, cancelled = false, labels = {} }) {
   await flush();
   clock.advance(0);
   await flush();
-  return { clock, mock, reminder, delivery, paseo };
+  return {
+    clock,
+    mock,
+    reminder,
+    delivery,
+    paseo,
+    releaseRefresh: async () => {
+      if (releaseRefreshGate) releaseRefreshGate();
+      await flush(24);
+      clock.advance(0);
+      await flush(24);
+    },
+    hasRefreshGate: () => releaseRefreshGate !== null,
+  };
 }
 
 test("R115 integration: notification-delivery turn-end chain wakes an idle verified controller once with a queue reminder", async () => {
@@ -281,5 +316,23 @@ test("R115 integration: a worker/sub-session verified by labels is untracked and
   } finally {
     delivery.dispose();
     reminder.dispose();
+  }
+});
+
+test("R115 P7 (M-08): a first completed turn that ends before delayed refresh confirms root identity is evaluated once verified", async () => {
+  const s = await scenario({ snapshot: makeSnapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }), deferRefresh: true });
+  try {
+    assert.equal(s.hasRefreshGate(), true, "refresh confirmation is still pending");
+    assert.equal(s.mock.sends.length, 0, "no reminder can be sent before root identity is verified");
+    await s.releaseRefresh();
+    assert.equal(s.mock.sends.length, 1, "pendingEndedTurn is evaluated immediately after onVerified");
+    const { text, options } = s.mock.sends[0];
+    assert.match(text, /【可承接主机提醒】/);
+    assert.match(text, /推荐立即派给：srv-laptop\(1在跑\)/);
+    assert.match(text, /立即派出/);
+    assert.equal(options.activeTurnBehavior, "queue");
+  } finally {
+    s.delivery.dispose();
+    s.reminder.dispose();
   }
 });

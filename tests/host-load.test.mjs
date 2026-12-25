@@ -5,6 +5,7 @@ import {
   formatHostLoadLine,
   buildLoadReminderText,
   buildLoadFingerprint,
+  isLoadReminderEligible,
 } from "../server/host-load.ts";
 
 /**
@@ -624,6 +625,8 @@ test("R115 pagination follows cursors and bounds a misbehaving cursor loop", asy
   assert.equal(snapshot.hosts[0].idleCount, 1);
   assert.equal(snapshot.hosts[0].totalRunningCount, 4);
   assert.equal(snapshot.hosts[0].controllerRunningCount, 0);
+  assert.equal(snapshot.hosts[0].truncated, false);
+  assert.deepEqual(snapshot.warnings, []);
 
   // A cursor that repeats is cut instead of looping forever.
   let calls = 0;
@@ -644,6 +647,13 @@ test("R115 pagination follows cursors and bounds a misbehaving cursor loop", asy
   const loopSnap = await service2.getSnapshot(looping.paseo, { controllerAgentId: ctrl });
   assert.ok(calls <= 4, `cursor loop bounded, calls=${calls}`);
   assert.equal(loopSnap.hosts[0].status, "ok");
+  assert.equal(loopSnap.hosts[0].truncated, true, "cursor loop is marked truncated");
+  assert.match(loopSnap.warnings.join("\n"), /分页游标回环.*计数不完整/);
+  assert.deepEqual(loopSnap.recommendedTargets, [], "truncated host is never recommended");
+  assert.deepEqual(loopSnap.idleTargets, []);
+  assert.deepEqual(loopSnap.lowLoadTargets, []);
+  assert.equal(loopSnap.completeRegisteredCount, 0);
+  assert.equal(isLoadReminderEligible(loopSnap), false);
 });
 
 test("R115 bounded concurrency never exceeds the configured limit", async () => {
@@ -730,4 +740,230 @@ test("R115 strict per-host timeout also bounds the overall scan when many hosts 
   assert.equal(snapshot.imbalanced, false);
   assert.equal(snapshot.hosts.length, 6);
   for (const h of snapshot.hosts) assert.equal(h.runningCount, null);
+});
+
+test("R115 P4 (M-06): aborting mid-scan cancels the shared scan, skips later hosts and releases the in-flight client", async () => {
+  let releaseFirst;
+  const firstAgents = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const { paseo, calls } = makePaseo({
+    hosts: [dirHost("srv-a", "A"), dirHost("srv-b", "B")],
+    remotes: {
+      "srv-a": () => firstAgents,
+      "srv-b": [agent("b1", "running")],
+    },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["A", "srv-a"], ["B", "srv-b"]),
+    cacheTtlMs: 2500,
+    perHostTimeoutMs: 5000,
+    directoryTimeoutMs: 500,
+    overallTimeoutMs: 8000,
+    maxConcurrency: 1,
+  });
+  const controller = new AbortController();
+  const pending = service.getSnapshot(paseo, { controllerAgentId: ctrl, fresh: true, signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.deepEqual(calls.clients, ["srv-a"], "first host is in flight with concurrency 1");
+  assert.equal(calls.lists.get("srv-a"), 1);
+  const abortedAt = Date.now();
+  controller.abort();
+  await assert.rejects(pending, (error) => error?.name === "QueryCancelled");
+  assert.ok(Date.now() - abortedAt < 200, "aborted caller rejects immediately, not after the 5s host budget");
+  // The first host's provider finally answers; the scan is already aborted, so it must release the
+  // client and must never claim/request the second host.
+  releaseFirst(page([agent("a1", "running")]));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(calls.clients, ["srv-a"], "srv-b was never dialled after abort");
+  assert.equal(calls.lists.get("srv-b"), undefined);
+  assert.deepEqual(calls.disposed, ["srv-a"], "in-flight client disposed exactly once after abort");
+  // An aborted scan is never cached as a partial snapshot.
+  const next = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(next.source, "live");
+  assert.equal(next.reachableRegisteredCount, 2);
+});
+
+test("R115 P4 (M-06): one cancelled subscriber does not abort a shared scan still awaited by another caller", async () => {
+  let releaseFirst;
+  const firstAgents = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const { paseo, calls } = makePaseo({
+    hosts: [dirHost("srv-a", "A"), dirHost("srv-b", "B")],
+    remotes: {
+      "srv-a": () => firstAgents,
+      "srv-b": [agent("b1", "running")],
+    },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["A", "srv-a"], ["B", "srv-b"]),
+    cacheTtlMs: 2500,
+    perHostTimeoutMs: 2000,
+    directoryTimeoutMs: 500,
+    overallTimeoutMs: 4000,
+    maxConcurrency: 2,
+  });
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const p1 = service.getSnapshot(paseo, { controllerAgentId: "ctrl-1", fresh: true, signal: c1.signal });
+  const p2 = service.getSnapshot(paseo, { controllerAgentId: "ctrl-2", fresh: true, signal: c2.signal });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  c1.abort();
+  await assert.rejects(p1, (error) => error?.name === "QueryCancelled");
+  assert.equal(calls.disposed.includes("srv-a"), false, "shared scan stays alive for the remaining subscriber");
+  releaseFirst(page([agent("a1", "running", { "paseo.parent-agent-id": "ctrl-2" })]));
+  const ok = await p2;
+  assert.equal(ok.reachableRegisteredCount, 2);
+  assert.equal(ok.hosts.find((h) => h.label === "A").controllerRunningCount, 1);
+  assert.equal(ok.hosts.find((h) => h.label === "A").controllerRunningCount, 1);
+  assert.deepEqual([...new Set(calls.disposed)].sort(), ["srv-a", "srv-b"]);
+});
+
+test("R115 S-01/O-1: 2005-session pagination truncation is flagged and excluded from recommendations/reminders", async () => {
+  const total = 2005;
+  const bigList = async (options) => {
+    const rawCursor = options?.page?.cursor;
+    const start = typeof rawCursor === "string" && rawCursor.startsWith("c") ? Number(rawCursor.slice(1)) : 0;
+    const limit = options?.page?.limit ?? 200;
+    const size = Math.max(0, Math.min(limit, total - start));
+    const entries = Array.from({ length: size }, (_, i) => ({ agent: agent(`big-${start + i}`, "running") }));
+    const nextStart = start + size;
+    const hasMore = nextStart < total;
+    return { entries, pageInfo: { hasMore, nextCursor: hasMore ? `c${nextStart}` : null, totalCount: total } };
+  };
+  const { paseo } = makePaseo({
+    hosts: [dirHost("srv-big", "Big"), dirHost("srv-small", "Small")],
+    remotes: { "srv-big": bigList, "srv-small": [agent("s1", "running")] },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["Big", "srv-big"], ["Small", "srv-small"]),
+    cacheTtlMs: 2500,
+    perHostTimeoutMs: 2000,
+    directoryTimeoutMs: 500,
+    overallTimeoutMs: 5000,
+    maxConcurrency: 2,
+    pageLimit: 200,
+    maxPages: 10,
+  });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  const big = snapshot.hosts.find((h) => h.label === "Big");
+  const small = snapshot.hosts.find((h) => h.label === "Small");
+  assert.equal(big.truncated, true);
+  assert.equal(big.status, "ok");
+  assert.equal(big.runningCount, 2000, "incomplete lower bound from 10 pages of 200");
+  assert.equal(small.truncated, false);
+  assert.equal(snapshot.reachableRegisteredCount, 2);
+  assert.equal(snapshot.completeRegisteredCount, 1);
+  assert.match(snapshot.warnings.join("\n"), /Big.*超过分页上限.*计数不完整/);
+  assert.deepEqual(snapshot.recommendedTargets, [{ label: "Small", serverId: "srv-small", runningCount: 1 }]);
+  assert.deepEqual(snapshot.idleTargets, []);
+  assert.deepEqual(snapshot.lowLoadTargets, []);
+  assert.deepEqual(snapshot.canAcceptTargets, []);
+  assert.equal(snapshot.hasSlack, false, "one complete host cannot form relative slack with a truncated host");
+  assert.equal(isLoadReminderEligible(snapshot), false);
+  const line = formatHostLoadLine(snapshot);
+  assert.match(line, /Big: 2000在跑\(计数截断\)/);
+  assert.match(line, /截断告警：.*超过分页上限/);
+  assert.doesNotMatch(line, /Big\(\d+在跑/);
+});
+
+test("R115 S-01/O-1: hasMore=true with missing/empty nextCursor is truncated, never treated as an idle 0-running host", async () => {
+  const malformed = async () => ({
+    entries: [{ agent: agent("m-idle", "idle") }],
+    pageInfo: { hasMore: true, nextCursor: "", totalCount: 999 },
+  });
+  const { paseo } = makePaseo({
+    hosts: [dirHost("srv-malformed", "Malformed"), dirHost("srv-busy", "Busy")],
+    remotes: { "srv-malformed": malformed, "srv-busy": [agent("b1", "running"), agent("b2", "running")] },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["Malformed", "srv-malformed"], ["Busy", "srv-busy"]),
+    ...fastOptions,
+  });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  const bad = snapshot.hosts.find((h) => h.label === "Malformed");
+  const busy = snapshot.hosts.find((h) => h.label === "Busy");
+  assert.equal(bad.truncated, true);
+  assert.equal(bad.runningCount, 0, "the partial page happens to show zero running, but it is only a lower bound");
+  assert.equal(bad.idleCount, 1);
+  assert.equal(busy.truncated, false);
+  assert.match(snapshot.warnings.join("\n"), /Malformed.*hasMore=true 但缺少 nextCursor.*计数不完整/);
+  assert.deepEqual(snapshot.idleTargets, [], "truncated zero-running host is NOT idle capacity");
+  assert.deepEqual(snapshot.lowLoadTargets, []);
+  assert.deepEqual(snapshot.canAcceptTargets, []);
+  assert.deepEqual(snapshot.recommendedTargets, [{ label: "Busy", serverId: "srv-busy", runningCount: 2 }]);
+  assert.equal(snapshot.hasSlack, false);
+  assert.equal(snapshot.imbalanced, false);
+  assert.equal(isLoadReminderEligible(snapshot), false, "truncated min/max never triggers a reminder wake");
+  const line = formatHostLoadLine(snapshot);
+  assert.match(line, /Malformed: 0在跑\(计数截断\)/);
+  assert.doesNotMatch(line, /Malformed: 0在跑\(空闲\)/);
+  assert.match(line, /截断告警：.*hasMore=true 但缺少 nextCursor/);
+});
+
+test("R115 O-2: with an unreachable online host the all-idle wording says 全部可达主机空闲", async () => {
+  const { paseo } = makePaseo({
+    hosts: [dirHost("srv-a", "A"), dirHost("srv-b", "B"), dirHost("srv-broken", "Broken")],
+    remotes: {
+      "srv-a": [agent("a1", "idle")],
+      "srv-b": [agent("b1", "idle")],
+      "srv-broken": {
+        list: async () => {
+          throw new Error("unreachable");
+        },
+      },
+    },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["A", "srv-a"], ["B", "srv-b"], ["Broken", "srv-broken"]),
+    ...fastOptions,
+  });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(snapshot.hosts.find((h) => h.label === "Broken").online, true);
+  assert.equal(snapshot.hosts.find((h) => h.label === "Broken").reachable, false);
+  assert.equal(snapshot.idleTargets.length, 2);
+  const line = formatHostLoadLine(snapshot);
+  assert.match(line, /当前全部可达主机空闲，新任务可立即派给/);
+  assert.doesNotMatch(line, /当前全部在线主机空闲/);
+  assert.match(line, /Broken: 不可用\(查询失败\)/);
+});
+
+test("R115 P5 (M-07): 20 hosts with 80-character labels still produce a reminder strictly <= 400 chars with core instructions", async () => {
+  const longLabel = (i) => `主机${String(i).padStart(2, "0")}`.padEnd(80, "长");
+  const counts = Array.from({ length: 20 }, (_, i) => (i < 5 ? 0 : i < 7 ? 1 : i < 10 ? 2 : 3));
+  const hosts = counts.map((_, i) => dirHost(`srv-${i}`, longLabel(i)));
+  const remotes = Object.fromEntries(
+    counts.map((n, i) => [
+      `srv-${i}`,
+      Array.from({ length: n }, (_, j) => agent(`h${i}-a${j}`, "running", j === 0 ? { "paseo.parent-agent-id": ctrl } : {})),
+    ]),
+  );
+  const { paseo } = makePaseo({ hosts, remotes });
+  const targets = counts.map((_, i) => [longLabel(i), `srv-${i}`]);
+  const service = createHostLoadService({
+    getSettings: () => settings(...targets),
+    cacheTtlMs: 2500,
+    perHostTimeoutMs: 1000,
+    directoryTimeoutMs: 500,
+    overallTimeoutMs: 5000,
+    maxConcurrency: 4,
+  });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(snapshot.completeRegisteredCount, 20);
+  assert.equal(snapshot.recommendedTargets.length, 5);
+  assert.equal(snapshot.lowLoadTargets.length, 7);
+  const reminder = buildLoadReminderText(snapshot);
+  assert.ok(reminder.length <= 400, `20 hosts x 80-char labels reminder length=${reminder.length}`);
+  assert.ok(Array.from(reminder).length <= 400);
+  assert.match(reminder, /【可承接主机提醒】/);
+  assert.match(reminder, /共20台可达在线主机/);
+  assert.match(reminder, /推荐立即派给：/);
+  assert.match(reminder, /低负载可承接：/);
+  assert.match(reminder, /等5台/);
+  assert.match(reminder, /等7台/);
+  assert.match(reminder, /立即派出/);
+  assert.match(reminder, /勿让任务空等、主机空转/);
+  assert.doesNotMatch(reminder, /长{20}/, "long labels are compacted instead of dumping all 20 full names");
+  // The second hard-cap layer in defaultSend is exercised by the reminder P5 test.
 });

@@ -115,6 +115,7 @@ export default function contribute(server: PluginServerContext) {
               ...(request.appendSystemPrompt ?? []),
               buildCrossHostPrompt(state.values, {
                 includeListTargetProjectsTool: canAttachListTool,
+                includeListHostLoadTool: canAttachHostLoadTool,
                 includeArchiveRemoteAgentTool: canAttachArchiveAgentTool,
                 includeArchiveRemoteWorkspaceTool: canAttachArchiveWorkspaceTool,
               }),
@@ -131,6 +132,6 @@ export default function contribute(server: PluginServerContext) {
     removeHook();
     notificationDelivery.dispose();
     hostLoadReminder.dispose();
-    hostLoadService.invalidate();
+    hostLoadService.dispose();
   };
 }

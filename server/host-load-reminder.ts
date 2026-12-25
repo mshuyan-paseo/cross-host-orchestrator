@@ -3,45 +3,55 @@ import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts"
 import type { PaseoApiLike } from "./target-host-client.ts";
 import { describeError } from "./sanitize.ts";
 import {
+  HOST_LOAD_REMINDER_CHAR_BUDGET,
   buildLoadFingerprint,
   buildLoadReminderText,
+  capReminderText,
   isLoadReminderEligible,
   type HostLoadService,
   type HostLoadSnapshot,
 } from "./host-load.ts";
 
 /**
- * R115 — 空闲主机负载提醒状态机（严格防风暴、绝不误唤醒）。
+ * R115 — 空闲/低负载可承接主机提醒状态机（严格防风暴、绝不误唤醒）。
  *
  * 公开契约核实结论（@getpaseo/plugin 0.22.4）：
  *  - `agent.turn.before` / `agent.turn.after` 是只观察的事件钩子（waits:false，返回值 void），
  *    不能向当前回合注入 appendSystemPrompt 或附加块；唯一能附带指令的是 `agent.open.before`，
- *    且只在会话打开时生效、不是每回合——所以“每回合开头注入一行快照”的途径 A 在 0.22.4 不可行。
+ *    且只在会话打开时生效、不是每回合。
  *  - 公开 API 里把文字送进主控的唯一方式是 `paseo.agents.ref(id).send(text, options)`。
- *    `activeTurnBehavior:"steer"` 对不支持 steer 的执行器会走 allowReplace 替换正在跑的回合；
- *    `"interrupt"` 会打断；只有 `{ activeTurnBehavior: "queue", messageId }` 是非替换、非打断的安全语义：
- *    主控运行中它排在回合结束后，主控已空闲时它才开启一个新回合。我们只在主控回合已正常结束（idle）
- *    之后才调用，因此这条消息就是“空闲提醒”本身；若发送途中主控被原生完成通知/用户重新唤醒，
- *    消息会排在那个回合之后成为迟到二次唤醒，故发送返回后一旦发现主控已重新 running 就立刻
- *    `queue.withdraw(messageId)` 撤回。
+ *    对不支持 steer 的执行器直接 steer 会走 allowReplace 替换正在跑的回合；interrupt 会打断；
+ *    只有 `{ activeTurnBehavior: "queue", messageId }` 是非替换、非打断的安全语义。
  *
  * 触发条件（缺一不可）：
  *  1. 被追踪的主控已通过 attach 的 refresh 身份确认（verifiedRoot），worker/子会话永不提醒；
- *  2. 主控回合刚以 `completed` 正常结束（canceled/failed 或 Stop 后 held 队列一律不提醒）；
+ *  2. 主控回合正常以 completed 结束（canceled/failed 或 Stop 后 held 队列一律不提醒）；
+ *     首回合在 refresh 确认前结束的合法 completed 回合记入 pendingEndedTurn，确认后补评估；
  *  3. 设置 ready 且 enabled，登记目标 >= 2；
- *  4. fresh 实时快照：>=2 台可达在线已登记主机中存在相对可承接余量（最空闲主机严格低于最忙主机；
- *     空闲机或有空闲/低负载可承接主机，不再局限 0-vs-2+ 的窄倾斜——例如 [1,3,3]、[1,2,2]、[0,1]
- *     都在范围），且本主控仍有自己派出的在跑子会话（controllerRunningCount 合计 > 0）——全机 0 在跑绝不发；
- *  5. 防风暴四道闸：同回合最多 1 次（仅 turn end 触发一次）、同事实指纹 TTL 去重、冷却时间、
- *     单会话最大次数上限；发送失败也计入尝试并进入冷却，绝不紧循环重试。
+ *  4. fresh 实时快照（仅统计计数完整的可达在线已登记主机；truncated 主机不参与）存在相对
+ *     可承接余量（maxRunning > minRunning）且本主控仍有自己派出的在跑子会话；
+ *  5. 防风暴：每回合最多 1 次、同事实指纹 TTL 去重、冷却时间、单会话最大真实发送次数上限；
+ *     发送失败计入尝试并冷却；成功撤回不消耗真实提醒配额与指纹 TTL。
+ *  6. M-02 “提醒空结束抑制”：由负载提醒自身唤醒的回合若正常结束且本主控自有在跑子会话签名
+ *     未变化，立即进入抑制态；此后外部主机总计数即使持续波动也不再重复唤醒，直到本主控自有
+ *     子会话集合变化或有新的真实（非提醒触发）正常回合完成才解除。
  */
 
-export const HOST_LOAD_REMINDER_MAX_CHARS = 400;
+export const HOST_LOAD_REMINDER_MAX_CHARS = HOST_LOAD_REMINDER_CHAR_BUDGET;
 export const DEFAULT_HOST_LOAD_REMINDER_COOLDOWN_MS = 120_000;
 export const DEFAULT_HOST_LOAD_REMINDER_MAX_PER_SESSION = 3;
 export const DEFAULT_HOST_LOAD_REMINDER_FINGERPRINT_TTL_MS = 600_000;
+export const DEFAULT_HOST_LOAD_REMINDER_WITHDRAW_BACKOFF_MS = 1000;
 
 type TimerHandle = unknown;
+
+export type HostLoadReminderSendOutcome = "sent" | "withdrawn" | "withdraw_failed" | "failed";
+
+export interface HostLoadReminderSendResult {
+  outcome: HostLoadReminderSendOutcome;
+  /** Optional sanitized-on-log detail for failures. */
+  detail?: string;
+}
 
 export interface HostLoadReminderSendMeta {
   maxChars: number;
@@ -56,8 +66,14 @@ export interface HostLoadReminderOptions {
   cooldownMs?: number;
   maxPerSession?: number;
   fingerprintTtlMs?: number;
+  withdrawBackoffMs?: number;
   /** Injectable for tests; default sends a non-interrupting queue message and withdraws on a raced wake. */
-  sendReminder?: (paseo: PaseoApiLike, agentId: string, text: string, meta: HostLoadReminderSendMeta) => Promise<void>;
+  sendReminder?: (
+    paseo: PaseoApiLike,
+    agentId: string,
+    text: string,
+    meta: HostLoadReminderSendMeta,
+  ) => Promise<HostLoadReminderSendResult>;
   log?: (line: string) => void;
   logError?: (line: string) => void;
 }
@@ -81,16 +97,33 @@ interface ReminderState {
   tracked: boolean;
   verified: boolean;
   running: boolean;
+  /** Incremented on every turn start/end, untrack, dispose and settings-off; dirties in-flight sends. */
   generation: number;
   timer: TimerHandle | null;
   timerDueAt: number;
   evaluating: boolean;
   inFlight: boolean;
-  /** Total send attempts (successes + failures) for this controller session. */
+  /** M-03: an evaluation was requested while one was already in flight (e.g. next turn ended). */
+  pendingReevaluate: boolean;
+  /** M-08: a completed turn ended before refresh confirmed root identity. */
+  pendingEndedTurn: boolean;
+  /** Real reminders delivered (`sent`) only; drives the per-session reminder quota. */
   attemptCount: number;
+  /** Failed / withdraw_failed attempts (separate bounded failure budget; never consumes sent quota). */
+  failureCount: number;
   lastAttemptAt: number | null;
-  /** Fact fingerprints already delivered, with the time they were sent. */
+  /** Fact fingerprints of actually delivered reminders, with the time they were sent. */
   fingerprintSentAt: Map<string, number>;
+  /** M-02: true after a delivered reminder until the next turn starts (that turn is reminder-woken). */
+  reminderArmedForTurn: boolean;
+  /** M-02: whether the currently running turn was started by our reminder message. */
+  currentTurnWasReminder: boolean;
+  /** M-02: own running sub-session signature at the time the delivered reminder was sent. */
+  signatureAtReminder: string | null;
+  /** M-02: set when a reminder-woken turn completed; evaluated against the fresh snapshot. */
+  postReminderCheckSignature: string | null;
+  /** M-02: while non-null, external count changes cannot wake until own signature changes / normal turn. */
+  suppressedOwnSignature: string | null;
 }
 
 function isApplicable(settings: CrossHostOrchestratorSettingsValues | null): settings is CrossHostOrchestratorSettingsValues {
@@ -102,6 +135,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
   const cooldownMs = Math.max(0, options.cooldownMs ?? DEFAULT_HOST_LOAD_REMINDER_COOLDOWN_MS);
   const maxPerSession = Math.max(0, options.maxPerSession ?? DEFAULT_HOST_LOAD_REMINDER_MAX_PER_SESSION);
   const fingerprintTtlMs = Math.max(0, options.fingerprintTtlMs ?? DEFAULT_HOST_LOAD_REMINDER_FINGERPRINT_TTL_MS);
+  const withdrawBackoffMs = Math.max(0, options.withdrawBackoffMs ?? DEFAULT_HOST_LOAD_REMINDER_WITHDRAW_BACKOFF_MS);
   const defaultSetTimer = (callback: () => void, ms: number): TimerHandle => {
     const handle = setTimeout(callback, Math.max(0, ms));
     if (typeof handle === "object" && handle !== null && "unref" in handle && typeof handle.unref === "function") {
@@ -132,9 +166,17 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         timerDueAt: 0,
         evaluating: false,
         inFlight: false,
+        pendingReevaluate: false,
+        pendingEndedTurn: false,
         attemptCount: 0,
+        failureCount: 0,
         lastAttemptAt: null,
         fingerprintSentAt: new Map(),
+        reminderArmedForTurn: false,
+        currentTurnWasReminder: false,
+        signatureAtReminder: null,
+        postReminderCheckSignature: null,
+        suppressedOwnSignature: null,
       };
       states.set(agentId, state);
     } else {
@@ -149,6 +191,10 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       state.timer = null;
       state.timerDueAt = 0;
     }
+  }
+
+  function hasReachedLimit(state: ReminderState): boolean {
+    return state.attemptCount >= maxPerSession || state.failureCount >= maxPerSession;
   }
 
   function scheduleEvaluation(agentId: string, delayMs: number): void {
@@ -172,30 +218,62 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     }, delay);
   }
 
-  async function defaultSend(paseo: PaseoApiLike, agentId: string, text: string): Promise<void> {
-    const handle = paseo.agents.ref(agentId);
+  /**
+   * M-04/M-07: default sender. Captures the handle and generation before sending; after send
+   * returns, if ANY turn started (even one that already ended), untrack, dispose or settings-off
+   * happened while in flight, it retracts the message with the captured handle and reports the
+   * real structured outcome instead of pretending it was cleanly delivered.
+   */
+  async function defaultSend(paseo: PaseoApiLike, agentId: string, text: string): Promise<HostLoadReminderSendResult> {
+    const stateAtSend = states.get(agentId);
+    const generationAtSend = stateAtSend?.generation ?? -1;
+    let handle: ReturnType<PaseoApiLike["agents"]["ref"]>;
+    try {
+      handle = paseo.agents.ref(agentId);
+    } catch (error) {
+      return { outcome: "failed", detail: describeError(error) };
+    }
+    const boundedText = capReminderText(text, HOST_LOAD_REMINDER_MAX_CHARS);
     const messageId = `cho-host-load-${randomUUID()}`;
-    // Only queue: non-replacing, non-interrupting. When the controller is idle this starts the
-    // single reminder turn; it can never replace a running turn (steer may) or interrupt one.
-    await handle.send(text, { activeTurnBehavior: "queue", messageId });
+    try {
+      await handle.send(boundedText, { activeTurnBehavior: "queue", messageId });
+    } catch (error) {
+      return { outcome: "failed", detail: describeError(error) };
+    }
     const current = states.get(agentId);
-    if (!disposed && current && current.running && typeof handle.queue?.withdraw === "function") {
-      // A native completion wake (or the user) started a real turn while the send was in flight:
-      // the reminder is now queued behind that turn and would cause a second, stale wake, so retract it.
-      try {
-        await handle.queue.withdraw(messageId);
-      } catch {
-        // Best-effort retraction; a consumed/already-gone message is harmless.
-      }
+    const dirty =
+      disposed ||
+      !stateAtSend ||
+      !current ||
+      current !== stateAtSend ||
+      !current.tracked ||
+      current.generation !== generationAtSend ||
+      !isApplicable(options.getSettings());
+    if (!dirty) return { outcome: "sent" };
+    if (typeof handle.queue?.withdraw !== "function") {
+      return { outcome: "withdraw_failed", detail: "queue.withdraw unavailable" };
+    }
+    try {
+      const result = await handle.queue.withdraw(messageId);
+      if (result?.withdrawn === true) return { outcome: "withdrawn" };
+      const reason = typeof result?.reason === "string" && result.reason.length > 0 ? ` reason=${result.reason}` : "";
+      return { outcome: "withdraw_failed", detail: `withdraw returned withdrawn=${String(result?.withdrawn)}${reason}` };
+    } catch (error) {
+      return { outcome: "withdraw_failed", detail: describeError(error) };
     }
   }
 
   async function evaluate(agentId: string): Promise<void> {
     const state = states.get(agentId);
-    if (disposed || !state || state.evaluating || state.inFlight) return;
+    if (disposed || !state) return;
+    if (state.evaluating || state.inFlight) {
+      // M-03: remember that a newer event arrived while the old evaluation/send is still in flight.
+      state.pendingReevaluate = true;
+      return;
+    }
     if (!state.tracked || !state.verified || state.running) return;
     if (!isApplicable(options.getSettings())) return;
-    if (state.attemptCount >= maxPerSession) return;
+    if (hasReachedLimit(state)) return;
     state.evaluating = true;
     const generation = state.generation;
     try {
@@ -203,14 +281,33 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       try {
         snapshot = await options.service.getSnapshot(state.paseo, { controllerAgentId: agentId, fresh: true });
       } catch {
-        // A failed scan never wakes anyone and never leaks raw error text into the controller.
+        // A failed/cancelled scan never wakes anyone and never leaks raw error text.
         return;
       }
       const current = states.get(agentId);
       if (disposed || !current || current !== state) return;
       if (current.generation !== generation || !current.tracked || !current.verified || current.running) return;
       if (!isApplicable(options.getSettings())) return;
-      if (current.attemptCount >= maxPerSession) return;
+      if (hasReachedLimit(current)) return;
+
+      const signature = snapshot.controllerRunningSignature ?? "";
+      // M-02: was this completed turn started by our own reminder? If own running sub-sessions did
+      // not change at all, the controller looked and chose to stay in pure wait: suppress until
+      // own signature changes or a real non-reminder turn completes (external count drift ignored).
+      if (current.postReminderCheckSignature !== null) {
+        const signatureAtSend = current.postReminderCheckSignature;
+        current.postReminderCheckSignature = null;
+        if (signature === signatureAtSend) {
+          current.suppressedOwnSignature = signature;
+          log(`[host-load-reminder] suppressed agent=${agentId} own-signature-unchanged`);
+          return;
+        }
+        current.suppressedOwnSignature = null;
+      }
+      if (current.suppressedOwnSignature !== null) {
+        if (signature === current.suppressedOwnSignature) return;
+        current.suppressedOwnSignature = null;
+      }
       if (!isLoadReminderEligible(snapshot)) return;
 
       const t = now();
@@ -222,34 +319,64 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         return;
       }
 
-      const text = buildLoadReminderText(snapshot);
+      const text = capReminderText(buildLoadReminderText(snapshot), HOST_LOAD_REMINDER_MAX_CHARS);
       const send = options.sendReminder ?? defaultSend;
       current.inFlight = true;
+      let result: HostLoadReminderSendResult;
       try {
-        await send(current.paseo, agentId, text, { maxChars: HOST_LOAD_REMINDER_MAX_CHARS });
-        const still = states.get(agentId);
-        if (!disposed && still === current) {
+        const rawResult = await send(current.paseo, agentId, text, { maxChars: HOST_LOAD_REMINDER_MAX_CHARS });
+        result = rawResult && typeof rawResult === "object" && typeof rawResult.outcome === "string" ? rawResult : { outcome: "failed", detail: "send returned no structured outcome" };
+      } catch (error) {
+        result = { outcome: "failed", detail: describeError(error) };
+      }
+      const still = states.get(agentId);
+      if (!disposed && still === current) {
+        if (result.outcome === "sent") {
           const at = now();
           current.attemptCount += 1;
           current.lastAttemptAt = at;
           current.fingerprintSentAt.set(fingerprint, at);
+          current.signatureAtReminder = signature;
+          current.reminderArmedForTurn = true;
+          current.postReminderCheckSignature = null;
           log(`[host-load-reminder] sent agent=${agentId} chars=${text.length}`);
-          // Sustained-skew retry: if the controller stays idle until the cooldown ends, re-check the
-          // live snapshot once. A new turn (including the one this reminder just woke) cancels it in
-          // onTurnStarted; an unchanged fingerprint or all-idle snapshot stops the chain.
+          // Sustained-skew retry: cancelled by onTurnStarted when the reminder's own turn begins.
           if (cooldownMs > 0 && !current.running) scheduleEvaluation(agentId, cooldownMs);
-        }
-      } catch (error) {
-        if (!disposed && states.get(agentId) === current) {
-          current.attemptCount += 1;
+        } else if (result.outcome === "withdrawn") {
+          // M-05: a successfully retracted reminder never happened from the controller's view:
+          // do not record its fingerprint, do not consume the real-reminder attempt quota.
+          log(`[host-load-reminder] withdrawn agent=${agentId} chars=${text.length}`);
+          if (current.tracked && current.verified && !current.running && withdrawBackoffMs > 0 && isApplicable(options.getSettings())) {
+            scheduleEvaluation(agentId, withdrawBackoffMs);
+          }
+        } else {
+          // "failed" or "withdraw_failed": bounded cooldown, sanitized warning, never logged as sent.
+          current.failureCount += 1;
           current.lastAttemptAt = now();
-          logError(`[host-load-reminder] send failed agent=${agentId}: ${describeError(error)}`);
-          if (cooldownMs > 0 && !current.running) scheduleEvaluation(agentId, cooldownMs);
+          const label = result.outcome === "withdraw_failed" ? "withdraw failed" : "send failed";
+          logError(`[host-load-reminder] ${label} agent=${agentId}: ${describeError(result.detail ?? result.outcome)}`);
+          if (cooldownMs > 0 && !current.running && current.tracked && current.failureCount < maxPerSession) scheduleEvaluation(agentId, cooldownMs);
         }
       }
     } finally {
       state.evaluating = false;
       state.inFlight = false;
+      if (state.pendingReevaluate) {
+        state.pendingReevaluate = false;
+        const latest = states.get(agentId);
+        if (
+          !disposed &&
+          latest === state &&
+          state.tracked &&
+          state.verified &&
+          !state.running &&
+          !hasReachedLimit(state) &&
+          isApplicable(options.getSettings())
+        ) {
+          // M-03: a newer completed turn arrived while the previous evaluation was in flight.
+          void evaluate(agentId);
+        }
+      }
     }
   }
 
@@ -258,15 +385,34 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       if (disposed) return;
       const state = getState(agentId, paseo);
       state.tracked = true;
-      state.running = true;
-      state.generation += 1;
-      clearStateTimer(state);
+      // Notification-delivery may call onTurnStarted a second time for the same running turn via
+      // attach's refresh confirmation; only a real idle -> running transition starts a new turn.
+      if (!state.running) {
+        state.running = true;
+        state.generation += 1;
+        clearStateTimer(state);
+        state.pendingEndedTurn = false;
+        state.postReminderCheckSignature = null;
+        if (state.reminderArmedForTurn) {
+          state.reminderArmedForTurn = false;
+          state.currentTurnWasReminder = true;
+        } else {
+          state.currentTurnWasReminder = false;
+        }
+      }
     },
     onVerified(agentId, paseo) {
       if (disposed) return;
       const state = getState(agentId, paseo);
       state.tracked = true;
       state.verified = true;
+      // M-08: a completed turn that ended before refresh confirmed root identity is evaluated now.
+      if (state.pendingEndedTurn && !state.running) {
+        state.pendingEndedTurn = false;
+        if (!hasReachedLimit(state) && isApplicable(options.getSettings())) {
+          scheduleEvaluation(agentId, 0);
+        }
+      }
     },
     onTurnEnded(agentId, paseo, info) {
       if (disposed) return;
@@ -278,11 +424,34 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       state.generation += 1;
       clearStateTimer(state);
       if (!wasRunning) return;
-      if (!state.verified || !state.tracked) return;
-      if (info.outcomeKind !== "completed") return;
-      if (info.held) return;
+      const wasReminderTurn = state.currentTurnWasReminder;
+      state.currentTurnWasReminder = false;
+      if (!state.tracked) return;
+      if (info.outcomeKind !== "completed") {
+        state.pendingEndedTurn = false;
+        state.postReminderCheckSignature = null;
+        return;
+      }
+      if (info.held) {
+        state.pendingEndedTurn = false;
+        state.postReminderCheckSignature = null;
+        return;
+      }
+      if (!state.verified) {
+        // M-08: keep the legitimate completed turn until refresh confirms whether this is a root.
+        state.pendingEndedTurn = true;
+        return;
+      }
+      state.pendingEndedTurn = false;
+      if (wasReminderTurn && state.signatureAtReminder !== null) {
+        state.postReminderCheckSignature = state.signatureAtReminder;
+      } else {
+        // A new real user/child-callback turn completed normally: lift any empty-ending suppression.
+        state.postReminderCheckSignature = null;
+        state.suppressedOwnSignature = null;
+      }
       if (!isApplicable(options.getSettings())) return;
-      if (state.attemptCount >= maxPerSession) return;
+      if (hasReachedLimit(state)) return;
       scheduleEvaluation(agentId, 0);
     },
     untrack(agentId) {
@@ -293,12 +462,18 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       state.verified = false;
       state.running = false;
       state.generation += 1;
+      state.pendingReevaluate = false;
+      state.pendingEndedTurn = false;
       states.delete(agentId);
     },
     settingsChanged() {
       if (disposed) return;
       if (isApplicable(options.getSettings())) return;
-      for (const state of states.values()) clearStateTimer(state);
+      for (const state of states.values()) {
+        clearStateTimer(state);
+        // M-04: disabling settings while a send is in flight makes that send dirty (must withdraw).
+        state.generation += 1;
+      }
     },
     dispose() {
       if (disposed) return;

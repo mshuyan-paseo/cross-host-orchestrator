@@ -65,6 +65,7 @@ function hostEntry(label, serverId, running, controllerRunning = running) {
     idleCount: 0,
     totalRunningCount: running,
     controllerRunningCount: controllerRunning,
+    truncated: false,
   };
 }
 
@@ -88,11 +89,17 @@ function snapshot(counts, controllerCounts = counts) {
   const canAcceptTargets = reachable.filter((h) => h.runningCount === 0 || (threshold >= 0 && h.runningCount <= threshold)).map(toTarget);
   const idleVsBusy = reachable.some((h) => h.runningCount === 0) && reachable.some((h) => h.runningCount >= 2);
   const imbalanced = reachable.length >= 2 && max >= 2 && max - min >= 2;
+  const controllerRunningSignature = reachable
+    .filter((h) => h.controllerRunningCount > 0)
+    .map((h) => `${h.serverId}:own${h.controllerRunningCount}`)
+    .sort()
+    .join("|");
   const snap = {
     generatedAt: "2026-12-26T00:00:00.000Z",
     source: "live",
     onlineRegisteredCount: hosts.length,
     reachableRegisteredCount: reachable.length,
+    completeRegisteredCount: reachable.length,
     hosts,
     recommendedTargets,
     idleTargets,
@@ -100,6 +107,7 @@ function snapshot(counts, controllerCounts = counts) {
     canAcceptTargets,
     hasSlack: slack,
     loadGap: reachable.length >= 2 ? max - min : 0,
+    controllerRunningSignature,
     imbalanced,
     imbalanceKind: idleVsBusy ? "idle_vs_busy" : imbalanced ? "load_spread" : null,
     warnings: [],
@@ -120,11 +128,15 @@ function setup(options = {}) {
   let currentSnapshot = options.snapshot ?? IMBALANCED;
   let currentSettings = options.settings === undefined ? settings() : options.settings;
   let failNext = options.failNext ?? 0;
+  let deferredConsumed = false;
   const logs = { log: [], logError: [] };
   const service = {
     getSnapshot: async (paseo, opts) => {
       snapshotCalls.push({ paseo, opts });
-      if (options.deferred) return options.deferred.promise;
+      if (options.deferred && !deferredConsumed) {
+        deferredConsumed = true;
+        return options.deferred.promise;
+      }
       return typeof currentSnapshot === "function" ? currentSnapshot() : currentSnapshot;
     },
   };
@@ -147,6 +159,7 @@ function setup(options = {}) {
           failNext -= 1;
           throw new Error("send failed at C:\\Users\\alice\\private\\pipe token=abc123456");
         }
+        return { outcome: "sent" };
       }),
   });
   const paseo = { agents: { ref: () => ({ send: async () => {} }) } };
@@ -393,6 +406,7 @@ test("R115 reminder: max per session caps total reminders even when facts keep c
     fingerprintTtlMs: 0,
     sendReminder: async (_paseo, agentId, text) => {
       calls.push({ agentId, text });
+      return { outcome: "sent" };
     },
   });
   const paseo = {};
@@ -549,4 +563,311 @@ test("R115 reminder: default delivery uses non-interrupting queue behavior and w
   await flush();
   assert.equal(sends.length, 1);
   reminder.dispose();
+});
+
+function makeDefaultHandleReminder({ snapshotValue, onSend, withdrawImpl, settingsRef } = {}) {
+  const clock = createClock();
+  const sends = [];
+  const withdrawals = [];
+  const logs = { log: [], logError: [] };
+  let reminder;
+  let sendCount = 0;
+  const handle = {
+    send: async (text, options) => {
+      sendCount += 1;
+      sends.push({ text, options, call: sendCount });
+      if (onSend) await onSend({ reminder, paseo, call: sendCount, options, text });
+    },
+    queue: {
+      withdraw: async (messageId) => {
+        withdrawals.push(messageId);
+        if (withdrawImpl) return withdrawImpl(messageId, withdrawals.length);
+        return { withdrawn: true };
+      },
+    },
+  };
+  const paseo = { agents: { ref: (agentId) => ({ ...handle, id: agentId }) }, id: "paseo-default" };
+  const currentSettings = settingsRef ?? { value: settings() };
+  reminder = createHostLoadReminder({
+    service: { getSnapshot: async () => snapshotValue },
+    getSettings: () => currentSettings.value,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    cooldownMs: 60_000,
+    maxPerSession: 3,
+    fingerprintTtlMs: 600_000,
+    withdrawBackoffMs: 1000,
+    log: (line) => logs.log.push(line),
+    logError: (line) => logs.logError.push(line),
+  });
+  return { clock, sends, withdrawals, logs, reminder, paseo, currentSettings };
+}
+
+test("R115 P6 (M-02): reminder-woken empty turn suppresses repeated wakes while external totals drift [1,3,3]→[1,4,3]→[1,4,5]", async () => {
+  const own = { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 };
+  const totals = (home, company) => snapshot({ "srv-laptop": 1, "srv-home": home, "srv-company": company }, own);
+  const initial = totals(3, 3);
+  assert.equal(initial.hasSlack, true);
+  assert.equal(initial.controllerRunningSignature, "srv-laptop:own1");
+  const h = setup({ snapshot: initial });
+  await completeTurn(h);
+  assert.equal(h.calls.length, 1, "first real completed turn sends the reminder");
+  // The controller is woken by that reminder and ends empty: own running signature is unchanged.
+  h.reminder.onTurnStarted("ctrl-1", h.paseo);
+  assert.equal(h.clock.pending(), 0, "starting the reminder-woken turn cancels the cooldown retry timer");
+  h.reminder.onVerified("ctrl-1", h.paseo);
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush();
+  assert.equal(h.calls.length, 1, "empty reminder-woken turn does not send again");
+  assert.ok(h.logs.log.some((line) => line.includes("suppressed")), "empty-ending suppression was entered");
+  assert.equal(h.clock.pending(), 0, "suppressed state arms no further retry timers");
+  // External controllers keep changing total counts; own sub-session signature is unchanged.
+  h.setSnapshot(totals(4, 3));
+  h.clock.advance(600_000);
+  await flush();
+  assert.equal(h.calls.length, 1, "[1,4,3] external drift must not wake the pure-waiting controller");
+  h.setSnapshot(totals(4, 5));
+  h.clock.advance(600_000);
+  await flush();
+  assert.equal(h.calls.length, 1, "[1,4,5] external drift must not wake the pure-waiting controller");
+  // A new real (non-reminder) completed controller turn lifts suppression and may remind again.
+  await completeTurn(h);
+  assert.equal(h.calls.length, 2, "normal user/child-callback turn clears suppression after cooldown/TTL");
+  h.reminder.dispose();
+});
+
+test("R115 P6 (M-02): own sub-session set change lifts suppression without waiting for a user turn", async () => {
+  const own1 = { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 };
+  const own2 = { "srv-laptop": 2, "srv-home": 0, "srv-company": 0 };
+  const h = setup({ snapshot: snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }, own1) });
+  await completeTurn(h);
+  h.reminder.onTurnStarted("ctrl-1", h.paseo);
+  h.reminder.onVerified("ctrl-1", h.paseo);
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush();
+  assert.equal(h.calls.length, 1);
+  assert.ok(h.logs.log.some((line) => line.includes("suppressed")));
+  // A new child was dispatched by this controller (own signature changed) and its next normal turn
+  // completes still with relative slack: suppression was already lifted by the normal turn and the
+  // changed own signature produces a new fact.
+  h.clock.advance(600_000);
+  await flush();
+  h.setSnapshot(snapshot({ "srv-laptop": 2, "srv-home": 3, "srv-company": 3 }, own2));
+  await completeTurn(h);
+  assert.equal(h.calls.length, 2);
+  assert.match(h.calls[1].text, /srv-laptop|公司-笔记本/);
+  h.reminder.dispose();
+});
+
+test("R115 P2 (M-03): a newer completed turn arriving while an old evaluation is in flight is re-evaluated, not dropped", async () => {
+  let resolveScan;
+  const deferred = { promise: new Promise((resolve) => { resolveScan = resolve; }) };
+  const h = setup({ deferred });
+  h.reminder.onTurnStarted("ctrl-1", h.paseo);
+  h.reminder.onVerified("ctrl-1", h.paseo);
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush();
+  assert.equal(h.snapshotCalls.length, 1, "T1 evaluation is hanging in its fresh scan");
+  assert.equal(h.calls.length, 0);
+  // T2 is a complete controller turn while T1's scan is still pending.
+  h.reminder.onTurnStarted("ctrl-1", h.paseo);
+  h.reminder.onVerified("ctrl-1", h.paseo);
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush();
+  assert.equal(h.snapshotCalls.length, 1, "T2 evaluation request was deferred behind in-flight T1");
+  resolveScan(IMBALANCED);
+  await flush(30);
+  assert.equal(h.snapshotCalls.length, 2, "T1 finishing re-scheduled evaluation with the latest generation");
+  assert.equal(h.calls.length, 1, "the newer completed turn's reminder is delivered, never swallowed by T1");
+  assert.deepEqual(h.snapshotCalls[1].opts, { controllerAgentId: "ctrl-1", fresh: true });
+  h.reminder.dispose();
+});
+
+test("R115 P3a (M-04): any turn start during send triggers withdraw with the captured handle and a true withdraw is logged as withdrawn, not sent", async () => {
+  const snap = snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }, { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 });
+  const h = makeDefaultHandleReminder({
+    snapshotValue: snap,
+    onSend: ({ reminder, paseo }) => {
+      // Native child-completion wake lands while handle.send is in flight.
+      reminder.onTurnStarted("ctrl-1", paseo);
+    },
+  });
+  h.reminder.onTurnStarted("ctrl-1", h.paseo);
+  h.reminder.onVerified("ctrl-1", h.paseo);
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush(20);
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.withdrawals.length, 1, "withdraw called even though controller is running now");
+  assert.equal(h.withdrawals[0], h.sends[0].options.messageId);
+  assert.equal(h.sends[0].options.activeTurnBehavior, "queue");
+  assert.ok(h.logs.log.some((line) => line.includes("withdrawn")));
+  assert.equal(h.logs.log.some((line) => line.includes(" sent ")), false, "must not report sent after successful withdrawal");
+  assert.equal(h.logs.logError.length, 0, "successful withdrawal is info/debug, not warn");
+  h.reminder.dispose();
+});
+
+test("R115 P3a (M-04): untrack, dispose and settings-off during send also trigger withdraw via the captured handle", async () => {
+  const snap = snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }, { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 });
+  for (const trigger of ["untrack", "dispose", "settings"]) {
+    let clockRef;
+    const h = makeDefaultHandleReminder({
+      snapshotValue: snap,
+      onSend: ({ reminder }) => {
+        if (trigger === "untrack") reminder.untrack("ctrl-1");
+        else if (trigger === "dispose") reminder.dispose();
+        else {
+          h.currentSettings.value = settings({ enabled: false });
+          reminder.settingsChanged();
+        }
+      },
+    });
+    clockRef = h.clock;
+    h.reminder.onTurnStarted("ctrl-1", h.paseo);
+    h.reminder.onVerified("ctrl-1", h.paseo);
+    h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+    await flush();
+    clockRef.advance(0);
+    await flush(20);
+    assert.equal(h.sends.length, 1, trigger);
+    assert.equal(h.withdrawals.length, 1, `${trigger} during send must call withdraw`);
+    assert.equal(h.withdrawals[0], h.sends[0].options.messageId, trigger);
+    assert.equal(h.logs.log.some((line) => line.includes(" sent ")), false, trigger);
+    if (trigger === "settings") {
+      assert.ok(h.logs.log.some((line) => line.includes("withdrawn")), "settings-off withdrawal reports withdrawn");
+      assert.equal(clockRef.pending(), 0, "disabled settings never re-arm a reminder timer");
+    }
+    h.reminder.dispose();
+  }
+});
+
+test("R115 P3b (M-04): withdraw returning withdrawn:false or throwing is marked withdraw_failed, logged as sanitized warn, never sent", async () => {
+  const snap = snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }, { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 });
+  for (const mode of ["false", "throw"]) {
+    const h = makeDefaultHandleReminder({
+      snapshotValue: snap,
+      onSend: ({ reminder, paseo }) => reminder.onTurnStarted("ctrl-1", paseo),
+      withdrawImpl:
+        mode === "false"
+          ? async () => ({ withdrawn: false, reason: "already_dispatching at C:\\Users\\alice\\private\\token.txt alice@example.com" })
+          : async () => {
+              throw new Error("withdraw pipe failed at C:\\Users\\bob\\secret\\pipe.txt bob@example.com");
+            },
+    });
+    h.reminder.onTurnStarted("ctrl-1", h.paseo);
+    h.reminder.onVerified("ctrl-1", h.paseo);
+    h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+    await flush();
+    h.clock.advance(0);
+    await flush(20);
+    assert.equal(h.withdrawals.length, 1, mode);
+    assert.equal(h.logs.log.some((line) => line.includes(" sent ")), false, `${mode}: never reports sent`);
+    assert.equal(h.logs.logError.length, 1, `${mode}: exactly one warn`);
+    assert.match(h.logs.logError[0], /withdraw failed/, mode);
+    assert.doesNotMatch(h.logs.logError[0], /alice|bob|private|secret|token\.txt|pipe\.txt|example\.com/, `${mode}: warn is sanitized`);
+    h.reminder.dispose();
+  }
+});
+
+test("R115 P3c (M-05): a withdrawn reminder never consumes fingerprint TTL or real-send quota; same fact can remind on the next turn", async () => {
+  const snap = snapshot({ "srv-laptop": 1, "srv-home": 3, "srv-company": 3 }, { "srv-laptop": 1, "srv-home": 0, "srv-company": 0 });
+  const h = makeDefaultHandleReminder({
+    snapshotValue: snap,
+    onSend: ({ reminder, paseo, call }) => {
+      if (call === 1) reminder.onTurnStarted("ctrl-1", paseo); // native wake races the first send only
+    },
+  });
+  h.reminder.onTurnStarted("ctrl-1", h.paseo);
+  h.reminder.onVerified("ctrl-1", h.paseo);
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush(20);
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.withdrawals.length, 1);
+  assert.ok(h.logs.log.some((line) => line.includes("withdrawn")));
+  assert.equal(h.logs.log.some((line) => line.includes(" sent ")), false);
+  // End that raced native turn normally at the SAME timestamp and with the SAME fact. If the
+  // withdrawn attempt had written fingerprint/attempt/cooldown state, this would be suppressed.
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush(20);
+  assert.equal(h.sends.length, 2, "same fact on the next real turn is sent normally");
+  assert.equal(h.withdrawals.length, 1, "the clean second send needs no withdrawal");
+  assert.ok(h.logs.log.some((line) => line.includes(" sent ")));
+  assert.equal(h.logs.logError.length, 0);
+  // The delivered second send now DOES occupy the real reminder quota/fingerprint.
+  h.reminder.onTurnStarted("ctrl-1", h.paseo);
+  h.reminder.onVerified("ctrl-1", h.paseo);
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush(20);
+  assert.equal(h.sends.length, 2, "after a real sent reminder the same fact is deduped");
+  h.reminder.dispose();
+});
+
+test("R115 P5 (M-07): default sender hard-caps a 20-host long-label reminder at <=400 chars while keeping core instructions", async () => {
+  const longLabel = (i) => `节点${String(i).padStart(2, "0")}`.padEnd(80, "长");
+  const counts = Array.from({ length: 20 }, (_, i) => (i < 5 ? 0 : i < 7 ? 1 : i < 10 ? 2 : 3));
+  const hosts = counts.map((n, i) => ({
+    label: longLabel(i),
+    serverId: `srv-${i}`,
+    online: true,
+    reachable: true,
+    status: "ok",
+    runningCount: n,
+    idleCount: 0,
+    totalRunningCount: n,
+    controllerRunningCount: i === 19 ? 1 : 0,
+    truncated: false,
+  }));
+  const toTarget = (h) => ({ label: h.label, serverId: h.serverId, runningCount: h.runningCount });
+  const wide = {
+    generatedAt: "2026-12-26T00:00:00.000Z",
+    source: "live",
+    onlineRegisteredCount: 20,
+    reachableRegisteredCount: 20,
+    completeRegisteredCount: 20,
+    hosts,
+    recommendedTargets: hosts.filter((h) => h.runningCount === 0).map(toTarget),
+    idleTargets: hosts.filter((h) => h.runningCount === 0).map(toTarget),
+    lowLoadTargets: hosts.filter((h) => h.runningCount <= 1).map(toTarget),
+    canAcceptTargets: hosts.filter((h) => h.runningCount <= 1).map(toTarget),
+    hasSlack: true,
+    loadGap: 3,
+    controllerRunningSignature: "srv-19:own1",
+    imbalanced: true,
+    imbalanceKind: "idle_vs_busy",
+    warnings: [],
+  };
+  const h = makeDefaultHandleReminder({ snapshotValue: wide });
+  h.reminder.onTurnStarted("ctrl-1", h.paseo);
+  h.reminder.onVerified("ctrl-1", h.paseo);
+  h.reminder.onTurnEnded("ctrl-1", h.paseo, { outcomeKind: "completed", held: false });
+  await flush();
+  h.clock.advance(0);
+  await flush(20);
+  assert.equal(h.sends.length, 1);
+  const text = h.sends[0].text;
+  assert.ok(text.length <= 400, `defaultSend text length=${text.length}`);
+  assert.match(text, /【可承接主机提醒】/);
+  assert.match(text, /推荐立即派给：/);
+  assert.match(text, /低负载可承接：/);
+  assert.match(text, /等5台/);
+  assert.match(text, /等7台/);
+  assert.match(text, /立即派出/);
+  assert.match(text, /勿让任务空等、主机空转/);
+  h.reminder.dispose();
 });
