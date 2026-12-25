@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 派单 240-H-r4 / R98：终审共享私有文本脱敏母版同步（2026-12-25，随 v0.7.10 正式发布）
+
+- **R98 权威母版与向量**：R115 获家-pc `240-CHO-lb2 r4` 跨机终核 0/0/0/0 正式放行并以 ff-only 合入 `dev` 后，经母仓 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 仅同步本仓；`shared/private-text-redaction.ts` 对齐经 240-H2 独立终审与 R90 原子晋升的 R98 终审权威母版 **`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`**（`28e5cc78…`，190,312 B）；`tests/fixtures/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）。`sync-gates --check --repos cross-host-orchestrator` PASS：1 repo aligned。
+- **现时态与边界**：当前共享脱敏母版由历史 R76 `8d87cd82…` / 140,098 B 更新为上述 R98 190,312 B；本仓实际仅共享运行时模块变更（+1140/-127），R115 跨主机负载均衡的 `server/host-load*.ts`、提示词、通知投递及既有测试零改动，隐私默认零放宽。全量零绕过 release 实测另见交付回执。**旧期望适配**：``tests/cho01-redaction-adoption.test.mjs`` 的 ``:148`` 与 ``:453`` 两处旧字面期望，仅移除紧随路径分号续接的 ``commit or stash them before archiving`` 保留要求；两处完整保留 ``worktree has uncommitted changes`` 核心原因、``PATH_PLACEHOLDER`` 断言及全部隐私零泄露断言，独立非邻近路径理由保真断言（如 ``:161``、``:393``、``:422``）原样保留。
+
 ### 派单 240-CHO-lb-r3c（R115 r3c 最终唯一阻塞残留清零）：补全 `not_found` 公开撤回枚举，并以保守送达守卫覆盖未知 false/撤回抛错防二次误唤醒（基于 `6df013d` 追加新提交不 amend；同一分支 `fix/r115-host-load-balance`；不改 `main`/`dev`/tag、不改版本保持 `0.7.9`、不安装或重载线上插件）
 
 - **R-01 公开枚举补全（`server/host-load-reminder.ts`）**：核实 `@getpaseo/server@0.22.4` 公开行为——我方 `queue` 提醒被宿主接受并从队列消费移除后，`queue.withdraw(messageId)` 可能返回 `{withdrawn:false, reason:"not_found"}`，与 `already_dispatching` 同属已送达派发语义。`defaultSend` 现将二者统一：若 `!disposed`、`current===stateAtSend`、`tracked`、设置仍适用（状态存活）则返回 `outcome:"already_dispatched"`；`evaluate` 按真实送达写 `fingerprintSentAt`、递增 `attemptCount`、更新 `lastAttemptAt`/`signatureAtReminder`、记 `sent ... via=already_dispatched`，不增 `failureCount`、零 `withdraw failed` warn、不排 120s 冷却重发，并复用 `sendTurnTracker`/`bindReminderTurn` 衔接 M-02：仍 running 绑定 `currentTurnWasReminder=true`；返回前已空结束则清误排 timer/`pendingReevaluate` 并以 fresh 当前签名对比发送时签名，相等立即 `suppressedOwnSignature`。生命周期终止/停用场景下这两个 reason 仍归 `withdraw_failed` 留痕。

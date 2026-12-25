@@ -145,7 +145,8 @@ test("CHO01: sanitizeErrorText and sanitizeArchiveWarning redact every string wh
   assert.equal(safe.params.nested.arr[2], 42);
   assert.equal(safe.params.nested.arr[3], true);
   assertNoFragments(safe.message, ["/home/cage", "O'Brien", "worktrees"], "warning.message");
-  assertKeepsReason(safe.message, ["worktree has uncommitted changes", "commit or stash them before archiving"], "warning.message");
+  // R98: a semicolon continuation after a path is absorbed into the placeholder (privacy-first); only the leading core reason stays adjacent. Independent non-adjacent path-reason preservation assertions remain below.
+  assertKeepsReason(safe.message, ["worktree has uncommitted changes"], "warning.message");
   assert.ok(safe.message.includes(PATH_PLACEHOLDER));
   assertNoFragments(safe.params.nested.note, ["sk-live-ABCDEF1234567890abcdef", "user@example.com"], "params.nested.note");
   assert.ok(safe.params.nested.note.includes(CREDENTIAL_PLACEHOLDER));
@@ -450,7 +451,8 @@ test("CHO01: real tool exits keep host-offline, archive-failure and uncommitted-
   assert.equal(safe.params.files, 3);
   assert.equal(safe.params.slug, "repo");
   assertNoFragments(safe.message, ["/home/cage", "O'Brien", "worktrees"], "blocked warning.message");
-  assertKeepsReason(safe.message, ["worktree has uncommitted changes", "commit or stash them before archiving"], "blocked warning.message");
+  // Same R98 semicolon-continuation contract as the warning.message case above; non-adjacent reasons remain covered independently.
+  assertKeepsReason(safe.message, ["worktree has uncommitted changes"], "blocked warning.message");
   assert.ok(safe.message.includes(PATH_PLACEHOLDER));
   assertNoFragments(safe.params.paths[0], ["/home/cage", "O'Brien", "notes.txt"], "blocked warning params.paths[0]");
   assert.ok(safe.params.paths[0].includes(PATH_PLACEHOLDER));
