@@ -8,6 +8,9 @@ import { buildCrossHostPrompt, shouldInjectCrossHostOrchestrator } from "./share
 import { createListTargetProjectsTool } from "./server/target-projects-tool.ts";
 import { createArchiveRemoteAgentTool, createArchiveRemoteWorkspaceTool } from "./server/remote-archive-tools.ts";
 import { createNotificationDelivery } from "./server/notification-delivery.ts";
+import { createHostLoadService } from "./server/host-load.ts";
+import { createListHostLoadTool } from "./server/host-load-tool.ts";
+import { createHostLoadReminder } from "./server/host-load-reminder.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -25,6 +28,17 @@ export default function contribute(server: PluginServerContext) {
   const listTargetProjectsTool = createListTargetProjectsTool({
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
   });
+  // R115: program-level real-time cross-host load sensing. The service only reads the saved
+  // ready settings; the tool always queries fresh, and the reminder only ever queues a short
+  // non-interrupting follow-up after a normally completed controller turn.
+  const hostLoadService = createHostLoadService({
+    getSettings: () => (state.status === "ready" ? state.values : null),
+  });
+  const listHostLoadTool = createListHostLoadTool({ service: hostLoadService });
+  const hostLoadReminder = createHostLoadReminder({
+    service: hostLoadService,
+    getSettings: () => (state.status === "ready" ? state.values : null),
+  });
 
   // Dispatch 106-B: native cross-host soft archive through the public SDK; no settings needed.
   const archiveRemoteAgentTool = createArchiveRemoteAgentTool();
@@ -36,11 +50,13 @@ export default function contribute(server: PluginServerContext) {
     // Loading/invalid never falls back to schema defaults ("enabled, 120s"); registration,
     // running and attach still happen through the lifecycle hooks below.
     getSettings: () => (state.status === "ready" ? state.values : null),
+    loadReminder: hostLoadReminder,
   });
 
   const unsubscribe = settings.subscribe((next) => {
     seenSubscribeUpdate = true;
     updateState(next);
+    hostLoadService.invalidate();
     // CH-L2 (C6): saved settings apply immediately — recompute pending force deadlines / flush
     // already-due deliveries instead of waiting for the next queue/timeline event.
     if (next.status === "ready") {
@@ -78,14 +94,16 @@ export default function contribute(server: PluginServerContext) {
     const disabled = new Set(request.capabilities?.disabledTools ?? []);
     const toolsEnabled = request.capabilities?.tools ?? true;
     const canAttachListTool = toolsEnabled && !disabled.has(listTargetProjectsTool.name);
+    const canAttachHostLoadTool = toolsEnabled && !disabled.has(listHostLoadTool.name);
     const canAttachArchiveAgentTool = toolsEnabled && !disabled.has(archiveRemoteAgentTool.name);
     const canAttachArchiveWorkspaceTool = toolsEnabled && !disabled.has(archiveRemoteWorkspaceTool.name);
     const canAppendPrompt = request.capabilities?.appendSystemPrompt ?? true;
     // The core rules are the point of this plugin, so they stay attached even without the tool; the
     // rendered rules then avoid pointing at any plugin tool call this open cannot make.
-    if (!canAttachListTool && !canAttachArchiveAgentTool && !canAttachArchiveWorkspaceTool && !canAppendPrompt) return;
+    if (!canAttachListTool && !canAttachHostLoadTool && !canAttachArchiveAgentTool && !canAttachArchiveWorkspaceTool && !canAppendPrompt) return;
     const attachedTools = [
       ...(canAttachListTool ? [listTargetProjectsTool] : []),
+      ...(canAttachHostLoadTool ? [listHostLoadTool] : []),
       ...(canAttachArchiveAgentTool ? [archiveRemoteAgentTool] : []),
       ...(canAttachArchiveWorkspaceTool ? [archiveRemoteWorkspaceTool] : []),
     ];
@@ -112,5 +130,7 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     removeHook();
     notificationDelivery.dispose();
+    hostLoadReminder.dispose();
+    hostLoadService.invalidate();
   };
 }

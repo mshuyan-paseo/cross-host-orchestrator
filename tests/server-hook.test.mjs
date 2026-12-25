@@ -238,9 +238,9 @@ test("server hook injects appendSystemPrompt and list_target_projects tool toget
   const result = await hook.handler({ request }, { paseo: {} });
   assert.deepEqual(result.appendSystemPrompt.slice(0, 1), ["existing instruction"]);
   assert.match(result.appendSystemPrompt[1], /角色与边界/);
-  // Dispatch 106-B: the open attaches all three plugin tools by default.
-  assert.equal(result.tools.length, 3);
-  assert.deepEqual(result.tools.map((t) => t.name), ["list_target_projects", "archive_remote_agent", "archive_remote_workspace"]);
+  // Dispatch 106-B + R115: the open attaches all four plugin tools by default.
+  assert.equal(result.tools.length, 4);
+  assert.deepEqual(result.tools.map((t) => t.name), ["list_target_projects", "list_host_load", "archive_remote_agent", "archive_remote_workspace"]);
   for (const tool of result.tools) assert.equal(typeof tool.execute, "function");
 });
 
@@ -256,8 +256,9 @@ test("server hook safely merges when request.tools is undefined", async () => {
   };
   assert.equal(request.tools, undefined);
   const result = await hook.handler({ request }, { paseo: {} });
-  assert.equal(result.tools.length, 3);
+  assert.equal(result.tools.length, 4);
   assert.equal(result.tools[0].name, "list_target_projects");
+  assert.equal(result.tools[1].name, "list_host_load");
   assert.ok(result.appendSystemPrompt.length > 0);
 });
 
@@ -274,9 +275,9 @@ test("server hook preserves pre-existing tools", async () => {
     tools: [existingTool],
   };
   const result = await hook.handler({ request }, { paseo: {} });
-  assert.equal(result.tools.length, 4);
+  assert.equal(result.tools.length, 5);
   assert.equal(result.tools[0], existingTool);
-  assert.deepEqual(result.tools.slice(1).map((t) => t.name), ["list_target_projects", "archive_remote_agent", "archive_remote_workspace"]);
+  assert.deepEqual(result.tools.slice(1).map((t) => t.name), ["list_target_projects", "list_host_load", "archive_remote_agent", "archive_remote_workspace"]);
 });
 
 test("background and worker sessions get no tools injected", async () => {
@@ -490,8 +491,8 @@ test("W5: disabledTools blocks list_target_projects and its prompt guidance", as
     { paseo: {} },
   );
   assert.ok(result);
-  // Dispatch 106-B: disabling one tool leaves the other two attached and guided.
-  assert.deepEqual(result.tools.map((t) => t.name), ["archive_remote_agent", "archive_remote_workspace"]);
+  // Dispatch 106-B + R115: disabling one tool leaves the other three attached.
+  assert.deepEqual(result.tools.map((t) => t.name), ["list_host_load", "archive_remote_agent", "archive_remote_workspace"]);
   assert.doesNotMatch(result.appendSystemPrompt[1], /list_target_projects/);
   assert.match(result.appendSystemPrompt[1], /archive_remote_agent/);
   assert.match(result.appendSystemPrompt[1], /archive_remote_workspace/);
@@ -507,8 +508,8 @@ test("W5: appendSystemPrompt=false attaches the tool without appending instructi
     { paseo: {} },
   );
   assert.ok(result);
-  assert.equal(result.tools.length, 3);
-  assert.deepEqual(result.tools.map((t) => t.name), ["list_target_projects", "archive_remote_agent", "archive_remote_workspace"]);
+  assert.equal(result.tools.length, 4);
+  assert.deepEqual(result.tools.map((t) => t.name), ["list_target_projects", "list_host_load", "archive_remote_agent", "archive_remote_workspace"]);
   assert.deepEqual(result.appendSystemPrompt, ["existing instruction"]);
 });
 
@@ -520,8 +521,8 @@ test("W5: the full default capabilities attach the tool and the complete rules",
     { request: openCapabilityRequest({ tools: true, disabledTools: [], appendSystemPrompt: true }) },
     { paseo: {} },
   );
-  assert.equal(result.tools.length, 3);
-  assert.deepEqual(result.tools.map((t) => t.name), ["list_target_projects", "archive_remote_agent", "archive_remote_workspace"]);
+  assert.equal(result.tools.length, 4);
+  assert.deepEqual(result.tools.map((t) => t.name), ["list_target_projects", "list_host_load", "archive_remote_agent", "archive_remote_workspace"]);
   assert.match(result.appendSystemPrompt[1], /必须先调用本插件提供的 `list_target_projects`/);
   assert.match(result.appendSystemPrompt[1], /recommendedFallback/);
   assert.match(result.appendSystemPrompt[1], /archive_remote_agent/);
@@ -629,7 +630,7 @@ test("W5: disabledTools blocks each remote archive tool independently", async ()
     { request: openCapabilityRequest({ tools: true, disabledTools: ["archive_remote_agent"], appendSystemPrompt: true }) },
     { paseo: {} },
   );
-  assert.deepEqual(withoutAgent.tools.map((t) => t.name), ["list_target_projects", "archive_remote_workspace"]);
+  assert.deepEqual(withoutAgent.tools.map((t) => t.name), ["list_target_projects", "list_host_load", "archive_remote_workspace"]);
   assert.doesNotMatch(withoutAgent.appendSystemPrompt[1], /archive_remote_agent/);
   assert.match(withoutAgent.appendSystemPrompt[1], /archive_remote_workspace/);
 
@@ -637,17 +638,17 @@ test("W5: disabledTools blocks each remote archive tool independently", async ()
     { request: openCapabilityRequest({ tools: true, disabledTools: ["archive_remote_workspace"], appendSystemPrompt: true }) },
     { paseo: {} },
   );
-  assert.deepEqual(withoutWorkspace.tools.map((t) => t.name), ["list_target_projects", "archive_remote_agent"]);
+  assert.deepEqual(withoutWorkspace.tools.map((t) => t.name), ["list_target_projects", "list_host_load", "archive_remote_agent"]);
   assert.doesNotMatch(withoutWorkspace.appendSystemPrompt[1], /archive_remote_workspace/);
   assert.match(withoutWorkspace.appendSystemPrompt[1], /archive_remote_agent/);
 });
 
-test("W5: all three plugin tools disabled attaches none and the prompt names none", async () => {
+test("W5: all four plugin tools disabled attaches none and the prompt names none", async () => {
   const { server, hooks } = createMockServer();
   contribute(server);
   const hook = hooks.find((h) => h.name === "agent.open.before");
   const result = await hook.handler(
-    { request: openCapabilityRequest({ tools: true, disabledTools: ["list_target_projects", "archive_remote_agent", "archive_remote_workspace"], appendSystemPrompt: true }) },
+    { request: openCapabilityRequest({ tools: true, disabledTools: ["list_target_projects", "list_host_load", "archive_remote_agent", "archive_remote_workspace"], appendSystemPrompt: true }) },
     { paseo: {} },
   );
   assert.ok(result, "the core rules stay attached even without any tool");
@@ -656,4 +657,27 @@ test("W5: all three plugin tools disabled attaches none and the prompt names non
   assert.doesNotMatch(result.appendSystemPrompt[1], /archive_remote_agent/);
   assert.doesNotMatch(result.appendSystemPrompt[1], /archive_remote_workspace/);
   assert.match(result.appendSystemPrompt[1], /角色与边界/);
+});
+
+test("R115: list_host_load is gated independently by provider tool policy", async () => {
+  const { server, hooks } = createMockServer();
+  contribute(server);
+  const hook = hooks.find((h) => h.name === "agent.open.before");
+  const withoutLoad = await hook.handler(
+    { request: openCapabilityRequest({ tools: true, disabledTools: ["list_host_load"], appendSystemPrompt: true }) },
+    { paseo: {} },
+  );
+  assert.deepEqual(withoutLoad.tools.map((t) => t.name), ["list_target_projects", "archive_remote_agent", "archive_remote_workspace"]);
+  assert.doesNotMatch(withoutLoad.appendSystemPrompt[1], /list_host_load/, "the shared prompt never names the new tool");
+  assert.match(withoutLoad.appendSystemPrompt[1], /list_target_projects/);
+
+  const withLoad = await hook.handler(
+    { request: openCapabilityRequest({ tools: true, disabledTools: [], appendSystemPrompt: false }) },
+    { paseo: {} },
+  );
+  const loadTool = withLoad.tools.find((t) => t.name === "list_host_load");
+  assert.ok(loadTool, "tools-enabled root sessions receive list_host_load");
+  assert.equal(typeof loadTool.execute, "function");
+  assert.equal(loadTool.input.safeParse({}).success, true);
+  assert.equal(loadTool.input.safeParse({ serverId: "srv-x" }).success, false);
 });

@@ -1,0 +1,247 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createNotificationDelivery } from "../server/notification-delivery.ts";
+import { createHostLoadReminder } from "../server/host-load-reminder.ts";
+
+const flush = async (rounds = 12) => {
+  for (let i = 0; i < rounds; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+function createClock() {
+  let current = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => current,
+    setTimer: (callback, ms) => {
+      const id = nextId++;
+      timers.set(id, { callback, at: current + Math.max(0, ms) });
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+    advance: (ms) => {
+      const target = current + ms;
+      for (;;) {
+        let earliest = null;
+        for (const [id, timer] of timers) {
+          if (timer.at <= target && (earliest === null || timer.at < earliest.at)) earliest = { id, ...timer };
+        }
+        if (!earliest) break;
+        current = earliest.at;
+        timers.delete(earliest.id);
+        earliest.callback();
+      }
+      current = target;
+    },
+    pending: () => timers.size,
+  };
+}
+
+function target(label, serverId) {
+  return { label, serverId, os: "windows", hostname: "", dshPermissionNote: "", fallbackProjectDir: "" };
+}
+
+const SETTINGS = {
+  enabled: true,
+  targetHosts: [target("公司-笔记本", "srv-laptop"), target("家-pc", "srv-home"), target("公司-pc", "srv-company")],
+  pathMappings: [],
+  notificationDeliveryEnabled: false,
+  notificationForceWaitSeconds: 120,
+};
+
+function hostEntry(label, serverId, running, controllerRunning = running) {
+  return {
+    label,
+    serverId,
+    online: true,
+    reachable: true,
+    status: "ok",
+    runningCount: running,
+    idleCount: 0,
+    totalRunningCount: running,
+    controllerRunningCount: controllerRunning,
+  };
+}
+
+function makeSnapshot(counts) {
+  const hosts = Object.entries(counts)
+    .map(([serverId, running]) => hostEntry(serverId, serverId, running))
+    .sort((a, b) => a.runningCount - b.runningCount);
+  const values = hosts.map((h) => h.runningCount);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const idle = hosts.some((h) => h.runningCount === 0);
+  const imbalanced = hosts.length >= 2 && max >= 2 && max - min >= 2;
+  return {
+    generatedAt: "2026-12-26T00:00:00.000Z",
+    source: "live",
+    onlineRegisteredCount: hosts.length,
+    reachableRegisteredCount: hosts.length,
+    hosts,
+    recommendedTargets: hosts.filter((h) => h.runningCount === min).map((h) => ({ label: h.label, serverId: h.serverId, runningCount: h.runningCount })),
+    imbalanced,
+    imbalanceKind: idle && hosts.some((h) => h.runningCount >= 2) ? "idle_vs_busy" : imbalanced ? "load_spread" : null,
+    warnings: [],
+  };
+}
+
+function createMockAgent(agentId, options = {}) {
+  let status = "idle";
+  const labels = options.labels ?? {};
+  const queueListeners = new Set();
+  const timelineListeners = new Set();
+  const sends = [];
+  const withdrawals = [];
+  const handle = {
+    id: agentId,
+    get status() {
+      return status;
+    },
+    current: () => ({ id: agentId, status, labels }),
+    refresh: async () => ({ agent: { id: agentId, status, labels } }),
+    queue: {
+      subscribe: (listener) => {
+        queueListeners.add(listener);
+        return () => queueListeners.delete(listener);
+      },
+      list: async () => ({ held: false, items: [] }),
+      promote: async () => ({ promoted: true }),
+      withdraw: async (messageId) => {
+        withdrawals.push(messageId);
+        return { withdrawn: true };
+      },
+    },
+    timeline: {
+      subscribe: (handler) => {
+        const unsubscribe = () => timelineListeners.delete(handler);
+        unsubscribe.ready = Promise.resolve();
+        timelineListeners.add(handler);
+        return unsubscribe;
+      },
+    },
+    send: async (text, sendOptions) => {
+      sends.push({ text, options: sendOptions });
+      if (options.onSend) options.onSend();
+    },
+  };
+  return {
+    handle,
+    sends,
+    withdrawals,
+    setStatus: (next) => {
+      status = next;
+    },
+  };
+}
+
+async function scenario({ snapshot, cancelled = false, labels = {} }) {
+  const clock = createClock();
+  const hooks = [];
+  const agentId = "ctrl-integration";
+  const mock = createMockAgent(agentId, { labels });
+  const paseo = { agents: { ref: (id) => mock.handle } };
+  const service = {
+    getSnapshot: async () => snapshot,
+  };
+  const reminder = createHostLoadReminder({
+    service,
+    getSettings: () => SETTINGS,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    cooldownMs: 60_000,
+    maxPerSession: 3,
+    fingerprintTtlMs: 600_000,
+  });
+  const delivery = createNotificationDelivery({
+    addHook: (name, handler) => {
+      hooks.push({ name, handler });
+      return () => {
+        const index = hooks.findIndex((h) => h.name === name && h.handler === handler);
+        if (index !== -1) hooks.splice(index, 1);
+      };
+    },
+    getSettings: () => SETTINGS,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    loadReminder: reminder,
+    log: () => {},
+    logError: () => {},
+  });
+  const fire = async (name, payload) => {
+    for (const hook of hooks.filter((h) => h.name === name)) await hook.handler(payload, { paseo });
+  };
+  mock.setStatus("running");
+  await fire("agent.turn.before", { agent: { id: agentId, background: false, parentAgentId: null }, turnId: "t-1" });
+  await flush();
+  mock.setStatus("idle");
+  await fire("agent.turn.after", {
+    agent: { id: agentId },
+    turnId: "t-1",
+    outcome: cancelled ? { kind: "canceled", reason: "user" } : { kind: "completed" },
+  });
+  await flush();
+  clock.advance(0);
+  await flush();
+  return { clock, mock, reminder, delivery, paseo };
+}
+
+test("R115 integration: notification-delivery turn-end chain wakes an idle verified controller once with a queue reminder", async () => {
+  const { mock, clock, reminder, delivery } = await scenario({ snapshot: makeSnapshot({ "srv-laptop": 0, "srv-home": 2, "srv-company": 3 }) });
+  try {
+    assert.equal(mock.sends.length, 1);
+    const { text, options } = mock.sends[0];
+    assert.match(text, /^\[跨主机实时负载\]/);
+    assert.match(text, /srv-laptop: 0在跑\(空闲\)/);
+    assert.match(text, /srv-company: 3在跑/);
+    assert.match(text, /空闲主机/);
+    assert.equal(options.activeTurnBehavior, "queue", "only the non-replacing, non-interrupting queue behavior is used");
+    assert.equal(typeof options.messageId, "string");
+    assert.ok(options.messageId.length > 0);
+    assert.equal(mock.withdrawals.length, 0, "the reminder's own wake turn consumed the message");
+    // The reminder's own wake turn has not ended in this scenario, so the cooldown retry timer must
+    // not exist and no second send can happen while the controller is already awake.
+    clock.advance(60_000);
+    await flush();
+    assert.equal(mock.sends.length, 1);
+  } finally {
+    delivery.dispose();
+    reminder.dispose();
+  }
+});
+
+test("R115 integration: all hosts idle at turn end never sends or wakes", async () => {
+  const { mock, reminder, delivery } = await scenario({ snapshot: makeSnapshot({ "srv-laptop": 0, "srv-home": 0, "srv-company": 0 }) });
+  try {
+    assert.equal(mock.sends.length, 0);
+  } finally {
+    delivery.dispose();
+    reminder.dispose();
+  }
+});
+
+test("R115 integration: a canceled controller turn never sends even when hosts are skewed", async () => {
+  const { mock, reminder, delivery } = await scenario({ snapshot: makeSnapshot({ "srv-laptop": 0, "srv-home": 2, "srv-company": 3 }), cancelled: true });
+  try {
+    assert.equal(mock.sends.length, 0);
+  } finally {
+    delivery.dispose();
+    reminder.dispose();
+  }
+});
+
+test("R115 integration: a worker/sub-session verified by labels is untracked and never reminded", async () => {
+  const { mock, reminder, delivery } = await scenario({
+    snapshot: makeSnapshot({ "srv-laptop": 0, "srv-home": 2, "srv-company": 3 }),
+    labels: { "orchestrator.role": "worker" },
+  });
+  try {
+    assert.equal(mock.sends.length, 0);
+  } finally {
+    delivery.dispose();
+    reminder.dispose();
+  }
+});

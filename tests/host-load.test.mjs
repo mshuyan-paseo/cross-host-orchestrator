@@ -1,0 +1,621 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  createHostLoadService,
+  formatHostLoadLine,
+  buildLoadReminderText,
+  buildLoadFingerprint,
+} from "../server/host-load.ts";
+
+/**
+ * R115: real-time cross-host load aggregation core.
+ * Every mock models the public 0.22.4 surface only: `paseo.hosts.list()`, `paseo.hosts.client(serverId)`
+ * (a PaseoApi with `agents.list()` + `dispose()`), and the local `paseo.agents.list()`.
+ */
+
+const SELF = "srv-self";
+const ctrl = "ctrl-root-1";
+
+function target(label, serverId) {
+  return {
+    label,
+    serverId,
+    os: "windows",
+    hostname: "",
+    dshPermissionNote: "",
+    fallbackProjectDir: "",
+  };
+}
+
+function settings(...hosts) {
+  return {
+    enabled: true,
+    controllerLabel: "controller",
+    controllerNodeHint: "",
+    localHostPathStyle: "windows",
+    controllerFallbackProjectDir: "",
+    enforceLocalReportPaths: true,
+    targetHosts: hosts.map(([label, serverId]) => target(label, serverId)),
+    pathMappings: [],
+    extraNotes: "",
+    notificationDeliveryEnabled: true,
+    notificationForceWaitSeconds: 120,
+  };
+}
+
+function dirHost(serverId, label, status = "online", enabled = true) {
+  return {
+    registrationId: `reg-${serverId}`,
+    serverId,
+    label,
+    source: { id: "src", key: `key-${serverId}` },
+    metadata: {},
+    enabled,
+    status,
+    targetDescription: "test",
+    lastOnlineAt: null,
+    nextRetryAt: null,
+    error: null,
+    connectedAt: null,
+  };
+}
+
+function directory(hosts = []) {
+  return { self: { serverId: SELF, label: "本机" }, hosts };
+}
+
+function agent(id, status, labels = {}) {
+  return { id, status, labels };
+}
+
+function page(agents, pageInfo = {}) {
+  return {
+    entries: agents.map((a) => ({ agent: a })),
+    pageInfo: { hasMore: false, nextCursor: null, totalCount: agents.length, ...pageInfo },
+  };
+}
+
+/**
+ * Builds a PaseoApi double. `remotes[serverId]` is either an array of agents (one page), a function
+ * `(options) => page` (may throw or hang), or `{ client?: Promise, list: fn }` for connect hangs.
+ */
+function makePaseo({ hosts = [], remotes = {}, local = [] } = {}) {
+  const calls = { hostsList: 0, clients: [], lists: new Map(), disposed: [] };
+  let directoryValue = directory(hosts);
+  const localList = async (options) => {
+    calls.lists.set(SELF, (calls.lists.get(SELF) ?? 0) + 1);
+    return typeof local === "function" ? local(options) : page(local);
+  };
+  const paseo = {
+    hosts: {
+      list: async () => {
+        calls.hostsList += 1;
+        return typeof directoryValue === "function" ? directoryValue() : directoryValue;
+      },
+      client: async (serverId) => {
+        calls.clients.push(serverId);
+        const remote = remotes[serverId];
+        if (remote && typeof remote.client === "function") return remote.client();
+        if (remote && remote.client && typeof remote.client.then === "function") return remote.client;
+        const listImpl =
+          typeof remote === "function"
+            ? remote
+            : remote && typeof remote.list === "function"
+              ? remote.list
+              : async () => page(remote ?? []);
+        return {
+          agents: {
+            list: async (options) => {
+              calls.lists.set(serverId, (calls.lists.get(serverId) ?? 0) + 1);
+              return listImpl(options);
+            },
+          },
+          dispose: async () => {
+            calls.disposed.push(serverId);
+          },
+        };
+      },
+    },
+    agents: {
+      list: localList,
+    },
+  };
+  return {
+    paseo,
+    calls,
+    setDirectory: (next) => {
+      directoryValue = next;
+    },
+  };
+}
+
+const fastOptions = {
+  cacheTtlMs: 2500,
+  perHostTimeoutMs: 250,
+  directoryTimeoutMs: 250,
+  overallTimeoutMs: 2000,
+  maxConcurrency: 4,
+};
+
+test("R115 balanced hosts: no imbalance, recommended host is the least loaded online target", async () => {
+  const { paseo } = makePaseo({
+    hosts: [dirHost("srv-a", "A"), dirHost("srv-b", "B"), dirHost("srv-c", "C")],
+    remotes: {
+      "srv-a": [agent("a1", "running"), agent("a2", "initializing"), agent("a3", "idle")],
+      "srv-b": [agent("b1", "running", { "paseo.parent-agent-id": ctrl }), agent("b2", "running"), agent("b3", "error"), agent("b4", "closed")],
+      "srv-c": [agent("c1", "running", { "paseo.parent-agent-id": ctrl }), agent("c2", "idle"), agent("c3", "idle")],
+    },
+  });
+  const service = createHostLoadService({ getSettings: () => settings(["A", "srv-a"], ["B", "srv-b"], ["C", "srv-c"]), ...fastOptions });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(snapshot.imbalanced, false);
+  assert.equal(snapshot.imbalanceKind, null);
+  assert.equal(snapshot.onlineRegisteredCount, 3);
+  assert.equal(snapshot.reachableRegisteredCount, 3);
+  assert.deepEqual(snapshot.hosts.map((h) => h.label), ["C", "A", "B"], "ascending runningCount, then label");
+  const [c, a, b] = snapshot.hosts;
+  assert.deepEqual(
+    { running: a.runningCount, total: a.totalRunningCount, controller: a.controllerRunningCount, idle: a.idleCount, online: a.online, status: a.status },
+    { running: 2, total: 2, controller: 0, idle: 1, online: true, status: "ok" },
+  );
+  assert.equal(b.runningCount, 2);
+  assert.equal(b.controllerRunningCount, 1, "only the labelled child belongs to this controller");
+  assert.equal(b.idleCount, 0, "error/closed are neither running nor idle");
+  assert.equal(c.runningCount, 1);
+  assert.equal(c.controllerRunningCount, 1);
+  assert.equal(c.idleCount, 2);
+  assert.deepEqual(snapshot.recommendedTargets, [{ label: "C", serverId: "srv-c", runningCount: 1 }]);
+  const line = formatHostLoadLine(snapshot);
+  assert.match(line, /^\[跨主机实时负载\]/);
+  assert.doesNotMatch(line, /负载倾斜/, "balanced load must not raise a skew warning");
+});
+
+test("R115 skew: idle host plus busy host marks imbalanced and recommends every idlest host", async () => {
+  const { paseo } = makePaseo({
+    hosts: [dirHost("srv-company", "公司-pc"), dirHost("srv-home", "家-pc"), dirHost("srv-laptop", "公司-笔记本")],
+    remotes: {
+      "srv-company": [
+        agent("p1", "running", { "paseo.parent-agent-id": ctrl }),
+        agent("p2", "initializing", { "paseo.parent-agent-id": ctrl }),
+        agent("p3", "running"),
+      ],
+      "srv-home": [agent("h1", "running", { "paseo.parent-agent-id": ctrl }), agent("h2", "idle")],
+      "srv-laptop": [agent("l1", "idle"), agent("l2", "idle")],
+    },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["公司-pc", "srv-company"], ["家-pc", "srv-home"], ["公司-笔记本", "srv-laptop"]),
+    ...fastOptions,
+  });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(snapshot.imbalanced, true);
+  assert.equal(snapshot.imbalanceKind, "idle_vs_busy");
+  assert.deepEqual(snapshot.hosts.map((h) => [h.label, h.runningCount]), [["公司-笔记本", 0], ["家-pc", 1], ["公司-pc", 3]]);
+  assert.deepEqual(snapshot.recommendedTargets, [{ label: "公司-笔记本", serverId: "srv-laptop", runningCount: 0 }]);
+  assert.equal(snapshot.hosts.reduce((sum, h) => sum + h.controllerRunningCount, 0), 3);
+
+  const line = formatHostLoadLine(snapshot);
+  assert.match(line, /\[跨主机实时负载\]/);
+  assert.match(line, /公司-笔记本: 0在跑\(空闲\)/);
+  assert.match(line, /家-pc: 1在跑/);
+  assert.match(line, /公司-pc: 3在跑/);
+  assert.match(line, /【负载倾斜】/);
+  assert.match(line, /公司-笔记本/);
+  assert.ok(line.length < 260, `summary line stays short: ${line.length}`);
+
+  const reminder = buildLoadReminderText(snapshot);
+  assert.match(reminder, /^\[跨主机实时负载\]/);
+  assert.match(reminder, /公司-笔记本: 0在跑\(空闲\)/);
+  assert.match(reminder, /公司-pc: 3在跑/);
+  assert.match(reminder, /空闲主机/);
+  assert.ok(reminder.length < 300, `reminder stays very short: ${reminder.length}`);
+  assert.doesNotMatch(reminder, /C:\\|Users|\/home\//, "no path ever enters the reminder");
+});
+
+test("R115 skew variants: spread with no idle host is imbalanced for tools but not an idle-host reminder", async () => {
+  const run = async (counts) => {
+    const hosts = Object.keys(counts).map((id) => dirHost(id, id));
+    const remotes = Object.fromEntries(Object.entries(counts).map(([id, n]) => [id, Array.from({ length: n }, (_, i) => agent(`${id}-${i}`, "running", { "paseo.parent-agent-id": ctrl }))]));
+    const { paseo } = makePaseo({ hosts, remotes });
+    const service = createHostLoadService({ getSettings: () => settings(...Object.keys(counts).map((id) => [id, id])), ...fastOptions });
+    return service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  };
+  const spread = await run({ "srv-a": 1, "srv-b": 3 });
+  assert.equal(spread.imbalanced, true);
+  assert.equal(spread.imbalanceKind, "load_spread");
+  assert.deepEqual(spread.recommendedTargets.map((t) => t.label), ["srv-a"]);
+  assert.doesNotMatch(buildLoadReminderText(spread), /空闲主机提醒/, "no host is idle: only the on-demand tool reports spread");
+
+  for (const counts of [{ "srv-a": 0, "srv-b": 1 }, { "srv-a": 1, "srv-b": 2 }, { "srv-a": 2, "srv-b": 2 }, { "srv-a": 0, "srv-b": 0 }, { "srv-a": 1 }]) {
+    const snap = await run(counts);
+    assert.equal(snap.imbalanced, false, `not imbalanced for ${JSON.stringify(counts)}`);
+    assert.equal(snap.imbalanceKind, null);
+  }
+
+  const zeroAndTwo = await run({ "srv-a": 0, "srv-b": 2 });
+  assert.equal(zeroAndTwo.imbalanced, true);
+  assert.equal(zeroAndTwo.imbalanceKind, "idle_vs_busy");
+});
+
+test("R115 offline/unregistered/disabled hosts are excluded and never misreported as idle", async () => {
+  const { paseo, calls } = makePaseo({
+    hosts: [
+      dirHost("srv-a", "A"),
+      dirHost("srv-b", "B"),
+      dirHost("srv-offline", "Offline", "offline"),
+      dirHost("srv-disabled", "Disabled", "online", false),
+    ],
+    remotes: { "srv-a": [agent("a1", "running")], "srv-b": [agent("b1", "running")] },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["A", "srv-a"], ["B", "srv-b"], ["Offline", "srv-offline"], ["Disabled", "srv-disabled"], ["Ghost", "srv-ghost"]),
+    ...fastOptions,
+  });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(snapshot.imbalanced, false, "offline/disabled/ghost hosts must not be treated as idle capacity");
+  assert.equal(snapshot.onlineRegisteredCount, 2);
+  assert.equal(snapshot.reachableRegisteredCount, 2);
+  assert.deepEqual(snapshot.recommendedTargets.map((t) => t.label), ["A", "B"], "only measured online hosts may be recommended");
+  const byLabel = Object.fromEntries(snapshot.hosts.map((h) => [h.label, h]));
+  for (const label of ["Offline", "Disabled", "Ghost"]) {
+    const h = byLabel[label];
+    assert.equal(h.online, false, label);
+    assert.equal(h.reachable, false, label);
+    assert.equal(h.status, "offline", label);
+    assert.equal(h.runningCount, null, `${label} must not look like zero running sessions`);
+    assert.equal(h.controllerRunningCount, null);
+    assert.equal(h.idleCount, null);
+  }
+  assert.deepEqual(calls.clients.sort(), ["srv-a", "srv-b"], "offline hosts are never dialled");
+  assert.equal(byLabel.Offline.runningCount, null);
+  assert.ok(snapshot.hosts.indexOf(byLabel.A) < snapshot.hosts.indexOf(byLabel.Offline), "measurable hosts sort first");
+});
+
+test("R115 self target uses the local API, not hosts.client", async () => {
+  const { paseo, calls } = makePaseo({
+    hosts: [dirHost("srv-b", "B")],
+    local: [agent("s1", "running", { "paseo.parent-agent-id": ctrl }), agent("s2", "idle")],
+    remotes: { "srv-b": [agent("b1", "running")] },
+  });
+  const service = createHostLoadService({ getSettings: () => settings(["本机", SELF], ["B", "srv-b"]), ...fastOptions });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  const byLabel = Object.fromEntries(snapshot.hosts.map((h) => [h.label, h]));
+  assert.deepEqual([byLabel["本机"].runningCount, byLabel["本机"].online], [1, true]);
+  assert.deepEqual([byLabel.B.runningCount, byLabel.B.online], [1, true]);
+  assert.equal(byLabel["本机"].controllerRunningCount, 1);
+  assert.equal(byLabel.B.controllerRunningCount, 0);
+  assert.deepEqual(calls.clients, ["srv-b"]);
+  assert.equal(calls.disposed.length, 1);
+});
+
+test("R115 single-host timeout/error degrades without affecting peers and sanitizes every error/label", async () => {
+  const hang = new Promise(() => {});
+  const lateClientResolvers = [];
+  const lateClient = new Promise((resolve) => {
+    lateClientResolvers.push(resolve);
+  });
+  let lateDisposed = 0;
+  const secretError = new Error(
+    "dial failed for C:\\Users\\alice\\private\\vault.txt token=supersecret-token-123 contact alice@example.com",
+  );
+  const { paseo, calls } = makePaseo({
+    hosts: [
+      dirHost("srv-ok", "A"),
+      dirHost("srv-hang", "B-hang"),
+      dirHost("srv-throw", "C-throw"),
+      dirHost("srv-connect", "D-connect"),
+    ],
+    remotes: {
+      "srv-ok": [agent("ok1", "initializing")],
+      "srv-hang": { list: () => hang },
+      "srv-throw": {
+        list: async () => {
+          throw secretError;
+        },
+      },
+      "srv-connect": {
+        client: () => lateClient,
+        list: async () => page([]),
+      },
+    },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["A", "srv-ok"], ["B-hang", "srv-hang"], ["C-throw", "srv-throw"], ["D-connect", "srv-connect"]),
+    cacheTtlMs: 1000,
+    perHostTimeoutMs: 40,
+    directoryTimeoutMs: 200,
+    overallTimeoutMs: 1000,
+    maxConcurrency: 4,
+  });
+  const started = Date.now();
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 600, `bounded per-host timeout, took ${elapsed}ms`);
+  const byLabel = Object.fromEntries(snapshot.hosts.map((h) => [h.label, h]));
+  assert.equal(byLabel.A.status, "ok");
+  assert.equal(byLabel.A.runningCount, 1, "healthy host keeps its real count");
+  for (const label of ["B-hang", "C-throw", "D-connect"]) {
+    const h = byLabel[label];
+    assert.equal(h.online, true, `${label}: directory says online`);
+    assert.equal(h.reachable, false);
+    assert.equal(h.status, "error");
+    assert.equal(h.runningCount, null, `${label}: an error is never zero running`);
+    assert.equal(h.controllerRunningCount, null);
+    assert.equal(typeof h.error, "string");
+    assert.ok(h.error.length > 0 && h.error.length <= 200);
+    assert.doesNotMatch(h.error, /alice|vault\.txt|supersecret-token-123|example\.com/, `${label}: error must be redacted`);
+  }
+  assert.match(byLabel["B-hang"].error, /超时|毫秒/);
+  assert.equal(snapshot.imbalanced, false, "one reachable host cannot form an imbalance");
+  assert.deepEqual(snapshot.recommendedTargets, [{ label: "A", serverId: "srv-ok", runningCount: 1 }]);
+  assert.equal(calls.disposed.filter((id) => id === "srv-hang").length, 1, "timed-out host client released exactly once");
+  assert.equal(calls.disposed.filter((id) => id === "srv-throw").length, 1);
+  assert.equal(calls.lists.get("srv-ok"), 1, "healthy peer queried once");
+  // The late-resolving remote client for the connect timeout (or late query) is disposed once it arrives.
+  lateClientResolvers.forEach((resolve) => resolve({ agents: { list: async () => page([]) }, dispose: async () => { lateDisposed += 1; } }));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(lateDisposed, 1, "a client that answers after the deadline is disposed on arrival");
+});
+
+test("R115 host labels are sanitized before reaching output", async () => {
+  const { paseo } = makePaseo({
+    hosts: [dirHost("srv-a", "raw")],
+    remotes: { "srv-a": [agent("a1", "idle")] },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["公司 A C:\\Users\\bob\\secret\\key.txt bob@example.com", "srv-a"]),
+    ...fastOptions,
+  });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  const label = snapshot.hosts[0].label;
+  assert.doesNotMatch(label, /bob|secret\\key|key\.txt|example\.com|Users/);
+  assert.ok(label.length <= 200);
+  assert.doesNotMatch(formatHostLoadLine(snapshot), /bob|example\.com|secret/);
+});
+
+test("R115 directory failure is bounded, sanitized and yields an error snapshot with no false recommendation", async () => {
+  const { paseo } = makePaseo();
+  paseo.hosts.list = async () => {
+    throw new Error("directory read failed at /home/alice/.paseo/token.txt Authorization: Bearer abcdef123456");
+  };
+  const service = createHostLoadService({ getSettings: () => settings(["A", "srv-a"]), ...fastOptions });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(snapshot.error !== undefined, true);
+  assert.equal(snapshot.imbalanced, false);
+  assert.deepEqual(snapshot.hosts, []);
+  assert.deepEqual(snapshot.recommendedTargets, []);
+  assert.doesNotMatch(snapshot.error, /alice|token\.txt|abcdef123456/);
+
+  // A never-resolving directory also settles inside the directory timeout.
+  const hanging = makePaseo();
+  hanging.paseo.hosts.list = () => new Promise(() => {});
+  const service2 = createHostLoadService({
+    getSettings: () => settings(["A", "srv-a"]),
+    ...fastOptions,
+    directoryTimeoutMs: 30,
+  });
+  const started = Date.now();
+  const snap2 = await service2.getSnapshot(hanging.paseo, { controllerAgentId: ctrl });
+  assert.ok(Date.now() - started < 500);
+  assert.ok(snap2.error);
+  assert.equal(snap2.imbalanced, false);
+});
+
+test("R115 cache serves repeated reads, fresh bypasses it, and concurrent scans single-flight", async () => {
+  let now = 10_000;
+  let aRunning = 1;
+  const { paseo, calls } = makePaseo({
+    hosts: [dirHost("srv-a", "A"), dirHost("srv-b", "B")],
+    remotes: {
+      "srv-a": async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return page(Array.from({ length: aRunning }, (_, i) => agent(`a-${i}`, "running", { "paseo.parent-agent-id": ctrl })));
+      },
+      "srv-b": [agent("b1", "running", { "paseo.parent-agent-id": ctrl }), agent("b2", "running", { "paseo.parent-agent-id": ctrl })],
+    },
+  });
+  const service = createHostLoadService({
+    getSettings: () => settings(["A", "srv-a"], ["B", "srv-b"]),
+    now: () => now,
+    cacheTtlMs: 2500,
+    perHostTimeoutMs: 300,
+    directoryTimeoutMs: 300,
+    overallTimeoutMs: 2000,
+    maxConcurrency: 4,
+  });
+  const first = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(first.source, "live");
+  assert.equal(first.hosts.find((h) => h.label === "A").runningCount, 1);
+  const listsAfterFirst = calls.lists.get("srv-a");
+  now += 500;
+  const second = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(second.source, "cache");
+  assert.equal(calls.lists.get("srv-a"), listsAfterFirst, "cache hit makes no host RPC");
+  assert.equal(calls.hostsList, 1);
+
+  // The model calls the tool explicitly: fresh must bypass the warm cache and see the change now.
+  aRunning = 4;
+  const fresh = await service.getSnapshot(paseo, { controllerAgentId: ctrl, fresh: true });
+  assert.equal(fresh.source, "live");
+  assert.equal(fresh.hosts.find((h) => h.label === "A").runningCount, 4);
+  assert.equal(calls.lists.get("srv-a"), listsAfterFirst + 1);
+
+  // Concurrent explicit reads share the one in-flight live scan. Move past the TTL so the
+  // non-fresh caller also joins the live scan instead of legitimately reading the warm cache.
+  now += 3000;
+  aRunning = 2;
+  const before = calls.lists.get("srv-a");
+  const [r1, r2, r3] = await Promise.all([
+    service.getSnapshot(paseo, { controllerAgentId: ctrl, fresh: true }),
+    service.getSnapshot(paseo, { controllerAgentId: ctrl, fresh: true }),
+    service.getSnapshot(paseo, { controllerAgentId: ctrl }),
+  ]);
+  assert.equal(calls.lists.get("srv-a"), before + 1, "single-flight: one scan for all concurrent callers");
+  for (const r of [r1, r2, r3]) assert.equal(r.hosts.find((h) => h.label === "A").runningCount, 2);
+
+  // TTL expiry starts a new scan.
+  now += 3000;
+  aRunning = 0;
+  const afterTtl = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(afterTtl.source, "live");
+  assert.equal(afterTtl.hosts.find((h) => h.label === "A").runningCount, 0);
+  assert.equal(calls.lists.get("srv-a"), before + 2);
+
+  // Controller-specific counts are derived per caller from shared cached facts.
+  now += 10;
+  const other = await service.getSnapshot(paseo, { controllerAgentId: "other-controller" });
+  assert.equal(other.hosts.find((h) => h.label === "A").runningCount, 0, "cached fact reused for another controller");
+  assert.equal(other.hosts.find((h) => h.label === "B").controllerRunningCount, 0);
+  assert.equal(other.hosts.find((h) => h.label === "B").runningCount, 2);
+});
+
+test("R115 per-controller counts are isolated for concurrent controllers", async () => {
+  const { paseo } = makePaseo({
+    hosts: [dirHost("srv-a", "A"), dirHost("srv-b", "B")],
+    remotes: {
+      "srv-a": [
+        agent("a1", "running", { "paseo.parent-agent-id": "ctrl-1" }),
+        agent("a2", "running", { "paseo.parent-agent-id": "ctrl-2" }),
+      ],
+      "srv-b": [agent("b1", "running", { "paseo.parent-agent-id": "ctrl-2" })],
+    },
+  });
+  const service = createHostLoadService({ getSettings: () => settings(["A", "srv-a"], ["B", "srv-b"]), ...fastOptions });
+  const one = await service.getSnapshot(paseo, { controllerAgentId: "ctrl-1" });
+  const two = await service.getSnapshot(paseo, { controllerAgentId: "ctrl-2" });
+  assert.equal(one.hosts.find((h) => h.label === "A").controllerRunningCount, 1);
+  assert.equal(one.hosts.find((h) => h.label === "B").controllerRunningCount, 0);
+  assert.equal(two.hosts.find((h) => h.label === "A").controllerRunningCount, 1);
+  assert.equal(two.hosts.find((h) => h.label === "B").controllerRunningCount, 1);
+});
+
+test("R115 pagination follows cursors and bounds a misbehaving cursor loop", async () => {
+  const pages = new Map([
+    [undefined, page([agent("a1", "running"), agent("a2", "idle")], { hasMore: true, nextCursor: "p2" })],
+    ["p2", page([agent("a3", "running"), agent("a4", "initializing")], { hasMore: true, nextCursor: "p3" })],
+    ["p3", page([agent("a5", "running")], { hasMore: false, nextCursor: null })],
+  ]);
+  const seen = [];
+  const { paseo } = makePaseo({
+    hosts: [dirHost("srv-a", "A")],
+    remotes: {
+      "srv-a": async (options) => {
+        seen.push(options?.page?.cursor ?? null);
+        return pages.get(options?.page?.cursor);
+      },
+    },
+  });
+  const service = createHostLoadService({ getSettings: () => settings(["A", "srv-a"]), ...fastOptions });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.deepEqual(seen, [null, "p2", "p3"]);
+  assert.equal(snapshot.hosts[0].runningCount, 4);
+  assert.equal(snapshot.hosts[0].idleCount, 1);
+  assert.equal(snapshot.hosts[0].totalRunningCount, 4);
+  assert.equal(snapshot.hosts[0].controllerRunningCount, 0);
+
+  // A cursor that repeats is cut instead of looping forever.
+  let calls = 0;
+  const looping = makePaseo({
+    hosts: [dirHost("srv-loop", "Loop")],
+    remotes: {
+      "srv-loop": async () => {
+        calls += 1;
+        return page([agent(`x${calls}`, "running")], { hasMore: true, nextCursor: "same" });
+      },
+    },
+  });
+  const service2 = createHostLoadService({
+    getSettings: () => settings(["Loop", "srv-loop"]),
+    ...fastOptions,
+    maxPages: 4,
+  });
+  const loopSnap = await service2.getSnapshot(looping.paseo, { controllerAgentId: ctrl });
+  assert.ok(calls <= 4, `cursor loop bounded, calls=${calls}`);
+  assert.equal(loopSnap.hosts[0].status, "ok");
+});
+
+test("R115 bounded concurrency never exceeds the configured limit", async () => {
+  const hosts = Array.from({ length: 6 }, (_, i) => dirHost(`srv-${i}`, `H${i}`));
+  let active = 0;
+  let peak = 0;
+  const remotes = {};
+  for (let i = 0; i < 6; i++) {
+    remotes[`srv-${i}`] = async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      active -= 1;
+      return page([agent(`a${i}`, "running")]);
+    };
+  }
+  const { paseo } = makePaseo({ hosts, remotes });
+  const service = createHostLoadService({
+    getSettings: () => settings(...hosts.map((h, i) => [`H${i}`, `srv-${i}`])),
+    cacheTtlMs: 1000,
+    perHostTimeoutMs: 300,
+    directoryTimeoutMs: 300,
+    overallTimeoutMs: 2000,
+    maxConcurrency: 2,
+  });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(snapshot.reachableRegisteredCount, 6);
+  assert.ok(peak <= 2, `peak concurrency ${peak} must stay <= 2`);
+  assert.equal(peak, 2, "the pool actually uses the allowed concurrency");
+});
+
+test("R115 no registered targets returns an empty zero-cost snapshot without touching the host directory", async () => {
+  const { paseo, calls } = makePaseo({ hosts: [dirHost("srv-a", "A")] });
+  const service = createHostLoadService({ getSettings: () => settings(), ...fastOptions });
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.deepEqual(snapshot.hosts, []);
+  assert.equal(snapshot.imbalanced, false);
+  assert.equal(calls.hostsList, 0);
+  assert.equal(formatHostLoadLine(snapshot), "[跨主机实时负载] 未登记目标主机");
+});
+
+test("R115 missing/not-ready settings and fingerprint stability", async () => {
+  const { paseo } = makePaseo({ hosts: [dirHost("srv-a", "A")], remotes: { "srv-a": [agent("a", "running")] } });
+  let ready = false;
+  const service = createHostLoadService({ getSettings: () => (ready ? settings(["A", "srv-a"]) : null), ...fastOptions });
+  const notReady = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.match(notReady.error ?? "", /设置/);
+  assert.equal(notReady.imbalanced, false);
+  ready = true;
+  const ok = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  assert.equal(ok.error, undefined);
+  assert.equal(ok.hosts[0].runningCount, 1);
+
+  const fakeSnapshot = {
+    hosts: [
+      { label: "A", serverId: "srv-a", status: "ok", online: true, reachable: true, runningCount: 0, idleCount: 0, totalRunningCount: 0, controllerRunningCount: 0 },
+      { label: "B", serverId: "srv-b", status: "ok", online: true, reachable: true, runningCount: 2, idleCount: 0, totalRunningCount: 2, controllerRunningCount: 1 },
+    ],
+  };
+  const fp1 = buildLoadFingerprint(fakeSnapshot);
+  const fp2 = buildLoadFingerprint(structuredClone(fakeSnapshot));
+  assert.equal(fp1, fp2, "fingerprint is deterministic");
+  assert.equal(typeof fp1, "string");
+  assert.notEqual(fp1, buildLoadFingerprint({ hosts: [{ ...fakeSnapshot.hosts[0], runningCount: 1 }, fakeSnapshot.hosts[1]] }));
+});
+
+test("R115 strict per-host timeout also bounds the overall scan when many hosts hang", async () => {
+  const hosts = Array.from({ length: 6 }, (_, i) => dirHost(`srv-${i}`, `H${i}`));
+  const remotes = Object.fromEntries(hosts.map((h) => [h.serverId, { list: () => new Promise(() => {}) }]));
+  const { paseo } = makePaseo({ hosts, remotes });
+  const service = createHostLoadService({
+    getSettings: () => settings(...hosts.map((h, i) => [`H${i}`, `srv-${i}`])),
+    cacheTtlMs: 1000,
+    perHostTimeoutMs: 35,
+    directoryTimeoutMs: 100,
+    overallTimeoutMs: 90,
+    maxConcurrency: 2,
+  });
+  const started = Date.now();
+  const snapshot = await service.getSnapshot(paseo, { controllerAgentId: ctrl });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 500, `overall budget bounds the scan: ${elapsed}ms`);
+  assert.equal(snapshot.reachableRegisteredCount, 0);
+  assert.equal(snapshot.imbalanced, false);
+  assert.equal(snapshot.hosts.length, 6);
+  for (const h of snapshot.hosts) assert.equal(h.runningCount, null);
+});
