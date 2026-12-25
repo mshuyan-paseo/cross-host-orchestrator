@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 派单 240-CHO-p1 r7 / R123 r7 最终收口：根治 R6-01 热态 error 45s 截止右滑 + W1 慢/错纪元解耦 + S1 M1/M2 变异测试（基于 `936d983` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
+
+- **R6-01（`server/elastic-scheduler.ts`）**：error 分支取消 `Math.max(failureAt, entry.errorObservedAt)`，当 `entry?.errorObservedAt` 为有限数值时直接以固定本地观测锚点 `entry.errorObservedAt` 作为唯一权威失败起点，仅冷启动或无记忆直调 `errorObservedAt === null` 时回退 `failureAt`。根治主控时钟回拨（`-30s`/`-59s`/`-3h`）下目标未来 `updatedAt` 每轮重夹为当次 `now` 导致 `backoffUntil` 持续右滑的缺陷（重复扫描截止恒定，`+44.999s` 仍 `backing_off`，真实 `+45s` 准时进入 `half_open` 且 `admitted=true`）；正常时钟落后目标与冷启动历史老 error 保持正确语义；会话经 `error -> 非 error -> error` 再次报错仍刷新 `errorObservedAt = now` 与新 `errorEpoch`。
+- **W1（`server/elastic-scheduler.ts`）**：`ObservedSessionMemoryEntry` 拆出独立 `slowStartEpoch: number | null`（仅首次慢启动 `initializing > 15s` 分配，不再被后续 error 覆盖）与 `errorEpoch: number | null`（仅非 error 转 error / 新观测 error 分配，保留 `failureEpoch` 向后兼容）；`running`/`idle` 慢启动分支仅判 `slowStartEpoch <= clearedFailureEpoch`，`error` 分支仅判 `errorEpoch <= clearedFailureEpoch`；`orderedObservedSessions` 支持可选 `clearedFailureEpoch`，按当前态计算 `eventEpoch`（`error` 取 `errorEpoch ?? seenEpoch`，非 `error` 在慢债已消费时回落 `seenEpoch`、否则取 `slowStartEpoch ?? seenEpoch`）。根治旧慢启动会话恢复后自身变 error 再转回 running 复活旧慢债的边角。
+- **S1 与先红后绿**：新增 `tests/r123-r7-review.test.mjs` 5 项（R6-01 纯函数 + 真实 `HostLoadService` `-30s/-59s/-3h` 滑动回归、W1 纯函数 + 服务回归、S1 直接单测 `orderedObservedSessions` 杀 M1、S1 受控边界 `seenEpoch > latestActiveFailureEpoch` 门禁杀 M2）。在未改动 `936d983` 红基线 **4 fail / 1 pass / exit 1**（`logs/r7-red-baseline.log`）；修复后 r7/r6/r5/r4/r3/r2 定向 **55/55 绿**（`logs/r7-green-targeted-final.log`）；完整 `npm test`、五项静态门禁与 Node 22.18 定向复验全绿；受保护文件零改动；详版报告 `artifacts/work-240-cho-r123/report-240-CHO-r123-r7.md`。
+
 ### 派单 240-CHO-p1 r6 / R123 r6 架构根治 R5-01/R5-02：本机单调整数因果纪元彻底取代墙钟因果判定（基于 `e3eb833` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
 
 - **R5-01/R5-02 根因**：r5 的墙钟双条件水位线仍有软肋——见证仍在场时，目标时钟慢 100s 的新 error 按目标 createdAt 排在见证前被 reset() 无差别清空，且 recoveredAt 被推高到 now 将其永久误消费、未获真实 45s 退避（R5-01）；恢复后主控大幅回拨时新 error 的 firstSeenLocalAt/failureAt 双双落入旧墙钟水位线被误消费（R5-02）。
