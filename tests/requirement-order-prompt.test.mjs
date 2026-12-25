@@ -12,6 +12,14 @@ import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
  * 派单 231-丙（R88 配套）：同一并行派单条合并补充两点——派单 labels 写 requirement=R编号（多项逗号），
  * 禁止自带全局锁、重型套件只走测试调度器且超限即回报；压缩同条既有措辞抵消新增字数，
  * 条目含列表符号 "- " 仍为 151 字（不增不减），核心规则与基准渲染总字数不增加。
+ *
+ * 派单 240-C（R93）：并行派单条改写为清楚的完整句子，保留资源判断、每会话一项、调度器、
+ * 禁止自带全局锁、大需求先设计等全部既有约束，并写明：有可独立推进的需求且某主机有余量时
+ * 当轮就派到那台主机；不同主机优先分担只读审查、核查和实测；派单必须在 labels 写 requirement=R编号，
+ * 复用会话做另一条需求时旧标签不会变，若需求工具支持 assignees，改在需求上登记该会话完整 agentId。
+ * 新增文字全部由同文件既有措辞精简抵消：核心规则仍 15399 字符（字节 33766→33756）、
+ * 基准渲染仍 15680 字符（字节 34429→34373 的 231-C 基线基础上再降 10），既有预算上限未调高，
+ * 该条含 "- " 为 253 字符 / 643 UTF-8 字节。
  */
 
 const baseValues = crossHostOrchestratorSettingsSchema.parse({
@@ -41,12 +49,12 @@ const BASELINE_231C_CORE_CHARS = 15399;
 const BASELINE_231C_RENDERED_CHARS = 15680;
 const BASELINE_231C_CORE_BYTES = 33812;
 const BASELINE_231C_RENDERED_BYTES = 34429;
-const ORIGINAL_PARALLEL_RULE_CHARS = 151;
-const BASELINE_231C_PARALLEL_RULE_BYTES = 407;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
-/** 派单 231-丙改写稿锁定的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
-const PARALLEL_RULE_TEXT_231C = "- 远程/非 dsh-orchestrator：并行不限，有余量即派不冲突任务，每会话一项；看CPU/内存/磁盘/额度，慢先换盘/换机，无解才减；资源紧按需求顺序；大需求先设计再并行，质控不减；labels写requirement=R编号（多项逗号）；禁自带全局锁；重型套件只走测试调度器，超限即回报。";
+/** 派单 240-C 改写稿锁定的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
+const PARALLEL_RULE_TEXT_240C = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；有可独立推进的需求且某主机有余量，当轮就派给它；不同主机优先分担只读审查、核查和实测。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。";
+const PARALLEL_RULE_CHARS_240C = 253;
+const PARALLEL_RULE_BYTES_240C = 643;
 const BASE_RENDERED = buildCrossHostPrompt(baseValues);
 const SECTION_THREE = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
 /** 派单 188（R50 配套）唯一获批新增的单行；剔除它后，其余文本仍不得比 v0.7.3 更长。 */
@@ -70,18 +78,24 @@ function parallelRuleItemOf(text) {
   return lines[0].trim();
 }
 
-test("R66/231丙 跨主机并行派单：远程/非 dsh-orchestrator 并行不限、有余量即派不冲突任务、每会话一项、看CPU/内存/磁盘/额度、慢先换盘/换机无解才减、资源紧按需求顺序、大需求先设计再并行、质控不减", () => {
+test("R66/231丙/240-C 跨主机并行派单：远程/非 dsh-orchestrator 并行不限，按需判断资源余量并优先解决瓶颈，每会话只做一项，有独立需求且主机有余量时当轮就派，跨主机优先分担只读审查、核查与实测，大需求先设计，质控不减", () => {
   console.log(`[R66-METRIC-CHO] prompt chars core=${ORCHESTRATOR_CORE_RULES.length} rendered=${BASE_RENDERED.length}`);
   for (const required of [
     "远程/非 dsh-orchestrator：并行不限",
-    "有余量即派不冲突任务",
-    "每会话一项",
-    "看CPU/内存/磁盘/额度",
-    "慢先换盘/换机",
-    "无解才减",
-    "资源紧按需求顺序",
+    "按CPU、内存、磁盘和额度看余量",
+    "变慢先换盘或换机",
+    "无解才减并行",
+    "资源紧张时按需求顺序派",
+    "每会话只做一项",
+    "有可独立推进的需求且某主机有余量，当轮就派给它",
+    "不同主机优先分担只读审查、核查和实测",
     "大需求先设计再并行",
     "质控不减",
+    "禁止自带全局锁",
+    "重型套件只走测试调度器，超限即回报",
+    "派单须在labels写requirement=R编号（多项逗号）",
+    "复用会话做另一条需求时旧标签不变",
+    "若需求工具支持assignees，改在需求上登记该会话完整agentId",
   ]) {
     assert.ok(SECTION_THREE.includes(required), `第三节派单相关章节缺少并行规则要点：${required}`);
     assert.ok(BASE_RENDERED.includes(required), `渲染后的主控提示词缺少并行规则要点：${required}`);
@@ -91,7 +105,28 @@ test("R66/231丙 跨主机并行派单：远程/非 dsh-orchestrator 并行不�
   assert.equal(BASE_RENDERED.split("并行不限").length - 1, 1, "渲染结果中的并行规则同样只有一条");
   const ruleLine = SECTION_THREE.split("\n").find(line => line.includes("并行不限")) ?? "";
   const content = ruleLine.trim().replace(/^-\s*/, "");
-  assert.ok(content.length >= 100 && content.length <= 150, `新规则约 150 字内，实为 ${content.length} 字`);
+  // 240-C：完整句子必然长于旧电文式 150 字条，改为逐字锁定批准文本与精确长度；总预算不增由下方测试锁定。
+  assert.equal(content, PARALLEL_RULE_TEXT_240C.slice(2), "并行规则正文逐字等于 240-C 批准稿");
+  assert.equal(content.length, PARALLEL_RULE_CHARS_240C - 2, `并行规则正文应为 ${PARALLEL_RULE_CHARS_240C - 2} 字符，实为 ${content.length}`);
+  // 新顺序：先写并行派发（含当轮就派、跨主机分工），再写大需求先设计，最后写归属与调度约束。
+  const ordered = [
+    "并行不限",
+    "有可独立推进的需求且某主机有余量，当轮就派给它",
+    "不同主机优先分担只读审查、核查和实测",
+    "大需求先设计再并行",
+    "派单须在labels写requirement=R编号",
+    "复用会话做另一条需求时旧标签不变",
+    "若需求工具支持assignees",
+    "禁止自带全局锁",
+    "重型套件只走测试调度器",
+  ];
+  let previous = -1;
+  for (const phrase of ordered) {
+    const index = content.indexOf(phrase);
+    assert.notEqual(index, -1, `并行规则缺少顺序要点：${phrase}`);
+    assert.ok(index > previous, `并行规则要点顺序不符：${phrase}`);
+    previous = index;
+  }
 });
 
 test("R66 跨主机并行规则：删除/合并冲突的旧并行句，保留每会话同时一个任务、逐个单路建会话与理由口径", () => {
@@ -106,7 +141,7 @@ test("R66 跨主机并行规则：删除/合并冲突的旧并行句，保留每
   }
   // 保留非冲突约束：每会话同刻只做一个任务；同一主机多会话仍逐个单路创建（调用串行≠任务不能并行）。
   const parallelRuleLine = SECTION_THREE.split("\n").find(line => line.includes("每会话") && line.includes("大需求先设计再并行")) ?? "";
-  assert.ok(parallelRuleLine.includes("每会话一项"), "仍保留每个执行会话同一时间只承担一个任务");
+  assert.ok(parallelRuleLine.includes("每会话只做一项"), "仍保留每个执行会话同一时间只承担一个任务");
   assert.ok(BASE_RENDERED.includes("**逐个单路调用 `create_agent`**"), "保留逐个单路调用 create_agent 契约");
   assert.ok(BASE_RENDERED.includes("等上一个返回后再建下一个"), "保留建会话等上一个返回的串行调用契约");
   // 原同一条派单理由口径不能因删除旧并行前缀而丢失：常规只解释推理等级，难题升级另写换模型原因。
@@ -114,43 +149,48 @@ test("R66 跨主机并行规则：删除/合并冲突的旧并行句，保留每
   assert.ok(SECTION_THREE.includes("难题升级写明换模型原因"), "保留难题升级换模型原因口径");
 });
 
-test("派单231丙/R88 配套：并行派单条锁定 requirement= 标签约束、禁止自带全局锁、重型套件只走测试调度器且超限即回报，条长含列表符号不超过原 151 字且提示词总字数不增加", () => {
+test("派单240-C/R93：并行派单条逐字锁定完整渲染文本与 3 空格缩进，写明余量主机当轮派发、跨主机优先分担只读审查核查实测、requirement 标签归属与复用会话 assignees 完整 agentId、禁止自带全局锁与重型套件测试调度器，并保持总字数不增", () => {
   const coreLines = ORCHESTRATOR_CORE_RULES.split("\n").filter((line) => line.includes("requirement="));
   assert.equal(coreLines.length, 1, "核心规则仅并行派单条携带 requirement= 标签约束");
   const rawRuleLine = coreLines[0];
   const item = rawRuleLine.trim();
   const indent = rawRuleLine.slice(0, rawRuleLine.length - rawRuleLine.trimStart().length);
   assert.equal(indent, "   ", "保留原 3 空格列表缩进");
-  // 完整渲染文本逐字锁定为派单 231-丙改写稿（含 "- "），不是只查零散关键字。
-  assert.equal(item, PARALLEL_RULE_TEXT_231C, "并行派单条渲染文本逐字等于派单231丙改写稿");
-  assert.equal(parallelRuleItemOf(BASE_RENDERED), PARALLEL_RULE_TEXT_231C, "基准渲染携带同一条并行派单条");
+  // 完整渲染文本逐字锁定为派单 240-C 改写稿（含 "- "），不是只查零散关键字。
+  assert.equal(item, PARALLEL_RULE_TEXT_240C, "并行派单条渲染文本逐字等于派单240-C改写稿");
+  assert.equal(parallelRuleItemOf(BASE_RENDERED), PARALLEL_RULE_TEXT_240C, "基准渲染携带同一条并行派单条");
   assert.equal(SECTION_THREE.split("\n").filter((line) => line === rawRuleLine).length, 1, "并行派单条在第三节仅出现一次");
 
   // 作用域仍是远程目标或非 dsh-orchestrator 管理的执行，且不吞并本机 DSH 预算口径。
   assert.ok(item.startsWith("- 远程/非 dsh-orchestrator：并行不限"), "并行不限仅适用于远程/非 dsh-orchestrator");
   assert.ok(!item.includes("控制器本机"), "并行派单条不宣称适用于控制器本机 DSH");
 
-  // 新增①：派单 labels 必须写 requirement=R编号（多项逗号分隔），由守卫按标签识别执行会话归属。
-  assert.ok(item.includes("labels写requirement=R编号（多项逗号）"), "缺少 requirement 标签约束：labels写requirement=R编号（多项逗号）");
+  // 240-C 归属：派单必须在 labels 写 requirement=R编号（多项逗号）；复用会话改做另一条需求时旧标签不变，改在需求上登记完整 agentId。
+  assert.ok(item.includes("派单须在labels写requirement=R编号（多项逗号）"), "缺少派单必须写 requirement 标签的约束");
   assert.match(item, /labels写requirement=R编号（多项逗号）/, "requirement 标签约束必须是可执行的 labels 写法");
   assert.ok(item.includes("requirement=R编号"), "必须给出 requirement=R编号 的标签键值写法");
+  assert.ok(item.includes("复用会话做另一条需求时旧标签不变"), "必须说明复用会话做另一条需求时旧标签不会变");
+  assert.ok(item.includes("若需求工具支持assignees，改在需求上登记该会话完整agentId"), "必须写明需求工具支持 assignees 时改在需求上登记该会话完整 agentId");
+  const reusePos = item.indexOf("复用会话做另一条需求时旧标签不变");
+  const assigneesPos = item.indexOf("若需求工具支持assignees");
+  const agentIdPos = item.indexOf("该会话完整agentId");
+  assert.ok(reusePos > 0 && reusePos < assigneesPos && assigneesPos < agentIdPos, "先说明旧标签不变，再给出 assignees 登记完整 agentId 的兜底");
 
-  // 新增②：禁止自带全局锁；重型套件只走测试调度器，等待超限立即回报主控。
-  assert.ok(item.includes("禁自带全局锁"), "缺少禁止自带全局锁的硬性约束");
+  // 既有约束：禁止自带全局锁；重型套件只走测试调度器，等待超限立即回报主控。
+  assert.ok(item.includes("禁止自带全局锁"), "缺少禁止自带全局锁的硬性约束");
   assert.ok(item.includes("重型套件只走测试调度器，超限即回报"), "缺少重型套件只走测试调度器且超限即回报的约束");
   assert.ok(!/自带(?:的)?(?:旧)?锁(?:文件)?(?:可用|允许)|可自带/.test(item), "不得残留允许派单自带锁的相反表述");
   const labelPos = item.indexOf("labels写requirement=R编号");
-  const lockPos = item.indexOf("禁自带全局锁");
+  const lockPos = item.indexOf("禁止自带全局锁");
   const schedulerPos = item.indexOf("重型套件只走测试调度器");
-  assert.ok(labelPos > 0 && labelPos < lockPos && lockPos < schedulerPos, "先写标签归属，再禁自带全局锁，最后限定重型套件只走测试调度器并超限即回报");
+  assert.ok(labelPos > 0 && labelPos < reusePos && reusePos < assigneesPos && assigneesPos < lockPos && lockPos < schedulerPos, "先写标签归属与复用兜底，再禁自带全局锁，最后限定重型套件只走测试调度器并超限即回报");
 
-  // 字数硬约束：该条含 "- " 不超过原 151 字；实测恰为 151（增减 0），码点与 UTF-16 一致，字节不增。
+  // 240-C 精确字数：含 "- " 为 253 字符 / 643 UTF-8 字节（由同文件旧措辞压缩抵消，总预算不变）。
   assert.equal([...item].length, item.length, "该条 UTF-16 char 与 Unicode 码点计数一致");
-  assert.ok(item.length <= ORIGINAL_PARALLEL_RULE_CHARS, `并行派单条含 "- " 不得超过原 151 字，实为 ${item.length} 字`);
-  assert.equal(item.length, ORIGINAL_PARALLEL_RULE_CHARS, `并行派单条含 "- " 应与原 151 字一致（不增不减），实为 ${item.length} 字`);
-  assert.ok(Buffer.byteLength(item, "utf8") <= BASELINE_231C_PARALLEL_RULE_BYTES, `并行派单条 UTF-8 字节不得增加：${BASELINE_231C_PARALLEL_RULE_BYTES} → ${Buffer.byteLength(item, "utf8")}`);
+  assert.equal(item.length, PARALLEL_RULE_CHARS_240C, `并行派单条含 "- " 应为 ${PARALLEL_RULE_CHARS_240C} 字，实为 ${item.length} 字`);
+  assert.equal(Buffer.byteLength(item, "utf8"), PARALLEL_RULE_BYTES_240C, `并行派单条 UTF-8 字节应为 ${PARALLEL_RULE_BYTES_240C}，实为 ${Buffer.byteLength(item, "utf8")}`);
 
-  // 提示词总字数不增加：核心规则与基准渲染保持改前基线，字节数同样只降不升。
+  // 提示词总字数不增加：新增规则文字全部由其他旧句压缩抵消，核心与基准渲染保持 231-C 基线，字节数只降不升。
   assert.equal(ORCHESTRATOR_CORE_RULES.length, BASELINE_231C_CORE_CHARS, `核心规则总字数不得增加：${BASELINE_231C_CORE_CHARS} → ${ORCHESTRATOR_CORE_RULES.length}`);
   assert.equal(BASE_RENDERED.length, BASELINE_231C_RENDERED_CHARS, `基准渲染总字数不得增加：${BASELINE_231C_RENDERED_CHARS} → ${BASE_RENDERED.length}`);
   assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= BASELINE_231C_CORE_BYTES, `核心规则 UTF-8 字节不得增加：${BASELINE_231C_CORE_BYTES} → ${Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8")}`);

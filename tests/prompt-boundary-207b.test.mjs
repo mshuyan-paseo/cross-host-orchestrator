@@ -45,6 +45,10 @@ test("CHO-03 共注入边界：create_agent 派单与无产品自设并发上限
     const rule = parallelLines[0];
     assert.ok(rule.includes("远程/非 dsh-orchestrator：并行不限"), "the no-self-imposed-cap rule explicitly applies only to remote targets or execution not managed by dsh-orchestrator");
     assert.ok(!rule.includes("控制器本机"), "the no-cap rule never claims local DSH on the controller host");
+    // 派单 240-C（R93）：新的 requirement/assignees 归属规则仍写在同一条远程/非 dsh-orchestrator 作用域并行条内，不越界到控制器本机 DSH 预算口径。
+    assert.ok(rule.includes("派单须在labels写requirement=R编号（多项逗号）"), "the requirement label attribution stays in the scoped dispatch rule");
+    assert.ok(rule.includes("复用会话做另一条需求时旧标签不变"), "the reused-session caveat stays in the scoped dispatch rule");
+    assert.ok(rule.includes("若需求工具支持assignees，改在需求上登记该会话完整agentId"), "the assignees fallback with the full agentId stays in the scoped dispatch rule");
     // Remote create_agent dispatch guidance remains intact; local DSH is routed by the scoped rule, not deleted.
     assert.ok(sectionThree.includes("`create_agent`"), "remote create_agent dispatch contract is preserved");
     assert.ok(text.includes("仅适用于通过本插件 `create_agent` 派单时"), "explicit thinkingOptionId contract stays scoped to CHO create_agent dispatch");

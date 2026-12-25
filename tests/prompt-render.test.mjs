@@ -495,6 +495,64 @@ test("section eight item 3 echoes the waiting rule for staged deliveries pausing
   assert.ok(injected.includes("不要一直挂着 `in_progress`"), "the injected prompt must forbid lingering in_progress");
 });
 
+// --- 派单 240-C / R93：独立小需求解耦发版与唤醒后的固定处理顺序 ---------------------------------
+
+function renderedPromptVariants() {
+  return [
+    ORCHESTRATOR_CORE_RULES,
+    buildCrossHostPrompt(baseValues),
+    buildCrossHostPrompt(baseValues, { includeListTargetProjectsTool: false }),
+    buildCrossHostPrompt(baseValues, { includeArchiveRemoteAgentTool: false, includeArchiveRemoteWorkspaceTool: false }),
+    buildCrossHostPrompt({ ...baseValues, notificationForceWaitSeconds: 90 }),
+  ];
+}
+
+test("派单240-C/R93 验收：独立小需求过审后立即单独发版，不等其他需求；仍保留当轮标 done 与等待时改标 waiting 的规则", () => {
+  const smallRelease = "独立小需求过审后立即单独发版，不等其他需求";
+  for (const text of renderedPromptVariants()) {
+    const section = text.split("# 八、")[1].split("# 九、")[0];
+    const item3 = section.split("\n3. ")[1];
+    assert.ok(item3.includes(smallRelease), "section eight item 3 must require an independent small requirement to be released separately right after passing review");
+    assert.ok(item3.includes("须在当轮向用户汇报前立即标 `done` 并填 `changeNote`"), "accepted requirements are still closed in the same turn before reporting");
+    assert.ok(item3.includes("不要攒到全部任务结束再统一关闭"), "closing several requirements together at the end stays forbidden");
+    assert.ok(item3.includes("当轮汇报前须改标 `waiting`") && item3.includes("不要一直挂着 `in_progress`"), "the waiting rule for paused staged deliveries stays intact");
+    // 位置：紧接验收关闭句之后、等待规则之前，归属验收环节而不是等待环节。
+    const closePos = item3.indexOf("不要攒到全部任务结束再统一关闭");
+    const releasePos = item3.indexOf(smallRelease);
+    const waitPos = item3.indexOf("若阶段性交付后停下来等用户确认、拍板或外部条件恢复");
+    assert.ok(closePos > 0 && closePos < releasePos && releasePos < waitPos, "immediate separate release must follow acceptance closure and precede the waiting paragraph");
+  }
+  const injected = buildCrossHostPrompt(baseValues);
+  assert.ok(injected.includes(smallRelease), "the injected controller prompt must carry the immediate separate-release rule");
+});
+
+test("派单240-C/R93 唤醒：收到子会话结果后按固定顺序先看哪条需求能立即发版实测关闭并汇报，再补派空出来的主机，最后才继续大需求；打断恢复同样按第3条处理", () => {
+  const order = ["先看哪条需求能立即发版、实测、关闭并汇报", "再补派空出来的主机", "最后才继续大需求"];
+  for (const text of renderedPromptVariants()) {
+    const sectionNine = text.split("# 九、")[1].split("# 十、")[0];
+    const item3 = sectionNine.split("\n3. ")[1].split("\n4. ")[0];
+    assert.ok(item3.includes("收到子会话结果后按固定顺序处理："), "item 3 must open the fixed processing order right after a child result arrives");
+    let previous = -1;
+    for (const step of order) {
+      const index = item3.indexOf(step);
+      assert.notEqual(index, -1, `wake handling is missing an ordered step: ${step}`);
+      assert.ok(index > previous, `wake handling steps are out of order at: ${step}`);
+      previous = index;
+    }
+    assert.ok(item3.indexOf("收到子会话结果后按固定顺序处理：") < item3.indexOf(order[0]), "the fixed order is announced before its first step");
+    assert.ok(item3.indexOf(order[2]) < item3.indexOf("归档本任务派出的全部执行会话"), "the fixed priority order comes before wrap-up/archiving");
+    assert.ok(item3.includes("收到已关闭（closed）子会话完成通知后可直接 `send_agent_prompt` 续派恢复"), "the closed-child resume rule stays intact");
+    // 第 2 条（被结果投递打断后的恢复）必须服从同一顺序，先按第 3 条优先处理，再回到被打断的任务。
+    const item2 = sectionNine.split("\n2. ")[1].split("\n3. ")[0];
+    const referPos = item2.indexOf("按第3条处理");
+    const resumePos = item2.indexOf("再回到被打断的任务从现场继续");
+    assert.ok(referPos > 0 && referPos < resumePos, "interrupt recovery must defer to item 3 before resuming the interrupted task");
+    assert.ok(item2.includes("不得遗忘用户交代的任务"), "interrupt recovery still keeps the user's original task in scope");
+  }
+  const injected = buildCrossHostPrompt(baseValues);
+  assert.ok(injected.includes("再补派空出来的主机"), "the injected prompt carries the refill step");
+});
+
 // --- R51 / dispatch 141: DSH is fixed to DeepSeek, AI only picks reasoning level ------
 
 test("R51: actual rendered tier wording matches the fixed cross-repo SHA-256", () => {

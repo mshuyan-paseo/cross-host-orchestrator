@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### 派单 240-C（R93：调度提示词并行派单改为完整句子、补全 requirement/assignees 归属与验收唤醒固定顺序；仅本地 `dev` 提交，不推送、不发版、版本保持 `0.7.7`）
+
+- **并行派单与多机防闲置**：`shared/prompt.ts` 第三节并行派单条改写为清楚的完整句子，保留全部既有约束——按 CPU、内存、磁盘和额度看余量，变慢先换盘或换机，无解才减并行，资源紧张时按需求顺序派；每会话只做一项；禁止自带全局锁；重型套件只走测试调度器，超限即回报；大需求先设计再并行，质控不减。新增：有可独立推进的需求且某主机有余量时，当轮就派给它；不同主机优先分担只读审查、核查和实测。
+- **归属**：同一条写明派单须在 `labels` 写 `requirement=R编号`（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持 `assignees`，改在需求上登记该会话完整 `agentId`。
+- **验收与唤醒顺序**：第八节第 3 条新增“独立小需求过审后立即单独发版，不等其他需求”；第九节第 3 条改为收到子会话结果后按固定顺序处理——先看哪条需求能立即发版、实测、关闭并汇报，再补派空出来的主机，最后才继续大需求。第九节第 2 条被结果投递打断后的恢复同步改为先按第 3 条处理，再回到被打断的任务，避免“回到原任务”与新优先顺序矛盾。
+- **字数实测（Node v24.24.0）**：新增文字全部由同文件既有措辞精简（角色边界、核心原则、执行器引言、诊断、验收、等待、打断恢复与汇报）等字数抵消：并行派单条含 `- ` 151→253 字符（361→643 UTF-8 字节，UTF-16 char 与 Unicode 码点一致），核心规则 `ORCHESTRATOR_CORE_RULES` 15399→15399 字符（33766→33756 UTF-8 字节），基准渲染 `buildCrossHostPrompt` 15680→15680 字符（34383→34373 UTF-8 字节）。既有派单 166 的 5% 上限（剔除 R50 单行后 15096/15391 字符、33184/33831 字节）与 R50/207-B 精确基线（15092/15373 字符，总长 = 基线 + R50 单行）均未调高或放宽。
+- **先红后绿**：`tests/requirement-order-prompt.test.mjs` 更新既有 R66/231-丙 断言为 240-C 批准稿并逐字锁定完整渲染文本（含 `- ` 253 字符 / 643 字节）、3 空格缩进、新要点顺序、`requirement=R编号` 标签、复用会话 `assignees` 登记完整 `agentId` 兜底、禁止自带全局锁与重型套件测试调度器；`tests/prompt-render.test.mjs` 新增“独立小需求过审后立即单独发版，不等其他需求”与“收到子会话结果后按固定顺序处理（含打断恢复服从同一顺序）”两条用例；`tests/prompt-boundary-207b.test.mjs` 追加新归属规则仍留在远程/非 dsh-orchestrator 作用域并行条内的对抗断言。旧提示词配新断言跑 `tests/requirement-order-prompt.test.mjs tests/prompt-render.test.mjs tests/prompt-boundary-207b.test.mjs tests/sync-collaboration.test.mjs tests/model-escalation.test.mjs tests/remote-archive-prompt.test.mjs tests/r50-subagent-card-rule.test.mjs tests/deepseek-order.test.mjs tests/server-hook.test.mjs`：134 项 128 通过 / 6 失败（红基线仅旧提示词缺新规则、旧条长或旧措辞不符，sync-collaboration 等其余用例保持绿）；实现后同命令 134/134 绿。
+- **文档同步**：`REQUIREMENTS.md` 顶栏最后更新、REQ-10 标题/现状说明/验收项 1、4 与新增验收项 10–14、相关测试绑定与需求变更记录；`OVERVIEW.md` 现时态并行派单条目改写并新增 2026-12-25 日期记录。证据与完整门禁日志见 `artifacts/self-check-240/cho-240/`（不入 Git）。
+- **末次改动后完整验证**：经统一测试调度器运行完整 `npm test` 通过——单元测试 421/421、UI 结构测试 16/16、真实无头浏览器 `verify:ui` 10/10；`npm run typecheck`、`npm run build:check`（宿主 0.22.4 编译 + UI 契约）、`node scripts/check-host-compile.mjs --managed-install`、`node scripts/check-requirements.mjs`（active=10 retired=1 bindings=147）、`node scripts/check-docs.mjs`、`node scripts/check-log-sanitize.mjs` 与 `node scripts/sync-gates.mjs --check --repos cross-host-orchestrator`（0 violations）全部通过。
+
 ## v0.7.7（2026-12-25）
 
 ### 派单 258-B（R76 终审共享脱敏母版同步；仅推 `origin/dev`，版本保持 `0.7.6`）
