@@ -219,7 +219,7 @@ test("section three names list_profiles as a local-only selection aid", () => {
 test("section three item 3 states the send_agent_prompt activeTurnBehavior default semantics", () => {
   const section = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
   assert.ok(section.includes("`activeTurnBehavior`"), "the parameter must be named");
-  assert.ok(section.includes("默认即为 `steer`"), "agent-to-agent default must be steer");
+  assert.ok(section.includes("默认即 `steer`"), "agent-to-agent default must be steer (R105 equal-meaning wording: 默认即)");
   assert.ok(section.includes("默认不会直接中断"), "steer must not be described as an interrupt");
   assert.ok(section.includes("服务端自动降级为 `queue`"), "non-steering executors downgrade to queue server-side");
   assert.ok(section.includes("显式传 `interrupt`"), "interrupt is opt-in for forced abort");
