@@ -783,12 +783,17 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
   /** r3 R2-01/S2-01: bounded local first-observed/stable/slow-start facts; explicit pure input to the scheduler. */
   let observationMemory: HostObservationMemory = createHostObservationMemory();
 
-  const activeReservationsAt = (at: number): HostDispatchReservation[] => {
+  const activeReservationsAt = (at: number, monoMs?: number): HostDispatchReservation[] => {
     if (!Number.isFinite(at) || reservations.length === 0) return [];
+    const hasMono = typeof monoMs === "number" && Number.isFinite(monoMs);
     const inputsById = new Map((lastRaw ? toElasticHostInputs(lastRaw) : []).map((input) => [input.serverId, input]));
     const active: HostDispatchReservation[] = [];
     for (const reservation of reservations) {
-      if (at >= reservation.expiresAt) continue;
+      const expired =
+        hasMono && typeof reservation.expiresMonotonicAt === "number" && Number.isFinite(reservation.expiresMonotonicAt)
+          ? monoMs >= reservation.expiresMonotonicAt
+          : at >= reservation.expiresAt;
+      if (expired) continue;
       const host = inputsById.get(reservation.serverId);
       if (host && isReservationObservedByHost(reservation, host, at)) continue;
       active.push(reservation);
@@ -875,7 +880,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         preferredServerId,
         taskWeight: snapshotOptions.taskWeight ?? "heavy",
         requireLocal: snapshotOptions.requireLocal === true,
-        reservations: activeReservationsAt(nowMs),
+        reservations: activeReservationsAt(nowMs, monoMs),
         observationMemory,
       });
       if (targets.length === 0) {
@@ -968,8 +973,8 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       }
       // Synchronous critical section begins here: no await until the reservation is recorded.
       // Re-evaluate from the latest observation plus ALL currently active local reservations.
-      const activeBefore = activeReservationsAt(claimTime);
       const monoMs = currentMonotonicNow();
+      const activeBefore = activeReservationsAt(claimTime, monoMs);
       const check = evaluateElasticSchedule({
         hosts: [input],
         now: claimTime,
@@ -998,6 +1003,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         taskWeight: weight,
         claimedAt: claimTime,
         expiresAt: claimTime + reservationTtlMs,
+        ...(monoMs !== undefined ? { claimedMonotonicAt: monoMs, expiresMonotonicAt: monoMs + reservationTtlMs } : {}),
         probe,
         knownSessionIds: Array.isArray(input.sessions) ? input.sessions.map((session) => session.id).filter((value): value is string => typeof value === "string" && value.length > 0) : [],
       };
@@ -1021,7 +1027,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       };
     },
     getActiveReservations() {
-      return activeReservationsAt(now());
+      return activeReservationsAt(now(), currentMonotonicNow());
     },
     getObservationMemory() {
       return cloneHostObservationMemory(observationMemory);

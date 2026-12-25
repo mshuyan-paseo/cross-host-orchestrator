@@ -70,13 +70,18 @@ import { sanitizeErrorText } from "./sanitize.ts";
  * remains as a compat/read-only wall-clock watermark, refreshed only when clearedFailureEpoch
  * truly increases.
  *
- * Monotonic warmup pacing (r8 R7-01): each memory entry tracks monotonic accumulated
+ * Monotonic warmup pacing (r8 R7-01, r9 R8-01/W1): each memory entry tracks monotonic accumulated
  * `pacingServedMs` (0..HOST_WARMUP_MS), `lastWallClockAt` (unconditionally re-anchored on wall-clock
  * rollback so subsequent +1s ticks continue accumulating instead of rewinding negative), and
  * optional `lastMonotonicAt` (when `monotonicNow` is supplied, pacing and TTL age use monotonic
- * deltas immune to both forward wall-clock jumps and backward rollbacks). `evaluateHost` consumes
- * `latestObservedDispatchRemainingMs` so an older witness still listed after a rollback can never
- * trap an expired error backoff in `warming`.
+ * deltas immune to both forward wall-clock jumps and backward rollbacks). `historicalOnFirstSight`
+ * applies strictly on cold start (`!hostInitialized`), so any newly appearing session on a hot
+ * host always starts at `pacingServedMs = 0` and serves the full 45s warmup regardless of lagging
+ * target timestamps or forward wall-clock jumps. Pending reservations carry optional monotonic
+ * bounds (`claimedMonotonicAt` / `expiresMonotonicAt`) and cap wall-only remaining time at
+ * `HOST_RESERVATION_TTL_MS` so rollback never inflates a 45s claim to hours. `evaluateHost`
+ * consumes `latestObservedDispatchRemainingMs` so an older witness still listed after a rollback
+ * can never trap an expired error backoff in `warming`.
  *
  * Local reservations (r2 M-03): `tryClaimDispatch` on the singleton HostLoadService records a
  * short-lived (45s) pending reservation. Active reservations count as pending memory buffers and
@@ -234,6 +239,9 @@ export interface HostDispatchReservation {
   taskWeight: TaskWeight | string;
   claimedAt: number;
   expiresAt: number;
+  /** r9 W1: optional monotonic timestamps when the host service has a monotonic clock. */
+  claimedMonotonicAt?: number | null;
+  expiresMonotonicAt?: number | null;
   probe?: boolean;
   knownSessionIds?: readonly string[];
 }
@@ -672,10 +680,14 @@ export function advanceObservationMemory(
       } else {
         newlyCreated.add(id);
         const seenEpoch = ++hostNextEpoch;
-        // Already-historical sessions (>= 45s old on first observation, not future-clamped) are
-        // not re-locked on controller restart; fresh/future-clamped sessions start at 0 served.
+        // r9 R8-01: only on cold start (!hostInitialized) do pre-existing historical sessions
+        // (>= 45s old, not future-clamped) start at HOST_WARMUP_MS to avoid false restart locks;
+        // on any hot host a newly appearing session always starts at 0 and serves the full 45s.
         const historicalOnFirstSight =
-          clock.effectiveCreatedAt !== null && !clock.createdFutureClamped && now - clock.effectiveCreatedAt >= HOST_WARMUP_MS;
+          !hostInitialized &&
+          clock.effectiveCreatedAt !== null &&
+          !clock.createdFutureClamped &&
+          now - clock.effectiveCreatedAt >= HOST_WARMUP_MS;
         entry = {
           firstObservedAt: now,
           firstSeenLocalAt: now,
@@ -737,7 +749,8 @@ export function advanceObservationMemory(
   for (const reservation of reservationList) {
     if (!reservation || typeof reservation !== "object") continue;
     if (typeof reservation.serverId !== "string" || typeof reservation.claimedAt !== "number" || !Number.isFinite(reservation.claimedAt)) continue;
-    if (typeof reservation.expiresAt !== "number" || !Number.isFinite(reservation.expiresAt) || now >= reservation.expiresAt) continue;
+    if (typeof reservation.expiresAt !== "number" || !Number.isFinite(reservation.expiresAt)) continue;
+    if (isReservationExpired(reservation, now, monotonicNow)) continue;
     const host = hostInputs.find((candidate) => candidate?.serverId === reservation.serverId);
     if (!host || !Array.isArray(host.sessions)) continue;
     const entries = next.hosts[reservation.serverId];
@@ -750,7 +763,10 @@ export function advanceObservationMemory(
     entry.firstObservedAt = reservation.claimedAt;
     if (reservation.id !== undefined) entry.reservationId = reservation.id;
     const wasNewlyCreated = newlyCreatedIdsByHost.get(reservation.serverId)?.has(id) === true;
-    if (now >= reservation.claimedAt) {
+    if (hasMono && typeof reservation.claimedMonotonicAt === "number" && Number.isFinite(reservation.claimedMonotonicAt)) {
+      const baseServed = wasNewlyCreated ? 0 : (entry.pacingServedMs ?? 0);
+      entry.pacingServedMs = Math.min(HOST_WARMUP_MS, Math.max(baseServed, Math.max(0, monotonicNow - reservation.claimedMonotonicAt)));
+    } else if (now >= reservation.claimedAt) {
       const baseServed = wasNewlyCreated ? 0 : (entry.pacingServedMs ?? 0);
       entry.pacingServedMs = Math.min(HOST_WARMUP_MS, Math.max(baseServed, now - reservation.claimedAt));
     } else if (wasNewlyCreated) {
@@ -1249,15 +1265,44 @@ export function isReservationObservedByHost(reservation: HostDispatchReservation
   return false;
 }
 
+function isReservationExpired(reservation: HostDispatchReservation, now: number, monotonicNow?: number | null): boolean {
+  if (
+    typeof monotonicNow === "number" &&
+    Number.isFinite(monotonicNow) &&
+    typeof reservation.expiresMonotonicAt === "number" &&
+    Number.isFinite(reservation.expiresMonotonicAt)
+  ) {
+    return monotonicNow >= reservation.expiresMonotonicAt;
+  }
+  return now >= reservation.expiresAt;
+}
+
+function reservationRemainingMsFor(reservation: HostDispatchReservation, now: number, monotonicNow?: number | null): number {
+  if (
+    typeof monotonicNow === "number" &&
+    Number.isFinite(monotonicNow) &&
+    typeof reservation.expiresMonotonicAt === "number" &&
+    Number.isFinite(reservation.expiresMonotonicAt)
+  ) {
+    return Math.max(0, reservation.expiresMonotonicAt - monotonicNow);
+  }
+  return Math.min(HOST_RESERVATION_TTL_MS, Math.max(0, reservation.expiresAt - now));
+}
+
 /** Active local reservations for one host: not expired and not yet converted to an observed session. */
-export function getActiveHostReservations(reservations: readonly HostDispatchReservation[] | null | undefined, host: Pick<ElasticHostInput, "serverId" | "sessions">, now: number): HostDispatchReservation[] {
+export function getActiveHostReservations(
+  reservations: readonly HostDispatchReservation[] | null | undefined,
+  host: Pick<ElasticHostInput, "serverId" | "sessions">,
+  now: number,
+  monotonicNow?: number | null,
+): HostDispatchReservation[] {
   if (!Array.isArray(reservations) || !Number.isFinite(now)) return [];
   const active: HostDispatchReservation[] = [];
   for (const reservation of reservations) {
     if (!reservation || reservation.serverId !== host.serverId) continue;
     if (typeof reservation.claimedAt !== "number" || !Number.isFinite(reservation.claimedAt)) continue;
     if (typeof reservation.expiresAt !== "number" || !Number.isFinite(reservation.expiresAt)) continue;
-    if (now >= reservation.expiresAt) continue; // TTL expired -> auto release
+    if (isReservationExpired(reservation, now, monotonicNow)) continue; // TTL expired -> auto release
     if (isReservationObservedByHost(reservation, host, now)) continue; // converted to observed state
     active.push(reservation);
   }
@@ -1373,7 +1418,7 @@ function evaluateHost(
   }
 
   // Local reservations: pending memory buffers and a local 45s pacing timestamp.
-  const activeReservations = getActiveHostReservations(context.reservations, host, now);
+  const activeReservations = getActiveHostReservations(context.reservations, host, now, context.monotonicNow);
   const pendingReservationBufferMB = activeReservations.reduce((sum, reservation) => sum + TASK_MEMORY_BUFFER_MB[normalizeTaskWeight(reservation.taskWeight)], 0);
   const pendingTaskBufferMB = TASK_MEMORY_BUFFER_MB[context.taskWeight];
   evaluation.pendingBufferMB = pendingReservationBufferMB;
@@ -1381,7 +1426,7 @@ function evaluateHost(
   const observedRemainingMs = latestObservedDispatchRemainingMs(sessions, now, context.memoryEntries, context.monotonicNow);
   let reservationRemainingMs = 0;
   for (const reservation of activeReservations) {
-    const rem = Math.max(0, reservation.expiresAt - now);
+    const rem = reservationRemainingMsFor(reservation, now, context.monotonicNow);
     if (rem > reservationRemainingMs) reservationRemainingMs = rem;
   }
   const pacingRemainingMs = Math.max(observedRemainingMs, reservationRemainingMs);

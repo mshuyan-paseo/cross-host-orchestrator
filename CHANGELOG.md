@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 派单 240-CHO-p1 r9 / R123 r9 最终封箱：限定 `historicalOnFirstSight` 仅冷启动生效（R8-01）+ 预约单调/封顶抗回拨（W1）（基于 `88cc66e` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
+
+- **R8-01（`server/elastic-scheduler.ts`）**：`historicalOnFirstSight` 增加 `!hostInitialized` 限定（主机首扫即便 `sessions=[]` 也会将 `hostEpochs[serverId].initialized` 置 `true`）。热主机上首次出现的任何新任务——无论目标时钟落后 100s 还是 `monotonicNow` 模式下墙钟前跳 `+10min`——均以 `pacingServedMs = 0` 严格走满 45s warmup；冷启动空 memory 首扫 60s/3h 老 `running` 仍保持 `pacingServedMs = 45000` 不误锁。
+- **W1（`server/elastic-scheduler.ts`、`server/host-load.ts`）**：`HostDispatchReservation` 新增可选 `claimedMonotonicAt` / `expiresMonotonicAt`；`HostLoadService.tryClaimDispatch` 在有 `monotonicNow` 时写入单调起止，`activeReservationsAt` / `getActiveHostReservations` / `advanceObservationMemory` / `evaluateHost` 在有单调钟且带 `expiresMonotonicAt` 时按单调时间判过期与剩余（抗 `-3h` 墙钟回拨 45s 准时过期，转观测优先用 `monotonicNow - claimedMonotonicAt` 保留已走进度）；无单调钟时剩余严格封顶 `Math.min(HOST_RESERVATION_TTL_MS, Math.max(0, expiresAt - now))` 绝不膨胀至 ~3 小时。
+- **先红后绿与验证**：新增 `tests/r123-r9-review.test.mjs` 4 项（热主机空/非空首扫+落后 100s 新任务、热主机 `monotonicNow`+`+10min` 墙跳新任务、冷/热启动对照、W1 预约抗 `-3h` 回拨与墙钟 45s 封顶）。在未改动 `88cc66e` 红基线 **4/4 失败 exit 1**（`logs/r9-red-baseline.log`）；修复后 r9–r2 定向 **63/63 绿**（`logs/r9-green-targeted-final.log`）；完整 `npm test`、五项静态门禁与 Node 22.18 定向复验全绿；受保护文件零改动；详版报告 `artifacts/work-240-cho-r123/report-240-CHO-r123-r9.md`。
+
 ### 派单 240-CHO-p1 r8 / R123 r8 最终封箱：单调累计 `pacingServedMs` + 可选 `monotonicNow` 根治 R7-01 warmup 回拨倒退（基于 `c006ceb` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
 
 - **R7-01（`server/elastic-scheduler.ts`）**：`ObservedSessionMemoryEntry` 新增可选 `pacingServedMs`（`[0, HOST_WARMUP_MS]` 单调不降）、`lastWallClockAt`（回拨时 `delta=0` 冻结进度并无条件重锚，后续正向每 `+1s` 精准累加）与 `lastMonotonicAt?: number | null`；`advanceObservationMemory` / `ElasticScheduleInput` 支持可选 `monotonicNow`（提供时节拍增量与条目 TTL 老化均以单调钟差值推进，免疫墙钟 +10min 前跳与 -3h 回拨），首见已 `>=45s` 的历史会话初始化为 `HOST_WARMUP_MS` 避免重启误锁，预约转观测按 `now >= claimedAt` 初始化已服务毫秒且回拨不倒退为负。新增导出 `latestObservedDispatchRemainingMs`（保留 `latestObservedDispatchAt` 兼容），`evaluateHost` 优先消费单调 `pacingServedMs` 剩余毫秒再与活跃预约剩余 TTL 取最大值，彻底消除旧恢复见证（`running`/`idle`）仍留列表时回拨把已到期 `half_open` 卡在 `warming` 的问题。
