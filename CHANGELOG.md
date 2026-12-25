@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 派单 240-CHO-p1 r4 / R123 r4 止损收口：慢启动与错误退避统一状态机（删 45s 截断）+ 主控时钟回拨单调性 + Node 测试基线文档口径（基于 `4e837cb` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
+
+- **R3-01（`server/elastic-scheduler.ts`）**：删除 running/idle 慢启动分支的 `now < slowObservedAt + HOST_BACKOFF_BASE_MS` 45s 截断判断。只要缓存存在有限 `slowObservedAt = slowStartLastObservedAt ?? slowStartAt`，无论经过多久、running 或 idle，一律无条件记为发生在该观测时刻的一次失败（`上次启动Ns`，耗时取 `slowStartDurationMs ?? max(0, now-createdAt)`），曾慢启动会话绝不进入半开试探/恢复 `reset()` 分支。统一语义：单慢启动 45s、双慢启动 90s、旧 error+慢启动 90s、更多叠加 180s/300s，`now<backoffUntil` 一律 `backing_off` 拒派；到期 `half_open`（`admitted=true`）放 1 个全新未慢启动试探；新健康试探稳定满 `HOST_PROBE_STABLE_WINDOW_MS=5000` 才 `reset()` 恢复 `healthy/open`（自身 45s 节拍仍生效），恢复后创建的新失败从 `failures=1`（45s）重计。根治 r3 修复引入的“叠加档满 45s 提前抹掉整个退避”阻断（R3-01）。
+- **O3-01（`server/elastic-scheduler.ts`）**：`advanceObservationMemory` 中 `lastSeenAt=Math.max(prev.lastSeenAt,now)`；慢启动分支 `slowStartLastObservedAt` 在 prev 非 null/undefined 时取 `Math.max(prev.slowStartLastObservedAt,now)` 否则 now，主控时钟回拨不再使观测时间与退避截止倒退。
+- **S3-01（`OVERVIEW.md`、`REQUIREMENTS.md`、本文件）**：同步慢启动“完整退避档 → half_open 半开试探 → 健康稳定恢复”现行口径；如实注明 Node 24（v24.18.0）为完整发布测试基线（完整 `npm test` 与五项门禁全绿），Node 22.18 运行新代码/定向测试通过，旧 R115 `unref` 测试及 Windows smoke 受 Node 22 test runner 限制（`cancelledByParent`）、不影响生产运行。
+- **测试**：新增 `tests/r123-r4-review.test.mjs` 6 项（error+慢启动半开试探 90s 全程、服务单例接线、双慢启动 90s、慢启动转 running+新 error 90s/180s 不降档、时钟回拨单调、时间推进单调不变量）在 `4e837cb` 红基线 **6/6 失败 exit 1**（`logs/r4-red-baseline.log`）；修复后 r4 6/6、r3 11/11、r2 20/20 定向 **37/37 绿**（`logs/r4-green-targeted-final.log`），r3 S2-01 旧 45s 到期断言同步为 half_open→新健康试探稳定 5s 恢复（绑定标题同步更新）。完整 `npm test` 与五项门禁全绿见 `logs/r4-final-npm-test.log`、`logs/r4-final-gates.log`；详版报告 `artifacts/work-240-cho-r123/report-240-CHO-r123-r4.md`。
+
 ### 派单 240-CHO-p1 r3 / R123 r3 复审修复：跨主机时钟偏差夹紧与本地观测锚点 + 折叠截止取最大失败时间 + 慢启动持久化/不变量/本地活动分页超时（基于 `c2e2443` 追加新提交不 amend，同一分支 `feat/r123-elastic-host-load-p1`，未发布、版本保持 `0.7.10`）
 
 - **R2-01（`server/elastic-scheduler.ts`、`server/host-load.ts`）**：新增集中 `resolveObservedSessionClock`，未来 `createdAt/updatedAt` 超过容差不再丢弃：error 的 `failureAt=主控 now` 照计 429/失败退避；running/idle/initializing 视为刚创建、节拍从本地 now/锚点起算。新增纯函数 `advanceObservationMemory` 与 `HostObservationMemory`：按主机分区、TTL 600s 清理、每主机上限 512、最多 64 主机（`HOST_OBSERVATION_MEMORY_LIMITS`）；`firstObservedAt/firstSeenLocalAt/stableSince/slowStartAt/slowStartLastObservedAt`。节拍起点 `max(夹紧 createdAt, firstObservedAt)`；预约转观测沿用 `claimedAt` 锚点且不再丢预约同时过滤新会话。半开占用按退避到期后本地首次观测的新 id 是否稳定：`initializing` 或 `running/idle` 稳定不足 `HOST_PROBE_STABLE_WINDOW_MS=5000` 均 `probeInFlight=true`。缓存为纯函数显式可选输入，服务单例持久化；重启空缓存退回夹紧时间戳保守降级并写入文档。

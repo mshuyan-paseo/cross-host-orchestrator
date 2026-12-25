@@ -32,8 +32,19 @@ import { sanitizeErrorText } from "./sanitize.ts";
  * memory. It is an optional explicit INPUT to the pure engine (never hidden mutation), so the
  * fold remains a deterministic pure function of `(sessions, now, memory)`. After a restart the
  * memory is empty and the engine safely falls back to clamped timestamps (documented degrade:
- * locks/backoff can only stay longer, never be dropped). Slow-start facts live in this local
- * memory so an observed `initializing >15s` penalty survives the transition to running.
+ * locks/backoff can only stay longer, never be dropped). Controller clock rollback never moves
+ * `lastSeenAt`/`slowStartLastObservedAt` backwards (r4 O3-01): both are monotonic non-decreasing.
+ *
+ * Unified slow-start / error state machine (r4 R3-01): slow-start facts live in this local memory
+ * so an observed `initializing >15s` penalty survives the transition to running. A recorded slow
+ * fact is ALWAYS one failure event at its last local observation time — there is NO 45s
+ * truncation. Single slow start (45s), double slow start (90s), old error + slow start (90s) and
+ * further stacking (180s/300s) all serve the FULL aggregate schedule: while `now < backoffUntil`
+ * the host is `backing_off` (no admission); at `now >= backoffUntil` it is `half_open` and admits
+ * exactly one brand-new never-slow probe; only that new healthy probe stably running/idle for
+ * `HOST_PROBE_STABLE_WINDOW_MS` (5s) triggers `reset()` back to `healthy/open`, after which new
+ * failures restart at `failures=1` (45s). A formerly-slow session can never occupy the probe slot
+ * nor reach the half-open recovery `reset()` branch.
  *
  * Local reservations (r2 M-03): `tryClaimDispatch` on the singleton HostLoadService records a
  * short-lived (45s) pending reservation. Active reservations count as pending memory buffers and
@@ -500,7 +511,8 @@ export function advanceObservationMemory(
       if (clock.rawCreatedAt === null) continue; // temporal-less legacy mocks never create fake anchors
       let entry: ObservedSessionMemoryEntry;
       if (prev) {
-        entry = { ...prev, lastSeenAt: now, status: status || prev.status };
+        // O3-01 (r4): controller clock rollback must never move lastSeenAt backwards.
+        entry = { ...prev, lastSeenAt: Math.max(prev.lastSeenAt, now), status: status || prev.status };
         if (status && status !== prev.status) {
           entry.statusSince = now;
           entry.stableSince = status === "running" || status === "idle" ? now : null;
@@ -526,7 +538,12 @@ export function advanceObservationMemory(
         const ageMs = now - clock.effectiveCreatedAt;
         if (ageMs > HOST_STARTUP_SLOW_THRESHOLD_MS) {
           entry.slowStartAt = prev?.slowStartAt ?? now;
-          entry.slowStartLastObservedAt = now;
+          // O3-01 (r4): even under controller clock rollback the last slow observation stays
+          // monotonic non-decreasing, so the derived backoff deadline can never shrink.
+          entry.slowStartLastObservedAt =
+            prev?.slowStartLastObservedAt !== null && prev?.slowStartLastObservedAt !== undefined
+              ? Math.max(prev.slowStartLastObservedAt, now)
+              : now;
           entry.slowStartDurationMs = Math.max(prev?.slowStartDurationMs ?? 0, ageMs);
         }
       }
@@ -636,8 +653,11 @@ export function orderedObservedSessions(
  *  - failures only accumulate count/latestFailureAt=max/latestReason; the deadline is computed
  *    ONCE at the end from the total count schedule, so an out-of-order updatedAt can never move
  *    the deadline backwards;
- *  - recorded slow-start facts from the explicit local memory contribute one degradation at
- *    their observation time and remain until their 45s window is served, even after running;
+ *  - recorded slow-start facts from the explicit local memory ALWAYS contribute one degradation
+ *    at their last observation time (r4 R3-01: no 45s truncation), even after running/idle and no
+ *    matter how much time passed; the full aggregate 45/90/180/300s schedule is served, then
+ *    half_open admits one brand-new probe and only a new healthy probe stable for the central
+ *    window resets to healthy; a formerly-slow session never reaches the probe/recovery branch;
  *  - half-open occupancy is based on a previously unseen id (actual local firstSeenAt >=
  *    backoffUntil) being unstable: not yet running/idle, or stable for < central stable window;
  *  - errors with future target timestamps are clamped by resolveObservedSessionClock to failure
@@ -676,16 +696,18 @@ function deriveObservedHostFeedbackCore(sessions: readonly ObservedSessionSummar
       const slowStartAt = entry?.slowStartAt ?? null;
       const slowObservedAt = entry?.slowStartLastObservedAt ?? slowStartAt;
       if (slowObservedAt !== null && Number.isFinite(slowObservedAt)) {
-        // S2-01: a locally recorded slow-start fact remains a degradation until its base window
-        // (45s from the local observation time) is served, even though the session now runs.
-        if (now < slowObservedAt + HOST_BACKOFF_BASE_MS) {
-          const observedSlowMs = entry?.slowStartDurationMs ?? now - createdAt;
-          recordFailure(slowObservedAt, `上次启动${Math.round(observedSlowMs / 1000)}s`);
-          probing = false;
-          probeSessionId = undefined;
-          lastOutcome = "degraded";
-          continue;
-        }
+        // R3-01 (r4): unified state machine — a recorded slow-start fact is unconditionally one
+        // failure event at its last local observation time, whether the session is running or
+        // idle and no matter how much time has passed. The old 45s truncation let stacked
+        // penalties (90s/180s/300s) escape the failure count early and fall into the half-open
+        // recovery reset() below, wiping the whole backoff 45s ahead of schedule. A formerly-slow
+        // session must NEVER reach that probe/recovery branch.
+        const observedSlowMs = entry?.slowStartDurationMs ?? Math.max(0, now - createdAt);
+        recordFailure(slowObservedAt, `上次启动${Math.round(observedSlowMs / 1000)}s`);
+        probing = false;
+        probeSessionId = undefined;
+        lastOutcome = "degraded";
+        continue;
       }
       if (failures === 0) {
         probing = false;

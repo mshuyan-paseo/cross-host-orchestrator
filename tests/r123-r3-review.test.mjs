@@ -344,7 +344,7 @@ test("R123r3 R2-02: slow-start 111s combined with an old error or a newer error 
 /* S2-01: slow-start fact survives transition to running via bounded local observation memory    */
 /* --------------------------------------------------------------------------------------------- */
 
-test("R123r3 S2-01: observed slow initializing (>15s) is remembered and keeps its 45s backoff after the session turns running, then clears after expiry", async () => {
+test("R123r3 S2-01: observed slow initializing (>15s) is remembered and keeps its full backoff after the session turns running, then half_open at expiry and recovers only via a new stable healthy probe", async () => {
   const serverId = "srv-a";
   let memory = scheduler.createHostObservationMemory();
   const slow = rawSession("slow-one", "initializing", T0, { updatedMs: T0 });
@@ -380,12 +380,38 @@ test("R123r3 S2-01: observed slow initializing (>15s) is remembered and keeps it
   const atExpiry = at19 + 45_000;
   memory = scheduler.advanceObservationMemory(memory, [{ serverId, sessions: [running] }], atExpiry, null);
   const fbExpiry = scheduler.deriveObservedHostFeedback([running], atExpiry, { observationMemory: memory, serverId });
-  assert.equal(fbExpiry.phase, "healthy", "after the remembered 45s window and stable running the penalty clears");
-  assert.equal(fbExpiry.consecutiveDegradations, 0);
-  assert.equal(fbExpiry.backoffUntil, null);
+  // r4 R3-01 unified state machine: serving the 45s window opens half_open (one brand-new probe
+  // admissible); the formerly-slow session itself never resets the penalty nor occupies the slot.
+  assert.equal(fbExpiry.phase, "half_open", "after the served 45s window the host is half_open, not instantly healthy");
+  assert.equal(fbExpiry.consecutiveDegradations, 1);
+  assert.equal(fbExpiry.backoffUntil, at19 + 45_000);
+  assert.equal(fbExpiry.probeInFlight, false, "the formerly-slow session can never occupy the probe slot");
   const evExpiry = scheduler.evaluateElasticSchedule({ now: atExpiry, hosts: [{ ...host25, telemetry: r3Signal(serverId, atExpiry) }], observationMemory: memory }).hosts[0];
-  assert.equal(evExpiry.admitted, true, `expected open after slow-start expiry, got ${evExpiry.elasticState} ${evExpiry.reason}`);
-  assert.equal(evExpiry.elasticState, "open");
+  assert.equal(evExpiry.admitted, true, `expected half_open admission at expiry, got ${evExpiry.elasticState} ${evExpiry.reason}`);
+  assert.equal(evExpiry.elasticState, "half_open");
+  assert.match(evExpiry.reason, /^半开试探\(净余/);
+
+  // Recovery requires a brand-new healthy probe stably running for the central 5s window.
+  const healthyProbe = rawSession("healthy-probe", "running", atExpiry, { updatedMs: atExpiry, labels: { "cross-host-orchestrator.task-weight": "heavy" } });
+  const withProbe = [running, healthyProbe];
+  memory = scheduler.advanceObservationMemory(memory, [{ serverId, sessions: withProbe }], atExpiry, null);
+  const fbProbe0 = scheduler.deriveObservedHostFeedback(withProbe, atExpiry, { observationMemory: memory, serverId });
+  assert.equal(fbProbe0.phase, "half_open");
+  assert.equal(fbProbe0.probeInFlight, true, "the new probe just entered running and is not yet stable");
+  const almostStable = atExpiry + scheduler.HOST_PROBE_STABLE_WINDOW_MS - 1;
+  const fbAlmost = scheduler.deriveObservedHostFeedback(withProbe, almostStable, { observationMemory: memory, serverId });
+  assert.equal(fbAlmost.probeInFlight, true, "1ms before the 5s window the probe is still in flight");
+  const stableAt = atExpiry + scheduler.HOST_PROBE_STABLE_WINDOW_MS;
+  const fbStable = scheduler.deriveObservedHostFeedback(withProbe, stableAt, { observationMemory: memory, serverId });
+  assert.equal(fbStable.phase, "healthy", "a new healthy probe stable for the full 5s window resets to healthy");
+  assert.equal(fbStable.consecutiveDegradations, 0);
+  assert.equal(fbStable.backoffUntil, null);
+  // A failure created after the recovered probe restarts the sequence at failures=1 (45s).
+  const newError = rawSession("new-error", "error", stableAt + 1000, { updatedMs: stableAt + 1000, lastError: "HTTP 429" });
+  const fbRestart = scheduler.deriveObservedHostFeedback([...withProbe, newError], stableAt + 1000, { observationMemory: memory, serverId });
+  assert.equal(fbRestart.consecutiveDegradations, 1, "post-recovery failures restart at 1");
+  assert.equal(fbRestart.backoffMs, 45_000);
+  assert.equal(fbRestart.backoffUntil, stableAt + 1000 + 45_000);
 
   // If the slow initializing state is observed again later (25s), the persisted deadline is the
   // latest slow observation +45s and can never move backwards when the session then turns running.
@@ -419,8 +445,25 @@ test("R123r3 S2-01: observed slow initializing (>15s) is remembered and keeps it
   assert.match(second.hosts[0].reason, /^退避中\(上次启动19s,剩39s\)$/);
   h.setNow(atExpiry);
   const third = await h.scan();
-  assert.equal(third.hosts[0].elasticState, "open", `service clears after slow-start expiry: ${third.hosts[0].elasticState} ${third.hosts[0].reason}`);
+  assert.equal(third.hosts[0].elasticState, "half_open", `service at slow-start expiry must be half_open: ${third.hosts[0].elasticState} ${third.hosts[0].reason}`);
   assert.equal(third.hosts[0].admitted, true);
+  assert.match(third.hosts[0].reason, /^半开试探\(净余/);
+  // r4: a brand-new healthy probe occupies the single slot until stable 5s, then recovery + pacing.
+  h.setAgents([
+    rawSession("slow-svc", "running", T0, { updatedMs: at25, labels: { "paseo.parent-agent-id": ctrl, "cross-host-orchestrator.task-weight": "heavy" } }),
+    rawSession("healthy-probe-svc", "running", atExpiry, { updatedMs: atExpiry, labels: { "cross-host-orchestrator.task-weight": "heavy" } }),
+  ]);
+  const fourth = await h.scan();
+  assert.equal(fourth.hosts[0].elasticState, "half_open");
+  assert.equal(fourth.hosts[0].admitted, false, "probe slot occupied until the stable window is served");
+  assert.match(fourth.hosts[0].reason, /半开试探中/);
+  h.setNow(atExpiry + scheduler.HOST_PROBE_STABLE_WINDOW_MS);
+  const fifth = await h.scan();
+  assert.equal(fifth.hosts[0].elasticState, "warming", `recovered feedback still honours the probe's own 45s pacing: ${fifth.hosts[0].reason}`);
+  h.setNow(atExpiry + scheduler.HOST_WARMUP_MS);
+  const sixth = await h.scan();
+  assert.equal(sixth.hosts[0].elasticState, "open", `service fully open after probe pacing: ${sixth.hosts[0].elasticState} ${sixth.hosts[0].reason}`);
+  assert.equal(sixth.hosts[0].admitted, true);
 });
 
 test("R123r3 S2-01 memory bounds: first-observed/stable/slow facts are partitioned by host, TTL-expired, and capped per host and host count", () => {
