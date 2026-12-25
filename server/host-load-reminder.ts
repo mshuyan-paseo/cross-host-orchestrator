@@ -132,6 +132,10 @@ export interface HostLoadReminderOptions {
   requirementLeaseTtlMs?: number;
   requirementLeaseInstanceId?: string;
   requirementLeaseRetryDelayMs?: number;
+  /** r3 P-01: monotonic per-write timeout for the SW yield lease coordinator (default 5000ms). */
+  requirementLeaseWriteTimeoutMs?: number;
+  /** Alias for requirementLeaseWriteTimeoutMs. */
+  writeTimeoutMs?: number;
   /** Injectable metadata reader; default uses public `handle.refresh()` and only reads metadata. */
   readController?: (paseo: PaseoApiLike, agentId: string) => Promise<ControllerReadResult | null | undefined>;
   /** Injectable metadata writer; default patches only the exclusive lease top-level key. */
@@ -283,6 +287,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     log,
     logError,
     retryDelayMs: options.requirementLeaseRetryDelayMs,
+    writeTimeoutMs: options.requirementLeaseWriteTimeoutMs ?? options.writeTimeoutMs,
   });
 
   function getState(agentId: string, paseo: PaseoApiLike): ControllerState {
@@ -494,7 +499,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     }
   }
 
-  function buildControllerInputs(_wallAt: number, monoAt: number): WakeControllerInput[] {
+  function buildControllerInputs(wallAt: number, monoAt: number): WakeControllerInput[] {
     const inputs: WakeControllerInput[] = [];
     // The same one-click DND / 暂不接单 flag also makes local controllers non-wakeable: a paused
     // machine is neither a dispatch target nor a machine whose controllers we chase autonomously.
@@ -522,6 +527,9 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
         archived,
         metadataUnavailable: state.lastReadOk !== true,
         metadata: state.metadata,
+        // r3 R-02: make SW yield-lease readiness a first-class planner admission input. The same
+        // validation is repeated immediately before sending as a secondary async-race defense.
+        swLeaseActive: leaseCoordinator.hasActiveLease(state.agentId, wallAt, monoAt),
         ...(state.blockedUntil > monoAt ? { blockedUntil: state.blockedUntil } : {}),
       });
     }
@@ -661,6 +669,13 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       // ---- build pure planner input ----
       const controllers = buildControllerInputs(wallAt, at);
       const rotation = Array.from(states.keys());
+      const registrySettings = options.getSettings();
+      // r3 W-03: current saved target registry; absent pieces are never inferred from stale gates.
+      const registeredServerIds = Array.isArray(registrySettings?.targetHosts)
+        ? registrySettings.targetHosts
+            .map((entry) => entry && typeof entry === "object" && typeof (entry as { serverId?: unknown }).serverId === "string" ? (entry as { serverId: string }).serverId : "")
+            .filter((serverId) => serverId.length > 0)
+        : [];
       if (leaseProgressCompleted && wakeState.lease) {
         const holderId = wakeState.lease.agentId;
         const dry = planElasticWake({
@@ -671,6 +686,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
           rotation,
           state: { ...cloneElasticWakeState(wakeState), lease: null },
           leaseTtlMs,
+          registeredServerIds,
         });
         if (dry.action === "wake" && dry.candidate && dry.candidate.agentId !== holderId) {
           wakeState = releaseWakeLease(wakeState);
@@ -680,7 +696,7 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
           log(`[elastic-wake] early-release agent=${holderId} reason=no-admitted-capacity`);
         }
       }
-      const plan = planElasticWake({ now: wallAt, monotonicNow: at, snapshot, controllers, rotation, state: wakeState, leaseTtlMs });
+      const plan = planElasticWake({ now: wallAt, monotonicNow: at, snapshot, controllers, rotation, state: wakeState, leaseTtlMs, registeredServerIds });
       wakeState = plan.state;
 
       if (plan.action === "wake" && plan.candidate && !disposed && isDeliveryAllowed(options.getSettings())) {

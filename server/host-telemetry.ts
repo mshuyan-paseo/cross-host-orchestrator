@@ -776,6 +776,26 @@ export function shouldPublishHostTelemetry(input: TelemetryPublishDecisionInput)
 
 type TimerHandle = unknown;
 
+/**
+ * r3 Z-01: lightweight physical-write serialization keyed by the shared transport object. It
+ * protects both one publisher's generations and any legacy/new publisher instances sharing the
+ * same transport (hot reload window): a newer paused write can never enter transport.write while
+ * an older open write is still physically in flight, and queued stale work is re-checked right
+ * before invocation so it is skipped instead of ever being issued out of order.
+ */
+const telemetryTransportWriteChains = new WeakMap<object, Promise<void>>();
+
+function enqueueTelemetryTransportWrite<T>(transport: object, task: () => Promise<T>): Promise<T> {
+  const previous = telemetryTransportWriteChains.get(transport) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(() => undefined, () => undefined);
+  telemetryTransportWriteChains.set(transport, tail);
+  void tail.then(() => {
+    if (telemetryTransportWriteChains.get(transport) === tail) telemetryTransportWriteChains.delete(transport);
+  });
+  return run;
+}
+
 export interface HostTelemetryActivity {
   runningCount: number;
 }
@@ -1076,17 +1096,31 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     } catch {
       preferredDirectory = options.preferredWorkspaceDirectory;
     }
-    let written = false;
+    let writeOutcome: "ok" | "failed" | "stale" = "failed";
     if (isStale()) return superseded(); // never even start a stale transport write
     try {
       const transport = options.transport as HostTelemetryTransport & { publish?: HostTelemetryTransport["write"] };
       const write = typeof transport.write === "function" ? transport.write.bind(transport) : typeof transport.publish === "function" ? transport.publish.bind(transport) : null;
-      if (write) written = (await write(paseo, signal, preferredDirectory ? { preferredDirectory } : undefined)) === true;
+      if (write) {
+        const transportKey = (typeof transport === "object" && transport !== null) || typeof transport === "function"
+          ? transport as unknown as object
+          : options.transport as unknown as object;
+        writeOutcome = await enqueueTelemetryTransportWrite<"ok" | "failed" | "stale">(transportKey, async () => {
+          // Final last-moment publishGeneration check immediately before physical transport entry:
+          // a task that became stale while queued behind an older write is skipped entirely.
+          if (isStale()) return "stale";
+          try {
+            return (await write(paseo, signal, preferredDirectory ? { preferredDirectory } : undefined)) === true ? "ok" : "failed";
+          } catch {
+            return "failed";
+          }
+        });
+      }
     } catch {
-      written = false;
+      writeOutcome = "failed";
     }
-    if (isStale()) return superseded(); // a newer settings generation won while the write promise was in flight
-    if (!written) return { published: false, signal, decision, skippedReason: "transport_skipped" };
+    if (writeOutcome === "stale" || isStale()) return superseded(); // a newer settings generation won while queued/in flight
+    if (writeOutcome !== "ok") return { published: false, signal, decision, skippedReason: "transport_skipped" };
     lastPublished = { sampledAt: signal.sampledAt, state: signal.state, netFreeMemBucketGB: signal.netFreeMemBucketGB, cpuAvg60s: signal.cpuAvg60s };
     return { published: true, signal, decision };
   };

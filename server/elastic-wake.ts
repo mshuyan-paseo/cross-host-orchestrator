@@ -66,7 +66,9 @@ export type WakeControllerBlockReason =
   | "work_unknown"
   | "no_dispatchable_work"
   | "empty_ids_missing"
-  | "sw_wake_not_eligible";
+  | "sw_wake_not_eligible"
+  /** r3 R-02: valid SW projection needing SUP yield lease, but coordinator has no currently valid durable lease. */
+  | "sw_lease_not_ready";
 
 export interface WakeControllerInput {
   agentId: string;
@@ -83,6 +85,13 @@ export interface WakeControllerInput {
   metadata?: unknown;
   /** Reminder-local send failure backoff; controller is skipped until this timestamp. */
   blockedUntil?: number;
+  /**
+   * r3 R-02: computed by the reminder from coordinator.hasActiveLease on the current wall and
+   * monotonic clocks. Explicit false/non-true blocks a SW controller with `sw_lease_not_ready` so
+   * the planner can rotate this single-step wake to a healthy peer. Omitted preserves legacy pure
+   * callers that do not model the SW lease.
+   */
+  swLeaseActive?: boolean;
 }
 
 export interface WakeControllerEvaluation {
@@ -171,6 +180,15 @@ export interface ElasticWakePlanInput {
   rotation?: readonly string[];
   state?: ElasticWakeState | null;
   leaseTtlMs?: number;
+  /**
+   * r3 W-03: current registered target serverIds (from saved settings). A probeGate whose target
+   * has left this registry is stale and is cleared so a new half-open target is not permanently
+   * blocked. Omitted -> safe fallback: a non-empty healthy current snapshot host set omitting the
+   * old target also establishes disappearance; empty/error snapshots never clear by themselves.
+   */
+  registeredServerIds?: readonly string[];
+  /** Alias of registeredServerIds for callers that name the active target registry. */
+  registeredTargetServerIds?: readonly string[];
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -352,6 +370,7 @@ export function evaluateWakeController(controller: WakeControllerInput | null | 
     }
     if (fact.emptyWakeEligible !== true) return blocked("sw_wake_not_eligible", common);
     if (fact.supportsSuppression !== true) return blocked("projection_invalid", common);
+    if (controller.swLeaseActive !== undefined && controller.swLeaseActive !== true) return blocked("sw_lease_not_ready", common);
     return { ...blocked("eligible", common), eligible: true, wakeable: true, work: true };
   } catch {
     return blocked("projection_invalid");
@@ -462,7 +481,26 @@ export function planElasticWake(input: ElasticWakePlanInput): WakePlan {
     const evaluations = controllers.map((controller) => evaluateWakeController(controller, wallNow));
     normalizeIdleState(state, controllers, evaluations);
     const targets = analyzeWakeTargets(input?.snapshot, wallNow);
-    if (state.probeGate && isProbeGateAuthoritativelyRevoked(state.probeGate, targets)) state.probeGate = null;
+    if (state.probeGate) {
+      const gate = state.probeGate;
+      const explicitRegistry = Array.isArray(input?.registeredServerIds)
+        ? input.registeredServerIds
+        : Array.isArray(input?.registeredTargetServerIds)
+          ? input.registeredTargetServerIds
+          : null;
+      let targetStillRegistered = true;
+      if (explicitRegistry !== null) {
+        targetStillRegistered = explicitRegistry.some((serverId) => serverId === gate.serverId);
+      } else {
+        const rawSnapshot = input?.snapshot as { error?: unknown } | null | undefined;
+        // Fallback only when the current snapshot is a healthy non-empty host observation: an
+        // empty host list or error snapshot is transient and must preserve the gate (r2 M-06).
+        if (rawSnapshot && typeof rawSnapshot === "object" && rawSnapshot.error === undefined && targets.hosts.length > 0) {
+          targetStillRegistered = targets.hosts.some((host) => host && host.serverId === gate.serverId);
+        }
+      }
+      if (!targetStillRegistered || isProbeGateAuthoritativelyRevoked(gate, targets)) state.probeGate = null;
+    }
     const base = { state, controllers: evaluations, targets };
     if (!nowFinite || !monoFinite) {
       return { ...base, action: "silent", reason: "invalid_now", candidate: null, nextWakeAt: null, nextWakeAtMonotonic: null, nextTargetBackoffAt: null };
