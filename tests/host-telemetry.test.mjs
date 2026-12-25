@@ -366,15 +366,13 @@ test("R123 telemetry: dead-band publishes initial/state/bucket change immediatel
     true,
     "long idle periods keep heartbeating sparsely so the controller still ranks fresh hardware",
   );
-  assert.equal(
-    evaluateTelemetryDeadband({ signal: base, lastPublished: last, runningCount: 0, activeFollowers: 1 }).publish,
-    false,
-    "followers count as working, but keepalive still needs 60s",
-  );
-  assert.equal(
-    evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 60_000 }, lastPublished: last, runningCount: 0, activeFollowers: 1 }).publish,
-    true,
-  );
+  // r3 O2-02: no invented follower API. Only real runningCount>0 is working; a zero-running
+  // host at 60s publishes the sparse idle heartbeat, never a working keepalive.
+  const zeroRunningAt60 = evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 60_000 }, lastPublished: last, runningCount: 0 });
+  assert.equal(zeroRunningAt60.publish, true);
+  assert.deepEqual(zeroRunningAt60.reasons, ["idle_heartbeat"]);
+  const oneRunningAt60 = evaluateTelemetryDeadband({ signal: { ...base, sampledAt: T0 + 60_000 }, lastPublished: last, runningCount: 1 });
+  assert.deepEqual(oneRunningAt60.reasons, ["working_keepalive"]);
 });
 
 test("R123 telemetry: publisher writes on discrete changes, sleeps with zero writes while idle and retries skipped writes", async () => {
@@ -382,7 +380,6 @@ test("R123 telemetry: publisher writes on discrete changes, sleeps with zero wri
   const feed = makeAveragerFeeder();
   const writes = [];
   let runningCount = 0;
-  let activeFollowers = 0;
   let memory = { availMemMB: 20_000, basis: "linux-memavailable", fallback: false };
   const transport = {
     async read() { return null; },
@@ -397,7 +394,7 @@ test("R123 telemetry: publisher writes on discrete changes, sleeps with zero wri
     now: () => now,
     sampleCpuTimes: () => feed.now(),
     sampleMemory: async () => memory,
-    getActivity: () => ({ runningCount, activeFollowers }),
+    getActivity: () => ({ runningCount }),
     getSettings: () => ({ hostRole: "interactive", paused: false }),
   });
   const step = async ({ deltaBusy = 30, deltaIdle = 70, advance = 15_000 } = {}) => {
@@ -505,7 +502,7 @@ test("R123 telemetry: publisher writes on discrete changes, sleeps with zero wri
     now: () => retryNow,
     sampleCpuTimes: () => retryFeed.now(),
     sampleMemory: async () => ({ availMemMB: 20_000, basis: "linux-memavailable", fallback: false }),
-    getActivity: () => ({ runningCount: 1, activeFollowers: 0 }),
+    getActivity: () => ({ runningCount: 1 }),
     getSettings: () => ({ hostRole: "interactive", paused: false }),
   });
   await retrying.sampleNow(); // baseline
@@ -669,7 +666,7 @@ test("R123 telemetry publisher: default transport with no active workspace degra
     now: () => T0,
     sampleCpuTimes: () => cpuSnapshot(100, 900),
     sampleMemory: async () => ({ availMemMB: 20_000, basis: "linux-memavailable", fallback: false }),
-    getActivity: () => ({ runningCount: 1, activeFollowers: 0 }),
+    getActivity: () => ({ runningCount: 1 }),
     getSettings: () => ({ hostRole: "worker", paused: false }),
   });
   // Warm-up is silent first; the first ready signal then reaches the transport, which finds no

@@ -39,6 +39,10 @@ export const HOST_TELEMETRY_TIMING = Object.freeze({
   ttlMs: 90_000,
   /** Small centralized tolerance for slightly future samples caused by benign clock skew. */
   maxFutureSkewMs: 5_000,
+  /** O2-02: bounded local agents.list activity query (total short deadline + pagination caps). */
+  localActivityTimeoutMs: 750,
+  localActivityPageLimit: 200,
+  localActivityMaxPages: 8,
 });
 export const DEFAULT_TELEMETRY_TTL_MS = HOST_TELEMETRY_TIMING.ttlMs;
 export const TELEMETRY_CPU_SAMPLE_INTERVAL_MS = HOST_TELEMETRY_TIMING.cpuSampleIntervalMs;
@@ -48,6 +52,7 @@ export const TELEMETRY_KEEPALIVE_INTERVAL_MS = HOST_TELEMETRY_TIMING.workingKeep
 export const TELEMETRY_IDLE_HEARTBEAT_MS = HOST_TELEMETRY_TIMING.idleHeartbeatMs;
 export const TELEMETRY_CPU_PUBLISH_DELTA = HOST_TELEMETRY_TIMING.cpuPublishDelta;
 export const TELEMETRY_MAX_FUTURE_SKEW_MS = HOST_TELEMETRY_TIMING.maxFutureSkewMs;
+export const TELEMETRY_LOCAL_ACTIVITY_TIMEOUT_MS = HOST_TELEMETRY_TIMING.localActivityTimeoutMs;
 export const TELEMETRY_MEM_BUCKET_MB = 2048;
 export const DEFAULT_HOST_ROLE = "interactive" as const;
 export const DEFAULT_WINDOWS_MEMORY_QUERY_TIMEOUT_MS = 1500;
@@ -722,11 +727,9 @@ export type TelemetryPublishReason =
 export interface TelemetryPublishDecisionInput {
   signal: HostTelemetrySignal;
   lastPublished: TelemetryPublishBaseline | null | undefined;
-  /** True when local runningCount > 0 or active followers exist. */
+  /** True when real local runningCount > 0 (running/initializing sessions observed via public API). */
   working?: boolean;
   runningCount?: number;
-  activeFollowers?: number;
-  hasActiveFollowers?: boolean;
 }
 
 export interface TelemetryPublishDecision {
@@ -756,11 +759,7 @@ export function evaluateTelemetryDeadband(input: TelemetryPublishDecisionInput):
   if (elapsedMs >= TELEMETRY_MIN_PUBLISH_INTERVAL_MS && Math.abs(input.signal.cpuAvg60s - last.cpuAvg60s) >= TELEMETRY_CPU_PUBLISH_DELTA) {
     reasons.push("cpu_delta");
   }
-  const working =
-    input.working === true ||
-    (typeof input.runningCount === "number" && input.runningCount > 0) ||
-    (typeof input.activeFollowers === "number" && input.activeFollowers > 0) ||
-    input.hasActiveFollowers === true;
+  const working = input.working === true || (typeof input.runningCount === "number" && input.runningCount > 0);
   if (working && elapsedMs >= TELEMETRY_KEEPALIVE_INTERVAL_MS) reasons.push("working_keepalive");
   if (!working && elapsedMs >= TELEMETRY_IDLE_HEARTBEAT_MS) reasons.push("idle_heartbeat");
   if (reasons.length === 0) return { publish: false, reasons: ["deadband"], elapsedMs };
@@ -779,8 +778,6 @@ type TimerHandle = unknown;
 
 export interface HostTelemetryActivity {
   runningCount: number;
-  activeFollowers?: number;
-  hasActiveFollowers?: boolean;
 }
 
 export interface HostTelemetryPublisherOptions {
@@ -799,9 +796,11 @@ export interface HostTelemetryPublisherOptions {
   sampleCpuTimes?: () => readonly CpuTimesLike[];
   sampleMemory?: () => Promise<AvailableMemorySample> | AvailableMemorySample;
   getRunningCount?: () => number;
-  getActiveFollowers?: () => number;
-  hasActiveFollowers?: () => boolean;
   getActivity?: () => HostTelemetryActivity;
+  /** O2-02 short total timeout for the local paseo.agents.list activity fallback. */
+  localActivityTimeoutMs?: number;
+  localActivityPageLimit?: number;
+  localActivityMaxPages?: number;
   resolveServerId?: (paseo: PaseoApiLike | null) => Promise<string | undefined>;
 }
 
@@ -822,6 +821,66 @@ export interface HostTelemetryPublisher {
   sampleNow(): Promise<HostTelemetrySampleResult>;
   readonly state: HostCapacityState;
   readonly lastPublished: TelemetryPublishBaseline | null;
+}
+
+export interface LocalActivityListingOptions {
+  timeoutMs?: number;
+  pageLimit?: number;
+  maxPages?: number;
+}
+
+/**
+ * O2-02: bounded paginated read of the local Paseo `agents.list` for real running/initializing
+ * activity. Short total deadline (default HOST_TELEMETRY_TIMING.localActivityTimeoutMs), cursor
+ * loop/malformed pagination protection and page cap. Returns undefined on any failure/timeout so
+ * the publisher keeps its locally observed turn count; raw errors are never logged.
+ */
+export async function listLocalRunningSessionCount(paseo: PaseoApiLike | null | undefined, options: LocalActivityListingOptions = {}): Promise<number | undefined> {
+  const agentsApi = paseo?.agents;
+  const list = agentsApi?.list;
+  if (!agentsApi || typeof list !== "function") return undefined;
+  const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : HOST_TELEMETRY_TIMING.localActivityTimeoutMs;
+  const pageLimit = typeof options.pageLimit === "number" && Number.isFinite(options.pageLimit) && options.pageLimit > 0 ? Math.floor(options.pageLimit) : HOST_TELEMETRY_TIMING.localActivityPageLimit;
+  const maxPages = typeof options.maxPages === "number" && Number.isFinite(options.maxPages) && options.maxPages > 0 ? Math.floor(options.maxPages) : HOST_TELEMETRY_TIMING.localActivityMaxPages;
+  const deadline = Date.now() + timeoutMs;
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  let count = 0;
+  try {
+    for (let page = 0; page < maxPages; page += 1) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const listed = await Promise.race([
+          Promise.resolve().then(() =>
+            list.call(agentsApi, {
+              includeBackground: true,
+              page: { limit: pageLimit, ...(cursor ? { cursor } : {}) },
+            }),
+          ),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("local activity timeout")), remaining);
+          }),
+        ]);
+        const entries = Array.isArray(listed?.entries) ? listed.entries : [];
+        for (const entry of entries) {
+          if (entry?.agent?.status === "running" || entry?.agent?.status === "initializing") count += 1;
+        }
+        const pageInfo = listed?.pageInfo;
+        if (pageInfo?.hasMore !== true) return count;
+        const next = typeof pageInfo?.nextCursor === "string" && pageInfo.nextCursor.length > 0 ? pageInfo.nextCursor : null;
+        if (!next || seenCursors.has(next) || page === maxPages - 1) return undefined;
+        seenCursors.add(next);
+        cursor = next;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function createHostTelemetryPublisher(options: HostTelemetryPublisherOptions): HostTelemetryPublisher {
@@ -940,36 +999,29 @@ export function createHostTelemetryPublisher(options: HostTelemetryPublisherOpti
     });
 
     let runningCount = runningAgents.size;
-    let activeFollowers = 0;
-    let hasFollowers = false;
     try {
       const activity = options.getActivity?.();
       if (activity) {
         runningCount = activity.runningCount;
-        activeFollowers = activity.activeFollowers ?? 0;
-        hasFollowers = activity.hasActiveFollowers === true;
       } else {
         if (typeof options.getRunningCount === "function") {
           runningCount = options.getRunningCount();
         } else if (paseo && typeof paseo.agents?.list === "function") {
-          // S-02: once a local Paseo handle was captured through a lifecycle hook, use the real
-          // visible running/initializing session set instead of only locally observed turns.
-          try {
-            const listed = await paseo.agents.list({ includeBackground: true, page: { limit: 200 } });
-            const entries = Array.isArray(listed?.entries) ? listed.entries : [];
-            const count = entries.filter((entry) => entry?.agent?.status === "running" || entry?.agent?.status === "initializing").length;
-            if (Number.isFinite(count)) runningCount = count;
-          } catch {
-            // keep locally observed running count on a failed local query
-          }
+          // S-02/O2-02: once a local Paseo handle was captured through a lifecycle hook, use the
+          // real visible running/initializing set via bounded pagination + short total timeout.
+          // Failure/timeout keeps the locally observed turn count below.
+          const counted = await listLocalRunningSessionCount(paseo, {
+            ...(options.localActivityTimeoutMs !== undefined ? { timeoutMs: options.localActivityTimeoutMs } : {}),
+            ...(options.localActivityPageLimit !== undefined ? { pageLimit: options.localActivityPageLimit } : {}),
+            ...(options.localActivityMaxPages !== undefined ? { maxPages: options.localActivityMaxPages } : {}),
+          });
+          if (typeof counted === "number" && Number.isFinite(counted)) runningCount = counted;
         }
-        activeFollowers = options.getActiveFollowers?.() ?? 0;
-        hasFollowers = options.hasActiveFollowers?.() === true;
       }
     } catch {
       // keep tracked values on activity provider failure
     }
-    const working = runningCount > 0 || activeFollowers > 0 || hasFollowers;
+    const working = runningCount > 0;
     const decision = evaluateTelemetryDeadband({ signal, lastPublished, working });
     if (!decision.publish) return { published: false, signal, decision };
 

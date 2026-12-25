@@ -10,6 +10,9 @@ import { sanitizeErrorText } from "./sanitize.ts";
 import type { HostTelemetrySignal } from "./host-telemetry.ts";
 import { createWorkspaceMetadataTelemetryTransport, type HostTelemetryTransport } from "./telemetry-transport.ts";
 import {
+  advanceObservationMemory,
+  cloneHostObservationMemory,
+  createHostObservationMemory,
   evaluateElasticSchedule,
   formatElasticScheduleLine,
   getActiveHostReservations,
@@ -21,6 +24,7 @@ import {
   type ElasticScheduleResult,
   type HostDispatchClaimResult,
   type HostDispatchReservation,
+  type HostObservationMemory,
   type ObservedSessionSummary,
   type TaskWeight,
   type TelemetryStatus,
@@ -183,6 +187,8 @@ export interface HostLoadService {
   tryClaimDispatch(host: string | ElasticHostInput | ElasticHostEvaluation, taskWeight?: TaskWeight): HostDispatchClaimResult;
   /** Active local reservations after pure TTL-expiry/observed-conversion filtering. */
   getActiveReservations(): HostDispatchReservation[];
+  /** Read-only copy of the bounded local first-observed/stable/slow-start memory (diagnostics/tests). */
+  getObservationMemory(): HostObservationMemory;
 }
 
 export const DEFAULT_HOST_LOAD_CACHE_TTL_MS = 2500;
@@ -570,6 +576,8 @@ export interface HostLoadDerivationMeta {
   requireLocal?: boolean;
   /** Local pending reservations only; observation-derived pacing/backoff comes from sessions. */
   reservations?: readonly HostDispatchReservation[] | null;
+  /** Explicit bounded local observation memory (r3 R2-01/S2-01); pure input, never mutated here. */
+  observationMemory?: HostObservationMemory | null;
 }
 
 /** Map raw controller-independent scan facts to the pure scheduler input (public fields only). */
@@ -665,6 +673,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     taskWeight: meta.taskWeight ?? "heavy",
     requireLocal: meta.requireLocal === true,
     reservations: meta.reservations ?? null,
+    observationMemory: meta.observationMemory ?? null,
   });
   const admittedTargets: RecommendedTarget[] = schedule.recommendedOrder.map((evaluation) => ({
     label: evaluation.label,
@@ -758,6 +767,8 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
   let reservations: HostDispatchReservation[] = [];
   let claimCounter = 0;
   let lastRaw: RawScan | null = null;
+  /** r3 R2-01/S2-01: bounded local first-observed/stable/slow-start facts; explicit pure input to the scheduler. */
+  let observationMemory: HostObservationMemory = createHostObservationMemory();
 
   const activeReservationsAt = (at: number): HostDispatchReservation[] => {
     if (!Number.isFinite(at) || reservations.length === 0) return [];
@@ -851,6 +862,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         taskWeight: snapshotOptions.taskWeight ?? "heavy",
         requireLocal: snapshotOptions.requireLocal === true,
         reservations: activeReservationsAt(nowMs),
+        observationMemory,
       });
       if (targets.length === 0) {
         const raw: RawScan = { hosts: [], warnings: [] };
@@ -892,6 +904,9 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         raw = await subscribeToInflight(target, signal);
       }
       lastRaw = raw;
+      if (Number.isFinite(nowMs)) {
+        observationMemory = advanceObservationMemory(observationMemory, toElasticHostInputs(raw), nowMs, reservations);
+      }
       return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, metaFor(source));
     },
     invalidate() {
@@ -909,6 +924,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       }
       reservations = [];
       lastRaw = null;
+      observationMemory = createHostObservationMemory();
     },
     tryClaimDispatch(host, taskWeight) {
       const claimTime = now();
@@ -944,6 +960,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         taskWeight: weight,
         requireLocal: false,
         reservations: activeBefore,
+        observationMemory,
       }).hosts[0];
       if (!check || !check.admitted) {
         return {
@@ -988,6 +1005,9 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
     },
     getActiveReservations() {
       return activeReservationsAt(now());
+    },
+    getObservationMemory() {
+      return cloneHostObservationMemory(observationMemory);
     },
   };
 }

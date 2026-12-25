@@ -994,7 +994,7 @@ test("R123r2 O-02: fallback memory basis is visible in the signal, treated conse
     now: () => now,
     sampleCpuTimes: () => feed.now(),
     sampleMemory: async () => fallbackSample,
-    getActivity: () => ({ runningCount: 0, activeFollowers: 0 }),
+    getActivity: () => ({ runningCount: 0 }),
     getSettings: () => ({ hostRole: "interactive", paused: false }),
   });
   await pub.sampleNow();

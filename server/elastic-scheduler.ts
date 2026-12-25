@@ -12,7 +12,7 @@ import {
 import { sanitizeErrorText } from "./sanitize.ts";
 
 /**
- * R123 layer 2 — controller-side deterministic elastic scheduling engine (r2).
+ * R123 layer 2 — controller-side deterministic elastic scheduling engine (r3).
  *
  * 100% pure functions: zero I/O, zero timers, zero randomness, no input mutation.
  *
@@ -20,11 +20,20 @@ import { sanitizeErrorText } from "./sanitize.ts";
  * only while fresh and open. Missing/expired/future/rolled-back/fallback-memory signals degrade
  * conservatively.
  *
- * Feedback loop (r2 M-02): pacing locks and exponential backoff are DERIVED FROM THE TARGET'S
- * REAL OBSERVED SESSION SUMMARIES (public Paseo AgentSnapshot fields `createdAt`, `updatedAt`,
- * `status`, optional `lastError`). There is no caller-reporting authority and no in-memory table
- * as source of truth: a restarted plugin recomputes the same conclusion from one scan, and two
- * controllers observing the same target agree.
+ * Feedback loop (r2 M-02 / r3 R2-01): pacing locks and exponential backoff are DERIVED FROM THE
+ * TARGET'S REAL OBSERVED SESSION SUMMARIES (public Paseo AgentSnapshot fields `createdAt`,
+ * `updatedAt`, `status`, optional `lastError`). There is no caller-reporting authority.
+ *
+ * Cross-host clock skew (r3 R2-01): target timestamps and controller `now` can disagree. All
+ * timestamp comparisons go through `resolveObservedSessionClock`: timestamps beyond local
+ * `now + tolerance` are clamped conservatively (error failureAt=local now; new active sessions
+ * start pacing at local now/first observation anchor). The singleton HostLoadService keeps a
+ * bounded, TTL-cleaned, per-host `agentId -> firstObservedAt/stableSince/slowStartAt` observation
+ * memory. It is an optional explicit INPUT to the pure engine (never hidden mutation), so the
+ * fold remains a deterministic pure function of `(sessions, now, memory)`. After a restart the
+ * memory is empty and the engine safely falls back to clamped timestamps (documented degrade:
+ * locks/backoff can only stay longer, never be dropped). Slow-start facts live in this local
+ * memory so an observed `initializing >15s` penalty survives the transition to running.
  *
  * Local reservations (r2 M-03): `tryClaimDispatch` on the singleton HostLoadService records a
  * short-lived (45s) pending reservation. Active reservations count as pending memory buffers and
@@ -62,6 +71,14 @@ export const PREFERRED_LIGHT_LOAD_MAX_RUNNING = 1;
 export const HOST_RESERVATION_TTL_MS = HOST_WARMUP_MS;
 /** Small skew allowance when matching an observed session to a local claim. */
 export const OBSERVED_DISPATCH_CLOCK_SKEW_MS = 5_000;
+/** Central definition of probe stability and bounded local observation memory. */
+export const HOST_PROBE_STABLE_WINDOW_MS = 5_000;
+export const HOST_OBSERVATION_MEMORY_LIMITS = Object.freeze({
+  ttlMs: 600_000,
+  maxEntriesPerHost: 512,
+  maxHosts: 64,
+  probeStableWindowMs: HOST_PROBE_STABLE_WINDOW_MS,
+});
 
 export interface ElasticRunningTask {
   id?: string;
@@ -84,6 +101,36 @@ export interface ObservedSessionSummary {
   weight?: TaskWeight | string | null;
   taskWeight?: TaskWeight | string | null;
   labels?: Readonly<Record<string, unknown>> | null;
+}
+
+/** One locally observed session fact. All times are on the controller's local clock. */
+export interface ObservedSessionMemoryEntry {
+  /** Local anchor used by pacing (reservation claimedAt when converted, otherwise first local observation). */
+  firstObservedAt: number;
+  /** Actual local time this id was first seen (not overridden by reservation anchors). */
+  firstSeenLocalAt: number;
+  lastSeenAt: number;
+  status: string;
+  statusSince: number;
+  /** Local time this session entered running/idle (start of the stability window). */
+  stableSince: number | null;
+  /** Local time an initializing status was first observed beyond the 15s slow-start threshold. */
+  slowStartAt: number | null;
+  /** Most recent local observation of that ongoing slow initializing status (never moves backwards). */
+  slowStartLastObservedAt: number | null;
+  slowStartDurationMs: number | null;
+  reservationId?: string;
+}
+
+/** Bounded per-host local observation memory. Treated as immutable input/output by pure functions. */
+export interface HostObservationMemory {
+  hosts: Record<string, Record<string, ObservedSessionMemoryEntry>>;
+}
+
+export interface ObservedFeedbackContext {
+  observationMemory?: HostObservationMemory | null;
+  serverId?: string;
+  reservations?: readonly HostDispatchReservation[] | null;
 }
 
 export interface ElasticHostInput {
@@ -118,6 +165,8 @@ export interface ElasticScheduleInput {
   requireLocal?: boolean;
   /** Local pending reservations from this plugin instance only (never cross-controller locks). */
   reservations?: readonly HostDispatchReservation[] | null;
+  /** Explicit optional local observation memory. Omitted => stateless clamped-timestamp fallback. */
+  observationMemory?: HostObservationMemory | null;
 }
 
 export interface ElasticHostEvaluation {
@@ -289,36 +338,293 @@ export function classifyObservedErrorReason(lastError: unknown): string {
   return Array.from(safe).slice(0, 24).join("");
 }
 
-function observedBackoffDurationMs(failures: number): number {
-  if (failures <= 1) return HOST_BACKOFF_BASE_MS;
-  if (failures === 2) return 90_000;
-  if (failures === 3) return 180_000;
-  return HOST_BACKOFF_MAX_MS;
-}
-
 function healthyObservedFeedback(): ObservedHostFeedback {
   return { consecutiveDegradations: 0, backoffMs: 0, backoffUntil: null, reason: null, phase: "healthy", halfOpen: false, probeInFlight: false, lastFailureAt: null, lastOutcome: "healthy" };
 }
 
-/** Observed sessions in a deterministic chronological order; sessions with unusable time are ignored. */
-export function orderedObservedSessions(sessions: readonly ObservedSessionSummary[] | null | undefined, now: number): Array<{ session: ObservedSessionSummary; id: string; status: string; createdAt: number; updatedAt: number | null }> {
+/* -------------------------------------------------------------------------------------------- */
+/* Central cross-host clock comparison (r3 R2-01): every call site goes through here             */
+/* -------------------------------------------------------------------------------------------- */
+
+export interface ResolvedObservedSessionClock {
+  rawCreatedAt: number | null;
+  rawUpdatedAt: number | null;
+  /** Clamped effective creation time on the controller's local clock. */
+  effectiveCreatedAt: number | null;
+  effectiveUpdatedAt: number | null;
+  /** Error failure time: effective updatedAt when >= creation, otherwise effective createdAt. */
+  failureAt: number | null;
+  createdFutureClamped: boolean;
+  updatedFutureClamped: boolean;
+  firstObservedAt: number | null;
+}
+
+/**
+ * The ONE timestamp comparison/clamping utility for observed sessions.
+ *
+ * - rawCreated > now+tolerance: treated as "just created". If a local first-observation anchor
+ *   exists (reservation claimedAt or first local sighting) the effective creation is that anchor;
+ *   otherwise it is local now. Never dropped, never trusted as future history.
+ * - rawCreated slightly in the future (<= tolerance): clamped to local now.
+ * - rawCreated in the past: kept as-is; pacing later applies max(effectiveCreated, firstObserved).
+ * - updatedAt future beyond local now: clamped to local now; error failureAt=local now.
+ */
+export function resolveObservedSessionClock(session: Pick<ObservedSessionSummary, "createdAt" | "updatedAt"> | null | undefined, now: number, firstObservedAt?: number | null): ResolvedObservedSessionClock {
+  if (!session || !Number.isFinite(now)) {
+    return { rawCreatedAt: null, rawUpdatedAt: null, effectiveCreatedAt: null, effectiveUpdatedAt: null, failureAt: null, createdFutureClamped: false, updatedFutureClamped: false, firstObservedAt: null };
+  }
+  const tolerance = HOST_TELEMETRY_TIMING.maxFutureSkewMs;
+  const rawCreatedAt = parseObservedTimestamp(session.createdAt);
+  const rawUpdatedAt = parseObservedTimestamp(session.updatedAt);
+  const anchor = typeof firstObservedAt === "number" && Number.isFinite(firstObservedAt) && firstObservedAt >= 0 ? firstObservedAt : null;
+  let effectiveCreatedAt: number | null = null;
+  let createdFutureClamped = false;
+  if (rawCreatedAt !== null) {
+    if (rawCreatedAt > now + tolerance) {
+      effectiveCreatedAt = anchor !== null ? anchor : now;
+      createdFutureClamped = true;
+    } else if (rawCreatedAt > now) {
+      effectiveCreatedAt = now;
+      createdFutureClamped = true;
+    } else {
+      effectiveCreatedAt = rawCreatedAt;
+    }
+  }
+  let effectiveUpdatedAt: number | null = null;
+  let updatedFutureClamped = false;
+  if (rawUpdatedAt !== null) {
+    if (rawUpdatedAt > now) {
+      effectiveUpdatedAt = now;
+      updatedFutureClamped = true;
+    } else {
+      effectiveUpdatedAt = rawUpdatedAt;
+    }
+  }
+  let failureAt: number | null = null;
+  if (effectiveCreatedAt !== null) {
+    failureAt = effectiveUpdatedAt !== null && effectiveUpdatedAt >= effectiveCreatedAt ? effectiveUpdatedAt : effectiveCreatedAt;
+  }
+  return { rawCreatedAt, rawUpdatedAt, effectiveCreatedAt, effectiveUpdatedAt, failureAt, createdFutureClamped, updatedFutureClamped, firstObservedAt: anchor };
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* Bounded local observation memory (explicit pure input to the fold)                            */
+/* -------------------------------------------------------------------------------------------- */
+
+export function createHostObservationMemory(): HostObservationMemory {
+  return { hosts: {} };
+}
+
+export function cloneHostObservationMemory(memory: HostObservationMemory | null | undefined): HostObservationMemory {
+  const hosts: Record<string, Record<string, ObservedSessionMemoryEntry>> = {};
+  if (!memory || typeof memory !== "object" || !memory.hosts || typeof memory.hosts !== "object") return { hosts };
+  for (const [serverId, entries] of Object.entries(memory.hosts)) {
+    if (!entries || typeof entries !== "object") continue;
+    const copy: Record<string, ObservedSessionMemoryEntry> = {};
+    for (const [id, entry] of Object.entries(entries)) {
+      if (!entry || typeof entry !== "object") continue;
+      if (!Number.isFinite(entry.firstObservedAt) || !Number.isFinite(entry.lastSeenAt)) continue;
+      copy[id] = { ...entry };
+    }
+    if (Object.keys(copy).length > 0) hosts[serverId] = copy;
+  }
+  return { hosts };
+}
+
+function memoryEntryFor(memory: HostObservationMemory | null | undefined, serverId: string, id: string): ObservedSessionMemoryEntry | undefined {
+  return memory?.hosts?.[serverId]?.[id];
+}
+
+function isActivePacingStatus(status: string): boolean {
+  return status === "running" || status === "initializing" || status === "idle";
+}
+
+/** Match an observed reservation to the first newly seen session id on its host. */
+function matchedNewSessionId(reservation: HostDispatchReservation, sessions: readonly ObservedSessionSummary[], now: number, entries: Record<string, ObservedSessionMemoryEntry>): string | null {
+  const known = Array.isArray(reservation.knownSessionIds) ? new Set(reservation.knownSessionIds) : null;
+  const skew = OBSERVED_DISPATCH_CLOCK_SKEW_MS;
+  for (const session of sessions) {
+    if (!session || typeof session !== "object") continue;
+    const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
+    if (id === null) continue;
+    const existing = entries[id];
+    if (existing?.reservationId !== undefined) {
+      if (reservation.id !== undefined && existing.reservationId === reservation.id) continue;
+      if (reservation.id === undefined) continue;
+      continue; // already matched to another claim
+    }
+    if (known) {
+      if (known.has(id)) continue;
+      return id; // a previously unseen id appeared after the claim: observed regardless of target clock
+    }
+    const clock = resolveObservedSessionClock(session, now, reservation.claimedAt);
+    if (clock.effectiveCreatedAt !== null && clock.effectiveCreatedAt >= reservation.claimedAt - skew) return id;
+  }
+  return null;
+}
+
+/**
+ * Pure transition of the bounded local observation memory. The service persists the returned
+ * value; inputs are never mutated. Records first local observation anchors, running/idle stable
+ * entry time, and slow-start facts; anchors converted reservations at claimedAt; TTL-expires and
+ * caps entries per host and total hosts using HOST_OBSERVATION_MEMORY_LIMITS.
+ */
+export function advanceObservationMemory(
+  memory: HostObservationMemory | null | undefined,
+  hosts: readonly Pick<ElasticHostInput, "serverId" | "sessions">[],
+  now: number,
+  reservations?: readonly HostDispatchReservation[] | null,
+): HostObservationMemory {
+  if (!Number.isFinite(now)) return cloneHostObservationMemory(memory);
+  const limits = HOST_OBSERVATION_MEMORY_LIMITS;
+  const next = cloneHostObservationMemory(memory);
+  for (const [serverId, entries] of Object.entries(next.hosts)) {
+    for (const [id, entry] of Object.entries(entries)) {
+      if (now - entry.lastSeenAt > limits.ttlMs) delete entries[id];
+    }
+    if (Object.keys(entries).length === 0) delete next.hosts[serverId];
+  }
+  const hostInputs = Array.isArray(hosts) ? hosts : [];
+  for (const host of hostInputs) {
+    if (!host || typeof host.serverId !== "string" || host.serverId.length === 0) continue;
+    const sessions = Array.isArray(host.sessions) ? host.sessions : [];
+    if (sessions.length === 0) continue;
+    const entries = next.hosts[host.serverId] ?? {};
+    for (const session of sessions) {
+      if (!session || typeof session !== "object") continue;
+      const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
+      if (id === null) continue;
+      const status = normalizeObservedStatus(session.status);
+      const prev = entries[id];
+      const clock = resolveObservedSessionClock(session, now, prev?.firstObservedAt ?? null);
+      if (clock.rawCreatedAt === null) continue; // temporal-less legacy mocks never create fake anchors
+      let entry: ObservedSessionMemoryEntry;
+      if (prev) {
+        entry = { ...prev, lastSeenAt: now, status: status || prev.status };
+        if (status && status !== prev.status) {
+          entry.statusSince = now;
+          entry.stableSince = status === "running" || status === "idle" ? now : null;
+        } else if (status === "running" || status === "idle") {
+          entry.stableSince = prev.stableSince ?? now;
+        } else {
+          entry.stableSince = null;
+        }
+      } else {
+        entry = {
+          firstObservedAt: now,
+          firstSeenLocalAt: now,
+          lastSeenAt: now,
+          status,
+          statusSince: now,
+          stableSince: status === "running" || status === "idle" ? now : null,
+          slowStartAt: null,
+          slowStartLastObservedAt: null,
+          slowStartDurationMs: null,
+        };
+      }
+      if (status === "initializing" && clock.effectiveCreatedAt !== null) {
+        const ageMs = now - clock.effectiveCreatedAt;
+        if (ageMs > HOST_STARTUP_SLOW_THRESHOLD_MS) {
+          entry.slowStartAt = prev?.slowStartAt ?? now;
+          entry.slowStartLastObservedAt = now;
+          entry.slowStartDurationMs = Math.max(prev?.slowStartDurationMs ?? 0, ageMs);
+        }
+      }
+      entries[id] = entry;
+    }
+    next.hosts[host.serverId] = entries;
+  }
+  // Reservation -> observed conversion: keep the reservation claimedAt as the pacing anchor.
+  const reservationList = Array.isArray(reservations) ? reservations : [];
+  for (const reservation of reservationList) {
+    if (!reservation || typeof reservation !== "object") continue;
+    if (typeof reservation.serverId !== "string" || typeof reservation.claimedAt !== "number" || !Number.isFinite(reservation.claimedAt)) continue;
+    if (typeof reservation.expiresAt !== "number" || !Number.isFinite(reservation.expiresAt) || now >= reservation.expiresAt) continue;
+    const host = hostInputs.find((candidate) => candidate?.serverId === reservation.serverId);
+    if (!host || !Array.isArray(host.sessions)) continue;
+    const entries = next.hosts[reservation.serverId];
+    if (!entries) continue;
+    const id = matchedNewSessionId(reservation, host.sessions, now, entries);
+    if (id === null) continue;
+    const entry = entries[id];
+    if (!entry) continue;
+    // The reservation's local claimedAt is authoritative for this newly observed session even
+    // if the controller clock has since rolled back behind that timestamp (conservative longer lock).
+    entry.firstObservedAt = reservation.claimedAt;
+    if (reservation.id !== undefined) entry.reservationId = reservation.id;
+  }
+  // Bounds: per-host entry caps, then global host cap.
+  for (const [serverId, entries] of Object.entries(next.hosts)) {
+    const ids = Object.keys(entries);
+    if (ids.length > limits.maxEntriesPerHost) {
+      ids.sort((left, right) => entries[right].lastSeenAt - entries[left].lastSeenAt || entries[right].firstSeenLocalAt - entries[left].firstSeenLocalAt);
+      for (const id of ids.slice(limits.maxEntriesPerHost)) delete entries[id];
+    }
+    if (Object.keys(entries).length === 0) delete next.hosts[serverId];
+  }
+  const hostIds = Object.keys(next.hosts);
+  if (hostIds.length > limits.maxHosts) {
+    const lastSeen = (serverId: string) => Math.max(...Object.values(next.hosts[serverId]).map((entry) => entry.lastSeenAt));
+    hostIds.sort((left, right) => lastSeen(right) - lastSeen(left));
+    for (const serverId of hostIds.slice(limits.maxHosts)) delete next.hosts[serverId];
+  }
+  return next;
+}
+
+/**
+ * Observed sessions in deterministic chronological order. Every timestamp comparison is done by
+ * resolveObservedSessionClock; far-future target clocks are clamped to anchor/local now and are
+ * never silently dropped.
+ */
+export function orderedObservedSessions(
+  sessions: readonly ObservedSessionSummary[] | null | undefined,
+  now: number,
+  memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null,
+): Array<{
+  session: ObservedSessionSummary;
+  id: string;
+  status: string;
+  createdAt: number;
+  updatedAt: number | null;
+  failureAt: number;
+  firstSeenAt: number;
+  stableSince: number;
+  clock: ResolvedObservedSessionClock;
+}> {
   if (!Array.isArray(sessions) || !Number.isFinite(now)) return [];
-  const skew = HOST_TELEMETRY_TIMING.maxFutureSkewMs;
-  const out: Array<{ session: ObservedSessionSummary; id: string; status: string; createdAt: number; updatedAt: number | null }> = [];
+  const out: Array<{
+    session: ObservedSessionSummary;
+    id: string;
+    status: string;
+    createdAt: number;
+    updatedAt: number | null;
+    failureAt: number;
+    firstSeenAt: number;
+    stableSince: number;
+    clock: ResolvedObservedSessionClock;
+  }> = [];
   for (const session of sessions) {
     if (!session || typeof session !== "object") continue;
     const status = normalizeObservedStatus(session.status);
     if (status.length === 0) continue;
-    const createdAt = parseObservedTimestamp(session.createdAt);
-    if (createdAt === null) continue;
-    if (createdAt > now + skew) continue; // anomalous future creation timestamp is not trusted as history
-    const updatedAt = parseObservedTimestamp(session.updatedAt);
+    const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
+    const entry = id !== null ? memoryEntries?.[id] : undefined;
+    const clock = resolveObservedSessionClock(session, now, entry?.firstObservedAt ?? null);
+    if (clock.effectiveCreatedAt === null) continue;
+    const createdAt = clock.effectiveCreatedAt;
+    const effectiveId = id ?? `session-${createdAt}`;
+    const firstSeenAt = entry?.firstSeenLocalAt ?? createdAt;
+    const stableSince = entry?.stableSince ?? createdAt;
     out.push({
       session,
-      id: typeof session.id === "string" && session.id.length > 0 ? session.id : `session-${createdAt}`,
+      id: effectiveId,
       status,
-      createdAt: Math.min(createdAt, now),
-      updatedAt: updatedAt !== null && updatedAt <= now + skew ? Math.min(updatedAt, now) : null,
+      createdAt,
+      updatedAt: clock.effectiveUpdatedAt,
+      failureAt: clock.failureAt ?? createdAt,
+      firstSeenAt,
+      stableSince,
+      clock,
     });
   }
   out.sort((left, right) => left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
@@ -326,54 +632,88 @@ export function orderedObservedSessions(sessions: readonly ObservedSessionSummar
 }
 
 /**
- * Pure observation fold. Each valid observed session is a dispatch attempt:
- *  - `running`/`idle` after the active backoff expiry is a successful half-open probe and resets
- *    the penalty to full health; success launched inside an active backoff is ignored;
- *  - `error` increments consecutive degradations; lastError is classified centrally;
- *  - `initializing` older than 15s is a slow-start failure (degradation);
- *  - the first `initializing` session after backoff expiry and not yet stable marks the single
- *    half-open probe in flight (no additional slot).
+ * Pure observation fold with r3 semantics:
+ *  - failures only accumulate count/latestFailureAt=max/latestReason; the deadline is computed
+ *    ONCE at the end from the total count schedule, so an out-of-order updatedAt can never move
+ *    the deadline backwards;
+ *  - recorded slow-start facts from the explicit local memory contribute one degradation at
+ *    their observation time and remain until their 45s window is served, even after running;
+ *  - half-open occupancy is based on a previously unseen id (actual local firstSeenAt >=
+ *    backoffUntil) being unstable: not yet running/idle, or stable for < central stable window;
+ *  - errors with future target timestamps are clamped by resolveObservedSessionClock to failure
+ *    at local now; they are never ignored.
  */
-export function deriveObservedHostFeedback(sessions: readonly ObservedSessionSummary[] | null | undefined, now: number): ObservedHostFeedback {
+function deriveObservedHostFeedbackCore(sessions: readonly ObservedSessionSummary[] | null | undefined, now: number, entries?: Record<string, ObservedSessionMemoryEntry> | null): ObservedHostFeedback {
   if (!Number.isFinite(now)) return healthyObservedFeedback();
   let failures = 0;
-  let backoffMs = 0;
-  let backoffUntil: number | null = null;
-  let reason: string | null = null;
-  let lastFailureAt: number | null = null;
+  let latestFailureAt: number | null = null;
+  let latestReason: string | null = null;
   let probing = false;
   let probeSessionId: string | undefined;
   let lastOutcome: ObservedHostFeedback["lastOutcome"] = "healthy";
+  const durationFor = (count: number): number => HOST_BACKOFF_SCHEDULE_MS[Math.min(Math.max(1, count), HOST_BACKOFF_SCHEDULE_MS.length) - 1];
+  const provisionalUntil = (): number | null => (failures > 0 && latestFailureAt !== null ? latestFailureAt + durationFor(failures) : null);
+  const recordFailure = (at: number, reasonText: string): void => {
+    if (!Number.isFinite(at)) return;
+    failures += 1;
+    if (latestFailureAt === null || at > latestFailureAt || (at === latestFailureAt && latestReason === null)) {
+      latestFailureAt = at;
+      latestReason = reasonText;
+    }
+  };
+  const reset = (): void => {
+    failures = 0;
+    latestFailureAt = null;
+    latestReason = null;
+    probing = false;
+    probeSessionId = undefined;
+  };
 
-  for (const observed of orderedObservedSessions(sessions, now)) {
-    const { session, id, status, createdAt, updatedAt } = observed;
+  for (const observed of orderedObservedSessions(sessions, now, entries)) {
+    const { session, id, status, createdAt, failureAt, firstSeenAt, stableSince } = observed;
     if (status === "running" || status === "idle") {
+      const entry = entries?.[id];
+      const slowStartAt = entry?.slowStartAt ?? null;
+      const slowObservedAt = entry?.slowStartLastObservedAt ?? slowStartAt;
+      if (slowObservedAt !== null && Number.isFinite(slowObservedAt)) {
+        // S2-01: a locally recorded slow-start fact remains a degradation until its base window
+        // (45s from the local observation time) is served, even though the session now runs.
+        if (now < slowObservedAt + HOST_BACKOFF_BASE_MS) {
+          const observedSlowMs = entry?.slowStartDurationMs ?? now - createdAt;
+          recordFailure(slowObservedAt, `上次启动${Math.round(observedSlowMs / 1000)}s`);
+          probing = false;
+          probeSessionId = undefined;
+          lastOutcome = "degraded";
+          continue;
+        }
+      }
       if (failures === 0) {
         probing = false;
         probeSessionId = undefined;
         lastOutcome = "healthy";
         continue;
       }
-      if (backoffUntil !== null && createdAt >= backoffUntil) {
-        failures = 0;
-        backoffMs = 0;
-        backoffUntil = null;
-        reason = null;
-        lastFailureAt = null;
-        probing = false;
-        probeSessionId = undefined;
-        lastOutcome = "recovered";
+      const until = provisionalUntil();
+      if (until !== null && firstSeenAt >= until) {
+        const stableFor = now - stableSince;
+        if (stableFor >= HOST_OBSERVATION_MEMORY_LIMITS.probeStableWindowMs) {
+          reset();
+          lastOutcome = "recovered";
+          continue;
+        }
+        // A new id that first appeared after the backoff expiry but has not been stably
+        // running/idle for the whole stability window still occupies the single probe slot.
+        probing = true;
+        probeSessionId = id;
+        lastOutcome = "probe_pending";
+        continue;
       }
       // Success of a task launched before the backoff expiry does not clear an active penalty.
       continue;
     }
     if (status === "error") {
-      const failureAt = updatedAt !== null && updatedAt >= createdAt ? updatedAt : createdAt;
-      failures += 1;
-      backoffMs = observedBackoffDurationMs(failures);
-      backoffUntil = failureAt + backoffMs;
-      reason = classifyObservedErrorReason(session.lastError);
-      lastFailureAt = failureAt;
+      // failureAt is already clamped by resolveObservedSessionClock (future updatedAt => now).
+      recordFailure(failureAt, classifyObservedErrorReason(session.lastError));
       probing = false;
       probeSessionId = undefined;
       lastOutcome = "degraded";
@@ -382,19 +722,16 @@ export function deriveObservedHostFeedback(sessions: readonly ObservedSessionSum
     if (status === "initializing") {
       const age = now - createdAt;
       if (age > HOST_STARTUP_SLOW_THRESHOLD_MS) {
-        // Ongoing slow start is observed failure at evaluation time: keep backing off until the
-        // session resolves into running/idle (success) or error (failure).
-        failures += 1;
-        backoffMs = observedBackoffDurationMs(failures);
-        backoffUntil = now + backoffMs;
-        reason = `上次启动${Math.round(age / 1000)}s`;
-        lastFailureAt = now;
+        // Ongoing slow start is observed failure at local now; the memory entry records the
+        // first detection time and max observed duration for persistence after running.
+        recordFailure(now, `上次启动${Math.round(age / 1000)}s`);
         probing = false;
         probeSessionId = undefined;
         lastOutcome = "degraded";
         continue;
       }
-      if (failures > 0 && backoffUntil !== null && createdAt >= backoffUntil) {
+      const until = provisionalUntil();
+      if (failures > 0 && until !== null && firstSeenAt >= until) {
         probing = true;
         probeSessionId = id;
         lastOutcome = "probe_pending";
@@ -404,17 +741,20 @@ export function deriveObservedHostFeedback(sessions: readonly ObservedSessionSum
     // `closed` or unknown states are neither success nor failure evidence.
   }
 
-  if (failures === 0) return healthyObservedFeedback();
-  if (backoffUntil !== null && now < backoffUntil) {
+  if (failures === 0 || latestFailureAt === null) return healthyObservedFeedback();
+  // R2-02: one final computation from total failures and the latest failure timestamp.
+  const backoffMs = HOST_BACKOFF_SCHEDULE_MS[Math.min(failures, HOST_BACKOFF_SCHEDULE_MS.length) - 1];
+  const backoffUntil = latestFailureAt + backoffMs;
+  if (now < backoffUntil) {
     return {
       consecutiveDegradations: failures,
       backoffMs,
       backoffUntil,
-      reason,
+      reason: latestReason,
       phase: "backing_off",
       halfOpen: false,
       probeInFlight: false,
-      lastFailureAt,
+      lastFailureAt: latestFailureAt,
       lastOutcome,
     };
   }
@@ -422,25 +762,68 @@ export function deriveObservedHostFeedback(sessions: readonly ObservedSessionSum
     consecutiveDegradations: failures,
     backoffMs,
     backoffUntil,
-    reason,
+    reason: latestReason,
     phase: "half_open",
     halfOpen: true,
     probeInFlight: probing,
     ...(probeSessionId !== undefined ? { probeSessionId } : {}),
-    lastFailureAt,
+    lastFailureAt: latestFailureAt,
     lastOutcome,
   };
+}
+
+/**
+ * Public pure derivation. With no context it is stateless and uses clamped target timestamps
+ * only (safe restart degrade). Passing `observationMemory` (or a memory object directly) applies
+ * the bounded local first-seen/stable/slow facts as explicit data without mutating the input.
+ */
+export function deriveObservedHostFeedback(
+  sessions: readonly ObservedSessionSummary[] | null | undefined,
+  now: number,
+  context?: ObservedFeedbackContext | HostObservationMemory | null,
+): ObservedHostFeedback {
+  let entries: Record<string, ObservedSessionMemoryEntry> | undefined;
+  if (context && typeof context === "object") {
+    const directMemory = "hosts" in context && !("observationMemory" in context);
+    const memory = directMemory ? (context as HostObservationMemory) : (context as ObservedFeedbackContext).observationMemory;
+    if (memory) {
+      const serverId = directMemory ? "__single_host__" : ((context as ObservedFeedbackContext).serverId ?? "__single_host__");
+      const reservations = directMemory ? null : ((context as ObservedFeedbackContext).reservations ?? null);
+      const advanced = advanceObservationMemory(memory, [{ serverId, sessions }], now, reservations);
+      entries = advanced.hosts[serverId] ?? {};
+    }
+  }
+  return deriveObservedHostFeedbackCore(sessions, now, entries);
 }
 
 export const deriveHostFeedbackFromSessions = deriveObservedHostFeedback;
 export const observeHostFeedback = deriveObservedHostFeedback;
 
-/** Most recent observed dispatch time from real sessions (clamped for small future skew). */
-export function latestObservedDispatchAt(sessions: readonly ObservedSessionSummary[] | null | undefined, now: number): number | null {
+/**
+ * Most recent observed dispatch/pacing start from real active sessions. Start is
+ * max(clamped createdAt, local first-observed anchor) for fresh sessions and for sessions whose
+ * reservation was converted to observed (anchor=claimedAt). Already-historical sessions whose
+ * raw/clamped createdAt is outside the 45s window are not re-locked merely because a restarted
+ * controller sees them for the first time.
+ */
+export function latestObservedDispatchAt(
+  sessions: readonly ObservedSessionSummary[] | null | undefined,
+  now: number,
+  memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null,
+): number | null {
   if (!Number.isFinite(now)) return null;
   let latest: number | null = null;
-  for (const observed of orderedObservedSessions(sessions, now)) {
-    if (latest === null || observed.createdAt > latest) latest = observed.createdAt;
+  for (const observed of orderedObservedSessions(sessions, now, memoryEntries)) {
+    if (!isActivePacingStatus(observed.status)) continue;
+    let startedAt = observed.createdAt;
+    const entry = memoryEntries?.[observed.id];
+    const anchor = entry?.firstObservedAt;
+    const rawAge = now - startedAt;
+    const anchorApplies = entry?.reservationId !== undefined || rawAge < HOST_WARMUP_MS;
+    if (anchor !== undefined && Number.isFinite(anchor) && anchorApplies) {
+      startedAt = Math.max(startedAt, anchor);
+    }
+    if (latest === null || startedAt > latest) latest = startedAt;
   }
   return latest;
 }
@@ -456,21 +839,12 @@ export function isReservationObservedByHost(reservation: HostDispatchReservation
   for (const session of host.sessions) {
     if (!session || typeof session !== "object") continue;
     const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
-    const created = parseObservedTimestamp(session.createdAt);
     if (known) {
       if (id !== null && known.has(id)) continue;
-      if (created !== null) {
-        const effective = Number.isFinite(now) ? Math.min(created, now) : created;
-        if (effective >= reservation.claimedAt - skew) return true;
-        continue;
-      }
-      if (id !== null) return true; // a new id appeared; createdAt is absent but it is still new
-      continue;
+      if (id !== null) return true; // previously unseen id appeared after the claim => observed regardless of target clock
     }
-    if (created !== null) {
-      const effective = Number.isFinite(now) ? Math.min(created, now) : created;
-      if (effective >= reservation.claimedAt - skew) return true;
-    }
+    const clock = resolveObservedSessionClock(session, now, reservation.claimedAt);
+    if (clock.effectiveCreatedAt !== null && clock.effectiveCreatedAt >= reservation.claimedAt - skew) return true;
   }
   return false;
 }
@@ -523,7 +897,7 @@ function notAdmitted(evaluation: MutableEvaluation, state: ElasticState, reason:
 
 function evaluateHost(
   host: ElasticHostInput,
-  context: { now: number; taskWeight: TaskWeight; reservations?: readonly HostDispatchReservation[] | null },
+  context: { now: number; taskWeight: TaskWeight; reservations?: readonly HostDispatchReservation[] | null; memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null },
 ): MutableEvaluation {
   const serverId = typeof host.serverId === "string" ? host.serverId : "";
   const label = typeof host.label === "string" && host.label.trim().length > 0 ? host.label : serverId;
@@ -583,7 +957,7 @@ function evaluateHost(
   if (signal && signal.state === "paused") return notAdmitted(evaluation, "paused", "勿扰中");
 
   const sessions = Array.isArray(host.sessions) ? host.sessions : [];
-  const feedback = deriveObservedHostFeedback(sessions, now);
+  const feedback = deriveObservedHostFeedbackCore(sessions, now, context.memoryEntries);
 
   // Feedback backoff lock derived from real observed sessions is a hard gate.
   if (feedback.phase === "backing_off" && feedback.backoffUntil !== null) {
@@ -597,7 +971,7 @@ function evaluateHost(
   const pendingTaskBufferMB = TASK_MEMORY_BUFFER_MB[context.taskWeight];
   evaluation.pendingBufferMB = pendingReservationBufferMB;
   evaluation.pendingTaskBufferMB = pendingTaskBufferMB;
-  const observedDispatchAt = latestObservedDispatchAt(sessions, now);
+  const observedDispatchAt = latestObservedDispatchAt(sessions, now, context.memoryEntries);
   let lastDispatchAt: number | null = observedDispatchAt;
   for (const reservation of activeReservations) {
     if (lastDispatchAt === null || reservation.claimedAt > lastDispatchAt) lastDispatchAt = reservation.claimedAt;
@@ -703,8 +1077,20 @@ export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticSch
   const preferredServerId = typeof preferredRaw === "string" && preferredRaw.trim().length > 0 ? preferredRaw.trim() : undefined;
   const reservations = input?.reservations ?? null;
   const hostsInput = Array.isArray(input?.hosts) ? input.hosts : [];
+  // Local observation memory is an explicit optional input. When supplied (the singleton service
+  // always supplies it), advance it purely for this now; without it the fold uses safe clamped
+  // target timestamps only (restart degrade).
+  const rawMemory = input?.observationMemory ?? null;
+  const workingMemory = rawMemory ? advanceObservationMemory(rawMemory, hostsInput, now, reservations) : null;
 
-  const evaluations = hostsInput.map((host) => evaluateHost(host, { now, taskWeight, reservations }));
+  const evaluations = hostsInput.map((host) =>
+    evaluateHost(host, {
+      now,
+      taskWeight,
+      reservations,
+      memoryEntries: workingMemory ? workingMemory.hosts[host.serverId] ?? {} : undefined,
+    }),
+  );
 
   // requireLocal: only the preferred host may be dispatched; never silently spill to another host.
   if (requireLocal) {
