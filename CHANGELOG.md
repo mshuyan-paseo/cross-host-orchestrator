@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.10.1（2026-12-26）
 
 ### 派单 242-CHO-r148 r3 / R148 r3 极速封箱：真实 `react-native-web@0.21.2` DOM `aria-expanded`/`aria-selected` 显式透传 + 测试替身去失真（原 S-02）+ 已知 CPU 百分比弹层/展开行口径统一（原 W-01）（家-pc 独立审查 `96794b02` 终核 X-01/X-02/X-03 121/121 零违规后仅余两项；父 `080904439d19e37447686fcfe6f903acaec12b8d` 严格追加单笔新提交，不 amend/rebase/force-push，同一分支 `feat/r148-integrated-resource-bar`，版本保持 `0.10.0`）
 
