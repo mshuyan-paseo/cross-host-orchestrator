@@ -2004,6 +2004,64 @@ test('R151 real Edge PC detail popover: controller discovery, server summary/sta
   await fx(() => window.fixture.r144Unmount());
 });
 
+test('R159 real Edge pause/resume control: native Pause/Play vector icons with clean text labels and zero pause/play emoji glyphs in any button', async () => {
+  await fx(async (options) => {
+    await window.fixture.mountHostResources(options);
+  }, {
+    hosts: R151_HOSTS,
+    snapshots: R151_SNAPSHOTS,
+    views: { 'srv-pc': r151ControllerView(), 'srv-home': r151WorkerView() },
+  });
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+  await page.getByTestId('host-resources-row-srv-home').click();
+  const popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  await page.getByTestId('host-resources-orchestrator-summary').waitFor({ state: 'visible' });
+  const pauseButton = page.getByTestId('host-resources-pause-toggle');
+  const inspectPauseControl = () => fx(() => {
+    const button = document.querySelector('[data-testid="host-resources-pause-toggle"]');
+    const allButtons = [...document.querySelectorAll('[role="button"], button')];
+    const forbidden = /[\u23F8\u23EF\u23F9\u23FA\u25B6\u25B8\u25BA\u23F5\uFE0F]/u;
+    return {
+      label: button.getAttribute('aria-label'),
+      role: button.getAttribute('role'),
+      text: button.textContent.trim(),
+      icons: [...button.querySelectorAll('[data-icon]')].map((el) => ({ icon: el.getAttribute('data-icon'), text: el.textContent })),
+      forbiddenInAnyButton: allButtons.filter((el) => forbidden.test(el.textContent ?? '')).map((el) => el.textContent),
+    };
+  });
+  let state = await inspectPauseControl();
+  assert.equal(state.role, 'button');
+  assert.equal(state.label, '暂停唤醒');
+  assert.equal(state.text, '暂停唤醒', 'button text is the clean label only, never an emoji prefix');
+  assert.deepEqual(state.icons, [{ icon: 'Pause', text: '' }], 'unpaused control renders the native Pause vector icon');
+  assert.deepEqual(state.forbiddenInAnyButton, [], 'no button text contains pause/play emoji glyphs');
+
+  await pauseButton.click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-orchestrator-summary"]')?.textContent === '自动唤醒已暂停 · 共 1 个会话在跑 · 1 项等待空位');
+  state = await inspectPauseControl();
+  assert.equal(state.label, '恢复唤醒');
+  assert.equal(state.text, '恢复唤醒', 'paused button text is the clean label only');
+  assert.deepEqual(state.icons, [{ icon: 'Play', text: '' }], 'paused control renders the native Play vector icon');
+  assert.deepEqual(state.forbiddenInAnyButton, []);
+
+  await pauseButton.click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-orchestrator-summary"]')?.textContent === '1 项任务正等主机空位 · 1 个会话在跑');
+  state = await inspectPauseControl();
+  assert.equal(state.text, '暂停唤醒');
+  assert.deepEqual(state.icons, [{ icon: 'Pause', text: '' }]);
+  assert.deepEqual(state.forbiddenInAnyButton, []);
+  const controlCalls = await fx(() => window.fixture.r144.controlCalls.map((entry) => ({ ...entry })));
+  assert.deepEqual(controlCalls.slice(-2), [
+    { serverId: 'srv-pc', input: { action: 'set_paused', paused: true } },
+    { serverId: 'srv-pc', input: { action: 'set_paused', paused: false } },
+  ]);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
 test('R151 real Edge fallback: old/erroring get-orchestrator-view gracefully falls back to get-host-resources without breaking the R148 popover', async () => {
   await fx(async (options) => {
     await window.fixture.mountHostResources(options);

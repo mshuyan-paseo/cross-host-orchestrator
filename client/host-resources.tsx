@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { PluginPopoverProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { HostResourceCapacityState, HostResourcesSnapshot } from "../shared/host-resources.ts";
@@ -628,11 +628,18 @@ function OrchestratorStatusBar({ resources, theme, fonts }: { resources: ReturnT
           borderWidth: 1,
           borderColor: paused ? theme.colors.accent : theme.colors.border,
           backgroundColor: "transparent",
+          flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
+          gap: 4,
           opacity: pending ? 0.6 : 1,
         }}
       >
+        <Icon
+          name={paused ? "Play" : "Pause"}
+          size={fonts.sm + 2}
+          color={paused ? theme.colors.accent : theme.colors.foreground}
+        />
         <Text style={{ fontSize: fonts.sm, fontWeight: "600", color: paused ? theme.colors.accent : theme.colors.foreground }}>{label}</Text>
       </Pressable>
     </View>

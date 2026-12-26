@@ -148,9 +148,9 @@ test("R151 prompt + tool schema dual-write: both describe the single atomic list
   }
 });
 
-test("R151 version lock: pre-release stays 0.10.1 and protected release/redaction gate files are untouched in content shape", () => {
+test("R151/R159 version lock: branch keeps released 0.11.0 and protected release/redaction gate files are untouched in content shape", () => {
   const pkg = JSON.parse(read("package.json"));
-  assert.equal(pkg.version, "0.10.1");
+  assert.equal(pkg.version, "0.11.0");
   assert.equal(pkg.devDependencies["@getpaseo/plugin"], "0.22.4");
   assert.ok(existsSync(join(root, "shared/private-text-redaction.ts")));
   assert.ok(existsSync(join(root, "tests/fixtures/path-redaction-vectors.json")));

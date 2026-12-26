@@ -4,6 +4,10 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  createHostChannelTransport as bundledCreateHostChannelTransport,
+  createHostClient as bundledCreateHostClient,
+} from "@getpaseo/client/node";
 
 /**
  * R151 r2/r3 — real remote plugin-RPC transport.
@@ -63,30 +67,49 @@ interface HostClientSdk {
 
 let sdkPromise: Promise<HostClientSdk> | null = null;
 
+function asHostClientSdk(loaded: Record<string, unknown>): HostClientSdk | null {
+  if (typeof loaded.createHostClient !== "function" || typeof loaded.createHostChannelTransport !== "function") return null;
+  return {
+    createHostClient: loaded.createHostClient as unknown as HostClientSdk["createHostClient"],
+    createHostChannelTransport: loaded.createHostChannelTransport as unknown as HostClientSdk["createHostChannelTransport"],
+  };
+}
+
 /**
- * Load the host-provided @getpaseo/client/node runtime. A structural type keeps the plugin server
- * bundle self-contained for Paseo's managed-install compiler (which has no node_modules);
- * resolution is anchored to the already-running host plugin process (process.argv[1], inside the
- * installed Paseo app.asar), then to this module as a development/test fallback.
+ * Load the official @getpaseo/client/node runtime (declared as the plugin's own production
+ * dependency and installed on every host by the paseo-plugin.json managed build).
+ *
+ * Anchor order:
+ *  1. `import.meta.url` — the plugin's own `node_modules/@getpaseo/client/node` (source/dev/test
+ *     and any runtime that preserves module location). Never guesses the host app.asar.
+ *  2. `process.argv[1]` — legacy host-process fallback for Windows/macOS desktop installs whose
+ *     app.asar still carries @getpaseo/client. On Linux CLI daemons this is /usr/bin/node's peer
+ *     entry with no app.asar and no @getpaseo/client, so it simply fails over.
+ *  3. The statically imported, host-compiler-bundled `@getpaseo/client/node` copy from the plugin's
+ *     own declared dependency. Paseo compiles server bundles as CommonJS evaluated through eval(),
+ *     where `import.meta.url` is an empty object; this fallback keeps the Linux cage runtime
+ *     deterministic instead of depending on host process internals.
  */
-async function loadHostClientSdk(): Promise<HostClientSdk> {
+export async function loadHostClientSdk(): Promise<HostClientSdk> {
   if (!sdkPromise) {
     sdkPromise = (async () => {
-      const anchors = [process.argv[1], import.meta.url].filter((value): value is string => typeof value === "string" && value.length > 0);
+      const anchors = [import.meta.url, process.argv[1]].filter((value): value is string => typeof value === "string" && value.length > 0);
       for (const anchor of anchors) {
         try {
           const requireFromAnchor = createRequire(anchor.startsWith("file:") ? anchor : pathToFileURL(anchor).href);
           const entry = requireFromAnchor.resolve("@getpaseo/client/node");
           const loaded = (await import(pathToFileURL(entry).href)) as Record<string, unknown>;
-          if (typeof loaded.createHostClient !== "function" || typeof loaded.createHostChannelTransport !== "function") continue;
-          return {
-            createHostClient: loaded.createHostClient as unknown as HostClientSdk["createHostClient"],
-            createHostChannelTransport: loaded.createHostChannelTransport as unknown as HostClientSdk["createHostChannelTransport"],
-          };
+          const sdk = asHostClientSdk(loaded);
+          if (sdk) return sdk;
         } catch {
           // Try the next runtime anchor; never echo module paths or auth material.
         }
       }
+      const bundled = asHostClientSdk({
+        createHostClient: bundledCreateHostClient,
+        createHostChannelTransport: bundledCreateHostChannelTransport,
+      });
+      if (bundled) return bundled;
       throw new Error("Paseo 客户端运行时 @getpaseo/client/node 不可用");
     })().catch((error) => {
       sdkPromise = null;
@@ -112,9 +135,74 @@ export interface HostFactsReaderOptions {
   localConnection?: string;
 }
 
+const DEFAULT_LOCAL_DAEMON_CONNECTION = "ws://127.0.0.1:6767";
+const WINDOWS_NAMED_PIPE_PREFIX = "\\\\.\\pipe\\";
+
+/** Mirrors @getpaseo/server listeners.js parseSocketTarget(): sockets are never split or prefixed. */
+function isSocketListenTarget(listen: string): boolean {
+  return listen.startsWith(WINDOWS_NAMED_PIPE_PREFIX) || listen.startsWith("pipe://") || listen.startsWith("unix://") || listen.startsWith("/") || listen.startsWith("~");
+}
+
+function normalizeWildcardHost(hostname: string, port: string): string | null {
+  const lower = hostname.toLowerCase();
+  if (lower === "0.0.0.0") return "127.0.0.1";
+  if (lower === "[::]" || lower === "::") return port.length > 0 ? "[::1]" : null;
+  return hostname;
+}
+
+/** Normalizes ws(s)/http(s)/tcp URLs while keeping an explicit wss:// upgrade and path/query. */
+function normalizeSchemeListen(main: string, scheme: string): string {
+  const targetScheme = scheme === "wss" || scheme === "https" ? "wss" : "ws";
+  let url: URL;
+  try {
+    url = new URL(main);
+  } catch {
+    return DEFAULT_LOCAL_DAEMON_CONNECTION;
+  }
+  if (!url.hostname) return DEFAULT_LOCAL_DAEMON_CONNECTION;
+  const host = normalizeWildcardHost(url.hostname, url.port);
+  if (!host) return DEFAULT_LOCAL_DAEMON_CONNECTION;
+  const suffix = `${url.pathname && url.pathname !== "/" ? url.pathname : ""}${url.search}`;
+  return `${targetScheme}://${host}${url.port ? `:${url.port}` : ""}${suffix}`;
+}
+
+/** Normalizes a bare TCP listen target (port, host:port, IPv6 bracket form, wildcard binding). */
+function normalizeBareListen(main: string): string {
+  if (/^\d+$/.test(main)) return `ws://127.0.0.1:${main}`;
+  if (main === "::" || main === "[::]") return DEFAULT_LOCAL_DAEMON_CONNECTION;
+  const bracketed = /^\[([^\]]+)\](?::([^:]*))?$/.exec(main);
+  if (bracketed) {
+    const inner = bracketed[1];
+    const port = bracketed[2] ?? "";
+    if (inner === "::") return /^\d+$/.test(port) ? `ws://[::1]:${port}` : DEFAULT_LOCAL_DAEMON_CONNECTION;
+    return `ws://[${inner}]${port ? `:${port}` : ""}`;
+  }
+  if (main.startsWith("0.0.0.0")) return `ws://127.0.0.1${main.slice("0.0.0.0".length)}`;
+  if (main.startsWith(":")) return /^\d+$/.test(main.slice(1)) ? `ws://127.0.0.1${main}` : DEFAULT_LOCAL_DAEMON_CONNECTION;
+  return main.length > 0 ? `ws://${main}` : DEFAULT_LOCAL_DAEMON_CONNECTION;
+}
+
+/**
+ * Normalize one daemon.listen value using the Paseo server listeners.js + client host-target
+ * contract: socket targets pass through verbatim; TCP lists split on commas and use the first
+ * non-empty main address (like getMainListenAddress, with an empty-first fallback); wildcard
+ * binds map to loopback; wss/https stay wss; tcp/ws/http become ws; bare numeric ports and an
+ * empty authority fall back to the documented local loopback endpoint.
+ */
+function normalizeDaemonListenTarget(listen: string): string {
+  if (isSocketListenTarget(listen)) return listen;
+  const main = listen.split(",").map((entry) => entry.trim()).find((entry) => entry.length > 0);
+  if (!main) return DEFAULT_LOCAL_DAEMON_CONNECTION;
+  const scheme = /^(wss|https|ws|http|tcp):\/\//i.exec(main);
+  if (scheme) return normalizeSchemeListen(main, scheme[1].toLowerCase());
+  return normalizeBareListen(main);
+}
+
 /**
  * Resolve the loopback WebSocket of this machine's Paseo daemon from its documented public
  * location. Only the non-secret `daemon.listen` address is read; credentials are never inspected.
+ * Linux (`cage`) may configure comma-separated multi-listen, IPv6/wildcard binds, ws(s)/tcp URLs,
+ * Unix sockets or Windows named pipes; resolve to a target accepted by the real client parser.
  */
 export function resolveLocalDaemonConnection(
   env: Record<string, string | undefined> = process.env,
@@ -130,11 +218,7 @@ export function resolveLocalDaemonConnection(
   } catch {
     // Missing/unreadable config keeps Paseo's documented local default.
   }
-  let authority = listen.replace(/^(?:wss?|https?):\/\//i, "").split("/")[0] ?? "";
-  if (authority.startsWith("0.0.0.0:")) authority = `127.0.0.1:${authority.slice("0.0.0.0:".length)}`;
-  else if (authority.startsWith("[::]:")) authority = `[::1]:${authority.slice("[::]:".length)}`;
-  else if (authority === "::" || authority === "[::]") authority = "127.0.0.1:6767";
-  return `ws://${authority}`;
+  return normalizeDaemonListenTarget(listen);
 }
 
 interface CallScope {

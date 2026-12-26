@@ -26,6 +26,9 @@
     "typescript": "^5.9.3",
     "zod": "4.6.7"
   },
+  "dependencies": {
+    "@getpaseo/client": "0.22.4"
+  },
   "paseoGates": {
     "sanitizers": [
       "describeError",
