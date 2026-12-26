@@ -170,13 +170,15 @@ export function Pressable({ children, style, onPress, disabled, accessibilityLab
   const state = accessibilityState ?? {};
   const isDisabled = Boolean(disabled || state.disabled);
   const assignRef = useDomLayout(rest.onLayout, null);
+  // R148-r3 S-02: real react-native-web@0.21.2 Pressable does NOT synthesize
+  // aria-expanded / aria-selected (or aria-pressed) from accessibilityState. The old test
+  // double fabricated those DOM attributes here and masked the production bug. This double
+  // now passes only real explicit aria-* props through domExtras(rest), exactly like RNW;
+  // accessibilityState stays a React Native accessibility hint for native hosts only.
   return (
     <div ref={assignRef} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} data-testid={testID}
       aria-disabled={isDisabled || undefined}
       aria-checked={accessibilityRole === 'checkbox' || accessibilityRole === 'radio' || accessibilityRole === 'switch' ? Boolean(state.checked) : undefined}
-      aria-selected={accessibilityRole === 'tab' ? Boolean(state.selected) : undefined}
-      aria-pressed={accessibilityRole === 'button' && typeof state.selected === 'boolean' ? state.selected : undefined}
-      aria-expanded={state.expanded}
       onClick={isDisabled ? undefined : onPress}
       style={{ ...VIEW_BASE, cursor: isDisabled ? 'default' : 'pointer', ...toCss(style) }} {...domExtras(rest)}>{children}</div>
   );

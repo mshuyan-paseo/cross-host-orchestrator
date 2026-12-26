@@ -816,7 +816,7 @@ test('R148 desktop 1280×800: frameless transparent Style A footer blends with q
   // Interval switch stays in the detail popover: shared state + persisted preference update.
   await page.getByTestId('host-resources-interval-5').click();
   await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-popover"]')?.textContent.includes('每 5s 自动刷新'));
-  assert.equal(await page.getByTestId('host-resources-interval-5').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByTestId('host-resources-interval-5').getAttribute('aria-selected'), 'true');
   const stored = await fx(() => { try { return window.localStorage.getItem('paseo.cross-host-orchestrator.host-resources.v1'); } catch { return null; } });
   assert.ok(stored && stored.includes('"intervalSec":5'), `refresh interval preference is stored locally: ${stored}`);
 
@@ -1576,7 +1576,7 @@ const R2_W01_SNAPSHOTS = {
   }),
 };
 
-test('R148-r2 W-01: real Edge 240..360px every-width sweep with cpuReady:true and cpuUsedCores:null — wide expanded rows never fabricate 0.0/16核, degrade to CPU percentage while memory exact/percent stays honest and the popover keeps 采样中…', async () => {
+test('R148-r2 W-01: real Edge 240..360px every-width sweep with cpuReady:true and cpuUsedCores:null — wide expanded rows never fabricate 0.0/16核, degrade to CPU percentage while memory exact/percent stays honest and the popover shows the known percentage with honest used placeholder', async () => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const violations = [];
   for (const sidebarWidth of R2_SWEEP_WIDTHS) {
@@ -1623,15 +1623,194 @@ test('R148-r2 W-01: real Edge 240..360px every-width sweep with cpuReady:true an
       const popover = page.getByTestId('host-resources-popover');
       await popover.waitFor({ state: 'visible' });
       const detailCard = await page.getByTestId('host-resources-detail-host-srv-w01').textContent();
-      if (!detailCard.includes('采样中…')) violations.push(`${prefix}: popover must keep honest 采样中… for null cpuUsedCores (${detailCard})`);
+      if (!detailCard.includes('72% · 已用 — / 共 16 核')) violations.push(`${prefix}: popover must keep the known 72% and put an honest — only in the missing used-core slot (${detailCard})`);
+      if (detailCard.includes('采样中…')) violations.push(`${prefix}: known 72% must never be mislabeled as 采样中… (${detailCard})`);
       if (!detailCard.includes('64% · 已用 41.0 GB / 共 64.0 GB')) violations.push(`${prefix}: popover lost valid memory exact value (${detailCard})`);
-      if (detailCard.includes('已用 0.0 核') || /0% ·/.test(detailCard)) violations.push(`${prefix}: popover fabricated 0% / 0.0核 (${detailCard})`);
+      if (detailCard.includes('已用 0.0 核') || /(^|[^\d])0% ·/.test(detailCard)) violations.push(`${prefix}: popover fabricated 0% / 0.0核 (${detailCard})`);
+      const cpuFill = await fx(() => {
+        const bar = document.querySelector('[data-testid="host-resources-detail-host-srv-w01"] [data-testid="host-resources-detail-bar-cpu"]');
+        const track = bar.parentElement;
+        const br = bar.getBoundingClientRect();
+        const tr = track.getBoundingClientRect();
+        return { inlineWidth: bar.style.width, ratio: tr.width > 0 ? br.width / tr.width : -1, rectWidth: br.width, color: getComputedStyle(bar).backgroundColor };
+      });
+      if (cpuFill.inlineWidth !== '72%') violations.push(`${prefix}: popover CPU fill inline width "${cpuFill.inlineWidth}" must be 72%`);
+      if (!(cpuFill.rectWidth > 0 && Math.abs(cpuFill.ratio - 0.72) <= 0.03)) violations.push(`${prefix}: popover CPU fill rendered ratio ${cpuFill.ratio} (${cpuFill.rectWidth}px) must be ~72%, never 0px`);
+      if (cpuFill.color !== 'rgb(212, 164, 74)') violations.push(`${prefix}: popover 72% CPU fill color ${cpuFill.color} must be warning amber rgb(212, 164, 74)`);
       await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
       await popover.waitFor({ state: 'hidden' });
     }
     await fx(() => window.fixture.r144Unmount());
   }
   assert.deepEqual(violations, [], `R148-r2 W-01 violations (${violations.length}) across 121 widths:\n${violations.slice(0, 100).join('\n')}${violations.length > 100 ? `\n... and ${violations.length - 100} more` : ''}`);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * R148 r3 final-seal closures:
+ *  - S-02: the real-Edge host double no longer synthesizes aria-expanded / aria-selected from
+ *    accessibilityState (matching real react-native-web@0.21.2 Pressable). These DOM attributes
+ *    must come from explicit standard aria props passed by the production component.
+ *  - W-01: known cpuReady:true + cpuPercent:50 with cpuUsedCores:null renders a unified 50% in both
+ *    the expanded row and the detail popover, with a real 50% severity-colored fill bar and only
+ *    the missing used-core slot shown as an honest dash. cpuReady:false stays 采样中 / 0% muted.
+ * ---------------------------------------------------------------------------------------------- */
+test('R148-r3 S-02 real DOM: explicit aria-expanded on the summary row toggles false→true→false and explicit aria-selected marks only the active refresh interval without any accessibilityState synthesis', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await r2MountAndWait(320, R148_DESKTOP_HOSTS, R148_SNAPSHOTS, '32/53');
+  const attr = (testID, name) => fx(({ testID: id, name: attribute }) => document.querySelector(`[data-testid="${id}"]`)?.getAttribute(attribute) ?? null, { testID, name });
+  assert.equal(await attr('host-resources-summary', 'aria-expanded'), 'false', 'real DOM summary starts with explicit aria-expanded="false"');
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+  assert.equal(await attr('host-resources-summary', 'aria-expanded'), 'true', 'real DOM summary aria-expanded becomes "true" after row click');
+  await page.getByTestId('host-resources-summary').click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="host-resources-detail-area"]'));
+  assert.equal(await attr('host-resources-summary', 'aria-expanded'), 'false', 'real DOM summary aria-expanded returns to "false"');
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+  await page.getByTestId('host-resources-row-srv-laptop').click();
+  const popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  for (const seconds of [5, 10, 15, 30]) {
+    const id = `host-resources-interval-${seconds}`;
+    assert.equal(await attr(id, 'aria-selected'), seconds === 10 ? 'true' : 'false', `real DOM interval ${seconds}s explicit aria-selected (default 10s active)`);
+    assert.equal(await attr(id, 'aria-pressed'), null, `interval ${seconds}s must not receive a fake aria-pressed synthesized from accessibilityState`);
+  }
+  await page.getByTestId('host-resources-interval-5').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-popover"]')?.textContent.includes('每 5s 自动刷新'));
+  for (const seconds of [5, 10, 15, 30]) {
+    const id = `host-resources-interval-${seconds}`;
+    assert.equal(await attr(id, 'aria-selected'), seconds === 5 ? 'true' : 'false', `real DOM interval ${seconds}s explicit aria-selected after clicking 5s`);
+    assert.equal(await attr(id, 'aria-pressed'), null, `interval ${seconds}s still has no fabricated aria-pressed`);
+  }
+  assert.equal(await attr('host-resources-summary', 'aria-expanded'), 'true', 'summary behind the popover stays explicitly expanded');
+  await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
+  await popover.waitFor({ state: 'hidden' });
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R148-r3 W-01 real DOM: known cpuReady:true cpuPercent:50 with cpuUsedCores:null renders unified 50% in the row and popover with a real 50% severity-colored fill bar and honest — used placeholder; cpuReady:false stays 采样中 with 0% muted fill', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const violations = [];
+  const readyHosts = [{ serverId: 'srv-w50', label: '公司-pc', status: 'online' }];
+  const readySnapshots = {
+    'srv-w50': r148Snapshot('srv-w50', {
+      cpuCores: 16,
+      cpuReady: true,
+      cpuUsageRatio: 0.5,
+      cpuUsedCores: null,
+      cpuPercent: 50,
+      totalMemMB: 32768,
+      availMemMB: 19661,
+      usedMemMB: 13107,
+      memUsageRatio: 13107 / 32768,
+      memPercent: 40,
+      capacityState: 'cruise',
+    }),
+  };
+  await r2MountAndWait(320, readyHosts, readySnapshots, '50/40');
+  let c = await r2ReadCollapsed();
+  if (c.chips[0]?.text !== '公 50/40') violations.push(`ready50: summary chip "${c.chips[0]?.text}" !== "公 50/40"`);
+  if (!String(c.aria || '').includes('公司-pc CPU 50%，内存 40%，12.8/32G')) violations.push(`ready50: summary aria lost known 50% (${c.aria})`);
+  if (String(c.aria || '').includes('0.0/16核')) violations.push(`ready50: summary aria fabricated 0.0/16核 (${c.aria})`);
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+  await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  let e = await r2ReadExpanded(['srv-w50']);
+  let row = e.rows[0];
+  if (!row || row.missing) violations.push('ready50: expanded row missing');
+  else {
+    if (row.text !== '公司-pc CPU 50% 内存 40% 12.8/32G') violations.push(`ready50: row text "${row.text}" !== "公司-pc CPU 50% 内存 40% 12.8/32G"`);
+    if (row.cpuExact !== null) violations.push(`ready50: null cpuUsedCores must not render CPU exact column, got "${row.cpuExact}"`);
+    if (row.text.includes('采样中') || /0\.0\//.test(row.text)) violations.push(`ready50: row mislabeled known 50% (${row.text})`);
+    if (!String(row.aria || '').includes('CPU 50%') || String(row.aria || '').includes('0.0/16核')) violations.push(`ready50: row aria dishonest (${row.aria})`);
+  }
+  await page.getByTestId('host-resources-row-srv-w50').click();
+  let popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  let detailCard = await page.getByTestId('host-resources-detail-host-srv-w50').textContent();
+  if (!detailCard.includes('50% · 已用 — / 共 16 核')) violations.push(`ready50: popover must show known 50% with honest — used slot (${detailCard})`);
+  if (!detailCard.includes('40% · 已用 12.8 GB / 共 32.0 GB')) violations.push(`ready50: popover lost memory exact value (${detailCard})`);
+  if (detailCard.includes('采样中…')) violations.push(`ready50: popover mislabeled known 50% as 采样中… (${detailCard})`);
+  if (detailCard.includes('已用 0.0 核') || /(^|[^\d])0% ·/.test(detailCard)) violations.push(`ready50: popover fabricated 0% / 0.0核 (${detailCard})`);
+  let bars = await fx(() => {
+    const card = document.querySelector('[data-testid="host-resources-detail-host-srv-w50"]');
+    const inspect = (testid) => {
+      const bar = card.querySelector(`[data-testid="${testid}"]`);
+      const track = bar.parentElement;
+      const br = bar.getBoundingClientRect();
+      const tr = track.getBoundingClientRect();
+      return { inlineWidth: bar.style.width, rectWidth: br.width, trackWidth: tr.width, ratio: tr.width > 0 ? br.width / tr.width : -1, color: getComputedStyle(bar).backgroundColor };
+    };
+    return { cpu: inspect('host-resources-detail-bar-cpu'), mem: inspect('host-resources-detail-bar-mem') };
+  });
+  if (bars.cpu.inlineWidth !== '50%') violations.push(`ready50: CPU fill inline width "${bars.cpu.inlineWidth}" !== "50%"`);
+  if (!(bars.cpu.rectWidth > 0 && Math.abs(bars.cpu.ratio - 0.5) <= 0.03)) violations.push(`ready50: CPU fill rendered ratio ${bars.cpu.ratio} (${bars.cpu.rectWidth}px / ${bars.cpu.trackWidth}px) must be ~50%, never 0px`);
+  if (bars.cpu.color !== 'rgb(32, 116, 74)') violations.push(`ready50: 50% CPU fill color ${bars.cpu.color} must be normal severity green rgb(32, 116, 74)`);
+  if (bars.mem.inlineWidth !== '40%' || !(Math.abs(bars.mem.ratio - 0.4) <= 0.03) || bars.mem.color !== 'rgb(32, 116, 74)') violations.push(`ready50: memory 40% fill unexpected ${JSON.stringify(bars.mem)}`);
+  await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
+  await popover.waitFor({ state: 'hidden' });
+  await fx(() => window.fixture.r144Unmount());
+
+  // cpuReady:false must remain honestly unavailable: row — / popover 采样中… / 0% muted fill.
+  const samplingHosts = [{ serverId: 'srv-wsampling', label: '采样机', status: 'online' }];
+  const samplingSnapshots = {
+    'srv-wsampling': r148Snapshot('srv-wsampling', {
+      cpuCores: 16,
+      cpuReady: false,
+      cpuUsageRatio: null,
+      cpuUsedCores: null,
+      cpuPercent: null,
+      totalMemMB: 16384,
+      availMemMB: 1966,
+      usedMemMB: 14418,
+      memUsageRatio: 14418 / 16384,
+      memPercent: 88,
+      capacityState: 'unknown',
+    }),
+  };
+  await r2MountAndWait(320, samplingHosts, samplingSnapshots, '—/88');
+  c = await r2ReadCollapsed();
+  if (c.chips[0]?.text !== '采 —/88') violations.push(`sampling: summary chip "${c.chips[0]?.text}" !== "采 —/88"`);
+  if (String(c.aria || '').includes('CPU 0%') || /CPU\s*0%/.test(String(c.aria || ''))) violations.push(`sampling: summary aria fabricated CPU 0% (${c.aria})`);
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+  await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  e = await r2ReadExpanded(['srv-wsampling']);
+  row = e.rows[0];
+  if (!row || row.missing) violations.push('sampling: expanded row missing');
+  else {
+    if (row.text !== '采样机 CPU — 内存 88% 14.1/16G') violations.push(`sampling: row text "${row.text}" !== "采样机 CPU — 内存 88% 14.1/16G"`);
+    if (row.text.includes('CPU 0%') || /0\.0\//.test(row.text)) violations.push(`sampling: row fabricated 0% / 0.0 core (${row.text})`);
+    if (!String(row.aria || '').includes('CPU 采样中…') || /CPU\s*0%/.test(String(row.aria || '')) || String(row.aria || '').includes('0.0核')) violations.push(`sampling: row aria dishonest (${row.aria})`);
+  }
+  await page.getByTestId('host-resources-row-srv-wsampling').click();
+  popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  detailCard = await page.getByTestId('host-resources-detail-host-srv-wsampling').textContent();
+  if (!detailCard.includes('采样中…')) violations.push(`sampling: popover must stay 采样中… (${detailCard})`);
+  if (!detailCard.includes('88% · 已用 14.1 GB / 共 16.0 GB')) violations.push(`sampling: popover lost valid memory exact (${detailCard})`);
+  if (/(^|[^\d])0% ·/.test(detailCard) || detailCard.includes('已用 0.0 核')) violations.push(`sampling: popover fabricated 0% / 0.0核 (${detailCard})`);
+  bars = await fx(() => {
+    const card = document.querySelector('[data-testid="host-resources-detail-host-srv-wsampling"]');
+    const inspect = (testid) => {
+      const bar = card.querySelector(`[data-testid="${testid}"]`);
+      const track = bar.parentElement;
+      const br = bar.getBoundingClientRect();
+      const tr = track.getBoundingClientRect();
+      return { inlineWidth: bar.style.width, rectWidth: br.width, trackWidth: tr.width, ratio: tr.width > 0 ? br.width / tr.width : -1, color: getComputedStyle(bar).backgroundColor };
+    };
+    return { cpu: inspect('host-resources-detail-bar-cpu'), mem: inspect('host-resources-detail-bar-mem') };
+  });
+  if (bars.cpu.inlineWidth !== '0%' || !(bars.cpu.rectWidth <= 0.5) || bars.cpu.color !== 'rgb(113, 113, 122)') violations.push(`sampling: CPU fill must be 0% muted for cpuReady:false, got ${JSON.stringify(bars.cpu)}`);
+  if (bars.mem.inlineWidth !== '88%' || !(Math.abs(bars.mem.ratio - 0.88) <= 0.03) || bars.mem.color !== 'rgb(176, 65, 56)') violations.push(`sampling: memory 88% fill unexpected ${JSON.stringify(bars.mem)}`);
+  await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
+  await popover.waitFor({ state: 'hidden' });
+  await fx(() => window.fixture.r144Unmount());
+  assert.deepEqual(violations, [], `R148-r3 W-01 real DOM violations (${violations.length}):\n${violations.join('\n')}`);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
 });

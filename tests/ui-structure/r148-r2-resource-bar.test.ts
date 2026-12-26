@@ -258,13 +258,18 @@ test("R148-r2 W-01 structure: cpuReady:true with cpuUsedCores:null shows CPU per
   assert.ok(rowLabel.includes("CPU 72%") && rowLabel.includes("内存 64%，41.0/64G"), `row aria keeps honest metrics: ${rowLabel}`);
   assert.equal(rowLabel.includes("0.0/16核"), false, `row aria never fabricates 0.0/16核: ${rowLabel}`);
   await unmountStructure(renderer);
-  // Detail popover uses the same honest 采样中… wording for CPU and never shows 0% / 0.0核.
+  // R148-r3 W-01: the popover now matches the expanded row — the known 72% stays a real
+  // percentage with a 72% amber fill bar; only the missing used-core slot becomes an honest dash.
   const detailRenderer = await renderStructure(h(HostResourcesDetailPopover, { theme, host, layout, close: () => {}, openScreen: () => {} } as any));
   await settle();
   const detailBody = textOf(detailRenderer.toJSON());
   assert.ok(detailBody.includes("跨主机实时资源"));
-  assert.ok(detailBody.includes("采样中…"), `detail shows 采样中… for null used cores: ${detailBody}`);
+  assert.ok(detailBody.includes("72% · 已用 — / 共 16 核"), `detail keeps the known 72% and marks only the missing used cores with an honest —: ${detailBody}`);
+  assert.equal(detailBody.includes("采样中…"), false, `known 72% must never be mislabeled as 采样中…: ${detailBody}`);
   assert.ok(detailBody.includes("64% · 已用 41.0 GB / 共 64.0 GB"));
+  const detailCpuBar = flattenStyle(nodesByTestID(detailRenderer, "host-resources-detail-bar-cpu")[0].props.style);
+  assert.equal(detailCpuBar.width, "72%", "detail CPU fill bar uses the known 72% instead of 0px");
+  assert.equal(detailCpuBar.backgroundColor, theme.colors.statusWarning, "72% detail fill uses the warning severity color");
   assert.equal(detailBody.includes("已用 0.0 核"), false);
   assert.equal(detailBody.includes("0% ·"), false);
   await unmountStructure(detailRenderer);

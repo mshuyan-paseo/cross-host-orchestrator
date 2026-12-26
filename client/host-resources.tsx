@@ -99,7 +99,10 @@ function hostDotColor(theme: PluginTheme, cpuPercent: number | null, memPercent:
 }
 
 function isCpuAvailable(snapshot: HostResourcesSnapshot): boolean {
-  return readyCpuPercent(snapshot) !== null && snapshot.cpuUsedCores !== null;
+  // R148-r3 W-01: the known CPU percentage is authoritative whenever cpuReady is true and the
+  // percentage is a real number. A missing cpuUsedCores only removes the exact used-core text;
+  // it must never turn a known percentage into 采样中… / a 0% muted fill bar.
+  return readyCpuPercent(snapshot) !== null;
 }
 
 /** W-01: cpuReady:true may still carry cpuUsedCores:null — only a finite non-negative number is usable exact data. */
@@ -177,8 +180,14 @@ function hostFullLabel(view: HostResourcesView): string {
 }
 
 function detailCpuValue(snapshot: HostResourcesSnapshot): string {
-  if (!isCpuAvailable(snapshot)) return GPU_SAMPLING_TEXT;
-  return `${clampPercent(snapshot.cpuPercent as number)}% · 已用 ${(snapshot.cpuUsedCores as number).toFixed(1)} 核 / 共 ${formatCoresTotal(snapshot.cpuCores)} 核`;
+  const cpuPercent = readyCpuPercent(snapshot);
+  if (cpuPercent === null) return GPU_SAMPLING_TEXT;
+  if (!hasCpuUsedCores(snapshot)) {
+    // Known percentage, unknown used cores: show the known percent and an honest dash only in
+    // the used-core slot (never 0.0/16核 and never collapse the whole metric to 采样中…).
+    return `${cpuPercent}% · 已用 — / 共 ${formatCoresTotal(snapshot.cpuCores)} 核`;
+  }
+  return `${cpuPercent}% · 已用 ${(snapshot.cpuUsedCores as number).toFixed(1)} 核 / 共 ${formatCoresTotal(snapshot.cpuCores)} 核`;
 }
 
 function detailMemValue(snapshot: HostResourcesSnapshot): string {
@@ -398,6 +407,7 @@ export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarIt
         accessibilityRole="button"
         accessibilityLabel={summaryLabel}
         accessibilityState={{ expanded: collapsed === false }}
+        aria-expanded={collapsed === false}
         onPress={() => { resources.setCollapsed(!collapsed); }}
         style={{
           flexDirection: "row",
@@ -586,6 +596,7 @@ export function HostResourcesDetailPopover({ theme, layout }: PluginPopoverProps
                 accessibilityRole="button"
                 accessibilityLabel={`刷新间隔 ${seconds}s`}
                 accessibilityState={{ selected: active === true }}
+                aria-selected={active === true}
                 onPress={() => { resources.setIntervalSec(seconds); }}
                 style={{
                   minHeight: 36,
