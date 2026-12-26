@@ -1,11 +1,12 @@
 import { Platform } from "react-native";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { CrossHostOrchestratorSettings } from "./client/settings.tsx";
-import { HostResourcesSidebarItem } from "./client/host-resources.tsx";
+import { HostResourcesSidebarItem, MobileHostResourceBarSlot } from "./client/host-resources.tsx";
 import { registerHostResourcesExecutor } from "./client/host-resources-pool.ts";
 import { createServerIdResolver } from "./client/server-id-resolver.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
 import { getOrchestratorViewRpc, setSchedulerControlRpc } from "./shared/scheduler.ts";
+import { registerSidebarTopSlot } from "./shared/sidebar-top-slot.ts";
 
 export default function contribute(client: PluginClientContext) {
   // R144: each connected host installation registers its own read-only getHostResources
@@ -72,6 +73,15 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const isMobile = Platform.OS === "ios" || Platform.OS === "android";
+  // R164: the mobile top resource bar is entirely CHO-owned and published through the generic
+  // sidebar top slot registry. The slot component self-gates to native iOS/Android, compact
+  // layouts or viewports <=640px and returns null on wide PC (which keeps addSidebarFooterItem
+  // below, so the two bars can never duplicate).
+  const unregisterMobileResourceBar = registerSidebarTopSlot({
+    id: "cross-host-orchestrator:mobile-resource-bar",
+    order: 10,
+    Component: MobileHostResourceBarSlot,
+  });
   const sidebarContribution = {
     id: "host-resources",
     title: "多机资源",
@@ -93,6 +103,7 @@ export default function contribute(client: PluginClientContext) {
   });
   return () => {
     releaseDirectoryObservation();
+    unregisterMobileResourceBar();
     removeSettings();
     removeSidebar();
     serverIdResolver.cancel();

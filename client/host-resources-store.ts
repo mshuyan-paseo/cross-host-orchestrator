@@ -11,6 +11,24 @@ import {
 import type { HostResourcesSnapshot } from "../shared/host-resources.ts";
 import { orchestratorViewSchema, type OrchestratorView, type SetSchedulerControlInput } from "../shared/scheduler.ts";
 export type { HostResourcesHostStatus } from "./host-resources-pool.ts";
+export {
+  DEFAULT_MOBILE_RESOURCE_BAR_STYLE,
+  LEGACY_RWS_MOBILE_RESOURCE_BAR_STORAGE_KEYS,
+  MOBILE_RESOURCE_BAR_STORAGE_KEY,
+  MOBILE_RESOURCE_BAR_STYLE_OPTIONS,
+  MOBILE_RESOURCE_BAR_STYLE_RUNTIME_KEY,
+  getMobileResourceBarStyle,
+  isMobileResourceBarStyle,
+  readMobileResourceBarStyle,
+  resetMobileResourceBarStyleRuntime,
+  sanitizeMobileResourceBarStyle,
+  setMobileResourceBarStyle,
+  subscribeMobileResourceBarStyle,
+  useMobileResourceBarStyle,
+  writeMobileResourceBarStyle,
+  type MobileResourceBarStyle,
+  type MobileResourceBarStyleOption,
+} from "./mobile-resource-bar-style.ts";
 
 /**
  * R144: shared client-side preference + polling controller.

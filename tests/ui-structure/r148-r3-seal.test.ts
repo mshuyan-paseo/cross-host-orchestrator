@@ -176,10 +176,11 @@ test("R148-r3 W-01 UI: known cpuReady:true cpuPercent:50 with cpuUsedCores:null 
   assert.equal(detailBody.includes("已用 0.0 核"), false);
   const cpuBar = flattenStyle(nodesByTestID(detailRenderer, "host-resources-detail-bar-cpu")[0].props.style);
   assert.equal(cpuBar.width, "50%", "known 50% fills the CPU bar to 50%, never 0px");
-  assert.equal(cpuBar.backgroundColor, theme.colors.statusSuccess, "50% uses the normal severity color (green), not unavailable muted grey");
+  // R164 c-26: normal-band progress bars use the neutral gray intensity ramp, never semantic green.
+  assert.equal(cpuBar.backgroundColor, "#35363b", "50% CPU uses the light neutral graphic ramp (0% #9ca3af → 64% #18181b)");
   const memBar = flattenStyle(nodesByTestID(detailRenderer, "host-resources-detail-bar-mem")[0].props.style);
   assert.equal(memBar.width, "40%");
-  assert.equal(memBar.backgroundColor, theme.colors.statusSuccess);
+  assert.equal(memBar.backgroundColor, "#4a4c53", "40% memory uses the light neutral graphic ramp");
   await unmountStructure(detailRenderer);
 });
 
@@ -224,6 +225,6 @@ test("R148-r3 W-01 honesty: cpuReady:false stays 采样中 with 0% muted fill in
   assert.equal(cpuBar.backgroundColor, theme.colors.foregroundMuted, "cpuReady:false uses the unavailable muted fill");
   const memBar = flattenStyle(nodesByTestID(detailRenderer, "host-resources-detail-bar-mem")[0].props.style);
   assert.equal(memBar.width, "88%");
-  assert.equal(memBar.backgroundColor, theme.colors.statusDanger);
+  assert.equal(memBar.backgroundColor, "#cf2424", "88% memory uses the light danger red ramp (85% #dc2626 → 100% #991b1b)");
   await unmountStructure(detailRenderer);
 });

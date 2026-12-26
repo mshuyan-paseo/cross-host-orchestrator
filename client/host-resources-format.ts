@@ -12,6 +12,120 @@ export const HOST_RESOURCE_DANGER_THRESHOLD = 85;
 
 export type HostMetricSeverity = "unavailable" | "normal" | "warning" | "danger";
 
+/* --------------------------------------------------------------------------------------------- */
+/* R164 — single authoritative mixed usage-intensity gradient (c-26)                             */
+/* --------------------------------------------------------------------------------------------- */
+
+export type UsageIntensityRole = "graphic" | "number" | "alias";
+
+export interface UsageIntensityColorOptions {
+  readonly isDark: boolean;
+  readonly role: UsageIntensityRole;
+  readonly colors: { readonly foreground?: string; readonly foregroundMuted: string; readonly [key: string]: unknown };
+}
+
+/**
+ * Exact palette endpoints approved for R164. Normal 0–64% is a neutral gray ramp (light mode
+ * darkens as usage grows; dark mode brightens for contrast). 65–84% is a soft amber reminder and
+ * 85–100% a soft red overload alarm, each deepening toward the busiest end. `number` uses the
+ * darker readable neutral floor in light mode and the brighter floor in dark mode.
+ */
+export const USAGE_INTENSITY_PALETTE = Object.freeze({
+  light: Object.freeze({
+    graphic: Object.freeze({ from: "#9ca3af", to: "#18181b" }),
+    number: Object.freeze({ from: "#71717a", to: "#18181b" }),
+    warning: Object.freeze({ from: "#d97706", to: "#9a3412" }),
+    danger: Object.freeze({ from: "#dc2626", to: "#991b1b" }),
+  }),
+  dark: Object.freeze({
+    graphic: Object.freeze({ from: "#6b7280", to: "#f4f4f5" }),
+    number: Object.freeze({ from: "#9ca3af", to: "#f4f4f5" }),
+    warning: Object.freeze({ from: "#f59e0b", to: "#fb923c" }),
+    danger: Object.freeze({ from: "#ef4444", to: "#ff6b6b" }),
+  }),
+});
+
+function hexChannels(hex: string): [number, number, number] {
+  return [
+    Number.parseInt(hex.slice(1, 3), 16),
+    Number.parseInt(hex.slice(3, 5), 16),
+    Number.parseInt(hex.slice(5, 7), 16),
+  ];
+}
+
+function hexByte(value: number): string {
+  return Math.max(0, Math.min(255, Math.round(value))).toString(16).padStart(2, "0");
+}
+
+function mixHex(from: string, to: string, t: number): string {
+  const clamped = Math.max(0, Math.min(1, t));
+  if (clamped <= 0) return from;
+  if (clamped >= 1) return to;
+  const a = hexChannels(from);
+  const b = hexChannels(to);
+  return `#${hexByte(a[0] + (b[0] - a[0]) * clamped)}${hexByte(a[1] + (b[1] - a[1]) * clamped)}${hexByte(a[2] + (b[2] - a[2]) * clamped)}`;
+}
+
+function rampColor(isDark: boolean, band: "graphic" | "number" | "warning" | "danger", t: number): string {
+  const ramp = (isDark ? USAGE_INTENSITY_PALETTE.dark : USAGE_INTENSITY_PALETTE.light)[band];
+  return mixHex(ramp.from, ramp.to, t);
+}
+
+/**
+ * R164 pure gradient resolver.
+ *
+ *  - unavailable / null / non-finite → the live `colors.foregroundMuted` token;
+ *  - percent clamped to [0, 100], three monotonic bands: 0–64% neutral gray, 65–84% soft amber,
+ *    85–100% soft red (exact endpoint colors above);
+ *  - `alias` (host short name) receives the peak CPU/memory percentage: below 65% it keeps
+ *    `colors.foreground`; at/above 65% it follows the same warning/danger peak ramp.
+ */
+export function resolveUsageIntensityColor(percent: number | null | undefined, options: UsageIntensityColorOptions): string {
+  const muted = options?.colors?.foregroundMuted ?? "#71717a";
+  if (typeof percent !== "number" || !Number.isFinite(percent)) return muted;
+  const clamped = Math.max(0, Math.min(100, percent));
+  const isDark = Boolean(options?.isDark);
+  const role = options?.role ?? "graphic";
+  if (role === "alias") {
+    if (clamped < HOST_RESOURCE_WARNING_THRESHOLD) return options?.colors?.foreground ?? muted;
+    if (clamped < HOST_RESOURCE_DANGER_THRESHOLD) {
+      return rampColor(isDark, "warning", (clamped - HOST_RESOURCE_WARNING_THRESHOLD) / (HOST_RESOURCE_DANGER_THRESHOLD - 1 - HOST_RESOURCE_WARNING_THRESHOLD));
+    }
+    return rampColor(isDark, "danger", (clamped - HOST_RESOURCE_DANGER_THRESHOLD) / (100 - HOST_RESOURCE_DANGER_THRESHOLD));
+  }
+  if (clamped < HOST_RESOURCE_WARNING_THRESHOLD) {
+    const band = role === "number" ? "number" : "graphic";
+    return rampColor(isDark, band, clamped / (HOST_RESOURCE_WARNING_THRESHOLD - 1));
+  }
+  if (clamped < HOST_RESOURCE_DANGER_THRESHOLD) {
+    return rampColor(isDark, "warning", (clamped - HOST_RESOURCE_WARNING_THRESHOLD) / (HOST_RESOURCE_DANGER_THRESHOLD - 1 - HOST_RESOURCE_WARNING_THRESHOLD));
+  }
+  return rampColor(isDark, "danger", (clamped - HOST_RESOURCE_DANGER_THRESHOLD) / (100 - HOST_RESOURCE_DANGER_THRESHOLD));
+}
+
+function parseColorRgb(color: unknown): [number, number, number] | null {
+  if (typeof color !== "string") return null;
+  const trimmed = color.trim().toLowerCase();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(trimmed);
+  if (hex) {
+    const digits = hex[1];
+    if (digits.length === 3) {
+      return [Number.parseInt(digits[0] + digits[0], 16), Number.parseInt(digits[1] + digits[1], 16), Number.parseInt(digits[2] + digits[2], 16)];
+    }
+    return [Number.parseInt(digits.slice(0, 2), 16), Number.parseInt(digits.slice(2, 4), 16), Number.parseInt(digits.slice(4, 6), 16)];
+  }
+  const rgb = /^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)/.exec(trimmed);
+  if (rgb) return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
+  return null;
+}
+
+/** Perceived-brightness dark check for surface/theme colors (RWS-compatible 0.299/0.587/0.114). */
+export function isDarkColor(color: unknown): boolean {
+  const rgb = parseColorRgb(color);
+  if (!rgb) return false;
+  return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] < 128;
+}
+
 export function clampPercentValue(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
   return Math.min(100, Math.max(0, Math.round(value)));

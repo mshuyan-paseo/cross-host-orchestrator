@@ -269,7 +269,8 @@ test("R148-r2 W-01 structure: cpuReady:true with cpuUsedCores:null shows CPU per
   assert.ok(detailBody.includes("64% · 已用 41.0 GB / 共 64.0 GB"));
   const detailCpuBar = flattenStyle(nodesByTestID(detailRenderer, "host-resources-detail-bar-cpu")[0].props.style);
   assert.equal(detailCpuBar.width, "72%", "detail CPU fill bar uses the known 72% instead of 0px");
-  assert.equal(detailCpuBar.backgroundColor, theme.colors.statusWarning, "72% detail fill uses the warning severity color");
+  // R164 c-26: detail/drawer progress bars use the single mixed usage-intensity gradient.
+  assert.equal(detailCpuBar.backgroundColor, "#c25e0a", "72% detail fill uses the warning amber ramp (65% #d97706 → 84% #9a3412)");
   assert.equal(detailBody.includes("已用 0.0 核"), false);
   assert.equal(detailBody.includes("0% ·"), false);
   await unmountStructure(detailRenderer);

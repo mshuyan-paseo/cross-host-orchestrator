@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
@@ -810,8 +810,9 @@ test('R148 desktop 1280×800: frameless transparent Style A footer blends with q
   assert.ok(popMetrics.left >= collapsed.sidebar.right, 'desktop popover is anchored beside the sidebar');
   assert.ok(popMetrics.overflowXInside <= 1, 'detail popover content has no horizontal overflow');
   assert.equal(popMetrics.cardsInside, true);
-  assert.equal(popMetrics.detailCpuColors['host-resources-detail-host-srv-pc'], 'rgb(212, 164, 74)');
-  assert.equal(popMetrics.detailMemColors['host-resources-detail-host-srv-home'], 'rgb(176, 65, 56)');
+  // R164 c-26: PC detail progress bars use the mixed usage-intensity gradient (72% amber ramp, 88% red ramp).
+  assert.equal(popMetrics.detailCpuColors['host-resources-detail-host-srv-pc'], 'rgb(194, 94, 10)');
+  assert.equal(popMetrics.detailMemColors['host-resources-detail-host-srv-home'], 'rgb(207, 36, 36)');
 
   // Interval switch stays in the detail popover: shared state + persisted preference update.
   await page.getByTestId('host-resources-interval-5').click();
@@ -1636,7 +1637,7 @@ test('R148-r2 W-01: real Edge 240..360px every-width sweep with cpuReady:true an
       });
       if (cpuFill.inlineWidth !== '72%') violations.push(`${prefix}: popover CPU fill inline width "${cpuFill.inlineWidth}" must be 72%`);
       if (!(cpuFill.rectWidth > 0 && Math.abs(cpuFill.ratio - 0.72) <= 0.03)) violations.push(`${prefix}: popover CPU fill rendered ratio ${cpuFill.ratio} (${cpuFill.rectWidth}px) must be ~72%, never 0px`);
-      if (cpuFill.color !== 'rgb(212, 164, 74)') violations.push(`${prefix}: popover 72% CPU fill color ${cpuFill.color} must be warning amber rgb(212, 164, 74)`);
+      if (cpuFill.color !== 'rgb(194, 94, 10)') violations.push(`${prefix}: popover 72% CPU fill color ${cpuFill.color} must be warning amber ramp rgb(194, 94, 10)`);
       await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
       await popover.waitFor({ state: 'hidden' });
     }
@@ -1749,8 +1750,8 @@ test('R148-r3 W-01 real DOM: known cpuReady:true cpuPercent:50 with cpuUsedCores
   });
   if (bars.cpu.inlineWidth !== '50%') violations.push(`ready50: CPU fill inline width "${bars.cpu.inlineWidth}" !== "50%"`);
   if (!(bars.cpu.rectWidth > 0 && Math.abs(bars.cpu.ratio - 0.5) <= 0.03)) violations.push(`ready50: CPU fill rendered ratio ${bars.cpu.ratio} (${bars.cpu.rectWidth}px / ${bars.cpu.trackWidth}px) must be ~50%, never 0px`);
-  if (bars.cpu.color !== 'rgb(32, 116, 74)') violations.push(`ready50: 50% CPU fill color ${bars.cpu.color} must be normal severity green rgb(32, 116, 74)`);
-  if (bars.mem.inlineWidth !== '40%' || !(Math.abs(bars.mem.ratio - 0.4) <= 0.03) || bars.mem.color !== 'rgb(32, 116, 74)') violations.push(`ready50: memory 40% fill unexpected ${JSON.stringify(bars.mem)}`);
+  if (bars.cpu.color !== 'rgb(53, 54, 59)') violations.push(`ready50: 50% CPU fill color ${bars.cpu.color} must be neutral graphic ramp rgb(53, 54, 59)`);
+  if (bars.mem.inlineWidth !== '40%' || !(Math.abs(bars.mem.ratio - 0.4) <= 0.03) || bars.mem.color !== 'rgb(74, 76, 83)') violations.push(`ready50: memory 40% fill unexpected ${JSON.stringify(bars.mem)}`);
   await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
   await popover.waitFor({ state: 'hidden' });
   await fx(() => window.fixture.r144Unmount());
@@ -1806,7 +1807,7 @@ test('R148-r3 W-01 real DOM: known cpuReady:true cpuPercent:50 with cpuUsedCores
     return { cpu: inspect('host-resources-detail-bar-cpu'), mem: inspect('host-resources-detail-bar-mem') };
   });
   if (bars.cpu.inlineWidth !== '0%' || !(bars.cpu.rectWidth <= 0.5) || bars.cpu.color !== 'rgb(113, 113, 122)') violations.push(`sampling: CPU fill must be 0% muted for cpuReady:false, got ${JSON.stringify(bars.cpu)}`);
-  if (bars.mem.inlineWidth !== '88%' || !(Math.abs(bars.mem.ratio - 0.88) <= 0.03) || bars.mem.color !== 'rgb(176, 65, 56)') violations.push(`sampling: memory 88% fill unexpected ${JSON.stringify(bars.mem)}`);
+  if (bars.mem.inlineWidth !== '88%' || !(Math.abs(bars.mem.ratio - 0.88) <= 0.03) || bars.mem.color !== 'rgb(207, 36, 36)') violations.push(`sampling: memory 88% fill unexpected ${JSON.stringify(bars.mem)}`);
   await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
   await popover.waitFor({ state: 'hidden' });
   await fx(() => window.fixture.r144Unmount());
@@ -1943,7 +1944,7 @@ test('R151 real Edge PC detail popover: controller discovery, server summary/sta
     return { inline: bar.style.width, color: getComputedStyle(bar).backgroundColor, width: bar.getBoundingClientRect().width };
   });
   assert.equal(cpuFill.inline, '32%');
-  assert.equal(cpuFill.color, 'rgb(32, 116, 74)');
+  assert.equal(cpuFill.color, 'rgb(90, 94, 101)', 'R164 c-26: 32% CPU uses the light neutral graphic ramp');
   assert.ok(cpuFill.width > 0, 'CPU progress bar has real pixels');
 
   // Compact waiting block only because doorbells.length > 0.
@@ -2082,6 +2083,670 @@ test('R151 real Edge fallback: old/erroring get-orchestrator-view gracefully fal
   assert.equal(await page.getByTestId('host-resources-orchestrator-summary').count(), 0, 'no orchestrator status bar on the legacy fallback');
   assert.equal(await page.getByTestId('host-resources-waiting').count(), 0);
   assert.equal(await page.getByTestId('host-resources-detail-bar-cpu').count(), 2);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+// ---------------------------------------------------------------------------
+// R164 — CHO-owned mobile top resource slot + "主机资源与调度" drawer + mixed
+// usage-intensity gradient. Real Edge 390×844 (light/dark, bars/rings), wide
+// desktop boundary, live settings↔drawer sync, optional screenshots via
+// CHO_R164_SCREENSHOT_DIR (written outside the repo, never committed).
+// ---------------------------------------------------------------------------
+const R164_SCREENSHOT_DIR = process.env.CHO_R164_SCREENSHOT_DIR?.trim();
+async function r164Screenshot(name) {
+  if (!R164_SCREENSHOT_DIR) return;
+  mkdirSync(R164_SCREENSHOT_DIR, { recursive: true });
+  await page.screenshot({ path: join(R164_SCREENSHOT_DIR, name), fullPage: false });
+}
+
+const R164_HOSTS = [
+  { serverId: 'srv-ben', label: '公司-笔记本', status: 'online' },
+  { serverId: 'srv-gong', label: '公司-pc', status: 'online' },
+  { serverId: 'srv-jia', label: '家里-pc', status: 'online' },
+  { serverId: 'srv-long', label: '公司-pc-cage', status: 'online' },
+];
+const R164_ALIASES = { 'srv-ben': '本', 'srv-gong': '公', 'srv-jia': '家', 'srv-long': '笼' };
+/** 8 / 38 / 62 / 74 / 92% all appear across CPU + memory and normal/warning/danger peaks. */
+const R164_VALUES = {
+  'srv-ben': { cpu: 8, mem: 38 },
+  'srv-gong': { cpu: 62, mem: 74 },
+  'srv-jia': { cpu: 92, mem: 62 },
+  'srv-long': { cpu: 74, mem: 38 },
+};
+function r164Snapshot(serverId, cpu, mem, overrides = {}) {
+  return r148Snapshot(serverId, {
+    cpuCores: 8, cpuUsageRatio: cpu / 100, cpuUsedCores: Number(((cpu / 100) * 8).toFixed(2)), cpuPercent: cpu, cpuReady: true,
+    totalMemMB: 32768, availMemMB: Math.round(32768 * (1 - mem / 100)), usedMemMB: Math.round(32768 * (mem / 100)),
+    memUsageRatio: mem / 100, memPercent: mem, capacityState: mem >= 85 ? 'full' : mem >= 65 ? 'cruise' : 'open',
+    ...overrides,
+  });
+}
+const R164_SNAPSHOTS = Object.fromEntries(R164_HOSTS.map((entry) => [
+  entry.serverId,
+  r164Snapshot(entry.serverId, R164_VALUES[entry.serverId].cpu, R164_VALUES[entry.serverId].mem),
+]));
+
+function r164Mix(from, to, t) {
+  const parse = (hex) => [1, 3, 5].map((index) => Number.parseInt(hex.slice(index, index + 2), 16));
+  const a = parse(from);
+  const b = parse(to);
+  return `#${a.map((value, index) => Math.round(value + (b[index] - value) * t).toString(16).padStart(2, '0')).join('')}`;
+}
+function r164Gradient(percent, isDark, role) {
+  if (percent === null || typeof percent !== 'number' || !Number.isFinite(percent)) return isDark ? '#a1a1aa' : '#71717a';
+  const p = Math.min(100, Math.max(0, percent));
+  if (role === 'alias') {
+    if (p < 65) return isDark ? '#f4f4f5' : '#1a1a1e';
+  }
+  if (p < 65) {
+    if (isDark) return role === 'number' ? r164Mix('#9ca3af', '#f4f4f5', p / 64) : r164Mix('#6b7280', '#f4f4f5', p / 64);
+    return role === 'number' ? r164Mix('#71717a', '#18181b', p / 64) : r164Mix('#9ca3af', '#18181b', p / 64);
+  }
+  if (p < 85) {
+    const t = Math.min(1, (p - 65) / 19);
+    return isDark ? r164Mix('#f59e0b', '#fb923c', t) : r164Mix('#d97706', '#9a3412', t);
+  }
+  const t = Math.min(1, (p - 85) / 15);
+  return isDark ? r164Mix('#ef4444', '#ff6b6b', t) : r164Mix('#dc2626', '#991b1b', t);
+}
+const r164Rgb = (hex) => `rgb(${[1, 3, 5].map((index) => Number.parseInt(hex.slice(index, index + 2), 16)).join(', ')})`;
+
+function r164ControllerView(paused, withDoorbell) {
+  return {
+    version: 1, role: 'controller', generatedAt: '2026-12-26T12:00:00.000Z', doorbellPaused: paused,
+    summaryLine: paused ? '自动唤醒已暂停 · 共 2 个会话在跑' : '1 项任务正等主机空位 · 2 个会话在跑',
+    hosts: [
+      r151ViewHost('srv-ben', {
+        label: '公司-笔记本', isLocal: true, isController: true, cpuCores: 8, cpuUsedCores: 0.6, cpuPercent: 8, cpuAvg60s: 0.08,
+        memPercent: 38, memUsedGB: 12.2, memTotalGB: 32.0, availMemMB: 20316, runningCount: 1, dshRunningCount: 1, statusText: '主控机', statusTone: 'controller',
+      }),
+      r151ViewHost('srv-gong', {
+        label: '公司-pc', isLocal: false, isController: false, cpuCores: 8, cpuUsedCores: 4.9, cpuPercent: 62, cpuAvg60s: 0.6,
+        memPercent: 74, memUsedGB: 23.7, memTotalGB: 32.0, availMemMB: 8323, runningCount: 1, dshRunningCount: 1, statusText: 'CPU 偏高 · 1 在跑', statusTone: 'busy',
+      }),
+      r151ViewHost('srv-jia', {
+        label: '家里-pc', isLocal: false, isController: false, cpuCores: 16, cpuUsedCores: 14.7, cpuPercent: 92, cpuAvg60s: 0.9,
+        memPercent: 62, memUsedGB: 19.8, memTotalGB: 32.0, availMemMB: 12165, runningCount: 0, dshRunningCount: 0, statusText: '达内存安全线（留 6G 保底）· 0 在跑', statusTone: 'warn',
+      }),
+      r151ViewHost('srv-long', {
+        label: '公司-pc-cage', isLocal: false, isController: false, cpuCores: 8, cpuUsedCores: 5.9, cpuPercent: 74, cpuAvg60s: 0.7,
+        memPercent: 38, memUsedGB: 6.0, memTotalGB: 16.0, availMemMB: 10158, runningCount: 0, dshRunningCount: 0, statusText: '可承接 · 空闲', statusTone: 'ok',
+      }),
+    ],
+    doorbells: withDoorbell ? [{
+      waitKey: 'R164', controllerAgentId: 'ctrl-r164', controllerTitle: '主控A', label: 'R164 手机资源条', filterSummary: '仅公司-pc', armedAt: 1_800_000_000_000,
+    }] : [],
+  };
+}
+
+async function r164MountMobile(options = {}) {
+  await fx(async (opts) => { await window.fixture.mountHostResources(opts); }, {
+    mobile: true, compact: true, themeName: 'light', hosts: R164_HOSTS, snapshots: R164_SNAPSHOTS,
+    views: { 'srv-ben': r164ControllerView(false, true) }, showTopSlot: true, ...options,
+  });
+  await page.getByTestId('host-resource-summary').waitFor({ state: 'visible' });
+  await page.waitForFunction((values) => Object.entries(values).every(([id, expected]) => (
+    document.querySelector(`[data-testid="host-resource-value-cpu-${id}"]`)?.textContent === String(expected.cpu)
+    && document.querySelector(`[data-testid="host-resource-value-mem-${id}"]`)?.textContent === String(expected.mem)
+  )), R164_VALUES);
+}
+
+async function r164ReadTopBar() {
+  return await fx(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const css = (el, props) => { const c = getComputedStyle(el); const out = {}; for (const prop of props) out[prop] = c[prop]; return out; };
+    const bar = q('host-resource-bar');
+    const summary = q('host-resource-summary');
+    const row = q('host-resource-summary-row');
+    const ids = ['srv-ben', 'srv-gong', 'srv-jia', 'srv-long'];
+    return {
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      bar: bar ? { rect: rect(bar), css: css(bar, ['backgroundColor', 'borderBottomWidth', 'borderBottomColor', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderTopLeftRadius']) } : null,
+      summary: summary ? {
+        rect: rect(summary), css: css(summary, ['paddingLeft', 'paddingRight', 'paddingTop', 'paddingBottom', 'flexDirection', 'alignItems', 'backgroundColor']),
+        hitSlop: summary.getAttribute('data-hitslop'), ariaExpanded: summary.getAttribute('aria-expanded'), label: summary.getAttribute('aria-label'), text: summary.textContent,
+      } : null,
+      row: row ? { rect: rect(row), css: css(row, ['gap', 'flexDirection', 'alignItems', 'width', 'paddingLeft', 'paddingRight']), scrollWidth: row.scrollWidth, clientWidth: row.clientWidth } : null,
+      chips: ids.map((id) => {
+        const chip = q(`host-resource-chip-${id}`);
+        if (!chip) return null;
+        const name = q(`host-resource-chip-name-${id}`);
+        const out = {
+          id, rect: rect(chip), css: css(chip, ['flexGrow', 'flexShrink', 'flexBasis', 'minWidth', 'gap', 'flexDirection', 'alignItems', 'justifyContent']),
+          name: { text: name.textContent, css: css(name, ['fontSize', 'fontWeight', 'lineHeight', 'color']) },
+        };
+        for (const kind of ['cpu', 'mem']) {
+          const track = q(`host-resource-meter-${kind}-track-${id}`);
+          const fill = q(`host-resource-meter-${kind}-fill-${id}`);
+          const value = q(`host-resource-value-${kind}-${id}`);
+          out[kind] = {
+            track: track ? { rect: rect(track), css: css(track, ['width', 'height', 'borderRadius', 'backgroundColor', 'overflow']) } : null,
+            fill: fill ? { rect: rect(fill), css: css(fill, ['height', 'backgroundColor', 'borderRadius', 'position', 'bottom']) } : null,
+            value: value ? { text: value.textContent, css: css(value, ['fontSize', 'lineHeight', 'fontWeight', 'minWidth', 'color', 'fontVariantNumeric']) } : null,
+          };
+        }
+        return out;
+      }),
+      dots: document.querySelectorAll('[data-testid^="host-resource-dot-"]').length,
+      bars: document.querySelectorAll('[data-testid^="host-resource-bars-"]').length,
+      rings: document.querySelectorAll('[data-testid^="host-resource-rings-"]').length,
+    };
+  });
+}
+
+function r164AssertBars(data, isDark) {
+  const surface2 = isDark ? '#1b1b22' : '#f4f4f5';
+  const border = isDark ? '#27272a' : '#e4e4e7';
+  const track = isDark ? '#27272a80' : '#dedee3';
+  assert.ok(data.bar, 'mobile top resource bar exists');
+  assert.equal(data.bar.css.backgroundColor, r164Rgb(surface2), 'top bar uses surface2 same-gray background');
+  assert.equal(data.bar.css.borderBottomWidth, '1px', 'top bar has only a 1px bottom divider');
+  assert.equal(data.bar.css.borderBottomColor, r164Rgb(border));
+  assert.equal(data.bar.css.borderTopWidth, '0px');
+  assert.equal(data.bar.css.borderLeftWidth, '0px');
+  assert.equal(data.bar.css.borderRightWidth, '0px');
+  assert.equal(data.bar.rect.width, 390, 'top bar spans the full 390px shell width');
+  assert.ok(Math.abs(data.summary.rect.height - 36) <= 0.6, `top row visual height is 36px, got ${data.summary.rect.height}`);
+  assert.ok(Math.abs(data.bar.rect.height - (data.summary.rect.height + 1)) <= 0.6, 'bar adds only the 1px bottom hairline below the 36px row');
+  assert.equal(data.summary.css.paddingLeft, '16px');
+  assert.equal(data.summary.css.paddingRight, '16px');
+  assert.deepEqual(JSON.parse(data.summary.hitSlop), { top: 4, bottom: 4, left: 0, right: 0 }, 'vertical hitSlop 4+4 keeps the 36px visual row at >=44px touch');
+  assert.equal(data.summary.ariaExpanded, null, 'no intermediate collapsed/expanded layer on mobile');
+  assert.equal(data.dots, 0, 'top bar never paints status dots');
+  assert.equal(data.bars, 4, 'four equal host meter groups render');
+  assert.equal(data.rings, 0);
+  const widths = data.chips.map((chip) => chip.rect.width);
+  assert.ok(Math.max(...widths) - Math.min(...widths) <= 0.6, `all four host columns have equal widths: ${widths.join(',')}`);
+  for (let index = 0; index < data.chips.length; index += 1) {
+    const chip = data.chips[index];
+    assert.ok(chip, `chip ${index} exists`);
+    assert.equal(chip.css.flexGrow, '1');
+    assert.equal(chip.css.flexShrink, '1');
+    assert.equal(chip.css.flexBasis, '0px');
+    assert.equal(chip.css.minWidth, '0px');
+    assert.equal(chip.css.gap, '5px');
+    if (index > 0) {
+      const gap = chip.rect.left - data.chips[index - 1].rect.right;
+      assert.ok(Math.abs(gap - 6) <= 0.6, `gap between chip ${index - 1} and ${index} is 6px, got ${gap}`);
+    }
+    const values = R164_VALUES[chip.id];
+    const peak = Math.max(values.cpu, values.mem);
+    assert.equal(chip.name.text, R164_ALIASES[chip.id], '14px short alias follows the R148 alias rules');
+    assert.equal(chip.name.css.fontSize, '14px');
+    assert.equal(chip.name.css.fontWeight, '400');
+    assert.equal(chip.name.css.color, r164Rgb(r164Gradient(peak, isDark, 'alias')), `${chip.id} alias peak ${peak}% color`);
+    for (const kind of ['cpu', 'mem']) {
+      const percent = values[kind];
+      const metric = chip[kind];
+      assert.ok(metric.track && metric.fill && metric.value, `${chip.id} ${kind} complete`);
+      assert.ok(Math.abs(metric.track.rect.width - 5) <= 0.2, `${chip.id} ${kind} column width 5px`);
+      assert.ok(Math.abs(metric.track.rect.height - 18) <= 0.2, `${chip.id} ${kind} track height 18px`);
+      assert.equal(metric.track.css.borderRadius, '2.5px');
+      if (isDark) {
+        assert.ok(/^rgba\(39, 39, 42, 0\.50?2?\)$/.test(metric.track.css.backgroundColor) || metric.track.css.backgroundColor === r164Rgb(track), `dark track uses translucent border token, got ${metric.track.css.backgroundColor}`);
+      } else {
+        assert.equal(metric.track.css.backgroundColor, r164Rgb(track), 'light track is the approved #dedee3');
+      }
+      assert.equal(metric.track.css.overflow, 'hidden');
+      assert.equal(metric.fill.css.backgroundColor, r164Rgb(r164Gradient(percent, isDark, 'graphic')), `${chip.id} ${kind} ${percent}% bar graphic gradient`);
+      assert.ok(Math.abs(metric.fill.rect.height - (18 * percent) / 100) <= 0.7, `${chip.id} ${kind} fill rises bottom-up to ${percent}% (${metric.fill.rect.height}px)`);
+      assert.equal(metric.value.text, String(percent));
+      assert.equal(metric.value.css.fontSize, '11px');
+      assert.equal(metric.value.css.lineHeight, '12px');
+      assert.equal(metric.value.css.fontWeight, '500');
+      assert.equal(metric.value.css.minWidth, '22px');
+      assert.equal(metric.value.css.fontVariantNumeric, 'tabular-nums');
+      assert.equal(metric.value.css.color, r164Rgb(r164Gradient(percent, isDark, 'number')), `${chip.id} ${kind} ${percent}% number gradient`);
+    }
+  }
+}
+
+test('R164 real Edge top slot registration: mobile registers one generic slot and cleanup removes it; wide desktop slot renders null while PC footer remains', async () => {
+  await page.setViewportSize({ width: 1200, height: 900 });
+  await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+    mobile: false, compact: false, themeName: 'light', hosts: R164_HOSTS, snapshots: R164_SNAPSHOTS, showTopSlot: true,
+  });
+  await page.getByTestId('host-resources-summary').waitFor({ state: 'visible' });
+  const slotsDesktop = await fx(() => window.fixture.r164TopSlots());
+  assert.deepEqual(slotsDesktop, [{ id: 'cross-host-orchestrator:mobile-resource-bar', order: 10, hasComponent: true }], 'one generic sidebar top slot contribution');
+  const desktop = await fx(() => ({
+    pcFooter: document.querySelectorAll('[data-testid="host-resources-bar"]').length,
+    mobileTop: document.querySelectorAll('[data-testid="host-resource-bar"]').length,
+    slotChildren: document.querySelector('[data-r164-slot="desktop-top"]')?.childElementCount ?? -1,
+    registrations: window.fixture.r144.registrations.map((entry) => ({ kind: entry.kind, id: entry.id })),
+  }));
+  assert.ok(desktop.pcFooter >= 1, 'PC addSidebarFooterItem contribution is unchanged');
+  assert.equal(desktop.mobileTop, 0, 'wide desktop (>640, non-compact, web) renders zero mobile top bars');
+  assert.equal(desktop.slotChildren, 0, 'slot component returns null in wide PC');
+  assert.equal(desktop.registrations.some((entry) => entry.kind === 'header'), false, 'no addSidebarHeaderItem is used');
+  assert.ok(desktop.registrations.filter((entry) => entry.kind === 'footer').length === R164_HOSTS.length);
+  await fx(() => window.fixture.r144Unmount());
+  assert.deepEqual(await fx(() => window.fixture.r164TopSlots()), [], 'plugin cleanup unregisters the slot exactly');
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  // Mobile registration lives on the same generic registry and renders below the official quota row.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await r164MountMobile();
+  assert.deepEqual(await fx(() => window.fixture.r164TopSlots()), [{ id: 'cross-host-orchestrator:mobile-resource-bar', order: 10, hasComponent: true }]);
+  const placement = await fx(() => {
+    const quota = document.querySelector('[data-r144-quota]').getBoundingClientRect();
+    const bar = document.querySelector('[data-testid="host-resource-bar"]').getBoundingClientRect();
+    const search = document.querySelector('[data-r144-search]').getBoundingClientRect();
+    return { quotaBottom: quota.bottom, barTop: bar.top, barBottom: bar.bottom, searchTop: search.top, hostNodes: document.querySelectorAll('[data-testid^="host-resources"]').length };
+  });
+  assert.ok(Math.abs(placement.barTop - placement.quotaBottom) <= 1, 'top bar sits flush below the official quota row');
+  assert.ok(placement.barBottom <= placement.searchTop + 0.5, 'top bar stays above the search row');
+  assert.equal(placement.hostNodes, 0, 'mobile never renders the PC plural host-resources footer bar');
+  await fx(() => window.fixture.r144Unmount());
+  assert.deepEqual(await fx(() => window.fixture.r164TopSlots()), []);
+});
+
+test('R164 real Edge 390×844 light bars: surface2 frameless equal four columns, dual vertical columns and readable gradient numbers', async () => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await r164MountMobile();
+  const data = await r164ReadTopBar();
+  r164AssertBars(data, false);
+  // Spot-check the explicit 8/38/62/74/92% gradient samples that drive the screenshot.
+  const byId = Object.fromEntries(data.chips.map((chip) => [chip.id, chip]));
+  assert.equal(byId['srv-ben'].cpu.fill.css.backgroundColor, 'rgb(140, 146, 157)', '8% light graphic #8c929d');
+  assert.equal(byId['srv-gong'].mem.fill.css.backgroundColor, 'rgb(187, 87, 12)', '74% light warning amber #bb570c');
+  assert.equal(byId['srv-jia'].cpu.fill.css.backgroundColor, 'rgb(189, 33, 33)', '92% light danger red #bd2121');
+  assert.equal(byId['srv-long'].cpu.fill.css.backgroundColor, 'rgb(187, 87, 12)', '74% warning amber');
+  assert.equal(byId['srv-ben'].cpu.value.css.color, 'rgb(102, 102, 110)', '8% light number #66666e');
+  assert.equal(byId['srv-gong'].cpu.value.css.color, 'rgb(27, 27, 30)', '62% light number near #18181b');
+  assert.equal(byId['srv-gong'].name.css.color, 'rgb(187, 87, 12)', 'warning peak alias is amber');
+  assert.equal(byId['srv-jia'].name.css.color, 'rgb(189, 33, 33)', 'danger peak alias is red');
+  assert.equal(byId['srv-ben'].name.css.color, 'rgb(26, 26, 30)', 'normal peak alias stays theme foreground');
+  await r164Screenshot('cho-r164-bars-light-390.png');
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+async function r164ReadRings() {
+  return await fx(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, cx: r.left + r.width / 2, cy: r.top + r.height / 2 }; };
+    const css = (el, props) => { const c = getComputedStyle(el); const out = {}; for (const prop of props) out[prop] = c[prop]; return out; };
+    const ids = ['srv-ben', 'srv-gong', 'srv-jia', 'srv-long'];
+    return {
+      bars: document.querySelectorAll('[data-testid^="host-resource-bars-"]').length,
+      rings: document.querySelectorAll('[data-testid^="host-resource-rings-"]').length,
+      chips: ids.map((id) => {
+        const out = { id, rings: null, outer: null, inner: null, cpu: null, mem: null, arcs: {} };
+        const rings = q(`host-resource-rings-${id}`);
+        if (!rings) return out;
+        out.rings = { rect: rect(rings), css: css(rings, ['width', 'height', 'position', 'flexShrink']) };
+        out.outer = { rect: rect(q(`host-resource-ring-cpu-${id}`)), css: css(q(`host-resource-ring-cpu-${id}`), ['width', 'height', 'position', 'borderRadius']) };
+        out.inner = { rect: rect(q(`host-resource-ring-mem-${id}`)), css: css(q(`host-resource-ring-mem-${id}`), ['width', 'height', 'position', 'borderRadius']) };
+        for (const kind of ['cpu', 'mem']) {
+          const track = q(`host-resource-ring-${kind}-track-${id}`);
+          out[kind] = {
+            track: { rect: rect(track), css: css(track, ['width', 'height', 'borderWidth', 'borderStyle', 'borderTopColor', 'borderRadius']) },
+            value: { text: q(`host-resource-value-${kind}-${id}`).textContent, css: css(q(`host-resource-value-${kind}-${id}`), ['fontSize', 'lineHeight', 'fontWeight', 'minWidth', 'color']) },
+          };
+        }
+        out.arcs.cpu = [...document.querySelectorAll(`[data-testid^="host-resource-ring-cpu-"][data-testid$="-${id}"]`)]
+          .filter((el) => /-(?:right-arc|left-arc|full)-/.test(el.getAttribute('data-testid')))
+          .map((el) => ({ id: el.getAttribute('data-testid'), borderColor: getComputedStyle(el).borderTopColor, rotate: getComputedStyle(el).transform }));
+        out.arcs.mem = [...document.querySelectorAll(`[data-testid^="host-resource-ring-mem-"][data-testid$="-${id}"]`)]
+          .filter((el) => /-(?:right-arc|left-arc|full)-/.test(el.getAttribute('data-testid')))
+          .map((el) => ({ id: el.getAttribute('data-testid'), borderColor: getComputedStyle(el).borderTopColor, rotate: getComputedStyle(el).transform }));
+        out.arcs.cpuRotate = ['right-rot', 'left-rot'].map((part) => {
+          const el = q(`host-resource-ring-cpu-${part}-${id}`);
+          return el ? getComputedStyle(el).transform : null;
+        });
+        return out;
+      }),
+    };
+  });
+}
+
+function r164AssertRings(data, isDark) {
+  const trackColor = isDark ? 'rgba(39, 39, 42, 0.5)' : 'rgb(222, 222, 227)';
+  assert.equal(data.bars, 0, 'bars are gone after switching to rings');
+  assert.equal(data.rings, 4);
+  for (const chip of data.chips) {
+    assert.ok(chip.rings, `${chip.id} rings exist`);
+    assert.equal(Math.round(chip.rings.rect.width), 24);
+    assert.equal(Math.round(chip.rings.rect.height), 24);
+    assert.equal(chip.outer.css.width, '24px');
+    assert.equal(chip.outer.css.height, '24px');
+    assert.equal(chip.inner.css.width, '16px', 'memory ring is 16px inside 24px CPU ring');
+    assert.equal(chip.inner.css.height, '16px');
+    // Concentric: both ring centres coincide, inner inset 4px.
+    assert.ok(Math.abs(chip.outer.rect.cx - chip.inner.rect.cx) <= 0.6, 'outer/inner rings share the same centre x');
+    assert.ok(Math.abs(chip.outer.rect.cy - chip.inner.rect.cy) <= 0.6, 'outer/inner rings share the same centre y');
+    assert.ok(Math.abs(chip.inner.rect.left - chip.outer.rect.left - 4) <= 0.6, 'inner ring inset 4px');
+    const values = R164_VALUES[chip.id];
+    for (const kind of ['cpu', 'mem']) {
+      const percent = values[kind];
+      const metric = chip[kind];
+      assert.equal(metric.track.css.borderWidth, '3px', `${kind} ring stroke 3px`);
+      assert.equal(metric.track.css.borderStyle, 'solid');
+      assert.equal(metric.track.css.borderRadius, kind === 'cpu' ? '12px' : '8px');
+      if (isDark) {
+        assert.ok(/^rgba\(39, 39, 42, 0\.50?2?\)$/.test(metric.track.css.borderTopColor) || metric.track.css.borderTopColor === trackColor, `dark ring track token, got ${metric.track.css.borderTopColor}`);
+      } else {
+        assert.equal(metric.track.css.borderTopColor, trackColor, 'light ring track #dedee3');
+      }
+      const expected = r164Rgb(r164Gradient(percent, isDark, 'graphic'));
+      assert.ok(chip.arcs[kind].length >= 1, `${chip.id} ${kind} ${percent}% paints arc segments`);
+      for (const arc of chip.arcs[kind]) {
+        assert.equal(arc.borderColor, expected, `${arc.id} uses ${kind} ${percent}% intensity gradient`);
+      }
+      assert.equal(metric.value.text, String(percent));
+      assert.equal(metric.value.css.color, r164Rgb(r164Gradient(percent, isDark, 'number')));
+      assert.equal(metric.value.css.fontSize, '11px');
+      assert.equal(metric.value.css.minWidth, '22px');
+    }
+    // 12 o'clock clockwise: the right half arc is rotated clockwise from 12 o'clock by real CSS
+    // matrix transforms (not a static half-ring); an 8% arc rotates its right semicircle left by
+    // -151.2°, while a 62% arc (>180°) also rotates the left semicircle.
+    if (chip.id === 'srv-ben') {
+      assert.notEqual(chip.arcs.cpuRotate[0], null, '8% CPU renders the right-half rotated arc');
+      assert.notEqual(chip.arcs.cpuRotate[0], 'none', '8% CPU right-half arc carries a real rotation matrix');
+      assert.equal(chip.arcs.cpuRotate[1], null, '8% stays within the right semicircle');
+    }
+    if (chip.id === 'srv-gong') {
+      assert.notEqual(chip.arcs.cpuRotate[1], null, '62% CPU adds the rotated left semicircle');
+      assert.notEqual(chip.arcs.cpuRotate[1], 'none', '62% CPU left-half arc carries a real rotation matrix');
+    }
+  }
+}
+
+test('R164 real Edge 390×844 light rings: drawer quick switch updates the top bar to 24px/16px concentric rings with gradient arcs', async () => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await r164MountMobile();
+  assert.equal((await r164ReadTopBar()).bars, 4);
+  // Open the real drawer and use its quick style radio.
+  await page.getByTestId('host-resource-summary').click();
+  await page.getByTestId('host-resource-drawer').waitFor({ state: 'visible' });
+  await page.getByTestId('host-resource-style-rings').click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resource-rings-"]').length === 4);
+  assert.equal(await page.getByTestId('host-resource-style-rings').getAttribute('aria-checked'), 'true');
+  assert.deepEqual(await fx(() => window.fixture.r164ReadStyleStorage()), { mobileResourceBarStyle: 'rings' }, 'drawer choice persists immediately to CHO device storage');
+  await page.getByTestId('host-resource-close').click();
+  await page.getByTestId('host-resource-drawer').waitFor({ state: 'detached' });
+  const rings = await r164ReadRings();
+  // Node-side async assertion compatibility: arcs are already plain data.
+  r164AssertRings(rings, false);
+  await r164Screenshot('cho-r164-rings-light-390.png');
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R164 real Edge 390×844 dark bars+rings: dark surfaces brighten normal numbers and use dark amber/red ramps', async () => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await r164MountMobile({ themeName: 'dark' });
+  const bars = await r164ReadTopBar();
+  r164AssertBars(bars, true);
+  const byId = Object.fromEntries(bars.chips.map((chip) => [chip.id, chip]));
+  assert.equal(byId['srv-ben'].cpu.fill.css.backgroundColor, 'rgb(124, 130, 143)', '8% dark graphic #7c828f');
+  assert.equal(byId['srv-gong'].mem.fill.css.backgroundColor, 'rgb(248, 152, 34)', '74% dark warning amber #f89822');
+  assert.equal(byId['srv-jia'].cpu.fill.css.backgroundColor, 'rgb(246, 86, 86)', '92% dark danger red #f65656');
+  assert.equal(byId['srv-ben'].cpu.value.css.color, 'rgb(167, 173, 184)', '8% dark number #a7adb8');
+  assert.equal(byId['srv-jia'].name.css.color, 'rgb(246, 86, 86)', 'dark danger peak alias follows red ramp');
+  assert.equal(byId['srv-ben'].name.css.color, 'rgb(244, 244, 245)', 'dark normal alias uses theme foreground #f4f4f5');
+  await r164Screenshot('cho-r164-bars-dark-390.png');
+  await page.getByTestId('host-resource-summary').click();
+  await page.getByTestId('host-resource-drawer').waitFor({ state: 'visible' });
+  await page.getByTestId('host-resource-style-rings').click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resource-rings-"]').length === 4);
+  await page.getByTestId('host-resource-close').click();
+  await page.getByTestId('host-resource-drawer').waitFor({ state: 'detached' });
+  const rings = await r164ReadRings();
+  r164AssertRings(rings, true);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play, statusText badges, gradient bars, style toggle above bottom interval bar', async () => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await r164MountMobile();
+  // Tap anywhere on the top bar: drawer opens directly with zero intermediate expanded layer.
+  const barBox = await page.getByTestId('host-resource-summary').boundingBox();
+  await page.mouse.click(barBox.x + barBox.width * 0.62, barBox.y + barBox.height / 2);
+  await page.getByTestId('host-resource-drawer').waitFor({ state: 'visible' });
+  const initial = await fx(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const css = (el, props) => { const c = getComputedStyle(el); const out = {}; for (const prop of props) out[prop] = c[prop]; return out; };
+    const drawer = q('host-resource-drawer');
+    return {
+      title: q('host-resource-drawer-title').textContent,
+      drawer: { rect: rect(drawer), css: css(drawer, ['backgroundColor', 'borderTopLeftRadius', 'borderTopRightRadius', 'overflowY', 'width']) },
+      grabber: Boolean(q('host-resource-grabber')),
+      modal: Boolean(document.querySelector('[data-modal="true"]')),
+      expandedRows: document.querySelectorAll('[data-testid^="host-resources-row-"]').length,
+      summaryExpanded: q('host-resource-summary').getAttribute('aria-expanded'),
+      overlay: css(q('host-resource-backdrop').parentElement, ['backgroundColor', 'justifyContent']),
+      summaryText: q('host-resource-scheduler-summary').textContent,
+      pause: { icon: q('host-resource-pause-toggle').querySelector('[data-icon]')?.getAttribute('data-icon'), text: q('host-resource-pause-toggle').textContent, label: q('host-resource-pause-toggle').getAttribute('aria-label'), css: css(q('host-resource-pause-toggle'), ['height', 'borderRadius', 'flexDirection', 'alignItems']) },
+      bellText: q('host-resource-doorbell-R164')?.textContent,
+      badges: Object.fromEntries(['srv-ben', 'srv-gong', 'srv-jia', 'srv-long'].map((id) => [id, { text: q(`host-resource-status-badge-${id}`).textContent, css: css(q(`host-resource-status-badge-${id}`), ['fontSize', 'fontWeight']) }])),
+      cards: document.querySelectorAll('[data-testid^="host-resource-detail-"]').length,
+    };
+  });
+  assert.equal(initial.title, '主机资源与调度');
+  assert.ok(initial.modal, 'drawer renders through native RN Modal');
+  assert.ok(initial.grabber);
+  assert.equal(initial.expandedRows, 0, 'no intermediate expanded host list exists');
+  assert.equal(initial.summaryExpanded, null);
+  assert.equal(initial.drawer.rect.width, 390);
+  assert.ok(Math.abs(initial.drawer.rect.bottom - 844) <= 1, 'drawer is anchored to the bottom edge');
+  assert.ok(initial.drawer.rect.height <= 844 * 0.88 + 1, 'drawer bounded to <=88% viewport height');
+  assert.equal(initial.drawer.css.borderTopLeftRadius, '20px');
+  assert.equal(initial.drawer.css.borderTopRightRadius, '20px');
+  assert.equal(initial.drawer.css.backgroundColor, 'rgb(250, 250, 250)', 'drawer uses surface1');
+  assert.equal(initial.overlay.backgroundColor, 'rgba(15, 23, 42, 0.42)');
+  assert.ok(initial.overlay.justifyContent === 'flex-end' || initial.overlay.justifyContent === 'flow-end', `drawer is bottom-anchored, got justify-content ${initial.overlay.justifyContent}`);
+  assert.equal(initial.summaryText, '1 项任务正等主机空位 · 2 个会话在跑');
+  assert.ok(initial.bellText.includes('R164 手机资源条') && initial.bellText.includes('仅公司-pc'), `doorbell card retained: ${initial.bellText}`);
+  // Pause/Play uses the native monochrome vector Icon, never emoji glyphs.
+  assert.equal(initial.pause.icon, 'Pause');
+  assert.ok(initial.pause.text.includes('暂停唤醒'));
+  assert.ok(!/[\u23F8\u23EF\u23F9\u23FA\u25B6\u25B8\u25BA\u23F5\uFE0F]/u.test(initial.pause.text));
+  const pauseColors = () => fx(() => {
+    const button = document.querySelector('[data-testid="host-resource-pause-toggle"]');
+    return { icon: button.querySelector('[data-icon]')?.getAttribute('data-icon'), iconColor: getComputedStyle(button.querySelector('[data-icon]')).borderTopColor, text: button.textContent, calls: window.fixture.r144.controlCalls.map((entry) => entry.input) };
+  });
+  await page.getByTestId('host-resource-pause-toggle').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-pause-toggle"] [data-icon]')?.getAttribute('data-icon') === 'Play');
+  const pausedState = await pauseColors();
+  assert.equal(pausedState.icon, 'Play');
+  assert.ok(pausedState.text.includes('恢复唤醒'));
+  assert.ok(pausedState.text.includes('恢复唤醒') && !pausedState.text.includes('⏸') && !pausedState.text.includes('▶'));
+  assert.deepEqual(pausedState.calls.at(-1), { action: 'set_paused', paused: true });
+  assert.ok((await page.getByTestId('host-resource-scheduler-summary').textContent()).includes('自动唤醒已暂停'));
+  // All buttons in the drawer are emoji-free for pause/play glyphs.
+  const buttonTexts = await page.locator('[data-testid="host-resource-drawer"] [role="button"]').allTextContents();
+  for (const text of buttonTexts) assert.equal(/[\u23F8\u23EF\u23F9\u23FA\u25B6\u25B8\u25BA\u23F5\uFE0F]/u.test(text), false, `button text must be emoji-free: ${text}`);
+  await page.getByTestId('host-resource-pause-toggle').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-pause-toggle"] [data-icon]')?.getAttribute('data-icon') === 'Pause');
+  // Doorbell cancel flows through set-scheduler-control and removes the card.
+  await page.getByTestId('host-resource-doorbell-cancel-R164').click();
+  await page.getByTestId('host-resource-doorbell-R164').waitFor({ state: 'detached' });
+  const controlInputs = await fx(() => window.fixture.r144.controlCalls.map((entry) => entry.input));
+  assert.ok(controlInputs.some((input) => input.action === 'cancel_doorbell' && input.controllerAgentId === 'ctrl-r164' && input.waitKey === 'R164'));
+  // Cards, statusText scheduler-reason badges, and gradient progress bars/percentages.
+  const expectedBadges = {
+    'srv-ben': '主控机', 'srv-gong': 'CPU 偏高 · 1 在跑', 'srv-jia': '达内存安全线（留 6G 保底）· 0 在跑', 'srv-long': '可承接 · 空闲',
+  };
+  assert.ok(initial.cards >= 4);
+  const cards = await fx(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { width: r.width, height: r.height, left: r.left, right: r.right, top: r.top, bottom: r.bottom }; };
+    const css = (el, props) => { const c = getComputedStyle(el); const out = {}; for (const prop of props) out[prop] = c[prop]; return out; };
+    return Object.fromEntries(['srv-ben', 'srv-gong', 'srv-jia', 'srv-long'].map((id) => {
+      const out = { badge: q(`host-resource-status-badge-${id}`).textContent, badgeCss: css(q(`host-resource-status-badge-${id}`).querySelector('span'), ['fontSize', 'fontWeight']), metrics: {} };
+      for (const kind of ['cpu', 'mem']) {
+        const track = q(`host-resource-${kind}-bar-${id}`);
+        const fill = q(`host-resource-${kind}-fill-${id}`);
+        const pct = q(`host-resource-${kind}-percent-${id}`);
+        out.metrics[kind] = {
+          track: { rect: rect(track), css: css(track, ['height', 'borderRadius', 'backgroundColor', 'overflow']) },
+          fill: { rect: rect(fill), css: css(fill, ['height', 'borderRadius', 'backgroundColor']) },
+          pct: { text: pct.textContent, css: css(pct, ['color', 'fontSize', 'fontWeight', 'fontVariantNumeric']) },
+          sub: q(`host-resource-${kind}-sub-${id}`).textContent,
+        };
+      }
+      return [id, out];
+    }));
+  });
+  for (const id of ['srv-ben', 'srv-gong', 'srv-jia', 'srv-long']) {
+    assert.equal(cards[id].badge, expectedBadges[id], `${id} keeps its server statusText reason badge`);
+    assert.equal(cards[id].badgeCss.fontWeight, '500', 'statusText badge keeps the compact RWS 11px/500 pill typography');
+    const values = R164_VALUES[id];
+    for (const kind of ['cpu', 'mem']) {
+      const percent = values[kind];
+      const metric = cards[id].metrics[kind];
+      assert.equal(Math.round(metric.track.rect.height), 4, 'drawer progress track 4px');
+      assert.equal(metric.track.css.borderRadius, '999px');
+      assert.equal(metric.fill.css.backgroundColor, r164Rgb(r164Gradient(percent, false, 'graphic')), `drawer ${id} ${kind} fill ${percent}% gradient`);
+      assert.ok(metric.fill.rect.width > 0, 'drawer fill has real pixels');
+      assert.ok(Math.abs(metric.fill.rect.width / metric.track.rect.width - percent / 100) <= 0.04, `drawer ${id} ${kind} fill ratio ~${percent}%`);
+      assert.equal(metric.pct.text, `${percent}%`);
+      assert.equal(metric.pct.css.color, r164Rgb(r164Gradient(percent, false, 'number')), `drawer ${id} ${kind} percent ${percent}% gradient`);
+      assert.equal(metric.pct.css.fontSize, '12.5px');
+      assert.equal(metric.pct.css.fontWeight, '600');
+      assert.match(metric.sub, kind === 'cpu' ? /\d+\.\d \/ 8 核/ : /\d+\.\d \/ 32\.0 GB/);
+    }
+  }
+  // Style segmented radio sits directly above the bottom refresh interval row.
+  const footer390 = await fx(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const css = (el, props) => { const c = getComputedStyle(el); const out = {}; for (const prop of props) out[prop] = c[prop]; return out; };
+    const group = q('host-resource-style-group');
+    const bars = q('host-resource-style-bars');
+    const rings = q('host-resource-style-rings');
+    const interval = q('host-resource-interval-group');
+    const refresh = q('host-resource-refresh');
+    const drawer = q('host-resource-drawer');
+    const buttons = [bars, rings].map((el) => ({ rect: rect(el), css: css(el, ['minHeight', 'height', 'paddingLeft', 'paddingRight', 'flexDirection', 'alignItems', 'justifyContent']), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, text: el.textContent, spanRects: el.querySelectorAll('span').length ? [...el.querySelectorAll('span')].map((span) => ({ rect: rect(span), lineRects: span.getClientRects().length })) : [] }));
+    return {
+      group: { rect: rect(group), css: css(group, ['flexDirection', 'alignItems', 'gap']), role: group.getAttribute('role'), label: group.getAttribute('aria-label') },
+      buttons,
+      interval: { rect: rect(interval), css: css(interval, ['flexDirection', 'height', 'padding']) },
+      refresh: { rect: rect(refresh), text: refresh.textContent },
+      drawerScrollWidth: drawer.scrollWidth,
+      drawerClientWidth: drawer.clientWidth,
+      drawerRect: rect(drawer),
+      viewportHeight: window.innerHeight,
+    };
+  });
+  assert.equal(footer390.group.role, 'radiogroup');
+  assert.equal(footer390.buttons[0].text.trim(), '双竖立柱');
+  assert.equal(footer390.buttons[1].text.trim(), '双同心圆环');
+  for (const button of footer390.buttons) {
+    assert.ok(button.rect.height >= 36 && button.rect.height <= 44, `style radio touch height in 36–44px, got ${button.rect.height}`);
+    assert.ok(button.scrollWidth <= button.clientWidth + 0.5, `style radio text fits without horizontal overflow: ${button.scrollWidth}/${button.clientWidth}`);
+    for (const span of button.spanRects) assert.equal(span.lineRects, 1, 'style radio text stays single-line');
+  }
+  assert.ok(Math.abs(footer390.buttons[0].rect.top - footer390.buttons[1].rect.top) <= 0.5, 'both radios on one single line');
+  assert.ok(footer390.group.rect.bottom <= footer390.interval.rect.top + 0.5, 'style row is above the bottom interval row');
+  assert.ok(footer390.interval.rect.top - footer390.group.rect.bottom <= 12, 'style row sits directly above the interval row');
+  assert.ok(footer390.refresh.rect.top >= footer390.interval.rect.top - 0.5 && footer390.refresh.rect.bottom <= footer390.drawerRect.bottom, 'manual refresh shares the bottom row');
+  assert.ok(footer390.drawerScrollWidth <= footer390.drawerClientWidth + 0.5, 'drawer has zero horizontal overflow at 390px');
+  assert.equal(await page.getByTestId('host-resource-style-bars').getAttribute('aria-checked'), 'true');
+  assert.equal(await page.getByTestId('host-resource-style-rings').getAttribute('aria-checked'), 'false');
+  assert.equal(await page.getByTestId('host-resource-interval-10').getAttribute('aria-selected'), 'true');
+  await r164Screenshot('cho-r164-drawer-toggle-390.png');
+  // 320px: the compact style radios and interval row still fit strictly on one line with zero overflow.
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.waitForTimeout(120);
+  const footer320 = await fx(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const drawer = q('host-resource-drawer');
+    const group = q('host-resource-style-group');
+    const interval = q('host-resource-interval-group');
+    return {
+      drawer: rect(drawer), group: rect(group), interval: rect(interval),
+      scrollWidth: drawer.scrollWidth, clientWidth: drawer.clientWidth,
+      buttons: [q('host-resource-style-bars'), q('host-resource-style-rings')].map((el) => ({ rect: rect(el), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, height: rect(el).height, top: rect(el).top, spanLineRects: [...el.querySelectorAll('span')].flatMap((span) => [...span.getClientRects()].map((r) => ({ top: Math.round(r.top), height: r.height }))) })),
+      intervalButtons: [...interval.querySelectorAll('[data-testid^="host-resource-interval-"]')].map((el) => ({ text: el.textContent, rect: rect(el), top: rect(el).top, height: rect(el).height })),
+      refresh: rect(q('host-resource-refresh')),
+    };
+  });
+  assert.equal(footer320.drawer.width, 320);
+  assert.ok(footer320.scrollWidth <= footer320.clientWidth + 0.5, `320px drawer has zero horizontal overflow: ${footer320.scrollWidth}/${footer320.clientWidth}`);
+  assert.ok(Math.abs(footer320.buttons[0].top - footer320.buttons[1].top) <= 0.5, '320px: both style radios share one row');
+  for (const button of footer320.buttons) {
+    assert.ok(button.height >= 36 && button.height <= 44, `320px style radio height ${button.height}`);
+    assert.ok(button.scrollWidth <= button.clientWidth + 0.5, '320px style radio label fits');
+    assert.ok(button.spanLineRects.length >= 1 && Math.max(...button.spanLineRects.map((r) => r.top)) - Math.min(...button.spanLineRects.map((r) => r.top)) <= 1, '320px style radio text is strictly one line');
+  }
+  assert.ok(footer320.group.bottom <= footer320.interval.top + 0.5, '320px style row stays above interval row');
+  const intervalTops = footer320.intervalButtons.map((item) => item.top);
+  assert.ok(Math.max(...intervalTops) - Math.min(...intervalTops) <= 0.5, '320px: 5/10/15/30s buttons remain on one row');
+  assert.ok(Math.abs(footer320.intervalButtons[0].top - footer320.refresh.top) <= 0.5 || Math.abs((footer320.intervalButtons[0].rect.top + footer320.intervalButtons[0].height / 2) - (footer320.refresh.top + footer320.refresh.height / 2)) <= 6, '320px: manual refresh stays in the bottom row');
+  assert.ok(footer320.interval.right <= footer320.refresh.left + 1, '320px interval group and refresh button do not overlap');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(80);
+  // Drawer quick switch is live and persists to CHO's own device key.
+  await page.getByTestId('host-resource-style-rings').click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resource-rings-"]').length === 4);
+  assert.equal(await page.getByTestId('host-resource-style-rings').getAttribute('aria-checked'), 'true');
+  assert.equal(await page.getByTestId('host-resource-style-bars').getAttribute('aria-checked'), 'false');
+  assert.deepEqual(await fx(() => window.fixture.r164ReadStyleStorage()), { mobileResourceBarStyle: 'rings' });
+  await page.getByTestId('host-resource-interval-30').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-interval-30"]')?.getAttribute('aria-selected') === 'true');
+  assert.equal(await page.getByTestId('host-resource-interval-10').getAttribute('aria-selected'), 'false');
+  await page.getByTestId('host-resource-refresh').click();
+  await page.getByTestId('host-resource-close').click();
+  await page.getByTestId('host-resource-drawer').waitFor({ state: 'detached' });
+  assert.equal(await page.getByTestId('host-resource-summary').count(), 1, 'closing leaves the top bar mounted');
+  assert.equal(await page.getByTestId('host-resource-rings-srv-ben').count(), 1);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R164 real Edge settings↔drawer live sync: settings radio switches the mounted top bar, drawer switch syncs settings back without remount', async () => {
+  await page.setViewportSize({ width: 1200, height: 900 });
+  await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+    mobile: true, compact: true, themeName: 'light', hosts: R164_HOSTS, snapshots: R164_SNAPSHOTS,
+    views: { 'srv-ben': r164ControllerView(false, true) }, showTopSlot: true, syncSettings: true,
+  });
+  await page.getByTestId('host-resource-summary').waitFor({ state: 'visible' });
+  await page.getByTestId('mobile-resource-bar-style-control').waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resource-values-"]').length === 4);
+  const settingsBars = page.getByTestId('mobile-resource-bar-style-bars');
+  const settingsRings = page.getByTestId('mobile-resource-bar-style-rings');
+  assert.equal(await settingsBars.evaluate((el) => el.getAttribute('role')), 'radio');
+  assert.equal(await settingsRings.evaluate((el) => el.getAttribute('role')), 'radio');
+  assert.equal(await page.getByTestId('mobile-resource-bar-style-control').getAttribute('role'), 'radiogroup');
+  assert.equal((await settingsBars.textContent()).trim(), '双竖立柱（均衡器 + 百分比）');
+  assert.equal((await settingsRings.textContent()).trim(), '双同心圆环（外环 CPU、内环内存 + 百分比）');
+  assert.equal(await settingsBars.getAttribute('aria-checked'), 'true');
+  assert.equal(await settingsRings.getAttribute('aria-checked'), 'false');
+  // Direction 1: settings -> mounted top bar.
+  await settingsRings.click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resource-rings-"]').length === 4);
+  assert.equal(await settingsRings.getAttribute('aria-checked'), 'true');
+  assert.equal(await page.getByTestId('host-resource-style-bars').count(), 0, 'settings click updates the top bar live');
+  assert.deepEqual(await fx(() => window.fixture.r164ReadStyleStorage()), { mobileResourceBarStyle: 'rings' });
+  // Open the same mounted drawer: it already reflects rings.
+  await page.getByTestId('host-resource-summary').click();
+  await page.getByTestId('host-resource-drawer').waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-style-rings"]')?.getAttribute('aria-checked') === 'true');
+  // Direction 2: drawer -> mounted settings page (no remount, real-time).
+  await page.getByTestId('host-resource-style-bars').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="mobile-resource-bar-style-bars"]')?.getAttribute('aria-checked') === 'true');
+  assert.equal(await settingsRings.getAttribute('aria-checked'), 'false', 'settings radio syncs back live from the drawer');
+  assert.equal(await page.getByTestId('host-resource-style-bars').getAttribute('aria-checked'), 'true');
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resource-bars-"]').length === 4);
+  assert.equal(await page.getByTestId('host-resource-rings-srv-ben').count(), 0, 'top bar returns to bars immediately');
+  assert.deepEqual(await fx(() => window.fixture.r164ReadStyleStorage()), { mobileResourceBarStyle: 'bars' });
+  await page.getByTestId('host-resource-close').click();
+  await page.getByTestId('host-resource-drawer').waitFor({ state: 'detached' });
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
   await fx(() => window.fixture.r144Unmount());

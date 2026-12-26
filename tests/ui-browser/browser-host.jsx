@@ -44,6 +44,7 @@
 import React, {
   Children, createContext, forwardRef, isValidElement, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore,
 } from 'react';
+import { createPortal } from 'react-dom';
 
 export const lightTheme = {
   colors: {
@@ -93,6 +94,22 @@ export function toCss(style) {
     if (EXPAND[key]) { for (const k of EXPAND[key]) out[k] = value; continue; }
     if (key === 'lineHeight' && typeof value === 'number') { out.lineHeight = `${value}px`; continue; }
     if (key === 'fontWeight' && typeof value === 'number') { out.fontWeight = String(value); continue; }
+    // R164: RN transform arrays (used by the pure-View ring arcs) become a real CSS transform.
+    if (key === 'transform' && Array.isArray(value)) {
+      out.transform = value.map((operation) => {
+        if (!operation || typeof operation !== 'object') return '';
+        if (operation.rotate !== undefined) return `rotate(${operation.rotate})`;
+        if (operation.scale !== undefined) return `scale(${operation.scale})`;
+        if (operation.scaleX !== undefined) return `scaleX(${operation.scaleX})`;
+        if (operation.scaleY !== undefined) return `scaleY(${operation.scaleY})`;
+        if (operation.translateX !== undefined) return `translateX(${typeof operation.translateX === 'number' ? `${operation.translateX}px` : operation.translateX})`;
+        if (operation.translateY !== undefined) return `translateY(${typeof operation.translateY === 'number' ? `${operation.translateY}px` : operation.translateY})`;
+        if (operation.skewX !== undefined) return `skewX(${operation.skewX})`;
+        if (operation.skewY !== undefined) return `skewY(${operation.skewY})`;
+        return '';
+      }).filter(Boolean).join(' ') || undefined;
+      continue;
+    }
     out[key] = value;
   }
   return out;
@@ -179,6 +196,7 @@ export function Pressable({ children, style, onPress, disabled, accessibilityLab
     <div ref={assignRef} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} data-testid={testID}
       aria-disabled={isDisabled || undefined}
       aria-checked={accessibilityRole === 'checkbox' || accessibilityRole === 'radio' || accessibilityRole === 'switch' ? Boolean(state.checked) : undefined}
+      data-hitslop={hitSlop ? JSON.stringify(hitSlop) : undefined}
       onClick={isDisabled ? undefined : onPress}
       style={{ ...VIEW_BASE, cursor: isDisabled ? 'default' : 'pointer', ...toCss(style) }} {...domExtras(rest)}>{children}</div>
   );
@@ -192,6 +210,38 @@ export function ScrollView({ children, style, contentContainerStyle, testID, ...
   );
 }
 export const Platform = { OS: 'web', Version: 'test' };
+
+// R164: native Modal + live window dimensions used by the mobile resource bar/drawer.
+export function Modal({ visible = true, children, testID, accessibilityLabel }) {
+  if (visible === false) return null;
+  const content = (
+    <div data-modal="true" data-testid={testID} aria-label={accessibilityLabel} style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'flex' }}>
+      {children}
+    </div>
+  );
+  if (typeof document === 'undefined' || !document.body) return content;
+  return createPortal(content, document.body);
+}
+export function useWindowDimensions() {
+  const read = () => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? window.innerHeight : 800,
+    scale: 1,
+    fontScale: 1,
+  });
+  const [dimensions, setDimensions] = useState(read);
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const update = () => setDimensions((previous) => {
+      const next = read();
+      return previous.width === next.width && previous.height === next.height ? previous : next;
+    });
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+  return dimensions;
+}
 
 const r144AppStateListeners = new Set();
 export const AppState = {
@@ -372,6 +422,19 @@ export const SettingsInput = forwardRef(function SettingsInput({ initialValue, o
   );
 });
 export function Icon({ name, size = 16, color }) {
+  if (name === 'Pause' || name === 'Play') {
+    // R164: faithful monochrome line icon doubles (Lucide geometry) so visual screenshots show
+    // real pause bars / play triangle rather than an empty placeholder square.
+    return (
+      <span data-icon={name} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: size, height: size, flexShrink: 0, color: color ?? 'currentColor' }}>
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          {name === 'Pause'
+            ? <><rect x="13" y="4" width="4" height="16" rx="1" /><rect x="7" y="4" width="4" height="16" rx="1" /></>
+            : <polygon points="6 3 20 12 6 21 6 3" />}
+        </svg>
+      </span>
+    );
+  }
   return <span data-icon={name} style={{ display: 'inline-block', width: size, height: size, flexShrink: 0, boxSizing: 'border-box', border: `1px solid ${color ?? 'currentColor'}`, borderRadius: 2 }} />;
 }
 const toastApi = {

@@ -24,6 +24,21 @@ controls.darkTheme = darkTheme;
 const R144_RUNTIME_KEY = Symbol.for('paseo.plugin.cross-host-orchestrator.host-resources-runtime.v1');
 const R144_POOL_KEY = Symbol.for('paseo.plugin.cross-host-orchestrator.host-resources-pool.v1');
 const R144_STORAGE_KEY = 'paseo.cross-host-orchestrator.host-resources.v1';
+const R164_TOP_SLOT_KEY = Symbol.for('paseo.plugin.sidebarTopSlot.v1');
+const R164_STYLE_RUNTIME_KEY = Symbol.for('paseo.plugin.cross-host-orchestrator.mobile-resource-bar-style.runtime.v1');
+const R164_STYLE_STORAGE_KEY = 'paseo.cross-host-orchestrator.mobile-resource-bar-style.v1';
+const R164_EMPTY_TOP_SLOTS = Object.freeze([]);
+const R164_TOP_SLOT_FALLBACK = {
+  subscribe: () => () => {},
+  getSnapshot: () => R164_EMPTY_TOP_SLOTS,
+};
+
+function r164TopSlotRegistry() {
+  const registry = globalThis[R164_TOP_SLOT_KEY];
+  return registry && typeof registry.subscribe === 'function' && typeof registry.getSnapshot === 'function'
+    ? registry
+    : R164_TOP_SLOT_FALLBACK;
+}
 
 function R144Popover({ content: Content, theme, hostInfo, layout, close, mobile }) {
   if (!Content) return null;
@@ -69,8 +84,10 @@ function R144Popover({ content: Content, theme, hostInfo, layout, close, mobile 
   );
 }
 
-function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef, sidebarWidth = 320 }) {
+function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef, sidebarWidth = 320, showTopSlot = false, syncSettings = false }) {
   const [popoverContent, setPopoverContent] = React.useState(null);
+  const slotRegistry = r164TopSlotRegistry();
+  const topSlots = React.useSyncExternalStore(slotRegistry.subscribe, slotRegistry.getSnapshot, slotRegistry.getSnapshot);
   const layout = mobile
     ? { compact: true, platform: 'ios' }
     : { compact: Boolean(compact), platform: 'web' };
@@ -80,6 +97,19 @@ function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef, si
   const item = Item
     ? React.createElement(Item, { theme, host: hostInfo, layout, currentScreen: null, openScreen: () => {}, openPopover })
     : null;
+  const topSlotNodes = showTopSlot
+    ? topSlots.map((contribution) => {
+      const SlotComponent = contribution.Component;
+      return <SlotComponent key={contribution.id} hosts={hostDirectoryStore.get()} theme={theme} layout={layout} />;
+    })
+    : null;
+  const settingsPanel = syncSettings ? (
+    <div data-r164-sync-settings style={{ flex: 1, minWidth: 0, height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface0 }}>
+      <PageLayout title="跨主机主控" testID="settings-detail-scroll-body">
+        <CrossHostOrchestratorSettings theme={theme} host={hostInfo} layout={{ compact: false, platform: 'web' }} />
+      </PageLayout>
+    </div>
+  ) : null;
   return (
     <ThemeContext.Provider value={theme}>
       <CompactContext.Provider value={compact}>
@@ -89,8 +119,9 @@ function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef, si
           style={{ height: '100vh', width: '100vw', overflow: 'hidden', display: 'flex', background: theme.colors.surface0 }}
         >
           {mobile ? (
-            <div data-r144-sidebar style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface1 }}>
-              <div data-r144-quota style={{ height: 44, flexShrink: 0, padding: '0 14px', display: 'flex', alignItems: 'center', color: theme.colors.foregroundMuted, fontSize: 12 }}>Antigravity 额度</div>
+            <div data-r144-sidebar style={{ width: syncSettings ? 390 : '100%', flexShrink: 0, height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface1 }}>
+              <div data-r144-quota style={{ height: 44, flexShrink: 0, padding: '0 14px', display: 'flex', alignItems: 'center', color: theme.colors.foregroundMuted, fontSize: 12, background: theme.colors.surface2 }}>Antigravity 额度</div>
+              {showTopSlot ? <div data-r164-slot="mobile-top">{topSlotNodes}</div> : null}
               <div data-r144-section="header" style={{ padding: '6px 8px', flexShrink: 0 }}>{item}</div>
               <div data-r144-search style={{ height: 40, flexShrink: 0, margin: '4px 12px 8px', borderRadius: 8, background: theme.colors.surface2, display: 'flex', alignItems: 'center', padding: '0 12px', color: theme.colors.foregroundMuted, fontSize: 13 }}>搜索工作区…</div>
               <div data-r144-list style={{ flex: 1, minHeight: 0 }} />
@@ -99,12 +130,14 @@ function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef, si
             <div style={{ display: 'flex', height: '100%', width: '100%' }}>
               <div data-r144-sidebar style={{ width: sidebarWidth, height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface1, borderRight: `1px solid ${theme.colors.border}` }}>
                 <div data-r144-list style={{ flex: 1, minHeight: 0, padding: 14, color: theme.colors.foregroundMuted, fontSize: 12 }}>工作区列表</div>
+                {showTopSlot ? <div data-r164-slot="desktop-top">{topSlotNodes}</div> : null}
                 <div data-r144-quota style={{ height: 44, flexShrink: 0, padding: '0 14px', display: 'flex', alignItems: 'center', color: theme.colors.foregroundMuted, fontSize: 12, borderTop: `1px solid ${theme.colors.border}` }}>Antigravity 额度</div>
                 <div data-r144-section="footer" style={{ padding: '8px 8px 10px', flexShrink: 0 }}>{item}</div>
               </div>
               <div data-r144-main style={{ flex: 1, background: theme.colors.surface0 }} />
             </div>
           )}
+          {settingsPanel}
           <R144Popover content={popoverContent} theme={theme} hostInfo={hostInfo} layout={layout} close={close} mobile={mobile} />
         </div>
       </CompactContext.Provider>
@@ -136,6 +169,17 @@ controls.r144 = {
     hostDirectoryStore.set(next);
   },
 };
+controls.r164TopSlots = () => {
+  const registry = globalThis[R164_TOP_SLOT_KEY];
+  const snapshot = registry && typeof registry.getSnapshot === 'function' ? registry.getSnapshot() : [];
+  return snapshot.map((item) => ({ id: item.id, order: item.order, hasComponent: typeof item.Component === 'function' }));
+};
+controls.r164ReadStyleStorage = () => {
+  try {
+    const raw = window.localStorage.getItem(R164_STYLE_STORAGE_KEY);
+    return raw === null ? null : JSON.parse(raw);
+  } catch { return null; }
+};
 
 /**
  * Mounts the real contribute(client) once per configured host, then renders the sidebar
@@ -145,16 +189,19 @@ controls.r144 = {
 controls.mountHostResources = async (options = {}) => {
   controls.unmount();
   const {
-    mobile = false, compact = mobile, theme = lightTheme, hosts = [], snapshots = {},
+    mobile = false, compact = mobile, theme, themeName = 'light', hosts = [], snapshots = {},
     views = {}, viewFailures = [], controlFailures = false,
     selectedServerId = hosts[0]?.serverId, delays = {}, failures = [], sidebarWidth = 320,
-    preserveStorage = false,
+    preserveStorage = false, showTopSlot = false, syncSettings = false,
   } = options;
+  const resolvedTheme = theme ?? (themeName === 'dark' ? darkTheme : lightTheme);
   try { globalThis[R144_RUNTIME_KEY]?.dispose?.(); } catch { /* best effort */ }
   delete globalThis[R144_RUNTIME_KEY];
   delete globalThis[R144_POOL_KEY];
+  delete globalThis[R164_STYLE_RUNTIME_KEY];
   if (!preserveStorage) {
     try { window.localStorage.removeItem(R144_STORAGE_KEY); } catch { /* best effort */ }
+    try { window.localStorage.removeItem(R164_STYLE_STORAGE_KEY); } catch { /* best effort */ }
   }
   Platform.OS = mobile ? 'ios' : 'web';
   hostDirectoryStore.set(hosts);
@@ -254,7 +301,7 @@ controls.mountHostResources = async (options = {}) => {
   document.getElementById('root').replaceChildren(container);
   root = createRoot(container);
   root.render(
-    <R144Shell theme={theme} compact={compact} mobile={mobile} selectedHost={selectedHost} Item={Item} controlsRef={r144} sidebarWidth={sidebarWidth} />,
+    <R144Shell theme={resolvedTheme} compact={compact} mobile={mobile} selectedHost={selectedHost} Item={Item} controlsRef={r144} sidebarWidth={sidebarWidth} showTopSlot={showTopSlot} syncSettings={syncSettings} />,
   );
   await new Promise((resolve) => setTimeout(resolve, 0));
 };

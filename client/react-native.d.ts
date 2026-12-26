@@ -10,6 +10,8 @@ declare module "react-native" {
   export const Text: ComponentType<any>;
   export const Pressable: ComponentType<any>;
   export const ScrollView: ComponentType<any>;
+  export const Modal: ComponentType<any>;
+  export function useWindowDimensions(): { width: number; height: number; scale: number; fontScale: number };
   export const Platform: {
     OS: string;
     Version?: string;

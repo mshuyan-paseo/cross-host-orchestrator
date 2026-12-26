@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   SettingsAction,
@@ -18,6 +19,11 @@ import {
   validateCrossHostSettingsDraft,
 } from "../shared/settings.ts";
 import { buildCrossHostPrompt, renderHostEnvironmentBlock } from "../shared/prompt.ts";
+import {
+  MOBILE_RESOURCE_BAR_STYLE_OPTIONS,
+  setMobileResourceBarStyle,
+  useMobileResourceBarStyle,
+} from "./mobile-resource-bar-style.ts";
 
 type TargetHost = CrossHostOrchestratorSettingsValues["targetHosts"][number];
 type PathMapping = CrossHostOrchestratorSettingsValues["pathMappings"][number];
@@ -82,9 +88,13 @@ function hasAnyKeyedError(next: KeyedSettingsErrors): boolean {
   return Boolean(next.general?.length || next.targetHosts.size > 0 || next.pathMappings.size > 0);
 }
 
-export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
+export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
   const settings = useSettings(crossHostOrchestratorSettings);
   const toast = useToast();
+  // R164: per-device visual style for the mobile top resource bar. This preference lives in
+  // CHO's own client store (not the host settings document) so settings and the drawer switch
+  // stay in realtime bidirectional sync without requiring a settings save.
+  const mobileResourceBarStyle = useMobileResourceBarStyle();
   const [enabled, setEnabled] = useState(false);
   const [controllerLabel, setControllerLabel] = useState("");
   const [controllerNodeHint, setControllerNodeHint] = useState("");
@@ -297,6 +307,58 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           onValueChange={setEnabled}
           disabled={settings.saving}
         />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsRow
+          label="手机顶部资源条样式"
+          hint="仅保存在本设备并实时生效，与「主机资源与调度」抽屉内的顶栏样式单选双向同步。双竖立柱为均衡器 + 百分比；双同心圆环为外环 CPU、内环内存 + 百分比。"
+        >
+          <View
+            testID="mobile-resource-bar-style-control"
+            accessibilityRole="radiogroup"
+            accessibilityLabel="手机顶部资源条样式"
+            style={{ alignItems: "flex-start", gap: 6 }}
+          >
+            {MOBILE_RESOURCE_BAR_STYLE_OPTIONS.map((option) => {
+              const selected = option.value === mobileResourceBarStyle;
+              return (
+                <Pressable
+                  key={option.value}
+                  testID={`mobile-resource-bar-style-${option.value}`}
+                  accessibilityRole="radio"
+                  accessibilityLabel={option.settingsLabel}
+                  accessibilityState={{ checked: selected }}
+                  aria-checked={selected}
+                  onPress={() => { setMobileResourceBarStyle(option.value); }}
+                  style={{
+                    minHeight: 40,
+                    paddingHorizontal: 11,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    alignItems: "flex-start",
+                    justifyContent: "center",
+                    maxWidth: "100%",
+                    borderColor: selected ? theme.colors.foregroundMuted : theme.colors.border,
+                    backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      lineHeight: 18,
+                      fontWeight: selected ? "600" : "400",
+                      color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {option.settingsLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </SettingsRow>
       </SettingsCard>
 
       {/* R124: one-click DND directly bound to the existing paused field (no parallel switch). */}
