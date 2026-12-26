@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.1（2026-12-26）
 
 ### 派单 242-CHO-r133-r3 / R133 r3 三轮复审归零：CHO-O2 兜底载体 `preferenceMatched` 稳定复用防振荡（R2-MUST-01 必修）+ 单飞槽位 untrack/dispose 隔离清理（R2-SUG-01）+ 定向 `refresh()` 权威资格复核性能口径诚实校准（R2-SUG-02）（父 `4a8bc0d3207d1306df590d04cda47481be7bc6a7` 严格追加单笔极简新提交不 amend，同一分支 `feat/r133-242-audit-fixes`，版本保持 `0.9.0`，不改 `dev`/`main`/tag、不发版、不安装/重载线上插件/不重启 Paseo）
 
