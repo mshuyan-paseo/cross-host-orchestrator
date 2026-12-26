@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.11.0（2026-12-26）
 
 ### 派单 242-CHO-r151 / R151：最终收敛极简架构——单源纯内存物理事实 · 边沿驱动一次性空位门铃 · 唯一原子 `list_host_load` · 单源权威视图/控制 RPC · PC 详情弹层薄渲染（分支 `feat/r151-minimal-doorbell-scheduler`，精确基线 `c4663c80f43fdfe98d47f7d87153bc893f020b15` = `v0.10.1^{commit}` = `origin/main` = `origin/dev`，预发布版本保持 `0.10.1`，后续发版 `v0.11.0`；仓外证据 `E:\ai-workspace\杂项\artifacts\work-242-cho-r151\`）
 
