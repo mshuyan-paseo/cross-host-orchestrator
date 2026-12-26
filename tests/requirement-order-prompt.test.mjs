@@ -52,17 +52,18 @@ const DISPATCH_207B_MAX_CORE_CHARS = 15096;
  * 该条含 "- " 151 字符 / 407 字节。改后同字数为 151 字符 / 361 字节，两条总字数均保持不变。
  */
 // R151 requirement change: the injected prompt now carries the one-shot doorbell contract and the
-// anti-misuse red line. Re-pinned to the exact measured sizes on the final R151 tree.
-const BASELINE_231C_CORE_CHARS = 16188;
-const BASELINE_231C_RENDERED_CHARS = 16469;
-const BASELINE_231C_CORE_BYTES = 35383;
-const BASELINE_231C_RENDERED_BYTES = 36000;
+// anti-misuse red line. Re-pinned to the exact measured sizes on the final R178 Part 3 tree
+// (20s continuous linear virtual ledger + alert-zone dynamic cooling wording in the mounted rule).
+const BASELINE_231C_CORE_CHARS = 16317;
+const BASELINE_231C_RENDERED_CHARS = 16598;
+const BASELINE_231C_CORE_BYTES = 35754;
+const BASELINE_231C_RENDERED_BYTES = 36371;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
 /** 派单 240-L 追加/R105 扩展后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
-const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。该工具已整合纯内存物理事实（CPU短窗与60s均线）、真实硬件余量、20s并发占位/节拍锁与推荐理由；派单前用claim:true调用一次，不调用时观测推导仍在下次扫描生效；需要等主机空位时按第九节第5条使用一次性门铃。";
-const PARALLEL_RULE_CHARS_R105 = 553;
-const PARALLEL_RULE_BYTES_R105 = 1435;
+const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。该工具已整合纯内存物理事实（CPU短窗与60s均线）、真实硬件余量、20s线性衰减虚拟账本（待派任务与未核销占位全额记账，在跑会话按热身进度100%→0%平滑衰减；同一投影驱动硬准入、警惕区动态冷却与净余排名）及推荐理由；充裕区0秒冷却直接放行，仅警惕区或半开冷却，5s短窗突发只减速不硬停；派单前用claim:true调用一次，不调用时观测推导仍在下次扫描生效；需要等主机空位时按第九节第5条使用一次性门铃。";
+const PARALLEL_RULE_CHARS_R105 = 648;
+const PARALLEL_RULE_BYTES_R105 = 1704;
 const BASE_RENDERED = buildCrossHostPrompt(baseValues);
 const SECTION_THREE = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
 /** 派单 188（R50 配套）唯一获批新增的单行；剔除它后，其余文本仍不得比 v0.7.3 更长。 */
@@ -301,8 +302,8 @@ test("R66/R50/207B/R151 长度：剔除已获批的R50规则单行后，核心�
   assert.equal(V073_RENDERED_CHARS, 15314);
   // R151 requirement change: the prompt gained the mandatory one-shot doorbell contract and red
   // line; these are the exact measured sizes of the final tree (not an open-ended upper bound).
-  const R151_CORE_WITHOUT_R50 = 15881;
-  const R151_RENDERED_WITHOUT_R50 = 16162;
+  const R151_CORE_WITHOUT_R50 = 16010;
+  const R151_RENDERED_WITHOUT_R50 = 16291;
   const ruleLine = r50RuleLineOf(ORCHESTRATOR_CORE_RULES);
   assert.equal(r50RuleLineOf(BASE_RENDERED), ruleLine, "基准渲染携带同一条 R50 规则行");
   const coreWithoutR50 = withoutR50Rule(ORCHESTRATOR_CORE_RULES);

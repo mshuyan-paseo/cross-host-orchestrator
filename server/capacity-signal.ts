@@ -3,11 +3,12 @@ import {
   formatHostRoleOptionLabel,
   getHostRoleProfile,
   HOST_ROLE_PROFILES,
+  TASK_CPU_CORES_BUFFER,
   type HostRole,
   type HostRoleProfile,
 } from "../shared/scheduler-policy.ts";
 
-export { formatHostRoleOptionLabel, getHostRoleProfile, HOST_ROLE_PROFILES };
+export { formatHostRoleOptionLabel, getHostRoleProfile, HOST_ROLE_PROFILES, TASK_CPU_CORES_BUFFER };
 export type { HostRole, HostRoleProfile };
 
 /**
@@ -38,6 +39,8 @@ export const hostTelemetrySignalSchema = z
     role: z.enum(["interactive", "worker"]),
     cpuCores: z.number().finite().min(1).max(4096),
     cpuAvg60s: z.number().finite().min(0).max(1),
+    /** R178 Part 3: optional 5s realtime short-window ratio for alert-zone burst slowdown only. */
+    cpuShortRatio: z.number().finite().min(0).max(1).optional(),
     availMemMB: z.number().finite().min(0).max(1_000_000_000),
     baseReserveMB: z.number().finite().min(0).max(1_000_000),
     netFreeCores: z.number().finite().min(0).max(4096),
@@ -192,6 +195,8 @@ export interface BuildHostTelemetrySignalInput {
   role?: HostRole | string | null;
   cpuCores: number;
   cpuAvg60s: number;
+  /** Optional 5s realtime ratio; legacy callers omit it and evaluation safely falls back to cpuAvg60s. */
+  cpuShortRatio?: number;
   availMemMB: number;
   baseReserveMB?: number;
   sampledAt: number;
@@ -205,6 +210,10 @@ export function buildHostTelemetrySignal(input: BuildHostTelemetrySignalInput): 
   const profile = getHostRoleProfile(role);
   const cpuCores = Math.max(1, Number.isFinite(input.cpuCores) ? Math.round(input.cpuCores) : 1);
   const cpuAvg60s = roundCpuAvg60s(input.cpuAvg60s);
+  const cpuShortRatio =
+    typeof input.cpuShortRatio === "number" && Number.isFinite(input.cpuShortRatio)
+      ? clamp01(input.cpuShortRatio)
+      : undefined;
   const availMemMB = Math.max(0, Number.isFinite(input.availMemMB) ? Math.round(input.availMemMB) : 0);
   const baseReserveMB = Number.isFinite(input.baseReserveMB) ? Math.max(0, input.baseReserveMB as number) : profile.baseReserveMB;
   return hostTelemetrySignalSchema.parse({
@@ -214,6 +223,7 @@ export function buildHostTelemetrySignal(input: BuildHostTelemetrySignalInput): 
     role,
     cpuCores,
     cpuAvg60s,
+    ...(cpuShortRatio !== undefined ? { cpuShortRatio } : {}),
     availMemMB,
     baseReserveMB,
     netFreeCores: computeNetFreeCores(cpuCores, cpuAvg60s),

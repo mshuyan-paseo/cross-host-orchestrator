@@ -150,23 +150,37 @@ test("R123/R151 scheduler: dynamic light/normal/heavy memory floor (light=256MB,
   assert.equal(equal.admitted, false, "strict > rejects equality");
   assert.equal(equal.reason, "内存留底线(可用5.3GB/需要5.3GB，含基础保留3.0GB)");
   assert.equal(equal.elasticState, "full");
+  // R178 Part 3: one byte above the hard floor is in the interactive alert-memory band
+  // (base 3072 + alert buffer 2048 = 5120MB), so it is dynamic cooling rather than hard full.
   const above = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: exact + 1 } })], taskWeight: "heavy" }).hosts[0];
-  assert.equal(above.admitted, true);
+  assert.equal(above.elasticState, "warming");
+  assert.equal(above.admitted, false);
   assert.equal(above.requiredMemMB, exact);
-  assert.ok(Math.abs(above.netFreeMemGB - 1 / 1024) < 1e-9);
+  assert.equal(above.projectedMemAvailMB, base + 1);
+  assert.equal(above.inAlertZone, true);
+  // Strictly above the alert band memory is abundant and the same ledger admits immediately.
+  const abundantMem = base + HOST_ROLE_PROFILES.interactive.alertMemBufferMB + 1280 + pendingHeavy + 1;
+  const abundant = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: abundantMem } })], taskWeight: "heavy" }).hosts[0];
+  assert.equal(abundant.admitted, true);
+  assert.equal(abundant.elasticState, "open");
+  assert.equal(abundant.requiredMemMB, exact);
+  assert.equal(abundant.projectedMemAvailMB, base + HOST_ROLE_PROFILES.interactive.alertMemBufferMB + 1);
+  assert.ok(Math.abs(abundant.netFreeMemGB - (HOST_ROLE_PROFILES.interactive.alertMemBufferMB + 1) / 1024) < 1e-9);
   // A light pending task needs 256MB rather than 1024MB, so the same boundary opens earlier.
   const lightAtOldExact = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: base + 1280 + 256 } })], taskWeight: "light" }).hosts[0];
   assert.equal(lightAtOldExact.pendingTaskBufferMB, 256);
   assert.equal(lightAtOldExact.admitted, false, "light at exact equality still rejected");
   const lightAbove = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: base + 1280 + 256 + 1 } })], taskWeight: "light" }).hosts[0];
-  assert.equal(lightAbove.admitted, true);
+  assert.equal(lightAbove.admitted, false, "inside the alert memory band: warming instead of immediate admission");
+  assert.equal(lightAbove.elasticState, "warming");
   // role-specific base reserve is used from the signed signal.
-  const worker = evaluateElasticSchedule({ now, hosts: [host("worker", { signal: { role: "worker", sampledAt: now, availMemMB: 2048 + 1024 + 10 } })], taskWeight: "heavy" }).hosts[0];
+  const worker = evaluateElasticSchedule({ now, hosts: [host("worker", { signal: { role: "worker", sampledAt: now, availMemMB: 2048 + 2048 + 1024 + 1 } })], taskWeight: "heavy" }).hosts[0];
   assert.equal(worker.baseReserveMB, 2048);
+  assert.equal(worker.projectedMemAvailMB, 4097);
   assert.equal(worker.admitted, true);
 });
 
-test("R123 scheduler: 20s single-host startup pacing lock marks warming with ceil remaining seconds and only blocks that host", () => {
+test("R123/R178P3 scheduler: abundant zone skips residual 20s warmup pacing and admits at zero seconds; projection score still prefers the uncharged host", () => {
   const now = T0 + 20_000;
   const freshSession = session("new", "running", now - 17_000);
   const locked = evaluateElasticSchedule({
@@ -178,11 +192,12 @@ test("R123 scheduler: 20s single-host startup pacing lock marks warming with cei
   });
   const lockedEv = locked.hosts.find((h) => h.serverId === "srv-locked");
   const freeEv = locked.hosts.find((h) => h.serverId === "srv-free");
-  assert.equal(lockedEv.elasticState, "warming");
-  assert.equal(lockedEv.reason, "观察中(剩3s)");
-  assert.equal(lockedEv.admitted, false);
+  assert.equal(lockedEv.elasticState, "open", "R178P3: residual warmup pacing never blocks the abundant zone");
+  assert.match(lockedEv.reason, /^可承接/);
+  assert.equal(lockedEv.admitted, true);
+  assert.equal(lockedEv.needCooldown, false);
   assert.equal(freeEv.admitted, true);
-  assert.deepEqual(locked.recommendedOrder.map((h) => h.serverId), ["srv-free"]);
+  assert.deepEqual(locked.recommendedOrder.map((h) => h.serverId), ["srv-free", "srv-locked"]);
   // Exactly HOST_WARMUP_MS after createdAt the lock is released.
   const later = now + 3000;
   const released = evaluateElasticSchedule({
@@ -281,17 +296,23 @@ test("R123 scheduler: half-open probe is limited to one in flight, success reset
   assert.match(slow.reason, /^退避中\(上次启动19s,剩45s\)$/);
 });
 
-test("R123 scheduler: net-free-cores + net-free-memory score ranks a high-spec PC first; both absolute cores and post-buffer memory GB matter", () => {
+test("R123/R178P3 scheduler: projected net-free-cores + net-free-memory score ranks a high-spec PC first; both absolute cores and post-buffer memory GB matter", () => {
   const now = T0 + 1000;
   const high = evaluateElasticSchedule({ now, hosts: [host("high", { signal: { sampledAt: now, cpuCores: 16, cpuAvg60s: 0.1, availMemMB: 32_768 } })] }).hosts[0];
   // pending heavy task buffer 1024MB is deducted: required=3072+1024=4096; netMem=(32768-4096)/1024=28.0
   assert.equal(high.requiredMemMB, 4096);
   assert.equal(high.netFreeMemGB, 28);
-  assert.equal(high.score, 42.4);
-  assert.equal(high.reason, "可承接(净余14.4核/28.0GB)");
+  // R178P3: the pending heavy task's 1 virtual core also enters projectedCpu60s (0.1 + 1/16 = 0.1625),
+  // so netFreeCores = 16 × (1 - 0.1625) = 13.4 and score = 13.4 + 28 = 41.4.
+  assert.equal(high.projectedCpu60s, 0.1625);
+  assert.equal(high.netFreeCores, 13.4);
+  assert.equal(high.score, 41.4);
+  assert.equal(high.reason, "可承接(净余13.4核/28.0GB)");
   const low = evaluateElasticSchedule({ now, hosts: [host("low", { signal: { sampledAt: now, cpuCores: 4, cpuAvg60s: 0.2, availMemMB: 16_384 } })] }).hosts[0];
   assert.equal(low.netFreeMemGB, 12);
-  assert.equal(low.score, 15.2);
+  assert.equal(low.projectedCpu60s, 0.45);
+  assert.equal(low.netFreeCores, 2.2);
+  assert.equal(low.score, 14.2);
   const both = evaluateElasticSchedule({
     now,
     hosts: [

@@ -21,6 +21,7 @@ import {
   HOST_RESERVATION_TTL_MS,
   HOST_WARMUP_MS,
   PREFERRED_LIGHT_LOAD_CPU_MAX,
+  TASK_CPU_CORES_BUFFER,
   TASK_MEMORY_BUFFER_MB,
 } from "../server/elastic-scheduler.ts";
 import { deriveOrchestratorHostStatus } from "../server/doorbell-scheduler.ts";
@@ -98,9 +99,9 @@ function facts(serverId, overrides = {}) {
   };
 }
 
-test("R178 profiles: HOST_ROLE_PROFILES is the frozen single authority for interactive 70/82/3072 and worker 80/90/2048", () => {
-  assert.deepEqual(HOST_ROLE_PROFILES.interactive, { role: "interactive", admitThreshold: 0.70, stopThreshold: 0.82, baseReserveMB: 3072 });
-  assert.deepEqual(HOST_ROLE_PROFILES.worker, { role: "worker", admitThreshold: 0.80, stopThreshold: 0.90, baseReserveMB: 2048 });
+test("R178/R178P3 profiles: HOST_ROLE_PROFILES is the frozen single authority with symmetric alert/admit/stop marks and base/alert memory buffers", () => {
+  assert.deepEqual(HOST_ROLE_PROFILES.interactive, { role: "interactive", alertCpuThreshold: 0.55, admitThreshold: 0.70, stopThreshold: 0.82, baseReserveMB: 3072, alertMemBufferMB: 2048 });
+  assert.deepEqual(HOST_ROLE_PROFILES.worker, { role: "worker", alertCpuThreshold: 0.65, admitThreshold: 0.80, stopThreshold: 0.90, baseReserveMB: 2048, alertMemBufferMB: 2048 });
   assert.equal(Object.isFrozen(HOST_ROLE_PROFILES), true);
   assert.equal(Object.isFrozen(HOST_ROLE_PROFILES.interactive), true);
   assert.equal(Object.isFrozen(HOST_ROLE_PROFILES.worker), true);
@@ -114,7 +115,10 @@ test("R178 profiles: HOST_ROLE_PROFILES is the frozen single authority for inter
   const worker = signal("srv-w", { role: "worker" });
   assert.equal(interactive.baseReserveMB, 3072);
   assert.equal(worker.baseReserveMB, 2048);
+  assert.equal(HOST_ROLE_PROFILES.interactive.baseReserveMB + HOST_ROLE_PROFILES.interactive.alertMemBufferMB, 5120);
+  assert.equal(HOST_ROLE_PROFILES.worker.baseReserveMB + HOST_ROLE_PROFILES.worker.alertMemBufferMB, 4096);
   assert.equal(hostTelemetrySignalSchema.parse(interactive).baseReserveMB, 3072);
+  assert.equal(interactive.cpuShortRatio, undefined, "legacy build input without short ratio omits the optional field");
 });
 
 test("R178 windows: task buffers are 256/512/1024 MB, warmup and reservation TTL are 20s, failure backoff and freshness stay intact", () => {
@@ -142,24 +146,25 @@ test("R178 static legacy running inputs: missing observation timestamps stay on 
   assert.equal(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "light" }], sessions: [{ id: "legacy", status: "running" }] }, { now: T0 }), 256);
 });
 
-test("R178 warmup-only buffer: only active sessions still inside HOST_WARMUP_MS count; mature steady sessions cost zero", () => {
+test("R178/R178P3 linear warmup buffer: active sessions inside HOST_WARMUP_MS charge fractionally (100%→0%); mature steady sessions cost zero", () => {
   const now = T0 + 100_000;
   const freshLight = session("fresh-light", "running", now - 5_000, { weight: "light" });
   const freshNormal = session("fresh-normal", "initializing", now - 19_999, { weight: "normal" });
   const freshHeavy = session("fresh-heavy", "running", now - 19_999, { weight: "heavy" });
   const mature = session("mature", "running", now - 25_000, { weight: "heavy" });
+  const approx = (actual, expected, eps = 1e-9) => assert.ok(Math.abs(actual - expected) < eps, `expected ${expected}, got ${actual}`);
 
-  assert.equal(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "light" }], sessions: [freshLight] }, { now }), 256);
-  assert.equal(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "normal" }], sessions: [freshNormal] }, { now }), 512);
-  assert.equal(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "heavy" }], sessions: [freshHeavy] }, { now }), 1024);
+  approx(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "light" }], sessions: [freshLight] }, { now }), 192, 1e-9);
+  approx(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "normal" }], sessions: [freshNormal] }, { now }), 512 / 20_000);
+  approx(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "heavy" }], sessions: [freshHeavy] }, { now }), 1024 / 20_000);
   assert.equal(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "heavy" }], sessions: [mature] }, { now }), 0);
-  // Exact boundary: 20_000 ms served is already steady; one millisecond less is still warming.
+  // Exact boundary: 20_000 ms served is already steady; one millisecond less is still linearly warming.
   assert.equal(computeRunningBufferMB({ runningCount: 1, sessions: [session("edge", "running", now - HOST_WARMUP_MS, { weight: "normal" })] }, { now }), 0);
-  assert.equal(computeRunningBufferMB({ runningCount: 1, sessions: [session("edge", "running", now - HOST_WARMUP_MS + 1, { weight: "normal" })] }, { now }), 512);
-  // A future timestamp is clamped to now and remains warming.
+  approx(computeRunningBufferMB({ runningCount: 1, sessions: [session("edge", "running", now - HOST_WARMUP_MS + 1, { weight: "normal" })] }, { now }), 512 / 20_000);
+  // A future timestamp is clamped to now and remains at full weight.
   assert.equal(computeRunningBufferMB({ runningCount: 1, sessions: [session("future", "running", now + 60_000, { weight: "light" })] }, { now }), 256);
 
-  // Mixed: mature heavy session is already in availMemMB; only the fresh light one adds a buffer.
+  // Mixed: mature heavy session is already accounted in availMemMB; fresh light at 5s keeps 75% weight.
   const mixed = evaluateElasticSchedule({
     now,
     taskWeight: "heavy",
@@ -172,18 +177,20 @@ test("R178 warmup-only buffer: only active sessions still inside HOST_WARMUP_MS 
       }),
     ],
   }).hosts[0];
-  assert.equal(mixed.runningBufferMB, 256);
+  assert.equal(mixed.runningBufferMB, 192);
   assert.equal(mixed.pendingTaskBufferMB, 1024);
-  assert.equal(mixed.requiredMemMB, 3072 + 256 + 1024);
-  assert.equal(mixed.elasticState, "warming", "the fresh session also holds the 20s pacing lock");
-  assert.equal(mixed.admitted, false);
+  approx(mixed.virtualCores, 0.1875 + 1);
+  assert.equal(mixed.requiredMemMB, 3072 + 192 + 1024);
+  assert.equal(mixed.elasticState, "open", "R178P3: residual warmup pacing never blocks the abundant zone");
+  assert.equal(mixed.admitted, true);
+  assert.equal(mixed.needCooldown, false);
 
-  // Sessions-only input (no running[] list) follows the same warmup rule.
-  assert.equal(computeRunningBufferMB({ runningCount: 1, sessions: [freshNormal] }, { now }), 512);
+  // Sessions-only input follows the same continuous rule.
+  approx(computeRunningBufferMB({ runningCount: 1, sessions: [freshNormal] }, { now }), 512 / 20_000);
   assert.equal(computeRunningBufferMB({ runningCount: 1, sessions: [mature] }, { now }), 0);
 });
 
-test("R178 memory gate: a mature running session is no longer double-charged, while a warming session still reserves its startup buffer", () => {
+test("R178/R178P3 memory gate: mature sessions charge zero, warming sessions charge linearly, hard floor and alert band stay distinct", () => {
   const now = T0 + 100_000;
   const matureHost = (availMemMB) =>
     host("srv-steady", {
@@ -196,11 +203,20 @@ test("R178 memory gate: a mature running session is no longer double-charged, wh
   assert.equal(steadyExact.runningBufferMB, 0);
   assert.equal(steadyExact.pendingTaskBufferMB, 1024);
   assert.equal(steadyExact.requiredMemMB, 4096);
-  assert.equal(steadyExact.admitted, false, "strict > still rejects equality at the new 3GB interactive floor");
+  assert.equal(steadyExact.projectedMemAvailMB, 3072);
+  assert.equal(steadyExact.admitted, false, "strict > still rejects equality at the 3GB interactive hard floor");
+  assert.equal(steadyExact.elasticState, "full");
   assert.equal(steadyExact.reason, "内存留底线(可用4.0GB/需要4.0GB，含基础保留3.0GB)");
-  const steadyAbove = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [matureHost(4097)] }).hosts[0];
+  const steadyAlert = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [matureHost(4097)] }).hosts[0];
+  assert.equal(steadyAlert.projectedMemAvailMB, 3073);
+  assert.equal(steadyAlert.elasticState, "warming", "just above the hard floor is inside the 3GB+2GB alert band");
+  assert.equal(steadyAlert.inAlertZone, true);
+  assert.equal(steadyAlert.admitted, false);
+  const steadyAbove = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [matureHost(3072 + 2048 + 1024 + 1)] }).hosts[0];
+  assert.equal(steadyAbove.projectedMemAvailMB, 5121);
   assert.equal(steadyAbove.admitted, true);
-  assert.ok(Math.abs(steadyAbove.netFreeMemGB - 1 / 1024) < 1e-9);
+  assert.equal(steadyAbove.elasticState, "open");
+  assert.ok(Math.abs(steadyAbove.netFreeMemGB - (2048 + 1) / 1024) < 1e-9);
 
   const warmingHost = (availMemMB) =>
     host("srv-warm", {
@@ -210,14 +226,18 @@ test("R178 memory gate: a mature running session is no longer double-charged, wh
       signal: { sampledAt: now, availMemMB },
     });
   const warming = evaluateElasticSchedule({ now, taskWeight: "normal", hosts: [warmingHost(3072 + 256 + 512 + 1)] }).hosts[0];
-  assert.equal(warming.runningBufferMB, 256);
+  assert.equal(warming.runningBufferMB, 192, "light 256MB × 75% remaining warmup");
   assert.equal(warming.pendingTaskBufferMB, 512);
-  assert.equal(warming.requiredMemMB, 3072 + 256 + 512);
-  assert.equal(warming.elasticState, "warming", "the warming session is also inside its pacing lock");
+  assert.ok(Math.abs(warming.virtualMemMB - 704) < 1e-9);
+  assert.equal(warming.requiredMemMB, 3072 + 192 + 512);
+  assert.equal(warming.projectedMemAvailMB, 3841 - 704);
+  assert.equal(warming.elasticState, "warming", "projected memory below base+alert buffer = dynamic cooling");
+  assert.equal(warming.inAlertZone, true);
   assert.equal(warming.admitted, false);
+  assert.match(warming.reason, /^警惕区冷却中/);
 });
 
-test("R178 observation memory: pacingServedMs keeps a freshly seen session warming until it reaches 20s, then releases its buffer", () => {
+test("R178/R178P3 observation memory: pacingServedMs drives continuous linear decay to zero at 20s; residual warmup never blocks the abundant zone", () => {
   const serverId = "srv-mem";
   const inputAt = (now, mono) => ({
     ...host(serverId, {
@@ -232,14 +252,18 @@ test("R178 observation memory: pacingServedMs keeps a freshly seen session warmi
   const first = evaluateElasticSchedule({ now: T0, monotonicNow: 0, hosts: [inputAt(T0, 0)], observationMemory: memory }).hosts[0];
   assert.equal(first.runningBufferMB, 1024);
   assert.equal(first.requiredMemMB, 3072 + 1024 + 1024);
+  assert.equal(first.elasticState, "open");
+  assert.equal(first.admitted, true);
 
   const almost = T0 + HOST_WARMUP_MS - 1;
   const almostMono = HOST_WARMUP_MS - 1;
   memory = advanceObservationMemory(memory, [inputAt(almost, almostMono)], almost, null, almostMono);
   const stillWarming = evaluateElasticSchedule({ now: almost, monotonicNow: almostMono, hosts: [inputAt(almost, almostMono)], observationMemory: memory }).hosts[0];
-  assert.equal(stillWarming.runningBufferMB, 1024);
-  assert.equal(stillWarming.elasticState, "warming");
-  assert.equal(stillWarming.admitted, false);
+  assert.ok(Math.abs(stillWarming.runningBufferMB - 1024 / 20_000) < 1e-12, `one ms remaining weighs 1/20000, got ${stillWarming.runningBufferMB}`);
+  assert.ok(Math.abs(stillWarming.virtualCores - (1 + 1 / 20_000)) < 1e-12);
+  assert.equal(stillWarming.elasticState, "open");
+  assert.equal(stillWarming.admitted, true);
+  assert.equal(stillWarming.needCooldown, false);
 
   const served = T0 + HOST_WARMUP_MS;
   const servedMono = HOST_WARMUP_MS;
@@ -308,25 +332,28 @@ test("R178 role hysteresis: deriveCapacityState follows interactive 70/82/3072 a
   assert.equal(state("worker", 0.1, 2049), "open");
 });
 
-test("R178 role propagation: facts publish hostRole, capacitySignalFromFacts uses the role profile, and the facts snapshot carries it", async () => {
+test("R178/R178P3 role propagation: facts publish hostRole and short ratio; capacitySignalFromFacts forwards objective role facts as open (only paused stays paused)", async () => {
   const workerFacts = facts("srv-worker", { hostRole: "worker", cpuAvg60s: 0.72, cpuUsageRatio: 0.72, cpuPercent: 72, availMemMB: 8192 });
   assert.equal(hostResourcesSnapshotSchema.parse(workerFacts).hostRole, "worker");
   const workerSignal = capacitySignalFromFacts(workerFacts, "srv-worker");
   assert.equal(workerSignal.role, "worker");
-  assert.equal(workerSignal.state, "open", "72% is below the worker 80% admit threshold");
+  assert.equal(workerSignal.state, "open");
+  assert.equal(workerSignal.cpuAvg60s, 0.72);
+  assert.equal(workerSignal.cpuShortRatio, 0.72, "5s short ratio is forwarded from facts.cpuUsageRatio");
   assert.equal(workerSignal.baseReserveMB, 2048);
 
   const interactiveSignal = capacitySignalFromFacts({ ...workerFacts, hostRole: "interactive" }, "srv-worker");
   assert.equal(interactiveSignal.role, "interactive");
-  assert.equal(interactiveSignal.state, "cruise", "72% is above the interactive 70% admit threshold");
+  assert.equal(interactiveSignal.state, "open", "R178P3: no intermediate cruise pre-judgement in the collector");
+  assert.equal(interactiveSignal.cpuShortRatio, 0.72);
   assert.equal(interactiveSignal.baseReserveMB, 3072);
 
   const { hostRole: _omitted, ...legacyWithoutRole } = workerFacts;
   const legacySignal = capacitySignalFromFacts(legacyWithoutRole, "srv-worker");
   assert.equal(legacySignal.role, "interactive", "older facts without hostRole default to interactive");
   assert.equal(legacySignal.baseReserveMB, 3072);
-  assert.equal(capacitySignalFromFacts({ ...workerFacts, cpuAvg60s: 0.90 }, "srv-worker").state, "full");
-  assert.equal(capacitySignalFromFacts({ ...workerFacts, hostRole: "interactive", cpuAvg60s: 0.82 }, "srv-worker").state, "full");
+  assert.equal(capacitySignalFromFacts({ ...workerFacts, cpuAvg60s: 0.90 }, "srv-worker").state, "open", "evaluateHost alone decides full");
+  assert.equal(capacitySignalFromFacts({ ...workerFacts, hostRole: "interactive", cpuAvg60s: 0.82 }, "srv-worker").state, "open");
   assert.equal(capacitySignalFromFacts({ ...workerFacts, capacityState: "paused" }, "srv-worker").state, "paused");
 
   let now = 1_000;
@@ -387,18 +414,18 @@ test("R178 settings copy: role labels are formatted dynamically from HOST_ROLE_P
   const module = await import("../server/capacity-signal.ts");
   assert.equal(typeof module.formatHostRoleOptionLabel, "function", "capacity-signal must export the role label formatter");
   const expected = {
-    interactive: `日常办公机 interactive（CPU 准入 ${pct(HOST_ROLE_PROFILES.interactive.admitThreshold)}，停派 ${pct(HOST_ROLE_PROFILES.interactive.stopThreshold)}，保留 ${HOST_ROLE_PROFILES.interactive.baseReserveMB} MB）`,
-    worker: `后台算力机 worker（CPU 准入 ${pct(HOST_ROLE_PROFILES.worker.admitThreshold)}，停派 ${pct(HOST_ROLE_PROFILES.worker.stopThreshold)}，保留 ${HOST_ROLE_PROFILES.worker.baseReserveMB} MB）`,
+    interactive: `日常办公机 interactive（CPU 警戒 ${pct(HOST_ROLE_PROFILES.interactive.alertCpuThreshold)} / 准入 ${pct(HOST_ROLE_PROFILES.interactive.admitThreshold)} / 停派 ${pct(HOST_ROLE_PROFILES.interactive.stopThreshold)}，保留 ${HOST_ROLE_PROFILES.interactive.baseReserveMB} MB + 警戒缓冲 ${HOST_ROLE_PROFILES.interactive.alertMemBufferMB} MB）`,
+    worker: `后台算力机 worker（CPU 警戒 ${pct(HOST_ROLE_PROFILES.worker.alertCpuThreshold)} / 准入 ${pct(HOST_ROLE_PROFILES.worker.admitThreshold)} / 停派 ${pct(HOST_ROLE_PROFILES.worker.stopThreshold)}，保留 ${HOST_ROLE_PROFILES.worker.baseReserveMB} MB + 警戒缓冲 ${HOST_ROLE_PROFILES.worker.alertMemBufferMB} MB）`,
   };
-  assert.equal(expected.interactive, "日常办公机 interactive（CPU 准入 70%，停派 82%，保留 3072 MB）");
-  assert.equal(expected.worker, "后台算力机 worker（CPU 准入 80%，停派 90%，保留 2048 MB）");
+  assert.equal(expected.interactive, "日常办公机 interactive（CPU 警戒 55% / 准入 70% / 停派 82%，保留 3072 MB + 警戒缓冲 2048 MB）");
+  assert.equal(expected.worker, "后台算力机 worker（CPU 警戒 65% / 准入 80% / 停派 90%，保留 2048 MB + 警戒缓冲 2048 MB）");
   for (const role of ["interactive", "worker"]) {
     assert.equal(module.formatHostRoleOptionLabel(role), expected[role]);
   }
   // Synthetic profile proves the formatter derives every number from its input rather than literals.
   assert.equal(
-    module.formatHostRoleOptionLabel("worker", { role: "worker", admitThreshold: 0.33, stopThreshold: 0.44, baseReserveMB: 555 }),
-    "后台算力机 worker（CPU 准入 33%，停派 44%，保留 555 MB）",
+    module.formatHostRoleOptionLabel("worker", { role: "worker", alertCpuThreshold: 0.22, admitThreshold: 0.33, stopThreshold: 0.44, baseReserveMB: 555, alertMemBufferMB: 777 }),
+    "后台算力机 worker（CPU 警戒 22% / 准入 33% / 停派 44%，保留 555 MB + 警戒缓冲 777 MB）",
   );
   const source = readFileSync(join(root, "client/settings.tsx"), "utf8");
   assert.match(source, /HOST_ROLE_PROFILES/);
@@ -408,43 +435,61 @@ test("R178 settings copy: role labels are formatted dynamically from HOST_ROLE_P
   }
 });
 
-test("R178 prompt and tool copy: warmup wording is 20s and buffer/reserve copy derives from the scheduler authorities", async () => {
+test("R178/R178P3 prompt and tool copy: 20s linear virtual ledger, core+memory buffers, alert cooling and zero-second abundant admission derive from the scheduler authorities", async () => {
   const seconds = HOST_WARMUP_MS / 1000;
   assert.equal(seconds, 20);
-  assert.ok(ORCHESTRATOR_CORE_RULES.includes(`${seconds}s并发占位/节拍锁`), "main list_host_load guidance must name the 20s pacing lock");
-  assert.ok(ORCHESTRATOR_CORE_RULES.includes(`claim:true\` 的 ${seconds}s 并发占位/节拍锁`), "doorbell guidance must name the same 20s claim window");
+  assert.ok(ORCHESTRATOR_CORE_RULES.includes(`${seconds}s线性衰减虚拟账本`), "main list_host_load guidance must name the 20s linear virtual ledger");
+  assert.ok(ORCHESTRATOR_CORE_RULES.includes(`claim:true\` 的 ${seconds}s 线性衰减虚拟账本占位与警惕区动态冷却`), "doorbell guidance must name the same ledger and dynamic cooldown");
+  for (const needle of ["充裕区0秒冷却", "警惕区动态冷却", "5s短窗突发只减速不硬停"]) assert.ok(ORCHESTRATOR_CORE_RULES.includes(needle), `core prompt missing ${needle}`);
   assert.equal(ORCHESTRATOR_CORE_RULES.includes("45s"), false, "no stale 45s pacing/claim wording may remain in the prompt");
+  assert.equal(ORCHESTRATOR_CORE_RULES.includes("节拍锁"), false, "old pacing-lock wording is retired");
 
   const { createListHostLoadTool } = await import("../server/host-load-tool.ts");
   const tool = createListHostLoadTool({ service: {} });
   const bufferCopy = `${TASK_MEMORY_BUFFER_MB.light}/${TASK_MEMORY_BUFFER_MB.normal}/${TASK_MEMORY_BUFFER_MB.heavy}MB`;
+  const coresCopy = `${TASK_CPU_CORES_BUFFER.light}/${TASK_CPU_CORES_BUFFER.normal}/${TASK_CPU_CORES_BUFFER.heavy}核`;
   for (const needle of [
     bufferCopy,
+    coresCopy,
     "256/512/1024MB",
+    "0.25/0.5/1核",
     `interactive ${HOST_ROLE_PROFILES.interactive.baseReserveMB}MB`,
     `worker ${HOST_ROLE_PROFILES.worker.baseReserveMB}MB`,
     "3072MB",
     "2048MB",
+    "5120MB",
+    "4096MB",
     `${seconds}s`,
     "20s",
+    "线性衰减",
+    "虚拟账本",
+    "警惕区冷却",
+    "充裕区",
+    "0秒",
+    "1对1",
   ]) {
     assert.ok(tool.description.includes(needle), `tool description must include ${needle}`);
   }
-  for (const stale of ["512/1024/2048MB", "6GB", "45s"]) {
+  for (const stale of ["512/1024/2048MB", "6GB", "45s", "节拍锁", "刚派单冷却中"]) {
     assert.equal(tool.description.includes(stale), false, `tool description must not keep stale copy ${stale}`);
   }
   const toolSource = readFileSync(join(root, "server/host-load-tool.ts"), "utf8");
   assert.match(toolSource, /TASK_MEMORY_BUFFER_MB/);
+  assert.match(toolSource, /TASK_CPU_CORES_BUFFER/);
   assert.match(toolSource, /HOST_WARMUP_MS|HOST_RESERVATION_TTL_MS/);
   assert.match(toolSource, /HOST_ROLE_PROFILES/);
   assert.equal(toolSource.includes("512/1024/2048MB"), false);
   assert.equal(toolSource.includes("6GB"), false);
   assert.equal(toolSource.includes("45s"), false);
+  assert.equal(toolSource.includes("节拍锁"), false);
   const loadSource = readFileSync(join(root, "server/host-load.ts"), "utf8");
   assert.equal(loadSource.includes("45s观察期"), false, "claim reason text must follow the calibrated 20s window");
+  assert.equal(loadSource.includes("节拍锁"), false, "old pacing-lock claim copy is retired");
+  assert.match(loadSource, /充裕区0秒放行/);
+  assert.match(loadSource, /已记虚拟扣账/);
 });
 
-test("R178 host-load end-to-end: real facts plus observed sessions drop the buffer after warmup and claims reserve a 20s window", async () => {
+test("R178/R178P3 host-load end-to-end: real facts plus observed sessions decay the virtual ledger linearly; abundant claims reserve with zero-second cooldown", async () => {
   const serverId = "srv-r178";
   const clock = { now: T0 };
   const settings = crossHostOrchestratorSettingsSchema.parse({
@@ -492,14 +537,21 @@ test("R178 host-load end-to-end: real facts plus observed sessions drop the buff
     assert.equal(mature.admitted, true);
     assert.equal(mature.netFreeMemGB, (8192 - 4096) / 1024);
 
-    // 2) A newly observed fresh session on the hot controller starts at 0 served and reserves heavy 1024MB.
+    // 2) A newly observed fresh session on the hot controller starts at 0 served, w=1.0: heavy 1024MB + 1 core.
+    // The host still projects peak CPU 0.10 + 2/8 = 0.35 < 0.55 and projected memory 8192-2048=6144MB > 5120MB:
+    // it is in the abundant zone, so residual warmup pacing does NOT block admission.
     agents = [agent("fresh", T0 - 5_000)];
     const warmingSnap = await service.getSnapshot(paseo, { fresh: true, taskWeight: "heavy" });
     const warming = warmingSnap.hosts.find((entry) => entry.serverId === serverId);
     assert.equal(warming.runningBufferMB, 1024);
+    assert.equal(warming.virtualMemMB, 2048);
+    assert.equal(warming.virtualCores, 2);
     assert.equal(warming.requiredMemMB, 3072 + 1024 + 1024);
-    assert.equal(warming.elasticState, "warming");
-    assert.equal(warming.admitted, false);
+    assert.equal(warming.projectedMemAvailMB, 6144);
+    assert.equal(warming.inAlertZone, false);
+    assert.equal(warming.elasticState, "open");
+    assert.equal(warming.admitted, true);
+    assert.equal(warming.netFreeMemGB, 3);
 
     // 3) After a full 20s of monotonic/wall progression the session is steady and its buffer returns to zero.
     clock.now = T0 + HOST_WARMUP_MS;
@@ -512,7 +564,8 @@ test("R178 host-load end-to-end: real facts plus observed sessions drop the buff
 
     const claim = service.tryClaimDispatch(serverId, "heavy");
     assert.equal(claim.granted, true);
-    assert.equal(claim.reason, "已预约(20s观察期，已计入待派缓冲与节拍锁)");
+    assert.equal(claim.reason, "已预约(充裕区0秒放行，已记虚拟扣账：内存+1024MB/CPU+1核，20s内核销按热身线性衰减或到期)");
+    assert.equal(claim.elasticState, "open");
     assert.equal(claim.claim.expiresAt - claim.claim.claimedAt, HOST_RESERVATION_TTL_MS);
     assert.equal(claim.claim.expiresAt - claim.claim.claimedAt, 20_000);
   } finally {

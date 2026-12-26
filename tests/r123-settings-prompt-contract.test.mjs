@@ -69,30 +69,34 @@ test("R123/R151 settings: hostRole/paused/preferredTargetHost keep safe defaults
   assert.ok(badDraft.errors?.general?.length > 0, "invalid role is reported as a draft error");
 });
 
-test("R123 prompt: list_host_load guidance stays concise within the existing character/byte budgets and names real hardware headroom, 20s pacing lock and reasons", () => {
+test("R123/R178P3 prompt: list_host_load guidance stays concise within the re-pinned measured budgets and names real hardware headroom, 20s linear virtual ledger, alert-zone dynamic cooling and reasons", () => {
   const mounted = ORCHESTRATOR_CORE_RULES;
   assert.ok(mounted.includes("list_host_load"));
   assert.match(mounted, /真实硬件余量/);
   assert.match(mounted, /20s/);
   assert.doesNotMatch(mounted, /45s/);
-  assert.match(mounted, /节拍锁/);
+  assert.match(mounted, /线性衰减虚拟账本/);
+  assert.match(mounted, /警惕区动态冷却/);
+  assert.match(mounted, /充裕区0秒冷却直接放行/);
+  assert.doesNotMatch(mounted, /节拍锁/);
   assert.match(mounted, /推荐理由|理由/);
   // The R115 actionable guidance is still present verbatim as a prefix of the mounted rule.
   assert.ok(mounted.includes("派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`"));
   // R151 requirement change: the prompt now carries the one-shot doorbell contract and red line;
   // the measured baseline is updated to the new exact size, not an open-ended relaxation.
-  assert.equal(mounted.length, 16188, `core rules chars must equal the R151 measured baseline, got ${mounted.length}`);
-  assert.ok(Buffer.byteLength(mounted, "utf8") <= 35383, `core rules bytes must stay <= 35383, got ${Buffer.byteLength(mounted, "utf8")}`);
+  assert.equal(mounted.length, 16317, `core rules chars must equal the R178P3 measured baseline, got ${mounted.length}`);
+  assert.ok(Buffer.byteLength(mounted, "utf8") <= 35754, `core rules bytes must stay <= 35754, got ${Buffer.byteLength(mounted, "utf8")}`);
   const baseValues = crossHostOrchestratorSettingsSchema.parse({ enabled: true, controllerLabel: "主控" });
   const rendered = buildCrossHostPrompt(baseValues);
-  assert.equal(rendered.length, 16441, `rendered chars must equal the R151 measured baseline, got ${rendered.length}`);
-  assert.ok(Buffer.byteLength(rendered, "utf8") <= 35958, `rendered bytes must stay <= 35958, got ${Buffer.byteLength(rendered, "utf8")}`);
+  assert.equal(rendered.length, 16570, `rendered chars must equal the R178P3 measured baseline, got ${rendered.length}`);
+  assert.ok(Buffer.byteLength(rendered, "utf8") <= 36329, `rendered bytes must stay <= 36329, got ${Buffer.byteLength(rendered, "utf8")}`);
 
   const unmountedCore = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmountedCore.includes("list_host_load"), false);
   const unmounted = buildCrossHostPrompt(baseValues, { includeListHostLoadTool: false });
   assert.equal(unmounted.includes("list_host_load"), false);
-  assert.equal(unmounted.includes("节拍锁"), false, "the new hardware/lock sentence renders only when the tool is mounted");
+  assert.equal(unmounted.includes("线性衰减虚拟账本"), false, "the hardware/linear-ledger sentence renders only when the tool is mounted");
+  assert.equal(unmounted.includes("警惕区动态冷却"), false);
   assert.ok(unmounted.length <= rendered.length);
 });
 

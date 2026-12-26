@@ -127,14 +127,14 @@ test('settings screen renders in the host PageLayout with real pixels and zero n
   assert.deepEqual(pageErrors, []);
 });
 
-test('R178 real Edge settings: host role options render the HOST_ROLE_PROFILES 70/82/3072 and 80/90/2048 copy', async () => {
+test('R178/R178P3 real Edge settings: host role options render the HOST_ROLE_PROFILES alert/admit/stop CPU marks and base+alert memory copy', async () => {
   await resetAndMount();
   const expected = {
     interactive: formatHostRoleOptionLabel('interactive', HOST_ROLE_PROFILES.interactive),
     worker: formatHostRoleOptionLabel('worker', HOST_ROLE_PROFILES.worker),
   };
-  assert.equal(expected.interactive, '日常办公机 interactive（CPU 准入 70%，停派 82%，保留 3072 MB）');
-  assert.equal(expected.worker, '后台算力机 worker（CPU 准入 80%，停派 90%，保留 2048 MB）');
+  assert.equal(expected.interactive, '日常办公机 interactive（CPU 警戒 55% / 准入 70% / 停派 82%，保留 3072 MB + 警戒缓冲 2048 MB）');
+  assert.equal(expected.worker, '后台算力机 worker（CPU 警戒 65% / 准入 80% / 停派 90%，保留 2048 MB + 警戒缓冲 2048 MB）');
   const row = rowByLabel('本机角色画像');
   assert.equal(await row.count(), 1, 'the real settings screen renders exactly one host role row');
   const trigger = row.getByRole('button');

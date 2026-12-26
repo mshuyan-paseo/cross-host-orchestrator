@@ -28,11 +28,11 @@ test("R178 settings UI: rendered host role options equal the HOST_ROLE_PROFILES 
       assert.ok(profile, `rendered option ${option.value} must have an authority profile`);
       assert.equal(
         option.label,
-        `${names[option.value]} ${option.value}（CPU 准入 ${pct(profile.admitThreshold)}，停派 ${pct(profile.stopThreshold)}，保留 ${profile.baseReserveMB} MB）`,
+        `${names[option.value]} ${option.value}（CPU 警戒 ${pct(profile.alertCpuThreshold)} / 准入 ${pct(profile.admitThreshold)} / 停派 ${pct(profile.stopThreshold)}，保留 ${profile.baseReserveMB} MB + 警戒缓冲 ${profile.alertMemBufferMB} MB）`,
       );
     }
-    assert.equal(options[0].label, "日常办公机 interactive（CPU 准入 70%，停派 82%，保留 3072 MB）");
-    assert.equal(options[1].label, "后台算力机 worker（CPU 准入 80%，停派 90%，保留 2048 MB）");
+    assert.equal(options[0].label, "日常办公机 interactive（CPU 警戒 55% / 准入 70% / 停派 82%，保留 3072 MB + 警戒缓冲 2048 MB）");
+    assert.equal(options[1].label, "后台算力机 worker（CPU 警戒 65% / 准入 80% / 停派 90%，保留 2048 MB + 警戒缓冲 2048 MB）");
   } finally {
     await unmountStructure(renderer);
   }

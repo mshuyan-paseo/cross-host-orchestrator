@@ -348,10 +348,10 @@ test("派单166 长度（R151 重新计量）: 剔除已获批R50单行后，模
   const coreBytes = Buffer.byteLength(core, "utf8");
   const promptChars = prompt.length;
   const promptBytes = Buffer.byteLength(prompt, "utf8");
-  // R151 intentionally added the concise one-shot doorbell contract + anti-misuse red line to the
-  // injected prompt. The requirement changed, so the measured baseline is re-pinned exactly; any
-  // further drift in model-escalation wording still fails this regression lock.
-  const R151_DOORBELL_BASELINE = Object.freeze({ coreChars: 15881, coreBytes: 34623, promptChars: 16162, promptBytes: 35240 });
+  // R178 Part 3 replaces the old pacing-lock wording in the mounted list_host_load sentence with
+  // the 20s continuous linear virtual ledger + alert-zone dynamic cooling contract. Re-pinned to
+  // the exact measured bytes/chars so any unplanned wording drift still fails this lock.
+  const R151_DOORBELL_BASELINE = Object.freeze({ coreChars: 16010, coreBytes: 34994, promptChars: 16291, promptBytes: 35611 });
   assert.equal(coreChars, R151_DOORBELL_BASELINE.coreChars, `core chars drifted from the R151 measured baseline: ${coreChars}`);
   assert.ok(coreBytes <= R151_DOORBELL_BASELINE.coreBytes, `core bytes drifted from the R151 measured baseline: ${coreBytes}`);
   assert.equal(promptChars, R151_DOORBELL_BASELINE.promptChars, `full prompt chars drifted from the R151 measured baseline: ${promptChars}`);

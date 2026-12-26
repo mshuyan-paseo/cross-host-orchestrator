@@ -855,8 +855,10 @@ test("R151 view: server single source returns deterministic role, full physical 
     assert.equal(typeof company.availMemMB, "number");
     assert.equal(company.stale, false);
     assert.equal(company.error, null);
-    assert.equal(company.statusText, "可承接 · 2 在跑");
-    assert.equal(company.statusTone, "ok");
+    // R178P3: two conservative static heavy sessions + the pending heavy task project CPU peak
+    // 0.22 + 3/8 = 0.595 >= interactive alert mark 0.55, so the same engine reports alert cooling.
+    assert.equal(company.statusText, "警惕区冷却中 · 2 在跑");
+    assert.equal(company.statusTone, "cool");
     assert.equal(home.statusText, "可承接 · 空闲");
     assert.equal(home.statusTone, "ok");
   } finally {
@@ -883,7 +885,7 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
     assert.equal(claimed.structuredContent.claim.granted, true);
     const view = await cool.scheduler.buildView(cool.paseo);
     const company = view.hosts.find((host) => host.serverId === COMPANY);
-    assert.equal(company.statusText, "刚派单冷却中 · 2 在跑");
+    assert.equal(company.statusText, "警惕区冷却中 · 2 在跑");
     assert.equal(company.statusTone, "cool");
     cool.clock.now += 1_234;
     const again = await cool.scheduler.buildView(cool.paseo);

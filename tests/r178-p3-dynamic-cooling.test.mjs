@@ -1,0 +1,510 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import * as policy from "../shared/scheduler-policy.ts";
+import {
+  advanceObservationMemory,
+  buildHostTelemetrySignal,
+  computeRunningBufferMB,
+  createHostObservationMemory,
+  deriveObservedHostFeedback,
+  evaluateElasticSchedule,
+  getActiveHostReservations,
+  HOST_RESERVATION_TTL_MS,
+  HOST_WARMUP_MS,
+  TASK_MEMORY_BUFFER_MB,
+} from "../server/elastic-scheduler.ts";
+import {
+  formatHostRoleOptionLabel,
+  HOST_ROLE_PROFILES,
+  hostTelemetrySignalSchema,
+} from "../server/capacity-signal.ts";
+import { capacitySignalFromFacts, createHostLoadService } from "../server/host-load.ts";
+import { deriveOrchestratorHostStatus } from "../server/doorbell-scheduler.ts";
+import { createListHostLoadTool } from "../server/host-load-tool.ts";
+import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
+import { ORCHESTRATOR_CORE_RULES } from "../shared/prompt.ts";
+
+const T0 = 1_815_000_000_000;
+const iso = (ms) => new Date(ms).toISOString();
+const close = (actual, expected, epsilon = 1e-6, message = "") => {
+  assert.equal(typeof actual, "number", `${message}: expected numeric ${expected}, got ${typeof actual}`);
+  assert.ok(Math.abs(actual - expected) <= epsilon, `${message}: expected ${expected} ±${epsilon}, got ${actual}`);
+};
+
+function signal(serverId, overrides = {}) {
+  const { cpuShortRatio, ...rest } = overrides;
+  return buildHostTelemetrySignal({
+    serverId,
+    state: overrides.state ?? "open",
+    role: overrides.role ?? "interactive",
+    cpuCores: overrides.cpuCores ?? 8,
+    cpuAvg60s: overrides.cpuAvg60s ?? 0.1,
+    availMemMB: overrides.availMemMB ?? 32_768,
+    sampledAt: overrides.sampledAt ?? T0,
+    ...(cpuShortRatio !== undefined ? { cpuShortRatio } : {}),
+    ...rest,
+  });
+}
+
+function host(serverId, overrides = {}) {
+  return {
+    serverId,
+    label: overrides.label ?? serverId,
+    online: overrides.online ?? true,
+    reachable: overrides.reachable ?? true,
+    status: overrides.status ?? "ok",
+    runningCount: overrides.runningCount ?? 0,
+    truncated: overrides.truncated ?? false,
+    running: overrides.running,
+    sessions: overrides.sessions,
+    telemetry: "telemetry" in overrides ? overrides.telemetry : signal(serverId, { sampledAt: overrides.now ?? T0, ...(overrides.signal ?? {}) }),
+  };
+}
+
+function session(id, status, createdAtMs, extra = {}) {
+  return { id, status, createdAt: iso(createdAtMs), updatedAt: iso(extra.updatedAtMs ?? createdAtMs), labels: {}, ...extra };
+}
+
+function facts(serverId, overrides = {}) {
+  return {
+    serverId,
+    hostname: `${serverId}-host`,
+    platform: "linux",
+    cpuCores: 8,
+    cpuUsageRatio: 0.1,
+    cpuUsedCores: 0.8,
+    cpuPercent: 10,
+    cpuReady: true,
+    cpuAvg60s: 0.1,
+    totalMemMB: 32_768,
+    availMemMB: 32_768,
+    usedMemMB: 0,
+    memUsageRatio: 0,
+    memPercent: 0,
+    containerCapped: false,
+    capacityState: "open",
+    runningCount: 0,
+    dshRunningCount: 0,
+    sampledAt: T0,
+    ...overrides,
+  };
+}
+
+function reservation(id, serverId, weight, claimedAt, extra = {}) {
+  return { id, serverId, taskWeight: weight, claimedAt, expiresAt: claimedAt + HOST_RESERVATION_TTL_MS, knownSessionIds: [], ...extra };
+}
+
+function harness(overrides = {}) {
+  const serverId = overrides.serverId ?? "srv-p3";
+  const clock = { now: T0 };
+  let agents = [];
+  let factsOverrides = { ...(overrides.facts ?? {}) };
+  const settings = crossHostOrchestratorSettingsSchema.parse({
+    enabled: true,
+    controllerLabel: "r178-p3-controller",
+    targetHosts: [{ label: overrides.label ?? "公司-pc", serverId, os: "windows" }],
+  });
+  const paseo = {
+    hosts: {
+      list: async () => ({ self: { serverId: "ctrl-local", label: "主控" }, hosts: [{ label: overrides.label ?? "公司-pc", serverId, enabled: true, status: "online" }] }),
+      client: async () => ({
+        agents: { list: async () => ({ entries: agents.map((agent) => ({ agent })), pageInfo: { hasMore: false } }) },
+        dispose: async () => {},
+      }),
+    },
+    agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
+  };
+  const service = createHostLoadService({
+    getSettings: () => settings,
+    now: () => clock.now,
+    readHostFacts: async ({ serverId: targetId }) => ({
+      ...facts(targetId, {
+        sampledAt: clock.now,
+        runningCount: agents.length,
+        dshRunningCount: agents.length,
+        availMemMB: 32_768,
+        cpuAvg60s: 0.2,
+        cpuUsageRatio: 0.2,
+        cpuPercent: 20,
+        ...factsOverrides,
+      }),
+    }),
+  });
+  const ctx = () => ({ agent: { id: "ctrl-agent", title: "主控", provider: "claude", workspaceId: null, parentAgentId: null, cwd: "E:\\", background: false, metadata: {} }, paseo, signal: new AbortController().signal });
+  return {
+    serverId, clock, service, paseo, ctx,
+    setAgents: (next) => { agents = next; },
+    setFacts: (next) => { factsOverrides = { ...factsOverrides, ...next }; },
+    snapshot: (weight = "heavy") => service.getSnapshot(paseo, { fresh: true, taskWeight: weight }),
+    dispose: () => service.dispose(),
+  };
+}
+
+function runningAgent(id, createdMs, weight = "heavy", status = "running") {
+  return {
+    id,
+    status,
+    provider: "dsh-managed",
+    labels: { "cross-host-orchestrator.task-weight": weight },
+    createdAt: iso(createdMs),
+    updatedAt: iso(createdMs),
+  };
+}
+
+test("R178-P3 01 single frozen parameter table: alert/admit/stop CPU, base+alert memory, CPU-core buffers and optional cpuShortRatio", () => {
+  assert.deepEqual(HOST_ROLE_PROFILES.interactive, {
+    role: "interactive", alertCpuThreshold: 0.55, admitThreshold: 0.70, stopThreshold: 0.82, baseReserveMB: 3072, alertMemBufferMB: 2048,
+  });
+  assert.deepEqual(HOST_ROLE_PROFILES.worker, {
+    role: "worker", alertCpuThreshold: 0.65, admitThreshold: 0.80, stopThreshold: 0.90, baseReserveMB: 2048, alertMemBufferMB: 2048,
+  });
+  assert.equal(Object.isFrozen(HOST_ROLE_PROFILES.interactive), true);
+  assert.equal(Object.isFrozen(HOST_ROLE_PROFILES.worker), true);
+  assert.equal(HOST_ROLE_PROFILES.interactive.alertCpuThreshold < HOST_ROLE_PROFILES.interactive.admitThreshold, true);
+  assert.equal(HOST_ROLE_PROFILES.interactive.admitThreshold < HOST_ROLE_PROFILES.interactive.stopThreshold, true);
+  assert.equal(HOST_ROLE_PROFILES.worker.alertCpuThreshold < HOST_ROLE_PROFILES.worker.admitThreshold, true);
+  assert.equal(HOST_ROLE_PROFILES.worker.admitThreshold < HOST_ROLE_PROFILES.worker.stopThreshold, true);
+  assert.equal(HOST_ROLE_PROFILES.interactive.baseReserveMB + HOST_ROLE_PROFILES.interactive.alertMemBufferMB, 5120);
+  assert.equal(HOST_ROLE_PROFILES.worker.baseReserveMB + HOST_ROLE_PROFILES.worker.alertMemBufferMB, 4096);
+  assert.deepEqual(policy.TASK_CPU_CORES_BUFFER, { light: 0.25, normal: 0.5, heavy: 1.0 });
+  assert.equal(Object.isFrozen(policy.TASK_CPU_CORES_BUFFER), true);
+  assert.deepEqual(TASK_MEMORY_BUFFER_MB, { light: 256, normal: 512, heavy: 1024 });
+  assert.equal(policy.HOST_WARMUP_MS, 20_000);
+  assert.equal(HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS);
+
+  const withShort = signal("srv-short", { cpuAvg60s: 0.2, cpuShortRatio: 0.75 });
+  assert.equal(withShort.cpuAvg60s, 0.2);
+  assert.equal(withShort.cpuShortRatio, 0.75, "cpuShortRatio must pass through buildHostTelemetrySignal/schema");
+  const legacy = signal("srv-legacy", { cpuAvg60s: 0.3 });
+  assert.equal("cpuShortRatio" in legacy, false, "optional cpuShortRatio is omitted for legacy targets");
+  assert.equal(hostTelemetrySignalSchema.safeParse({ ...withShort, cpuShortRatio: 0.75 }).success, true);
+  assert.equal(hostTelemetrySignalSchema.safeParse({ ...withShort, cpuShortRatio: 1.2 }).success, false);
+});
+
+test("R178-P3 02 capacitySignalFromFacts carries only objective facts and short ratio; every non-paused signal is open", () => {
+  const highInteractive = capacitySignalFromFacts(facts("srv-i", { hostRole: "interactive", cpuAvg60s: 0.86, cpuUsageRatio: 0.91, cpuPercent: 91, capacityState: "full" }), "srv-i");
+  assert.equal(highInteractive.state, "open", "facts collector must never pre-judge cruise/full");
+  assert.equal(highInteractive.cpuShortRatio, 0.91);
+  assert.equal(highInteractive.cpuAvg60s, 0.86);
+  assert.equal(highInteractive.role, "interactive");
+  assert.equal(highInteractive.baseReserveMB, 3072);
+  const midWorker = capacitySignalFromFacts(facts("srv-w", { hostRole: "worker", cpuAvg60s: 0.85, cpuUsageRatio: 0.72, cpuPercent: 72, capacityState: "cruise", availMemMB: 8192 }), "srv-w");
+  assert.equal(midWorker.state, "open");
+  assert.equal(midWorker.role, "worker");
+  assert.equal(midWorker.baseReserveMB, 2048);
+  assert.equal(midWorker.cpuShortRatio, 0.72);
+  assert.equal(capacitySignalFromFacts(facts("srv-pause", { cpuAvg60s: 0.95, capacityState: "paused" }), "srv-pause").state, "paused");
+  // Legacy facts without hostRole still default to interactive without a short-window fallback to 60s.
+  const legacy = capacitySignalFromFacts(facts("srv-old", { cpuAvg60s: 0.2, cpuUsageRatio: 0.75 }), "srv-old");
+  assert.equal(legacy.role, "interactive");
+  assert.equal(legacy.cpuShortRatio, 0.75);
+});
+
+test("R178-P3 03 strict 1-to-1 reservation reconciliation: sorted claimedAt and one landed session consumes exactly one reservation", () => {
+  const s1 = session("new-1", "running", T0 + 500);
+  const hostInput = { serverId: "srv-fifo", sessions: [s1] };
+  const shuffled = [
+    reservation("r3", "srv-fifo", "heavy", T0 + 300),
+    reservation("r1", "srv-fifo", "normal", T0 + 100),
+    reservation("r2", "srv-fifo", "light", T0 + 200),
+  ];
+  const active = getActiveHostReservations(shuffled, hostInput, T0 + 1_000);
+  assert.deepEqual(active.map((entry) => entry.id), ["r2", "r3"], "only the earliest reservation may be consumed by new-1");
+
+  const memory = advanceObservationMemory(createHostObservationMemory(), [hostInput], T0 + 1_000, shuffled, undefined);
+  const entries = memory.hosts["srv-fifo"];
+  assert.equal(Object.keys(entries).length, 1);
+  assert.equal(entries["new-1"].reservationId, "r1");
+  assert.equal(entries["new-1"].firstObservedAt, T0 + 100);
+
+  // Five reservations and only three real sessions: exactly three are reconciled, two remain active.
+  const sessions = ["a", "b", "c"].map((id, index) => session(id, "running", T0 + 500 + index));
+  const five = [0, 1, 2, 3, 4].map((index) => reservation(`f${index}`, "srv-fifo", "heavy", T0 + index * 10));
+  const remaining = getActiveHostReservations([...five].reverse(), { serverId: "srv-fifo", sessions }, T0 + 2_000);
+  assert.deepEqual(remaining.map((entry) => entry.id), ["f3", "f4"]);
+  const memory5 = advanceObservationMemory(createHostObservationMemory(), [{ serverId: "srv-fifo", sessions }], T0 + 2_000, [...five].reverse(), undefined);
+  for (const [index, id] of ["a", "b", "c"].entries()) assert.equal(memory5.hosts["srv-fifo"][id].reservationId, `f${index}`);
+});
+
+test("R178-P3 04 abundant zone zero-second claims: two consecutive claims granted and one landed session only retires the first reservation", async () => {
+  const h = harness({ serverId: "srv-abundant" });
+  try {
+    const initial = await h.snapshot();
+    assert.equal(initial.hosts[0].admitted, true);
+    const c1 = h.service.tryClaimDispatch(h.serverId, "heavy");
+    assert.equal(c1.granted, true, c1.reason);
+    const c2 = h.service.tryClaimDispatch(h.serverId, "heavy");
+    assert.equal(c2.granted, true, `second 0s claim in abundant zone must be granted, got ${c2.reason}`);
+    assert.deepEqual(h.service.getActiveReservations().map((entry) => entry.id), [c1.claim.id, c2.claim.id]);
+
+    // The first real child lands while both reservations are still unexpired. Only the oldest is consumed.
+    h.clock.now = T0 + 1_000;
+    h.setAgents([runningAgent("child-1", T0 + 500)]);
+    const landed = await h.snapshot();
+    const entry = landed.hosts[0];
+    assert.deepEqual(h.service.getActiveReservations().map((res) => res.id), [c2.claim.id], "second reservation must remain active and fully charged");
+    assert.equal(h.service.getObservationMemory().hosts[h.serverId]["child-1"].reservationId, c1.claim.id);
+    assert.equal(entry.pendingBufferMB, TASK_MEMORY_BUFFER_MB.heavy, "remaining reservation keeps its full 1024MB weight");
+    close(entry.runningBufferMB, 1024 * 0.95, 1e-6, "1s served observed child linearly weighs 0.95");
+    close(entry.virtualCores, 0.95 + 1 + 1, 1e-6, "observed 0.95 + remaining reservation 1 + pending heavy 1 cores");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("R178-P3 05 continuous linear warmup ledger: 0s=100%, 5s=75%, 10s=50%, 15s=25%, 20s=0% with no double charge or cliff", () => {
+  const now = T0 + 100_000;
+  const cases = [
+    [0, 1],
+    [5_000, 0.75],
+    [10_000, 0.5],
+    [15_000, 0.25],
+    [19_999, 1 / 20_000],
+    [20_000, 0],
+  ];
+  let previousMem = null;
+  for (const [servedMs, weight] of cases) {
+    const s1 = session("child-linear", "running", now - servedMs, { weight: "heavy" });
+    const input = {
+      serverId: "srv-linear", runningCount: 1, running: [{ id: "child-linear", weight: "heavy" }], sessions: [s1],
+      telemetry: signal("srv-linear", { sampledAt: now, cpuAvg60s: 0.1, availMemMB: 32_768 }),
+    };
+    const expectedMem = TASK_MEMORY_BUFFER_MB.heavy * weight;
+    close(computeRunningBufferMB(input, { now }), expectedMem, 1e-9, `${servedMs}ms computeRunningBufferMB`);
+    const ev = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [input] }).hosts[0];
+    const expectedCores = weight;
+    close(ev.runningBufferMB, expectedMem, 1e-9, `${servedMs}ms runningBufferMB`);
+    close(ev.virtualMemMB, expectedMem + TASK_MEMORY_BUFFER_MB.heavy, 1e-9, `${servedMs}ms virtualMemMB`);
+    close(ev.virtualCores, expectedCores + 1, 1e-9, `${servedMs}ms virtualCores`);
+    close(ev.projectedCpu60s, Math.min(1, 0.1 + (expectedCores + 1) / 8), 1e-9, `${servedMs}ms projectedCpu60s`);
+    close(ev.projectedMemAvailMB, 32_768 - (expectedMem + TASK_MEMORY_BUFFER_MB.heavy), 1e-9, `${servedMs}ms projectedMemAvailMB`);
+    assert.equal(ev.admitted, true, `${servedMs}ms: well inside abundant zone, residual warmup must not block`);
+    assert.equal(ev.elasticState, "open");
+    if (previousMem !== null && servedMs <= 20_000) {
+      const delta = previousMem - expectedMem;
+      if (servedMs === 20_000) {
+        close(delta, 1024 / 20_000, 1e-9, "last sub-millisecond of the 20s window decays the final slice");
+      } else {
+        assert.ok(delta > 0, `${servedMs}ms: strictly declining, no plateau then cliff`);
+        if (servedMs !== 19_999) close(delta, 256, 1e-6, `${servedMs}ms linear 256MB per 5s delta`);
+      }
+    }
+    previousMem = expectedMem;
+  }
+
+  // Reservation -> observed handoff is 1-to-1: at 10s the remaining reservation is gone and only the
+  // half-weight observed session is charged, never both.
+  const claimedAt = now;
+  const handoff = evaluateElasticSchedule({
+    now: now + 10_000,
+    taskWeight: "heavy",
+    reservations: [reservation("r-linear", "srv-linear", "heavy", claimedAt)],
+    hosts: [{
+      serverId: "srv-linear", runningCount: 1, running: [{ id: "child-linear", weight: "heavy" }],
+      sessions: [session("child-linear", "running", now, { weight: "heavy" })],
+      telemetry: signal("srv-linear", { sampledAt: now + 10_000, cpuAvg60s: 0.1, availMemMB: 32_768 }),
+    }],
+    observationMemory: createHostObservationMemory(),
+  }).hosts[0];
+  assert.equal(handoff.pendingBufferMB, 0, "consumed reservation is no longer active");
+  close(handoff.runningBufferMB, 512, 1e-6, "10s observed heavy weighs 50%");
+  close(handoff.virtualMemMB, 512 + 1024, 1e-6, "observed half weight + pending task only");
+  close(handoff.virtualCores, 0.5 + 1, 1e-6);
+});
+
+test("R178-P3 06 alert-zone gate: consecutive abundant claims project into alert and the next claim immediately returns warming 警惕区冷却中", async () => {
+  const h = harness({ serverId: "srv-alert" });
+  try {
+    await h.snapshot();
+    const c1 = h.service.tryClaimDispatch(h.serverId, "heavy");
+    const c2 = h.service.tryClaimDispatch(h.serverId, "heavy");
+    assert.equal(c1.granted, true, c1.reason);
+    assert.equal(c2.granted, true, c2.reason);
+    const c3 = h.service.tryClaimDispatch(h.serverId, "heavy");
+    assert.equal(c3.granted, false, "third consecutive heavy claim projects CPU peak 0.575 >= interactive 0.55 alert");
+    assert.equal(c3.elasticState, "warming");
+    assert.match(c3.reason, /^警惕区冷却中/);
+    assert.equal(h.service.getActiveReservations().length, 2, "denied third claim records no reservation");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("R178-P3 07 symmetric memory alert band uses projectedMemAvailMB <= baseReserveMB + alertMemBufferMB (interactive 5120MB / worker 4096MB)", () => {
+  const now = T0;
+  const evalAt = (availMemMB, role) => evaluateElasticSchedule({
+    now, taskWeight: "heavy",
+    hosts: [host(`srv-${role}`, { signal: { role, sampledAt: now, cpuAvg60s: 0.1, cpuShortRatio: 0.1, availMemMB } })],
+  }).hosts[0];
+  // Pending heavy adds 1024MB: projected = avail - 1024.
+  const iAlert = evalAt(5120 + 1024, "interactive");
+  assert.equal(iAlert.projectedMemAvailMB, 5120);
+  assert.equal(iAlert.elasticState, "warming");
+  assert.equal(iAlert.admitted, false);
+  assert.match(iAlert.reason, /警惕区冷却中/);
+  const iOpen = evalAt(5120 + 1024 + 1, "interactive");
+  assert.equal(iOpen.projectedMemAvailMB, 5121);
+  assert.equal(iOpen.elasticState, "open");
+  assert.equal(iOpen.admitted, true);
+  const wAlert = evalAt(4096 + 1024, "worker");
+  assert.equal(wAlert.projectedMemAvailMB, 4096);
+  assert.equal(wAlert.elasticState, "warming");
+  assert.equal(wAlert.admitted, false);
+  const wOpen = evalAt(4096 + 1024 + 1, "worker");
+  assert.equal(wOpen.admitted, true);
+});
+
+test("R178-P3 08 5s CPU burst only triggers alert cooling, never hard stop, and clears on the very next tick when the short window falls", () => {
+  const now = T0;
+  const evAt = (cpuShortRatio, cpuAvg60s = 0.2, extra = {}) => evaluateElasticSchedule({
+    now, taskWeight: "heavy",
+    hosts: [host("srv-burst", { signal: { sampledAt: now, cpuAvg60s, cpuShortRatio, availMemMB: 32_768 }, ...extra })],
+  }).hosts[0];
+  const burst = evAt(0.75);
+  assert.equal(burst.cpuShortRatio, 0.75);
+  close(burst.projectedCpu60s, 0.325, 1e-12, "sustained projection uses 60s average only");
+  close(burst.projectedCpuPeak, 0.875, 1e-12, "peak uses max(60s,5s short)+virtual/(cores)");
+  assert.equal(burst.elasticState, "warming", "burst is slowed, not hard-stopped");
+  assert.equal(burst.admitted, false);
+  assert.match(burst.reason, /警惕区冷却中/);
+  assert.notEqual(burst.elasticState, "full");
+  assert.notEqual(burst.elasticState, "cruise");
+
+  const extremeBurst = evAt(0.98);
+  close(extremeBurst.projectedCpuPeak, 1.105, 1e-12);
+  assert.equal(extremeBurst.elasticState, "warming", "alert peak is never a hard stop even above 100%");
+  assert.equal(extremeBurst.admitted, false);
+
+  const recovered = evAt(0.15);
+  close(recovered.projectedCpuPeak, 0.325, 1e-12);
+  assert.equal(recovered.elasticState, "open", "short-window fall immediately releases cooling, no 20s wait");
+  assert.equal(recovered.admitted, true);
+  assert.match(recovered.reason, /^可承接/);
+
+  // Real sustained 60s stop threshold remains a hard full gate (evaluateHost sole judge).
+  const stopped = evAt(0.15, 0.82);
+  assert.equal(stopped.elasticState, "full");
+  assert.equal(stopped.admitted, false);
+  const cruise = evAt(0.15, 0.70);
+  assert.equal(cruise.elasticState, "cruise");
+  assert.equal(cruise.admitted, false);
+  // Legacy externally supplied signal.state verdicts stay honored.
+  const legacyFull = evaluateElasticSchedule({ now, hosts: [host("legacy-full", { signal: { state: "full", sampledAt: now } })] }).hosts[0];
+  assert.equal(legacyFull.elasticState, "full");
+});
+
+test("R178-P3 09 half_open remains single-probe: abundant zero-cooldown admits one probe, an unretired probe reservation blocks a second", () => {
+  const now = T0 + 45_000;
+  const failed = session("bad", "error", T0, { lastError: "429 rate limited" });
+  assert.equal(deriveObservedHostFeedback([failed], now).phase, "half_open");
+  const base = { serverId: "srv-half", runningCount: 0, running: [], sessions: [failed], telemetry: signal("srv-half", { sampledAt: now, cpuAvg60s: 0.1, cpuShortRatio: 0.1, availMemMB: 32_768 }) };
+  const first = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [base] }).hosts[0];
+  assert.equal(first.elasticState, "half_open");
+  assert.equal(first.admitted, true, "abundant zone must allow the first recovery probe");
+  assert.match(first.reason, /^半开试探/);
+
+  const probeReservation = reservation("probe-1", "srv-half", "heavy", now, { probe: true, knownSessionIds: ["bad"] });
+  const blocked = evaluateElasticSchedule({ now, taskWeight: "heavy", reservations: [probeReservation], hosts: [base] }).hosts[0];
+  assert.equal(blocked.elasticState, "half_open", "unretired probe reservation must hold the single probe slot");
+  assert.equal(blocked.admitted, false);
+  assert.match(blocked.reason, /半开试探中/);
+  assert.equal(getActiveHostReservations([probeReservation], base, now).length, 1);
+});
+
+test("R178-P3 10 projected metrics drive score and multi-host ranking: one warmup charge on A makes B the recommended host", () => {
+  const now = T0;
+  const mk = (id) => host(id, { signal: { sampledAt: now, cpuCores: 8, cpuAvg60s: 0.1, cpuShortRatio: 0.1, availMemMB: 1_000_000 } });
+  const rA = reservation("rA", "srv-a", "heavy", now);
+  const result = evaluateElasticSchedule({ now, taskWeight: "heavy", reservations: [rA], hosts: [mk("srv-a"), mk("srv-b")] });
+  const a = result.hosts.find((entry) => entry.serverId === "srv-a");
+  const b = result.hosts.find((entry) => entry.serverId === "srv-b");
+  close(a.virtualCores, 2, 1e-12, "A reservation1 + pending1");
+  close(a.projectedCpu60s, 0.1 + 2 / 8, 1e-12);
+  close(b.projectedCpu60s, 0.1 + 1 / 8, 1e-12);
+  close(a.netFreeCores, 8 * (1 - (0.1 + 2 / 8)), 1e-6, "A netFreeCores uses projectedCpu60s");
+  close(b.netFreeCores, 8 * (1 - (0.1 + 1 / 8)), 1e-6, "B netFreeCores uses projectedCpu60s");
+  close(a.netFreeMemGB, Math.max(0, (1_000_000 - 2048 - 3072) / 1024), 1e-9);
+  close(b.netFreeMemGB, Math.max(0, (1_000_000 - 1024 - 3072) / 1024), 1e-9);
+  assert.ok(a.score < b.score, `projected charge must lower A score: ${a.score}/${b.score}`);
+  assert.deepEqual(result.recommendedServerIds, ["srv-b", "srv-a"]);
+  assert.equal(result.recommendedOrder[0].serverId, "srv-b");
+});
+
+test("R178-P3 11 single-source copy: settings role labels, list_host_load and prompt describe linear virtual ledger, alert cooling and zero-second abundant admission without stale pacing language", () => {
+  const pct = (ratio) => `${Math.round(ratio * 100)}%`;
+  const labelI = formatHostRoleOptionLabel("interactive");
+  const labelW = formatHostRoleOptionLabel("worker");
+  for (const [role, label] of [["interactive", labelI], ["worker", labelW]]) {
+    const p = HOST_ROLE_PROFILES[role];
+    assert.ok(label.includes(`警戒 ${pct(p.alertCpuThreshold)}`), `${role} label must expose alert CPU from authority: ${label}`);
+    assert.ok(label.includes(`准入 ${pct(p.admitThreshold)}`));
+    assert.ok(label.includes(`停派 ${pct(p.stopThreshold)}`));
+    assert.ok(label.includes(`保留 ${p.baseReserveMB} MB`));
+    assert.ok(label.includes(`警戒缓冲 ${p.alertMemBufferMB} MB`));
+  }
+  assert.ok(labelI.includes("CPU 警戒 55%"));
+  assert.ok(labelI.includes("警戒缓冲 2048 MB"));
+  assert.ok(labelW.includes("CPU 警戒 65%"));
+
+  const tool = createListHostLoadTool({ service: {} });
+  const description = tool.description;
+  const coresCopy = `${policy.TASK_CPU_CORES_BUFFER.light}/${policy.TASK_CPU_CORES_BUFFER.normal}/${policy.TASK_CPU_CORES_BUFFER.heavy}`;
+  const memCopy = `${TASK_MEMORY_BUFFER_MB.light}/${TASK_MEMORY_BUFFER_MB.normal}/${TASK_MEMORY_BUFFER_MB.heavy}MB`;
+  for (const needle of [coresCopy, "0.25/0.5/1", memCopy, "256/512/1024MB", "线性衰减", "虚拟账本", "警惕区冷却", "充裕区", "0秒", "1对1", "警惕区", "5120", "4096"]) {
+    assert.ok(description.includes(needle), `tool description missing ${needle}`);
+  }
+  for (const stale of ["节拍锁", "45s观察期", "刚派单冷却中"]) assert.equal(description.includes(stale), false, `tool description still carries stale ${stale}`);
+
+  for (const needle of ["线性衰减", "虚拟账本", "警惕区", "冷却", "充裕区", "0秒", `${HOST_WARMUP_MS / 1000}s`]) {
+    assert.ok(ORCHESTRATOR_CORE_RULES.includes(needle), `core prompt missing ${needle}`);
+  }
+  for (const stale of ["节拍锁", "刚派单冷却中", "45s"]) assert.equal(ORCHESTRATOR_CORE_RULES.includes(stale), false, `core prompt still carries stale ${stale}`);
+});
+
+test("R178-P3 12 deriveOrchestratorHostStatus and list_host_load agree: freshly claimed abundant host stays 可承接, alert cooling shows 警惕区冷却中", async () => {
+  const h = harness({ serverId: "srv-same-source" });
+  try {
+    await h.snapshot();
+    const c1 = h.service.tryClaimDispatch(h.serverId, "heavy");
+    assert.equal(c1.granted, true);
+    const tool = createListHostLoadTool({ service: h.service });
+    // After the first claim the ledger (reservation + next pending heavy) still projects peak 0.45 < 0.55:
+    // zero-second admission leaves the host green even though residual pacing exists.
+    const toolAbundant = await tool.execute({ weight: "heavy" }, h.ctx());
+    assert.equal(toolAbundant.isError, undefined);
+    const abundant = toolAbundant.structuredContent.hosts[0];
+    assert.equal(abundant.admitted, true);
+    assert.equal(abundant.elasticState, "open");
+    assert.equal(h.service.getActiveReservations().length, 1, "the read-only tool call must not consume reservations");
+    const statusAbundant = deriveOrchestratorHostStatus(abundant, { isController: false });
+    assert.equal(statusAbundant.statusText, "可承接 · 空闲");
+    assert.equal(statusAbundant.statusTone, "ok");
+    assert.ok(toolAbundant.text.includes("可承接"));
+
+    const c2 = h.service.tryClaimDispatch(h.serverId, "heavy");
+    assert.equal(c2.granted, true);
+    assert.equal(h.service.getActiveReservations().length, 2);
+    // The second claim filled the ledger into alert projection; both the tool snapshot and the UI
+    // status phrase must read that same engine verdict.
+    const coolingSnap = await h.snapshot();
+    const cooling = coolingSnap.hosts[0];
+    assert.equal(cooling.admitted, false);
+    assert.equal(cooling.elasticState, "warming");
+    assert.match(cooling.reason, /^警惕区冷却中/);
+    const statusCooling = deriveOrchestratorHostStatus(cooling, { isController: false });
+    assert.equal(statusCooling.statusText, "警惕区冷却中 · 空闲");
+    assert.equal(statusCooling.statusTone, "cool");
+    const toolCooling = await tool.execute({ weight: "heavy" }, h.ctx());
+    const fromTool = toolCooling.structuredContent.hosts[0];
+    assert.equal(fromTool.elasticState, cooling.elasticState);
+    assert.equal(fromTool.admitted, cooling.admitted);
+    assert.equal(fromTool.reason, cooling.reason);
+    assert.ok(toolCooling.text.includes("警惕区冷却中"));
+    assert.equal(toolCooling.text.includes("刚派单冷却中"), false);
+    const denied = h.service.tryClaimDispatch(h.serverId, "heavy");
+    assert.equal(denied.granted, false);
+    assert.equal(denied.reason, cooling.reason);
+  } finally {
+    h.dispose();
+  }
+});

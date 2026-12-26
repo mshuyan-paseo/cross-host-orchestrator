@@ -304,7 +304,7 @@ export function deriveOrchestratorHostStatus(entry: HostLoadEntry, options: { is
   const state = entry.elasticState;
   if (state === "paused") return { statusText: `已暂停接单 · ${suffix}`, statusTone: "warn" };
   if (state === "backing_off") return { statusText: `上次任务异常退避中 · ${suffix}`, statusTone: "warn" };
-  if (state === "warming" || (state === "half_open" && entry.admitted !== true)) return { statusText: `刚派单冷却中 · ${suffix}`, statusTone: "cool" };
+  if (state === "warming" || (state === "half_open" && entry.admitted !== true)) return { statusText: `警惕区冷却中 · ${suffix}`, statusTone: "cool" };
   if (entry.admitted === true) return { statusText: `可承接 · ${suffix}`, statusTone: "ok" };
   const reason = typeof entry.reason === "string" ? entry.reason : "";
   if (reason.startsWith("内存留底线")) {

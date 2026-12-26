@@ -11,9 +11,9 @@ import {
   type HostTelemetrySignal,
 } from "./capacity-signal.ts";
 import { sanitizeErrorText } from "./sanitize.ts";
-import { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_MEMORY_BUFFER_MB } from "../shared/scheduler-policy.ts";
+import { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_CPU_CORES_BUFFER, TASK_MEMORY_BUFFER_MB } from "../shared/scheduler-policy.ts";
 
-export { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_MEMORY_BUFFER_MB };
+export { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_CPU_CORES_BUFFER, TASK_MEMORY_BUFFER_MB };
 
 /**
  * R123 layer 2 — controller-side deterministic elastic scheduling engine (r3).
@@ -293,8 +293,24 @@ export interface ElasticHostEvaluation {
   pendingBufferMB?: number;
   /** Memory buffer reserved for the pending task hint of this evaluation. */
   pendingTaskBufferMB?: number;
-  /** baseReserveMB + runningBufferMB + pendingBufferMB + pendingTaskBufferMB. */
+  /** baseReserveMB + virtualMemMB (weighted running + active reservations + pending task). */
   requiredMemMB?: number;
+  /** R178 Part 3: 5s realtime short-window ratio used only for projectedCpuPeak (falls back to cpuAvg60s). */
+  cpuShortRatio?: number;
+  /** R178 Part 3: weighted observed startup memory (linear decay 100%→0% across HOST_WARMUP_MS). */
+  virtualMemMB?: number;
+  /** R178 Part 3: weighted virtual CPU cores from observed sessions + active reservations + pending task. */
+  virtualCores?: number;
+  /** R178 Part 3: availMemMB - virtualMemMB. */
+  projectedMemAvailMB?: number;
+  /** R178 Part 3: clamp01(cpuAvg60s + virtualCores/cpuCores) — hard admission uses this projection. */
+  projectedCpu60s?: number;
+  /** R178 Part 3: max(cpuAvg60s, cpuShortRatio) + virtualCores/cpuCores — alert slowdown ONLY, never hard stop. */
+  projectedCpuPeak?: number;
+  /** R178 Part 3: projected CPU peak at/above alertCpuThreshold OR projected memory at/below base+alert buffer. */
+  inAlertZone?: boolean;
+  /** R178 Part 3: inAlertZone || feedback half_open (degraded keeps its own pacing guard). */
+  needCooldown?: boolean;
   netFreeCores?: number;
   netFreeMemGB?: number;
   score?: number;
@@ -424,17 +440,21 @@ function isActiveSessionStatus(value: unknown): boolean {
   return status === "running" || status === "initializing";
 }
 
+/** R178 Part 3 — one measured weight for both memory (MB) and CPU cores. */
+export interface RunningVirtualBuffers {
+  memMB: number;
+  cpuCores: number;
+}
+
 /**
- * R178 — startup buffer only, never a second charge for mature steady sessions.
+ * R178 Part 3 — continuous linear warmup ledger for observed active sessions.
  *
- * A session that has already served HOST_WARMUP_MS is steady state: its real RSS is already
- * reflected in the target's OS availMemMB, so charging a synthetic buffer again would double-count
- * it. Only active sessions still inside their warmup window reserve TASK_MEMORY_BUFFER_MB[weight].
- * Maturity is proven by (in order): the explicit observation-memory pacing progress
- * (pacingServedMs + monotonic/wall delta, or the legacy firstObservedAt anchor), or a clamped
- * createdAt/updatedAt timestamp from the session itself. Static legacy inputs without any
- * observation timestamp (`running: ["heavy"]`, unlabeled/short-list remainders, temporal-less
- * mocks) cannot prove maturity and keep the conservative full startup buffer.
+ * weight = clamp01(1 - servedMs / HOST_WARMUP_MS): freshly landed 0s=1.0, 10s=0.5, >=20s=0.0.
+ * The SAME weight charges both TASK_MEMORY_BUFFER_MB and TASK_CPU_CORES_BUFFER. Mature steady
+ * sessions cost zero; active local reservations and the pending task are charged at w=1.0 by the
+ * caller. Maturity/served progress is proven in order by observation-memory pacingServedMs +
+ * monotonic/wall delta, legacy firstObservedAt anchor, or clamped target createdAt/updatedAt.
+ * Static legacy inputs without any temporal proof remain conservatively at full weight 1.0.
  */
 function remainingEntryWarmupMs(
   entry: ObservedSessionMemoryEntry,
@@ -483,15 +503,15 @@ function remainingTimestampWarmupMs(
  * Mature steady sessions contribute 0. Unlisted/unlabelled/short-list remainders count as heavy;
  * static inputs without observation timestamps remain conservative (compatibility contract).
  */
-export function computeRunningBufferMB(
+export function computeRunningVirtualBuffers(
   host: RunningBufferHostInput,
   context?: RunningBufferContext | number | null,
-): number {
+): RunningVirtualBuffers {
   const runningCount =
     typeof host.runningCount === "number" && Number.isFinite(host.runningCount) && host.runningCount > 0
       ? Math.floor(host.runningCount)
       : 0;
-  if (runningCount === 0) return 0;
+  if (runningCount === 0) return { memMB: 0, cpuCores: 0 };
   const ctx: RunningBufferContext = typeof context === "number" ? { now: context } : (context ?? {});
   const now =
     typeof ctx.now === "number"
@@ -521,7 +541,8 @@ export function computeRunningBufferMB(
     ctx.memoryEntries ?? host.memoryEntries ?? undefined;
   const fullMemory = ctx.observationMemory ?? host.observationMemory ?? null;
 
-  let buffer = 0;
+  let memMB = 0;
+  let cpuCores = 0;
   for (let index = 0; index < runningCount; index += 1) {
     const rawTask = index < tasks.length ? tasks[index] : undefined;
     const taskId =
@@ -559,7 +580,8 @@ export function computeRunningBufferMB(
     const status = descriptor && typeof descriptor.status === "string" ? descriptor.status.trim().toLowerCase() : "";
     if (status.length > 0 && status !== "running" && status !== "initializing" && status !== "idle") {
       // Unknown/non-active status cannot prove steady state: keep the conservative startup buffer.
-      buffer += TASK_MEMORY_BUFFER_MB[weight];
+      memMB += TASK_MEMORY_BUFFER_MB[weight];
+      cpuCores += TASK_CPU_CORES_BUFFER[weight];
       continue;
     }
 
@@ -581,9 +603,29 @@ export function computeRunningBufferMB(
     } else {
       remainingMs = remainingTimestampWarmupMs(descriptor, now, undefined);
     }
-    if (remainingMs > 0) buffer += TASK_MEMORY_BUFFER_MB[weight];
+    const progressWeight = clamp01(remainingMs / HOST_WARMUP_MS);
+    if (progressWeight > 0) {
+      memMB += TASK_MEMORY_BUFFER_MB[weight] * progressWeight;
+      cpuCores += TASK_CPU_CORES_BUFFER[weight] * progressWeight;
+    }
   }
-  return buffer;
+  return { memMB, cpuCores };
+}
+
+/** Weighted virtual memory (MB) of active observed sessions inside the linear warmup window. */
+export function computeRunningBufferMB(
+  host: RunningBufferHostInput,
+  context?: RunningBufferContext | number | null,
+): number {
+  return computeRunningVirtualBuffers(host, context).memMB;
+}
+
+/** Weighted virtual CPU cores of active observed sessions inside the linear warmup window. */
+export function computeRunningBufferCores(
+  host: RunningBufferHostInput,
+  context?: RunningBufferContext | number | null,
+): number {
+  return computeRunningVirtualBuffers(host, context).cpuCores;
 }
 
 /* -------------------------------------------------------------------------------------------- */
@@ -743,20 +785,24 @@ function isActivePacingStatus(status: string): boolean {
   return status === "running" || status === "initializing" || status === "idle";
 }
 
-/** Match an observed reservation to the first newly seen session id on its host. */
-function matchedNewSessionId(reservation: HostDispatchReservation, sessions: readonly ObservedSessionSummary[], now: number, entries: Record<string, ObservedSessionMemoryEntry>): string | null {
+/**
+ * R178 Part 3 — strict 1-to-1 matching core: the earliest claimed reservation gets the first
+ * eligible observed session id that is not already consumed by another reservation. One session
+ * can therefore retire at most one reservation; the remaining reservations stay fully charged.
+ */
+function matchedUnconsumedSessionId(
+  reservation: HostDispatchReservation,
+  sessions: readonly ObservedSessionSummary[],
+  now: number,
+  consumed: ReadonlySet<string>,
+): string | null {
   const known = Array.isArray(reservation.knownSessionIds) ? new Set(reservation.knownSessionIds) : null;
   const skew = OBSERVED_DISPATCH_CLOCK_SKEW_MS;
   for (const session of sessions) {
     if (!session || typeof session !== "object") continue;
     const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
     if (id === null) continue;
-    const existing = entries[id];
-    if (existing?.reservationId !== undefined) {
-      if (reservation.id !== undefined && existing.reservationId === reservation.id) continue;
-      if (reservation.id === undefined) continue;
-      continue; // already matched to another claim
-    }
+    if (consumed.has(id)) continue; // already matched to another claim or an earlier reservation
     if (known) {
       if (known.has(id)) continue;
       return id; // a previously unseen id appeared after the claim: observed regardless of target clock
@@ -937,21 +983,47 @@ export function advanceObservationMemory(
     epochMap[host.serverId] = { nextEpoch: hostNextEpoch, clearedFailureEpoch: hostClearedEpoch, initialized: true };
     next.hostEpochs = epochMap;
   }
-  // Reservation -> observed conversion: keep the reservation claimedAt as the pacing anchor.
+  // Reservation -> observed conversion: strict 1-to-1 in claimedAt order, keeping claimedAt as anchor.
   const reservationList = Array.isArray(reservations) ? reservations : [];
-  for (const reservation of reservationList) {
-    if (!reservation || typeof reservation !== "object") continue;
-    if (typeof reservation.serverId !== "string" || typeof reservation.claimedAt !== "number" || !Number.isFinite(reservation.claimedAt)) continue;
-    if (typeof reservation.expiresAt !== "number" || !Number.isFinite(reservation.expiresAt)) continue;
-    if (isReservationExpired(reservation, now, monotonicNow)) continue;
+  const orderedReservations = reservationList
+    .map((reservation, index) => ({ reservation, index }))
+    .filter(({ reservation }) =>
+      Boolean(reservation) &&
+      typeof reservation === "object" &&
+      typeof reservation.serverId === "string" &&
+      typeof reservation.claimedAt === "number" &&
+      Number.isFinite(reservation.claimedAt) &&
+      typeof reservation.expiresAt === "number" &&
+      Number.isFinite(reservation.expiresAt) &&
+      !isReservationExpired(reservation, now, monotonicNow),
+    )
+    .sort((left, right) => left.reservation.claimedAt - right.reservation.claimedAt || left.index - right.index);
+  const consumedByHost = new Map<string, Set<string>>();
+  for (const [serverId, entries] of Object.entries(next.hosts)) {
+    const consumed = new Set<string>();
+    for (const [sessionId, existingEntry] of Object.entries(entries)) {
+      if (existingEntry?.reservationId !== undefined) consumed.add(sessionId);
+    }
+    consumedByHost.set(serverId, consumed);
+  }
+  for (const { reservation } of orderedReservations) {
     const host = hostInputs.find((candidate) => candidate?.serverId === reservation.serverId);
     if (!host || !Array.isArray(host.sessions)) continue;
     const entries = next.hosts[reservation.serverId];
     if (!entries) continue;
-    const id = matchedNewSessionId(reservation, host.sessions, now, entries);
+    let consumed = consumedByHost.get(reservation.serverId);
+    if (!consumed) {
+      consumed = new Set<string>();
+      consumedByHost.set(reservation.serverId, consumed);
+    }
+    if (reservation.id !== undefined && Object.values(entries).some((existingEntry) => existingEntry?.reservationId === reservation.id)) {
+      continue; // this reservation already retired against its one observed session
+    }
+    const id = matchedUnconsumedSessionId(reservation, host.sessions, now, consumed);
     if (id === null) continue;
     const entry = entries[id];
     if (!entry) continue;
+    consumed.add(id);
     // The reservation's local claimedAt is authoritative for this newly observed session.
     entry.firstObservedAt = reservation.claimedAt;
     if (reservation.id !== undefined) entry.reservationId = reservation.id;
@@ -1443,19 +1515,7 @@ export function latestObservedDispatchAt(
 
 export function isReservationObservedByHost(reservation: HostDispatchReservation, host: Pick<ElasticHostInput, "serverId" | "sessions">, now: number): boolean {
   if (!Array.isArray(host.sessions) || host.sessions.length === 0) return false;
-  const skew = OBSERVED_DISPATCH_CLOCK_SKEW_MS;
-  const known = Array.isArray(reservation.knownSessionIds) ? new Set(reservation.knownSessionIds) : null;
-  for (const session of host.sessions) {
-    if (!session || typeof session !== "object") continue;
-    const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
-    if (known) {
-      if (id !== null && known.has(id)) continue;
-      if (id !== null) return true; // previously unseen id appeared after the claim => observed regardless of target clock
-    }
-    const clock = resolveObservedSessionClock(session, now, reservation.claimedAt);
-    if (clock.effectiveCreatedAt !== null && clock.effectiveCreatedAt >= reservation.claimedAt - skew) return true;
-  }
-  return false;
+  return matchedUnconsumedSessionId(reservation, host.sessions, now, new Set<string>()) !== null;
 }
 
 function isReservationExpired(reservation: HostDispatchReservation, now: number, monotonicNow?: number | null): boolean {
@@ -1482,21 +1542,49 @@ function reservationRemainingMsFor(reservation: HostDispatchReservation, now: nu
   return Math.min(HOST_RESERVATION_TTL_MS, Math.max(0, reservation.expiresAt - now));
 }
 
-/** Active local reservations for one host: not expired and not yet converted to an observed session. */
+/**
+ * R178 Part 3 — active local reservations for one host: not expired and not retired by strict
+ * 1-to-1 claimedAt-ordered reconciliation. Every real newly observed session consumes at most one
+ * reservation; all remaining reservations stay active with full weight w=1.0.
+ */
 export function getActiveHostReservations(
   reservations: readonly HostDispatchReservation[] | null | undefined,
   host: Pick<ElasticHostInput, "serverId" | "sessions">,
   now: number,
   monotonicNow?: number | null,
+  memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null,
 ): HostDispatchReservation[] {
   if (!Array.isArray(reservations) || !Number.isFinite(now)) return [];
+  const candidates = (Array.isArray(reservations) ? reservations : [])
+    .map((reservation, index) => ({ reservation, index }))
+    .filter(({ reservation }) =>
+      Boolean(reservation) &&
+      reservation.serverId === host.serverId &&
+      typeof reservation.claimedAt === "number" &&
+      Number.isFinite(reservation.claimedAt) &&
+      typeof reservation.expiresAt === "number" &&
+      Number.isFinite(reservation.expiresAt) &&
+      !isReservationExpired(reservation, now, monotonicNow),
+    )
+    .sort((left, right) => left.reservation.claimedAt - right.reservation.claimedAt || left.index - right.index);
+  const consumed = new Set<string>();
+  const assignedOwners = new Set<string>();
+  if (memoryEntries && typeof memoryEntries === "object") {
+    for (const [sessionId, entry] of Object.entries(memoryEntries)) {
+      if (typeof entry?.reservationId !== "string") continue;
+      consumed.add(sessionId);
+      assignedOwners.add(entry.reservationId);
+    }
+  }
   const active: HostDispatchReservation[] = [];
-  for (const reservation of reservations) {
-    if (!reservation || reservation.serverId !== host.serverId) continue;
-    if (typeof reservation.claimedAt !== "number" || !Number.isFinite(reservation.claimedAt)) continue;
-    if (typeof reservation.expiresAt !== "number" || !Number.isFinite(reservation.expiresAt)) continue;
-    if (isReservationExpired(reservation, now, monotonicNow)) continue; // TTL expired -> auto release
-    if (isReservationObservedByHost(reservation, host, now)) continue; // converted to observed state
+  const sessions = Array.isArray(host.sessions) ? host.sessions : [];
+  for (const { reservation } of candidates) {
+    if (reservation.id !== undefined && assignedOwners.has(reservation.id)) continue; // already retired 1-to-1
+    const matchedId = matchedUnconsumedSessionId(reservation, sessions, now, consumed);
+    if (matchedId !== null) {
+      consumed.add(matchedId);
+      continue;
+    }
     active.push(reservation);
   }
   return active;
@@ -1510,6 +1598,13 @@ export const activeHostReservations = getActiveHostReservations;
 
 function formatOneDecimal(value: number): string {
   return Number.isFinite(value) ? value.toFixed(1) : "0.0";
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
 }
 
 function roundScore(value: number): number {
@@ -1608,12 +1703,13 @@ function evaluateHost(
   const status: TelemetryStatus = signal === null ? "unavailable" : fresh ? "valid" : "stale";
   evaluation.telemetryStatus = status;
 
-  const runningBufferMB = computeRunningBufferMB(host, {
+  const runningVirtual = computeRunningVirtualBuffers(host, {
     now,
     serverId,
     memoryEntries: context.memoryEntries,
     ...(context.monotonicNow !== undefined ? { monotonicNow: context.monotonicNow } : {}),
   });
+  const runningBufferMB = runningVirtual.memMB;
   if (signal) {
     evaluation.cpuCores = signal.cpuCores;
     evaluation.cpuAvg60s = signal.cpuAvg60s;
@@ -1637,10 +1733,18 @@ function evaluateHost(
     return notAdmitted(evaluation, "backing_off", `退避中(${feedback.reason ?? "上次异常"},剩${remainingSec}s)`);
   }
 
-  // Local reservations: pending memory buffers and a local 20s pacing timestamp.
-  const activeReservations = getActiveHostReservations(context.reservations, host, now, context.monotonicNow);
-  const pendingReservationBufferMB = activeReservations.reduce((sum, reservation) => sum + TASK_MEMORY_BUFFER_MB[normalizeTaskWeight(reservation.taskWeight)], 0);
+  // R178 Part 3 — the ONE virtual ledger. Unretired active reservations and the current pending
+  // task stay at full weight w=1.0; observed active sessions decay linearly from 1→0 over warmup.
+  const activeReservations = getActiveHostReservations(context.reservations, host, now, context.monotonicNow, context.memoryEntries);
+  let pendingReservationBufferMB = 0;
+  let pendingReservationCores = 0;
+  for (const reservation of activeReservations) {
+    const reservationWeight = normalizeTaskWeight(reservation.taskWeight);
+    pendingReservationBufferMB += TASK_MEMORY_BUFFER_MB[reservationWeight];
+    pendingReservationCores += TASK_CPU_CORES_BUFFER[reservationWeight];
+  }
   const pendingTaskBufferMB = TASK_MEMORY_BUFFER_MB[context.taskWeight];
+  const pendingTaskCores = TASK_CPU_CORES_BUFFER[context.taskWeight];
   evaluation.pendingBufferMB = pendingReservationBufferMB;
   evaluation.pendingTaskBufferMB = pendingTaskBufferMB;
   const observedRemainingMs = latestObservedDispatchRemainingMs(sessions, now, context.memoryEntries, context.monotonicNow);
@@ -1650,15 +1754,10 @@ function evaluateHost(
     if (rem > reservationRemainingMs) reservationRemainingMs = rem;
   }
   const pacingRemainingMs = Math.max(observedRemainingMs, reservationRemainingMs);
+  const warmupCooldownReason = (remainingMs: number) => `警惕区冷却中(剩${Math.max(1, Math.ceil(remainingMs / 1000))}s)`;
 
   const memoryFallback = signal !== null && signal.memoryBasis === "fallback-os-freemem";
-  const cpuLabel = signal ? Math.round(signal.cpuAvg60s * 100) : 0;
-
-  // Fresh native signals in cruise/full are rejected by the target's own autonomous verdict.
-  if (signal && status === "valid" && !memoryFallback) {
-    if (signal.state === "cruise") return notAdmitted(evaluation, "cruise", `巡航中(CPU ${cpuLabel}%)`);
-    if (signal.state === "full") return notAdmitted(evaluation, "full", `饱和中(CPU ${cpuLabel}%)`);
-  }
+  const degradedCpuLabel = signal ? Math.round(signal.cpuAvg60s * 100) : 0;
 
   // Feed-forward conservative degradation: missing, stale (including future/rollback/non-finite
   // clock) or os.freemem fallback memory may admit at most one task on a zero-running host.
@@ -1667,11 +1766,11 @@ function evaluateHost(
       const reason = memoryFallback ? "内存口径降级(不可承接)" : status === "stale" ? "指标过时(不可承接)" : "指标未就绪(不可承接)";
       return notAdmitted(evaluation, "degraded", reason);
     }
-    if (signal && memoryFallback && signal.state === "cruise") return notAdmitted(evaluation, "cruise", `巡航中(CPU ${cpuLabel}%)`);
-    if (signal && memoryFallback && signal.state === "full") return notAdmitted(evaluation, "full", `饱和中(CPU ${cpuLabel}%)`);
+    if (signal && memoryFallback && signal.state === "cruise") return notAdmitted(evaluation, "cruise", `巡航中(CPU ${degradedCpuLabel}%)`);
+    if (signal && memoryFallback && signal.state === "full") return notAdmitted(evaluation, "full", `饱和中(CPU ${degradedCpuLabel}%)`);
     const prefix = memoryFallback ? "内存回退降级" : status === "stale" ? "指标过时降级" : "未装采集降级";
     if (runningCount !== 0) return notAdmitted(evaluation, "degraded", `${prefix}(${runningCount}在跑暂缓)`);
-    if (pacingRemainingMs > 0) return notAdmitted(evaluation, "warming", `观察中(剩${Math.max(1, Math.ceil(pacingRemainingMs / 1000))}s)`);
+    if (pacingRemainingMs > 0) return notAdmitted(evaluation, "warming", warmupCooldownReason(pacingRemainingMs));
     evaluation.elasticState = "degraded";
     evaluation.admitted = true;
     evaluation.eligible = true;
@@ -1681,28 +1780,68 @@ function evaluateHost(
     return evaluation;
   }
 
-  // signal.state === "open" and fresh native signal from here on.
+  // R178 Part 3 — signal.state is open (or a legacy external cruise/full signal). evaluateHost is
+  // now the SINGLE judge: one projection drives hard admission, the alert cooldown gate and score.
+  const profile = getHostRoleProfile(signal.role);
   const baseReserveMB = signal.baseReserveMB;
-  const requiredMemMB = baseReserveMB + runningBufferMB + pendingReservationBufferMB + pendingTaskBufferMB;
+  const cpuAvg60s = signal.cpuAvg60s;
+  const cpuLabel = Math.round(cpuAvg60s * 100);
+  const cpuShortRatio = typeof signal.cpuShortRatio === "number" && Number.isFinite(signal.cpuShortRatio) ? signal.cpuShortRatio : cpuAvg60s;
+  const virtualMemMB = runningVirtual.memMB + pendingReservationBufferMB + pendingTaskBufferMB;
+  const virtualCores = runningVirtual.cpuCores + pendingReservationCores + pendingTaskCores;
+  const projectedMemAvailMB = signal.availMemMB - virtualMemMB;
+  const projectedCpu60s = clamp01(cpuAvg60s + virtualCores / signal.cpuCores);
+  const projectedCpuPeak = Math.max(cpuAvg60s, cpuShortRatio) + virtualCores / signal.cpuCores;
+  const inAlertZone = projectedCpuPeak >= profile.alertCpuThreshold || projectedMemAvailMB <= baseReserveMB + profile.alertMemBufferMB;
+  const needCooldown = inAlertZone || feedback.phase === "half_open";
+  evaluation.cpuShortRatio = cpuShortRatio;
+  evaluation.virtualMemMB = virtualMemMB;
+  evaluation.virtualCores = virtualCores;
+  evaluation.projectedMemAvailMB = projectedMemAvailMB;
+  evaluation.projectedCpu60s = projectedCpu60s;
+  evaluation.projectedCpuPeak = projectedCpuPeak;
+  evaluation.inAlertZone = inAlertZone;
+  evaluation.needCooldown = needCooldown;
+  const requiredMemMB = baseReserveMB + virtualMemMB;
   evaluation.requiredMemMB = requiredMemMB;
-  if (!(signal.availMemMB > requiredMemMB)) {
+  const netFreeCores = Math.max(0, signal.cpuCores * (1 - projectedCpu60s));
+  const netFreeMemGB = Math.max(0, (projectedMemAvailMB - baseReserveMB) / 1024);
+  const score = roundScore(netFreeCores + netFreeMemGB);
+  evaluation.netFreeCores = netFreeCores;
+  evaluation.netFreeMemGB = netFreeMemGB;
+  evaluation.score = score;
+
+  // Hard admission: only real sustained 60s CPU/stop mark or a legacy external verdict can be full.
+  // projectedCpuPeak (which includes the 5s burst) is deliberately NEVER used for hard stop.
+  if (signal.state === "full" || cpuAvg60s >= profile.stopThreshold) {
+    return notAdmitted(evaluation, "full", `饱和中(CPU ${cpuLabel}%)`);
+  }
+  if (signal.state === "cruise" || projectedCpu60s >= profile.admitThreshold) {
+    return notAdmitted(evaluation, "cruise", `巡航中(CPU ${cpuLabel}%)`);
+  }
+  if (!(projectedMemAvailMB > baseReserveMB)) {
     return notAdmitted(
       evaluation,
       "full",
       `内存留底线(可用${formatOneDecimal(signal.availMemMB / 1024)}GB/需要${formatOneDecimal(requiredMemMB / 1024)}GB，含基础保留${formatOneDecimal(baseReserveMB / 1024)}GB)`,
     );
   }
-  const netFreeMemGB = Math.max(0, (signal.availMemMB - requiredMemMB) / 1024);
-  const score = roundScore(signal.netFreeCores + netFreeMemGB);
-  evaluation.netFreeMemGB = netFreeMemGB;
-  evaluation.score = score;
 
-  // An observed half-open probe session that is not yet running/idle occupies the single probe
-  // slot: report half_open (not generic warming) until it stabilizes or fails.
-  if (feedback.phase === "half_open" && feedback.probeInFlight) {
+  // Half-open probing is strictly single-flight: an observed in-flight probe or any unretired local
+  // probe reservation owns the one slot; abundant-zone zero-second admission can never bypass it.
+  if (feedback.phase === "half_open" && (feedback.probeInFlight || activeReservations.some((reservation) => reservation.probe === true))) {
     return notAdmitted(evaluation, "half_open", "半开试探中(等待反馈)", 1);
   }
-  if (pacingRemainingMs > 0) return notAdmitted(evaluation, "warming", `观察中(剩${Math.max(1, Math.ceil(pacingRemainingMs / 1000))}s)`);
+
+  // R178 Part 3 — the ONE cooldown sentence: only needCooldown AND remaining pacing can warm.
+  // Entering the alert zone arms a dynamic cooldown horizon (HOST_WARMUP_MS); it is re-evaluated
+  // from scratch every tick, so a 5s burst that falls back below the alert band releases at once.
+  // In the abundant zone (!needCooldown) residual pacing is ignored: zero-second direct admission.
+  const alertCooldownRemainingMs = inAlertZone ? HOST_WARMUP_MS : 0;
+  const effectiveCooldownRemainingMs = Math.max(pacingRemainingMs, alertCooldownRemainingMs);
+  if (needCooldown && effectiveCooldownRemainingMs > 0) {
+    return notAdmitted(evaluation, "warming", warmupCooldownReason(effectiveCooldownRemainingMs));
+  }
 
   if (feedback.phase === "half_open") {
     evaluation.elasticState = "half_open";
@@ -1712,7 +1851,7 @@ function evaluateHost(
     evaluation.capacityAdmitted = true;
     evaluation.rankClass = 1;
     evaluation.halfOpenProbe = true;
-    evaluation.reason = `半开试探(净余${formatOneDecimal(signal.netFreeCores)}核/${formatOneDecimal(netFreeMemGB)}GB)`;
+    evaluation.reason = `半开试探(净余${formatOneDecimal(netFreeCores)}核/${formatOneDecimal(netFreeMemGB)}GB)`;
     return evaluation;
   }
 
@@ -1721,7 +1860,7 @@ function evaluateHost(
   evaluation.eligible = true;
   evaluation.capacityAdmitted = true;
   evaluation.rankClass = 0;
-  evaluation.reason = `可承接(净余${formatOneDecimal(signal.netFreeCores)}核/${formatOneDecimal(netFreeMemGB)}GB)`;
+  evaluation.reason = `可承接(净余${formatOneDecimal(netFreeCores)}核/${formatOneDecimal(netFreeMemGB)}GB)`;
   return evaluation;
 }
 

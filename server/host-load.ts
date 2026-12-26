@@ -18,8 +18,9 @@ import {
   formatElasticScheduleLine,
   getActiveHostReservations,
   inferTaskWeightFromLabels,
-  isReservationObservedByHost,
   HOST_RESERVATION_TTL_MS,
+  TASK_CPU_CORES_BUFFER,
+  TASK_MEMORY_BUFFER_MB,
   type ElasticHostInput,
   type ElasticHostEvaluation,
   type ElasticScheduleResult,
@@ -93,6 +94,15 @@ export interface HostLoadEntry {
   pendingBufferMB?: number;
   pendingTaskBufferMB?: number;
   requiredMemMB?: number;
+  /** R178 Part 3 projected virtual ledger, alert gate and short-window facts (pure engine output). */
+  cpuShortRatio?: number;
+  virtualMemMB?: number;
+  virtualCores?: number;
+  projectedMemAvailMB?: number;
+  projectedCpu60s?: number;
+  projectedCpuPeak?: number;
+  inAlertZone?: boolean;
+  needCooldown?: boolean;
   netFreeMemGB?: number;
   elasticScore?: number;
   admitted?: boolean;
@@ -396,9 +406,10 @@ export function hostFactsTelemetryIssue(facts: HostResourcesSnapshot): string | 
 }
 
 /**
- * R151: project the pure in-memory physical facts into the scheduler's validated capacity document.
- * CPU admission uses the 60s sliding mean from the same tick ring; missing CPU/warm-up yields null
- * (never a fabricated zero), and the caller keeps the host non-admissible.
+ * R151/R178 Part 3: project the pure in-memory physical facts into the scheduler's validated
+ * capacity document. This layer carries ONLY objective facts (60s mean, 5s short ratio, usage,
+ * role); it never pre-judges cruise/full. evaluateHost is the single judge. Missing CPU/warm-up
+ * yields null (never a fabricated zero), and the caller keeps the host non-admissible.
  */
 export function capacitySignalFromFacts(facts: HostResourcesSnapshot, serverId: string): HostTelemetrySignal | null {
   if (facts.cpuReady !== true) return null;
@@ -408,19 +419,19 @@ export function capacitySignalFromFacts(facts: HostResourcesSnapshot, serverId: 
   const avg = facts.cpuAvg60s;
   if (typeof avg !== "number" || !Number.isFinite(avg) || avg < 0 || avg > 1) return null;
   // R178: facts publish the local hostRole additively; legacy snapshots without it fall back to interactive.
-  const profile = getHostRoleProfile(facts.hostRole);
+  const role = getHostRoleProfile(facts.hostRole).role;
   const profileAvg = roundCpuAvg60s(avg);
-  let state: "open" | "cruise" | "full" | "paused" = "open";
-  if (facts.capacityState === "paused") state = "paused";
-  else if (profileAvg >= profile.stopThreshold) state = "full";
-  else if (profileAvg >= profile.admitThreshold) state = "cruise";
+  // R178 Part 3: no intermediate cruise/full thresholds. Only explicit DND is forwarded as paused;
+  // every other target is objectively open and evaluated solely by evaluateHost on the controller.
+  const state: "open" | "paused" = facts.capacityState === "paused" ? "paused" : "open";
   try {
     return buildHostTelemetrySignal({
       serverId,
       state,
-      role: profile.role,
+      role,
       cpuCores: facts.cpuCores,
       cpuAvg60s: profileAvg,
+      ...(typeof facts.cpuUsageRatio === "number" && Number.isFinite(facts.cpuUsageRatio) ? { cpuShortRatio: facts.cpuUsageRatio } : {}),
       availMemMB: facts.availMemMB,
       sampledAt: facts.sampledAt,
       ttlMs: FACTS_SIGNAL_TTL_MS,
@@ -947,6 +958,14 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     host.pendingBufferMB = evaluation.pendingBufferMB;
     host.pendingTaskBufferMB = evaluation.pendingTaskBufferMB;
     host.requiredMemMB = evaluation.requiredMemMB;
+    host.cpuShortRatio = evaluation.cpuShortRatio;
+    host.virtualMemMB = evaluation.virtualMemMB;
+    host.virtualCores = evaluation.virtualCores;
+    host.projectedMemAvailMB = evaluation.projectedMemAvailMB;
+    host.projectedCpu60s = evaluation.projectedCpu60s;
+    host.projectedCpuPeak = evaluation.projectedCpuPeak;
+    host.inAlertZone = evaluation.inAlertZone;
+    host.needCooldown = evaluation.needCooldown;
     host.netFreeMemGB = evaluation.netFreeMemGB;
     host.elasticScore = evaluation.score;
     host.admitted = evaluation.admitted;
@@ -1050,17 +1069,23 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
     const hasMono = typeof monoMs === "number" && Number.isFinite(monoMs);
     const inputsById = new Map((lastRaw ? toElasticHostInputs(lastRaw) : []).map((input) => [input.serverId, input]));
     const active: HostDispatchReservation[] = [];
+    const observedHosts = new Set<string>();
+    // R178 Part 3: strict 1-to-1 claimedAt-ordered retirement uses the same pure reconciler and
+    // observation memory as evaluateHost. Remaining reservations stay fully charged at w=1.0.
+    for (const [serverId, input] of inputsById) {
+      observedHosts.add(serverId);
+      active.push(...getActiveHostReservations(reservations, input, at, monoMs, observationMemory.hosts[serverId] ?? null));
+    }
     for (const reservation of reservations) {
+      if (observedHosts.has(reservation.serverId)) continue;
       const expired =
         hasMono && typeof reservation.expiresMonotonicAt === "number" && Number.isFinite(reservation.expiresMonotonicAt)
           ? monoMs >= reservation.expiresMonotonicAt
           : at >= reservation.expiresAt;
       if (expired) continue;
-      const host = inputsById.get(reservation.serverId);
-      if (host && isReservationObservedByHost(reservation, host, at)) continue;
       active.push(reservation);
     }
-    return active;
+    return active.sort((left, right) => left.claimedAt - right.claimedAt);
   };
 
   const ensureKey = (key: string) => {
@@ -1275,14 +1300,22 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         knownSessionIds: Array.isArray(input.sessions) ? input.sessions.map((session) => session.id).filter((value): value is string => typeof value === "string" && value.length > 0) : [],
       };
       reservations = [...activeBefore, reservation];
+      const claimMemoryMB = TASK_MEMORY_BUFFER_MB[weight];
+      const claimCores = TASK_CPU_CORES_BUFFER[weight];
+      const claimWindowSeconds = reservationTtlMs / 1000;
+      // R178 Part 3: success copy reports the real ledger verdict — a half-open single-probe lock,
+      // an alert-zone cooldown entry, or a zero-second abundant-zone virtual charge.
+      const claimReason = probe
+        ? `已预约半开试探(单路试探锁，已记虚拟账本：内存+${claimMemoryMB}MB/CPU+${claimCores}核，${claimWindowSeconds}s内核销衰减或到期)`
+        : check.needCooldown || check.inAlertZone === true
+          ? `已预约(投影进入警惕区冷却，已记虚拟扣账：内存+${claimMemoryMB}MB/CPU+${claimCores}核，${claimWindowSeconds}s内核销衰减或到期)`
+          : `已预约(充裕区0秒放行，已记虚拟扣账：内存+${claimMemoryMB}MB/CPU+${claimCores}核，${claimWindowSeconds}s内核销按热身线性衰减或到期)`;
       return {
         granted: true,
         serverId: input.serverId,
         hostLabel: check.label,
         taskWeight: weight,
-        reason: probe
-          ? `已预约半开试探(${reservationTtlMs / 1000}s观察期)`
-          : `已预约(${reservationTtlMs / 1000}s观察期，已计入待派缓冲与节拍锁)`,
+        reason: claimReason,
         elasticState: check.elasticState,
         claim: {
           id,
