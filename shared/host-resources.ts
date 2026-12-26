@@ -44,6 +44,11 @@ export const hostResourcesSnapshotSchema = z
     containerCapped: z.boolean(),
     capacityState: hostResourceCapacityStateSchema,
     /**
+     * R178: additive optional local role profile. Older snapshots omit it and the controller
+     * conservatively falls back to the interactive profile; new hosts publish their configured role.
+     */
+    hostRole: z.enum(["interactive", "worker"]).optional(),
+    /**
      * R151: live local running sessions (running + initializing) counted from the public
      * in-memory agents list only. Null when that read was unavailable; never a fabricated 0.
      */

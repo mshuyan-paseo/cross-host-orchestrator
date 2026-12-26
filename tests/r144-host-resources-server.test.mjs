@@ -130,7 +130,7 @@ test("R144 CPU: startup baseline yields a real short-window delta, debounces hig
   assert.equal(fresh.cpuReady, true);
   assert.equal(fresh.cpuPercent, 80);
   assert.equal(fresh.cpuUsedCores, 6.4);
-  assert.equal(fresh.capacityState, "full");
+  assert.equal(fresh.capacityState, "cruise", "80% is above the interactive 70% admit threshold and below the 82% stop threshold");
   service.dispose();
 });
 
@@ -291,12 +291,21 @@ test("R144 scheduling label: paused/controller/hysteresis labels are read-only a
   setNow(3_300);
   setSample(cpu(70, 1_130)); // next delta: 50 busy / 100 = 50%
   const workerBusy = await service.getSnapshot();
-  assert.equal(workerBusy.capacityState, "open", "worker role admits up to 65%");
+  assert.equal(workerBusy.capacityState, "open", "worker role admits below 80%");
   hint = { paused: false, role: "interactive", controller: false };
-  assert.equal((await service.getSnapshot()).capacityState, "cruise");
+  assert.equal((await service.getSnapshot()).capacityState, "open", "interactive role admits below 70%");
   setNow(4_400);
-  setSample(cpu(130, 1_170)); // next delta: 60 busy / 100 = 60%
-  assert.equal((await service.getSnapshot()).capacityState, "full");
+  setSample(cpu(145, 1_155)); // next delta: 75 busy / 100 = 75%
+  hint = { paused: false, role: "worker", controller: false };
+  assert.equal((await service.getSnapshot()).capacityState, "open", "75% still below the worker 80% admit threshold");
+  hint = { paused: false, role: "interactive", controller: false };
+  assert.equal((await service.getSnapshot()).capacityState, "cruise", "75% is inside the interactive 70%..82% cruise band");
+  setNow(5_500);
+  setSample(cpu(230, 1_170)); // next delta: 85 busy / 100 = 85%
+  hint = { paused: false, role: "worker", controller: false };
+  assert.equal((await service.getSnapshot()).capacityState, "cruise", "85% is inside the worker 80%..90% cruise band");
+  hint = { paused: false, role: "interactive", controller: false };
+  assert.equal((await service.getSnapshot()).capacityState, "full", "85% reaches the interactive 82% stop threshold");
   hint = null;
   assert.equal((await service.getSnapshot()).capacityState, "unknown");
   service.dispose();

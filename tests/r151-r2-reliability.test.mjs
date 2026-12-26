@@ -164,8 +164,8 @@ test("R151 r2 M-02: setPaused(true) while first group is in flight commits only 
   let releaseFirst = null;
   const h = await schedulerHarness({
     facts: {
-      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 10000, runningCount: 1 }),
-      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 10000, runningCount: 1 }),
+      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 3000, runningCount: 1 }),
+      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 3000, runningCount: 1 }),
     },
     inspections: { [A]: { status: "idle", title: "主控A" }, [B]: { status: "idle", title: "主控B" } },
     sendWake: async (input) => {
@@ -217,8 +217,8 @@ test("R151 r2 M-02 disk: only successfully sent group is removed while paused; r
   const h = await schedulerHarness({
     dataDir: dir,
     facts: {
-      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 10000, runningCount: 1 }),
-      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 10000, runningCount: 1 }),
+      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 3000, runningCount: 1 }),
+      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 3000, runningCount: 1 }),
     },
     inspections: { [A]: { status: "idle", title: "主控A" }, [B]: { status: "idle", title: "主控B" } },
     sendWake: async (input) => {
@@ -270,8 +270,8 @@ test("R151 r2 M-03 capacity: failed sendWake keeps the bell, logs a redacted bou
   let failFirst = true;
   const h = await schedulerHarness({
     facts: {
-      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 10000, runningCount: 1 }),
-      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 10000, runningCount: 1 }),
+      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 3000, runningCount: 1 }),
+      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 3000, runningCount: 1 }),
     },
     inspections: { [A]: { status: "idle", title: "主控A" } },
     sendWake: async (input) => {
@@ -322,8 +322,8 @@ test("R151 r2 M-03 timeout: failed terminal notice retains the overdue bell and 
   let failFirst = true;
   const h = await schedulerHarness({
     facts: {
-      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 7000, runningCount: 0 }),
-      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 7000, runningCount: 0 }),
+      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 3000, runningCount: 0 }),
+      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 3000, runningCount: 0 }),
     },
     inspections: { [A]: { status: "idle", title: "主控A" } },
     sendWake: async (input) => {
@@ -368,8 +368,8 @@ test("R151 r2 M-03 terminal owner: explicit archived/missing delivery error sile
   const attempts = [];
   const h = await schedulerHarness({
     facts: {
-      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 10000, runningCount: 1 }),
-      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 10000, runningCount: 1 }),
+      [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 3000, runningCount: 1 }),
+      [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 3000, runningCount: 1 }),
     },
     inspections: { [A]: { status: "idle", title: "主控A" } },
     sendWake: async (input) => {
@@ -404,8 +404,8 @@ test("R151 r2 M-04: restored persisted owner is silently cleaned immediately by 
     const first = await schedulerHarness({
       dataDir: dir,
       facts: {
-        [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 7000, runningCount: 0 }),
-        [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 7000, runningCount: 0 }),
+        [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 3000, runningCount: 0 }),
+        [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 3000, runningCount: 0 }),
       },
       sendWake: async () => ({ ok: true }),
     });
@@ -422,8 +422,8 @@ test("R151 r2 M-04: restored persisted owner is silently cleaned immediately by 
     const second = await schedulerHarness({
       dataDir: dir,
       facts: {
-        [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 7000, runningCount: 0 }),
-        [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 7000, runningCount: 0 }),
+        [COMPANY]: schedulerFacts(COMPANY, "公司-pc", { availMemMB: 3000, runningCount: 0 }),
+        [HOME]: schedulerFacts(HOME, "家-pc", { availMemMB: 3000, runningCount: 0 }),
       },
       inspections: { [A]: { status: "idle", title: "恢复后的主控A" } },
       sendWake: async (input) => { sends.push({ ...input }); return { ok: true }; },
@@ -690,7 +690,7 @@ test("R151 r2 M-01 real SDK: createHostFactsReader uses real DaemonClient.invoke
         paseo,
         signal: new AbortController().signal,
       };
-      daemon.remoteFacts = { ...remoteAvailable, availMemMB: 7000, usedMemMB: 58536, memUsageRatio: 58536 / 65536, memPercent: 89, runningCount: 1 };
+      daemon.remoteFacts = { ...remoteAvailable, availMemMB: 3000, usedMemMB: 58536, memUsageRatio: 58536 / 65536, memPercent: 89, runningCount: 1 };
       const armed = await tool.execute({ weight: "heavy", hostPolicy: { include: ["mock-remote"] }, waitKey: "WIRE-DOOR", waitLabel: "真 RPC 空位" }, ctx);
       assert.equal(armed.isError, undefined);
       assert.equal(armed.structuredContent?.doorbell?.action, "armed", `remote constrained host must arm doorbell: ${JSON.stringify(armed.structuredContent?.doorbell)}`);

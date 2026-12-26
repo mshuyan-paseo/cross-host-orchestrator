@@ -69,11 +69,12 @@ test("R123/R151 settings: hostRole/paused/preferredTargetHost keep safe defaults
   assert.ok(badDraft.errors?.general?.length > 0, "invalid role is reported as a draft error");
 });
 
-test("R123 prompt: list_host_load guidance stays concise within the existing character/byte budgets and names real hardware headroom, 45s pacing lock and reasons", () => {
+test("R123 prompt: list_host_load guidance stays concise within the existing character/byte budgets and names real hardware headroom, 20s pacing lock and reasons", () => {
   const mounted = ORCHESTRATOR_CORE_RULES;
   assert.ok(mounted.includes("list_host_load"));
   assert.match(mounted, /真实硬件余量/);
-  assert.match(mounted, /45s/);
+  assert.match(mounted, /20s/);
+  assert.doesNotMatch(mounted, /45s/);
   assert.match(mounted, /节拍锁/);
   assert.match(mounted, /推荐理由|理由/);
   // The R115 actionable guidance is still present verbatim as a prefix of the mounted rule.

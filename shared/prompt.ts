@@ -1,4 +1,8 @@
 import { DEFAULT_CROSS_HOST_SETTINGS, type CrossHostOrchestratorSettingsValues } from "./settings.ts";
+import { HOST_WARMUP_MS } from "./scheduler-policy.ts";
+
+/** R178: prompt copy reads the scheduler authority instead of duplicating the warmup/claim window. */
+const HOST_WARMUP_SECONDS = HOST_WARMUP_MS / 1000;
 
 /**
  * 两仓唯一共用的推理分级文字（派单 154-A / F-154A-01）。只描述任务复杂度→档位，以及声明了推理档位的
@@ -143,7 +147,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
    - 新任务新建会话；同一任务续做、返工、追问或后续，优先 \`send_agent_prompt\` 复用原会话保留上下文。
    - 复用前查派单记录并用 \`get_agent_status\` 确认原状态：可用且 \`idle\` 时直接派发。\`send_agent_prompt\` 的 \`activeTurnBehavior\` 参数决定运行中会话投递语义：agent 间调用默认即 \`steer\`——结果并入当前回合，默认不会直接中断；遇不支持 steer 的执行器（如 \`antigravity\`）时服务端自动降级为 \`queue\` 排队到本轮结束。仅在需强行中止对方时显式传 \`interrupt\`；需等对方本轮说完投递时显式传 \`queue\`。
    - 仅当原会话不可复用（已归档/删除、额度耗尽、网络持续失败、上下文接近上限、报错无法恢复、需要跨执行器切换、用户当次明确指定其他模型或按第四节第 3 条难题升级）时新建会话，并要求新会话先读交接说明从现场续做。
-   - 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；${listHostLoadRule}派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。${includeListHostLoadTool ? "该工具已整合纯内存物理事实（CPU短窗与60s均线）、真实硬件余量、45s并发占位/节拍锁与推荐理由；派单前用claim:true调用一次，不调用时观测推导仍在下次扫描生效；需要等主机空位时按第九节第5条使用一次性门铃。" : ""}
+   - 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；${listHostLoadRule}派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。${includeListHostLoadTool ? `该工具已整合纯内存物理事实（CPU短窗与60s均线）、真实硬件余量、${HOST_WARMUP_SECONDS}s并发占位/节拍锁与推荐理由；派单前用claim:true调用一次，不调用时观测推导仍在下次扫描生效；需要等主机空位时按第九节第5条使用一次性门铃。` : ""}
    - **远程会话管理**：\`create_agent\`、\`send_agent_prompt\`、\`get_agent_status\`（含待审批列表 \`pendingPermissions\`）、\`get_agent_activity\`、\`list_agents\`、\`list_workspaces\`、\`create_workspace\`、\`inspect_workspace\`、\`update_workspace\` 支持 \`serverId\`；\`cancel_agent\`、\`kill_agent\`、\`archive_agent\`、\`respond_to_permission\`、\`list_pending_permissions\`、\`update_agent\`、\`set_agent_mode\`、\`archive_workspace\` 只作用于主控所在的本机。${remoteArchiveLead}远程审批：0.22.4 公开 SDK 已提供 \`respondToPermission\`，但本插件未暴露远程审批工具，仍走 CLI 回退；单独中断与模式切换公开句柄未覆盖，改在目标主机执行 \`paseo stop <agentId>\`、\`paseo permit ls\` / \`paseo permit allow|deny <agentId> <reqId>\`、\`paseo agent mode <agentId> <mode>\`（切换运行模式，\`--list\` 可查该会话可用模式；例如通过可在该主机上执行命令的工具）。命令行归档回退：\`paseo archive <agentId>\`、\`paseo workspace archive <workspaceId>\`。上述 CLI 均须外部 \`--host <直连端点或配对 URL>\`（\`--host\` 不接受 serverId）或在目标主机上以足够权限前台同步执行，严禁后台延时脚本。
 
 4. **执行会话权限一律开到最大（硬性要求）**
@@ -221,7 +225,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
    - 若停在待审批状态（\`needs permission\`）：说明派单时权限没有开到最大（漏传 \`auto_accept\`、\`full-access\` 或 \`bypassPermissions\`）。先核查请求是否在授权范围内：本机会话用 \`respond_to_permission\` 处理；远程会话在目标主机用 \`paseo permit allow|deny <agentId> <reqId>\` 处理，无法执行命令时告知用户在界面上处理，或按正确配置重建会话从现场续做。两种情况都要修正后续派单配置；若请求涉及越权、高风险外部变更或超出范围，拒绝并请示用户；
    - 若已完成或报错：按第七、八节诊断或验收；收到子会话结果后按固定顺序处理：先看哪条需求能立即发版、实测、关闭并汇报，再补派空出来的主机，最后才继续大需求。交付后按第三节第 5 条归档本任务派出的全部执行会话与本任务新建且已清空的专属工作区。收到已关闭（closed）子会话完成通知后可直接 \`send_agent_prompt\` 续派恢复。
 4. 只处理自己派出的会话，不以“主机上无任何运行中会话”作为任务完成条件。
-${includeListHostLoadTool ? `5. **一次性空位门铃（唯一调度工具 \`list_host_load\`，无第二个调度工具）**：\`weight\`（light/normal/heavy，默认 heavy）、\`hostPolicy\`（include/exclude 按 serverId 或已登记 label）与 \`requireZeroDsh\` 是顶层统一过滤，同时作用于查询结果、\`claim:true\` 的 45s 并发占位/节拍锁和 \`waitKey\` 门铃绑定（claim 同带 waitKey 时仅清本主控同 key 旧铃）。匹配可承接主机为 0 时，带 \`waitKey\`（去首尾空白非空 ≤64 字符，可配 \`waitLabel\` ≤80 字符并脱敏）的同一次调用原子挂上/刷新一次性铃，每主控最多同时挂 4 个不同 waitKey（第 5 个返回结构化报错且不破坏旧铃）；有可承接主机时不挂铃并清同 key 旧铃；\`clearWaitKey\` 传指定 key 或 "*" 仅清本主控门铃。铃响后即焚：目标机会话结束/退出/归档边沿秒级触发，纯 CPU/内存自然回落需连续 2 拍；同拍同主控多个满足的铃合并为 1 条唤醒，1 个空位按 FIFO 只唤醒最前 1 个匹配主控，同 key 60s 冷却；仅在所属主控存活、未归档且 idle≥2s 时以 activeTurnBehavior:"queue" 投递（绝不打断）；满 60 分钟无空位时存活主控收到 1 次终态超时提示，已归档/消失静默清理；全局暂停不丢铃。**红线：严禁为了等自己派出的运行中子会话而传 waitKey**——子会话完成已有原生回调唤醒；仅当已有随时可派任务、且唯一瓶颈是目标主机当前无空位时才传 \`waitKey\`。` : ""}
+${includeListHostLoadTool ? `5. **一次性空位门铃（唯一调度工具 \`list_host_load\`，无第二个调度工具）**：\`weight\`（light/normal/heavy，默认 heavy）、\`hostPolicy\`（include/exclude 按 serverId 或已登记 label）与 \`requireZeroDsh\` 是顶层统一过滤，同时作用于查询结果、\`claim:true\` 的 ${HOST_WARMUP_SECONDS}s 并发占位/节拍锁和 \`waitKey\` 门铃绑定（claim 同带 waitKey 时仅清本主控同 key 旧铃）。匹配可承接主机为 0 时，带 \`waitKey\`（去首尾空白非空 ≤64 字符，可配 \`waitLabel\` ≤80 字符并脱敏）的同一次调用原子挂上/刷新一次性铃，每主控最多同时挂 4 个不同 waitKey（第 5 个返回结构化报错且不破坏旧铃）；有可承接主机时不挂铃并清同 key 旧铃；\`clearWaitKey\` 传指定 key 或 "*" 仅清本主控门铃。铃响后即焚：目标机会话结束/退出/归档边沿秒级触发，纯 CPU/内存自然回落需连续 2 拍；同拍同主控多个满足的铃合并为 1 条唤醒，1 个空位按 FIFO 只唤醒最前 1 个匹配主控，同 key 60s 冷却；仅在所属主控存活、未归档且 idle≥2s 时以 activeTurnBehavior:"queue" 投递（绝不打断）；满 60 分钟无空位时存活主控收到 1 次终态超时提示，已归档/消失静默清理；全局暂停不丢铃。**红线：严禁为了等自己派出的运行中子会话而传 waitKey**——子会话完成已有原生回调唤醒；仅当已有随时可派任务、且唯一瓶颈是目标主机当前无空位时才传 \`waitKey\`。` : ""}
 
 # 十、向用户汇报
 结论先行，直白精炼，不铺陈过程。每次聚焦三点：

@@ -8,7 +8,7 @@ import {
 } from "./target-host-client.ts";
 import { sanitizeErrorText } from "./sanitize.ts";
 import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
-import { buildHostTelemetrySignal, roundCpuAvg60s, type HostTelemetrySignal } from "./capacity-signal.ts";
+import { buildHostTelemetrySignal, getHostRoleProfile, roundCpuAvg60s, type HostTelemetrySignal } from "./capacity-signal.ts";
 import { createHostFactsReader, type HostFactsReader } from "./host-facts-client.ts";
 import {
   advanceObservationMemory,
@@ -190,7 +190,7 @@ export interface HostLoadServiceOptions {
   hostFactsReader?: Pick<HostFactsReader, "read">;
   /** Bounded per-host error backoff for the facts RPC (defaults to 5s/15s/30s/60s). */
   factsBackoffScheduleMs?: readonly number[];
-  /** R123 r2: local reservation TTL (defaults to 45s; tests may shorten). */
+  /** R123 r2: local reservation TTL (defaults to 20s = HOST_RESERVATION_TTL_MS; tests may shorten). */
   reservationTtlMs?: number;
 }
 
@@ -218,7 +218,7 @@ export interface HostLoadService {
   dispose(): void;
   /**
    * R123 r2 M-03: synchronous atomic claim. Re-evaluates the host with the latest observation
-   * plus all local reservations, then records a 45s pending reservation on success. Accepts a
+   * plus all local reservations, then records a 20s pending reservation on success. Accepts a
    * serverId (uses the latest scan facts) or a full ElasticHostInput. Never awaits inside.
    */
   tryClaimDispatch(host: string | ElasticHostInput | ElasticHostEvaluation, taskWeight?: TaskWeight): HostDispatchClaimResult;
@@ -407,17 +407,18 @@ export function capacitySignalFromFacts(facts: HostResourcesSnapshot, serverId: 
   // never masquerade the short-window cpuUsageRatio as the long-window admission signal.
   const avg = facts.cpuAvg60s;
   if (typeof avg !== "number" || !Number.isFinite(avg) || avg < 0 || avg > 1) return null;
-  // The pure facts layer does not publish a role; interactive keeps the documented 6GB reserve.
+  // R178: facts publish the local hostRole additively; legacy snapshots without it fall back to interactive.
+  const profile = getHostRoleProfile(facts.hostRole);
   const profileAvg = roundCpuAvg60s(avg);
   let state: "open" | "cruise" | "full" | "paused" = "open";
   if (facts.capacityState === "paused") state = "paused";
-  else if (profileAvg >= 0.6) state = "full";
-  else if (profileAvg >= 0.45) state = "cruise";
+  else if (profileAvg >= profile.stopThreshold) state = "full";
+  else if (profileAvg >= profile.admitThreshold) state = "cruise";
   try {
     return buildHostTelemetrySignal({
       serverId,
       state,
-      role: "interactive",
+      role: profile.role,
       cpuCores: facts.cpuCores,
       cpuAvg60s: profileAvg,
       availMemMB: facts.availMemMB,
@@ -1279,7 +1280,9 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         serverId: input.serverId,
         hostLabel: check.label,
         taskWeight: weight,
-        reason: probe ? "已预约半开试探(45s观察期)" : "已预约(45s观察期，已计入待派缓冲与节拍锁)",
+        reason: probe
+          ? `已预约半开试探(${reservationTtlMs / 1000}s观察期)`
+          : `已预约(${reservationTtlMs / 1000}s观察期，已计入待派缓冲与节拍锁)`,
         elasticState: check.elasticState,
         claim: {
           id,

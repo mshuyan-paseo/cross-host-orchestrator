@@ -4,6 +4,7 @@ import os from "node:os";
 import { join } from "node:path";
 import type { PaseoApiLike } from "./target-host-client.ts";
 import { sanitizeErrorText, describeError } from "./sanitize.ts";
+import { HOST_ROLE_PROFILES } from "./capacity-signal.ts";
 import {
   capReminderText,
   hostMatchesPolicy,
@@ -307,7 +308,14 @@ export function deriveOrchestratorHostStatus(entry: HostLoadEntry, options: { is
   if (entry.admitted === true) return { statusText: `可承接 · ${suffix}`, statusTone: "ok" };
   const reason = typeof entry.reason === "string" ? entry.reason : "";
   if (reason.startsWith("内存留底线")) {
-    const reserveGB = Math.max(1, Math.round((typeof entry.baseReserveMB === "number" && entry.baseReserveMB > 0 ? entry.baseReserveMB : 6144) / 1024));
+    const reserveGB = Math.max(
+      1,
+      Math.round(
+        (typeof entry.baseReserveMB === "number" && entry.baseReserveMB > 0
+          ? entry.baseReserveMB
+          : HOST_ROLE_PROFILES.interactive.baseReserveMB) / 1024,
+      ),
+    );
     return { statusText: `达内存安全线（留 ${reserveGB}G 保底）· ${suffix}`, statusTone: "busy" };
   }
   if (state === "cruise" || state === "full") return { statusText: `CPU 偏高 · ${suffix}`, statusTone: "warn" };

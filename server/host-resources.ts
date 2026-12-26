@@ -4,6 +4,7 @@ import os from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { HostResourcesSnapshot, HostResourceCapacityState } from "../shared/host-resources.ts";
+import { getHostRoleProfile } from "./capacity-signal.ts";
 
 /**
  * R144 — pure in-memory server resource collector.
@@ -772,10 +773,8 @@ export function deriveCapacityState(input: DeriveCapacityStateInput): HostResour
   if (scheduling.paused === true) return "paused";
   if (scheduling.controller === true) return "controller";
   if (!input.cpuReady) return "unknown";
-  const role = scheduling.role === "worker" ? "worker" : "interactive";
-  const admit = role === "worker" ? 0.65 : 0.45;
-  const stop = role === "worker" ? 0.8 : 0.6;
-  const reserveMB = role === "worker" ? 4096 : 6144;
+  const profile = getHostRoleProfile(scheduling.role);
+  const { admitThreshold: admit, stopThreshold: stop, baseReserveMB: reserveMB } = profile;
   const cpu = Number.isFinite(input.cpuUsageRatio) ? clamp01(input.cpuUsageRatio) : 1;
   const avail = Number.isFinite(input.availMemMB) ? input.availMemMB : 0;
   if (cpu >= stop || avail <= reserveMB) return "full";
@@ -937,6 +936,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       const memPercent = Math.min(100, Math.max(0, Math.round(memUsageRatio * 100)));
       const scheduling = options.getScheduling ? options.getScheduling() : {};
       const capacityState = deriveCapacityState({ scheduling, cpuReady, cpuUsageRatio: cpuUsageRatio ?? 0, availMemMB });
+      const hostRole = scheduling?.role === "worker" ? "worker" : "interactive";
       const serverId = await resolveServerId(paseo);
       const snapshot: HostResourcesSnapshot = {
         serverId: serverId.slice(0, 200),
@@ -955,6 +955,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
         memPercent,
         containerCapped: Boolean(memory.containerCapped || quota.capped),
         capacityState,
+        hostRole,
         runningCount: localRunning.runningCount,
         dshRunningCount: localRunning.dshRunningCount,
         sampledAt: Number.isFinite(sampledAt) && sampledAt >= 0 ? sampledAt : Date.now(),

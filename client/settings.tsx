@@ -19,6 +19,7 @@ import {
   validateCrossHostSettingsDraft,
 } from "../shared/settings.ts";
 import { buildCrossHostPrompt, renderHostEnvironmentBlock } from "../shared/prompt.ts";
+import { formatHostRoleOptionLabel, HOST_ROLE_PROFILES, type HostRole } from "../shared/scheduler-policy.ts";
 import {
   MOBILE_RESOURCE_BAR_STYLE_OPTIONS,
   setMobileResourceBarStyle,
@@ -27,6 +28,12 @@ import {
 
 type TargetHost = CrossHostOrchestratorSettingsValues["targetHosts"][number];
 type PathMapping = CrossHostOrchestratorSettingsValues["pathMappings"][number];
+
+/** R178: settings copy is rendered from the single HOST_ROLE_PROFILES authority, never local numbers. */
+const HOST_ROLE_OPTIONS: ReadonlyArray<{ label: string; value: HostRole }> = (["interactive", "worker"] as const).map((role) => ({
+  label: formatHostRoleOptionLabel(role, HOST_ROLE_PROFILES[role]),
+  value: role,
+}));
 
 interface HostRow extends TargetHost {
   key: number;
@@ -452,10 +459,7 @@ export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
         <SettingsSelect
           label="本机角色画像"
           value={hostRole}
-          options={[
-            { label: "日常办公机 interactive（CPU 准入 45%，停派 60%，保留 6144 MB）", value: "interactive" },
-            { label: "后台算力机 worker（CPU 准入 65%，停派 80%，保留 4096 MB）", value: "worker" },
-          ]}
+          options={HOST_ROLE_OPTIONS.map((option) => ({ ...option }))}
           onValueChange={(value) => setHostRole(value as CrossHostOrchestratorSettingsValues["hostRole"])}
           disabled={settings.saving}
         />

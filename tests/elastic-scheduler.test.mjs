@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   buildHostTelemetrySignal,
   createCpuRollingAverager,
+  HOST_ROLE_PROFILES,
 } from "../server/capacity-signal.ts";
 import {
   classifyObservedErrorReason,
@@ -125,45 +126,47 @@ test("R123 scheduler: hard gate 1/2/3 - health, paused/cruise/full, missing/stal
   }
 });
 
-test("R123/R151 scheduler: dynamic light/normal/heavy memory floor (light=512MB, normal=1024MB, heavy=2048MB, unlabeled=heavy) with strict > comparison", () => {
+test("R123/R151 scheduler: dynamic light/normal/heavy memory floor (light=256MB, normal=512MB, heavy=1024MB, unlabeled=heavy) with strict > comparison", () => {
   const now = T0 + 1000;
-  assert.deepEqual(TASK_MEMORY_BUFFER_MB, { light: 512, normal: 1024, heavy: 2048 });
+  assert.deepEqual(TASK_MEMORY_BUFFER_MB, { light: 256, normal: 512, heavy: 1024 });
   assert.equal(inferTaskWeightFromLabels({}), "heavy");
   assert.equal(inferTaskWeightFromLabels({ "cross-host-orchestrator.task-weight": "light" }), "light");
   assert.equal(inferTaskWeightFromLabels({ "cross-host-orchestrator.task-weight": "normal" }), "normal");
-  assert.equal(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "normal" }] }), 1024);
-  assert.equal(computeRunningBufferMB({ runningCount: 2, running: [{ weight: "light" }, { weight: "heavy" }] }), 2560);
-  assert.equal(computeRunningBufferMB({ runningCount: 3, running: [{ weight: "light" }] }), 512 + 2048 + 2048, "short list remainder counts as heavy");
+  assert.equal(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "normal" }] }), 512);
+  assert.equal(computeRunningBufferMB({ runningCount: 2, running: [{ weight: "light" }, { weight: "heavy" }] }), 1280);
+  assert.equal(computeRunningBufferMB({ runningCount: 3, running: [{ weight: "light" }] }), 256 + 1024 + 1024, "short list remainder counts as heavy");
   assert.equal(computeRunningBufferMB({ runningCount: 0, running: [{ weight: "heavy" }] }), 0);
 
-  const base = 6144;
-  const running = [{ weight: "light" }, { weight: "heavy" }]; // buffer 2560
-  const pendingHeavy = 2048;
-  const exactRequired = base + 2560 + pendingHeavy;
-  const equal = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: exactRequired } })], taskWeight: "heavy" }).hosts[0];
-  assert.equal(equal.requiredMemMB, exactRequired);
-  assert.equal(equal.runningBufferMB, 2560);
-  assert.equal(equal.pendingTaskBufferMB, 2048);
+  // Static legacy running inputs without observation timestamps stay on the conservative startup path.
+  const base = HOST_ROLE_PROFILES.interactive.baseReserveMB;
+  assert.equal(base, 3072);
+  const running = [{ weight: "light" }, { weight: "heavy" }]; // startup buffer 256 + 1024 = 1280
+  const pendingHeavy = 1024;
+  const exact = base + 1280 + pendingHeavy;
+  const equal = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: exact } })], taskWeight: "heavy" }).hosts[0];
+  assert.equal(equal.requiredMemMB, exact);
+  assert.equal(equal.runningBufferMB, 1280);
+  assert.equal(equal.pendingTaskBufferMB, 1024);
   assert.equal(equal.admitted, false, "strict > rejects equality");
-  assert.equal(equal.reason, "内存留底线(可用10.5GB/需要10.5GB，含基础保留6.0GB)");
+  assert.equal(equal.reason, "内存留底线(可用5.3GB/需要5.3GB，含基础保留3.0GB)");
   assert.equal(equal.elasticState, "full");
-  const above = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: exactRequired + 1 } })], taskWeight: "heavy" }).hosts[0];
+  const above = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: exact + 1 } })], taskWeight: "heavy" }).hosts[0];
   assert.equal(above.admitted, true);
-  assert.equal(above.requiredMemMB, exactRequired);
+  assert.equal(above.requiredMemMB, exact);
   assert.ok(Math.abs(above.netFreeMemGB - 1 / 1024) < 1e-9);
-  // A light pending task needs 512MB rather than 2048MB, so the same boundary opens earlier.
-  const lightAtOldExact = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: base + 2560 + 512 } })], taskWeight: "light" }).hosts[0];
-  assert.equal(lightAtOldExact.pendingTaskBufferMB, 512);
+  // A light pending task needs 256MB rather than 1024MB, so the same boundary opens earlier.
+  const lightAtOldExact = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: base + 1280 + 256 } })], taskWeight: "light" }).hosts[0];
+  assert.equal(lightAtOldExact.pendingTaskBufferMB, 256);
   assert.equal(lightAtOldExact.admitted, false, "light at exact equality still rejected");
-  const lightAbove = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: base + 2560 + 512 + 1 } })], taskWeight: "light" }).hosts[0];
+  const lightAbove = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: base + 1280 + 256 + 1 } })], taskWeight: "light" }).hosts[0];
   assert.equal(lightAbove.admitted, true);
   // role-specific base reserve is used from the signed signal.
-  const worker = evaluateElasticSchedule({ now, hosts: [host("worker", { signal: { role: "worker", sampledAt: now, availMemMB: 4096 + 2048 + 10 } })], taskWeight: "heavy" }).hosts[0];
-  assert.equal(worker.baseReserveMB, 4096);
+  const worker = evaluateElasticSchedule({ now, hosts: [host("worker", { signal: { role: "worker", sampledAt: now, availMemMB: 2048 + 1024 + 10 } })], taskWeight: "heavy" }).hosts[0];
+  assert.equal(worker.baseReserveMB, 2048);
   assert.equal(worker.admitted, true);
 });
 
-test("R123 scheduler: 45s single-host startup pacing lock marks warming with ceil remaining seconds and only blocks that host", () => {
+test("R123 scheduler: 20s single-host startup pacing lock marks warming with ceil remaining seconds and only blocks that host", () => {
   const now = T0 + 20_000;
   const freshSession = session("new", "running", now - 17_000);
   const locked = evaluateElasticSchedule({
@@ -176,12 +179,12 @@ test("R123 scheduler: 45s single-host startup pacing lock marks warming with cei
   const lockedEv = locked.hosts.find((h) => h.serverId === "srv-locked");
   const freeEv = locked.hosts.find((h) => h.serverId === "srv-free");
   assert.equal(lockedEv.elasticState, "warming");
-  assert.equal(lockedEv.reason, "观察中(剩28s)");
+  assert.equal(lockedEv.reason, "观察中(剩3s)");
   assert.equal(lockedEv.admitted, false);
   assert.equal(freeEv.admitted, true);
   assert.deepEqual(locked.recommendedOrder.map((h) => h.serverId), ["srv-free"]);
   // Exactly HOST_WARMUP_MS after createdAt the lock is released.
-  const later = now + 28_000;
+  const later = now + 3000;
   const released = evaluateElasticSchedule({
     now: later,
     hosts: [host("srv-locked", { runningCount: 1, running: [{ weight: "heavy" }], sessions: [session("new", "running", now - 17_000)], signal: { sampledAt: later } })],
@@ -281,14 +284,14 @@ test("R123 scheduler: half-open probe is limited to one in flight, success reset
 test("R123 scheduler: net-free-cores + net-free-memory score ranks a high-spec PC first; both absolute cores and post-buffer memory GB matter", () => {
   const now = T0 + 1000;
   const high = evaluateElasticSchedule({ now, hosts: [host("high", { signal: { sampledAt: now, cpuCores: 16, cpuAvg60s: 0.1, availMemMB: 32_768 } })] }).hosts[0];
-  // pending heavy task buffer 2048MB is deducted: required=6144+2048=8192; netMem=(32768-8192)/1024=24.0
-  assert.equal(high.requiredMemMB, 8192);
-  assert.equal(high.netFreeMemGB, 24);
-  assert.equal(high.score, 38.4);
-  assert.equal(high.reason, "可承接(净余14.4核/24.0GB)");
+  // pending heavy task buffer 1024MB is deducted: required=3072+1024=4096; netMem=(32768-4096)/1024=28.0
+  assert.equal(high.requiredMemMB, 4096);
+  assert.equal(high.netFreeMemGB, 28);
+  assert.equal(high.score, 42.4);
+  assert.equal(high.reason, "可承接(净余14.4核/28.0GB)");
   const low = evaluateElasticSchedule({ now, hosts: [host("low", { signal: { sampledAt: now, cpuCores: 4, cpuAvg60s: 0.2, availMemMB: 16_384 } })] }).hosts[0];
-  assert.equal(low.netFreeMemGB, 8);
-  assert.equal(low.score, 11.2);
+  assert.equal(low.netFreeMemGB, 12);
+  assert.equal(low.score, 15.2);
   const both = evaluateElasticSchedule({
     now,
     hosts: [
@@ -321,8 +324,8 @@ test("R123 scheduler: preferred host wins inside the light-load zone, spills ove
   const preferredBusy = host("srv-pref", { runningCount: 2, running: [{ weight: "heavy" }, { weight: "heavy" }], signal: { sampledAt: now, cpuCores: 8, cpuAvg60s: 0.2, availMemMB: 32_768 } });
   const spilled = evaluateElasticSchedule({ now, hosts: [strong, preferredBusy], preferredServerId: "srv-pref" });
   assert.equal(spilled.recommendedOrder[0].serverId, "srv-strong");
-  // Over threshold by CPU: <0.45 required even if the signal still says open.
-  const preferredHot = host("srv-pref", { runningCount: 0, signal: { sampledAt: now, state: "open", cpuCores: 8, cpuAvg60s: 0.5, availMemMB: 32_768 } });
+  // Over threshold by CPU: <0.70 required even if the signal still says open.
+  const preferredHot = host("srv-pref", { runningCount: 0, signal: { sampledAt: now, state: "open", cpuCores: 8, cpuAvg60s: 0.71, availMemMB: 32_768 } });
   const hot = evaluateElasticSchedule({ now, hosts: [strong, preferredHot], preferredServerId: "srv-pref" });
   assert.equal(hot.recommendedOrder[0].serverId, "srv-strong");
 

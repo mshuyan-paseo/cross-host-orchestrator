@@ -21,6 +21,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
 import { describeError } from '../../server/sanitize.ts';
+import { formatHostRoleOptionLabel, HOST_ROLE_PROFILES } from '../../shared/scheduler-policy.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const hostFile = join(repoRoot, 'tests', 'ui-browser', 'browser-host.jsx');
@@ -123,6 +124,30 @@ test('settings screen renders in the host PageLayout with real pixels and zero n
   // Persisted defaults hydrate into the uncontrolled inputs after ready.
   assert.equal(await page.locator('input[data-settings-input="强制投递等待秒数"]').inputValue(), '120');
   assert.equal(await page.getByRole('switch', { name: '启用子会话结果及时投递' }).getAttribute('aria-checked'), 'true');
+  assert.deepEqual(pageErrors, []);
+});
+
+test('R178 real Edge settings: host role options render the HOST_ROLE_PROFILES 70/82/3072 and 80/90/2048 copy', async () => {
+  await resetAndMount();
+  const expected = {
+    interactive: formatHostRoleOptionLabel('interactive', HOST_ROLE_PROFILES.interactive),
+    worker: formatHostRoleOptionLabel('worker', HOST_ROLE_PROFILES.worker),
+  };
+  assert.equal(expected.interactive, '日常办公机 interactive（CPU 准入 70%，停派 82%，保留 3072 MB）');
+  assert.equal(expected.worker, '后台算力机 worker（CPU 准入 80%，停派 90%，保留 2048 MB）');
+  const row = rowByLabel('本机角色画像');
+  assert.equal(await row.count(), 1, 'the real settings screen renders exactly one host role row');
+  const trigger = row.getByRole('button');
+  assert.equal(await trigger.getAttribute('aria-label'), `本机角色画像: ${expected.interactive}`);
+  await trigger.click();
+  const items = row.getByRole('menuitem');
+  await items.first().waitFor({ state: 'visible' });
+  assert.equal(await items.count(), 2);
+  assert.deepEqual(await items.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label'))), [expected.interactive, expected.worker]);
+  assert.deepEqual((await items.allTextContents()).map((text) => text.trim()), [expected.interactive, expected.worker]);
+  await row.getByRole('menuitem', { name: expected.worker, exact: true }).click();
+  await page.waitForFunction((label) => document.querySelector('[data-row-label="本机角色画像"] [role="button"]')?.getAttribute('aria-label') === label, `本机角色画像: ${expected.worker}`);
+  assert.equal(await trigger.getAttribute('aria-label'), `本机角色画像: ${expected.worker}`, 'real click selects the worker profile');
   assert.deepEqual(pageErrors, []);
 });
 

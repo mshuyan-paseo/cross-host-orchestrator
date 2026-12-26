@@ -3,6 +3,7 @@ import {
   DEFAULT_HOST_ROLE,
   DEFAULT_TELEMETRY_TTL_MS,
   getHostRoleProfile,
+  HOST_ROLE_PROFILES,
   HOST_TELEMETRY_TIMING,
   hostTelemetrySignalSchema,
   type HostCapacityState,
@@ -10,6 +11,9 @@ import {
   type HostTelemetrySignal,
 } from "./capacity-signal.ts";
 import { sanitizeErrorText } from "./sanitize.ts";
+import { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_MEMORY_BUFFER_MB } from "../shared/scheduler-policy.ts";
+
+export { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_MEMORY_BUFFER_MB };
 
 /**
  * R123 layer 2 — controller-side deterministic elastic scheduling engine (r3).
@@ -76,15 +80,15 @@ import { sanitizeErrorText } from "./sanitize.ts";
  * optional `lastMonotonicAt` (when `monotonicNow` is supplied, pacing and TTL age use monotonic
  * deltas immune to both forward wall-clock jumps and backward rollbacks). `historicalOnFirstSight`
  * applies strictly on cold start (`!hostInitialized`), so any newly appearing session on a hot
- * host always starts at `pacingServedMs = 0` and serves the full 45s warmup regardless of lagging
+ * host always starts at `pacingServedMs = 0` and serves the full 20s warmup regardless of lagging
  * target timestamps or forward wall-clock jumps. Pending reservations carry optional monotonic
  * bounds (`claimedMonotonicAt` / `expiresMonotonicAt`) and cap wall-only remaining time at
- * `HOST_RESERVATION_TTL_MS` so rollback never inflates a 45s claim to hours. `evaluateHost`
+ * `HOST_RESERVATION_TTL_MS` so rollback never inflates a 20s claim to hours. `evaluateHost`
  * consumes `latestObservedDispatchRemainingMs` so an older witness still listed after a rollback
  * can never trap an expired error backoff in `warming`.
  *
  * Local reservations (r2 M-03): `tryClaimDispatch` on the singleton HostLoadService records a
- * short-lived (45s) pending reservation. Active reservations count as pending memory buffers and
+ * short-lived (20s) pending reservation. Active reservations count as pending memory buffers and
  * pacing locks so concurrent calls in one plugin instance cannot steal the same half-open probe.
  * Cross-controller there is no shared global lock; residual race windows are covered by the
  * target's autonomous signal and the next observation-derived scan.
@@ -108,16 +112,12 @@ export type ElasticState =
   | "dsh_busy";
 
 export const DEFAULT_TASK_WEIGHT: TaskWeight = "heavy";
-export const TASK_MEMORY_BUFFER_MB: Readonly<Record<TaskWeight, number>> = Object.freeze({ light: 512, normal: 1024, heavy: 2048 });
-export const HOST_WARMUP_MS = 45_000;
 export const HOST_BACKOFF_BASE_MS = 45_000;
 export const HOST_BACKOFF_MAX_MS = 300_000;
 export const HOST_BACKOFF_SCHEDULE_MS: readonly number[] = Object.freeze([45_000, 90_000, 180_000, 300_000]);
 export const HOST_STARTUP_SLOW_THRESHOLD_MS = 15_000;
-export const PREFERRED_LIGHT_LOAD_CPU_MAX = 0.45;
+export const PREFERRED_LIGHT_LOAD_CPU_MAX = HOST_ROLE_PROFILES.interactive.admitThreshold;
 export const PREFERRED_LIGHT_LOAD_MAX_RUNNING = 1;
-/** Reservation TTL/pacing equals the 45s observation window. */
-export const HOST_RESERVATION_TTL_MS = HOST_WARMUP_MS;
 /** Small skew allowance when matching an observed session to a local claim. */
 export const OBSERVED_DISPATCH_CLOCK_SKEW_MS = 5_000;
 /** Central definition of probe stability and bounded local observation memory. */
@@ -400,15 +400,188 @@ function runningTasksOf(host: Pick<ElasticHostInput, "running" | "sessions">): r
   return [];
 }
 
-/** Σ running-task memory buffers. Unlisted/unlabelled/short-list remainder counts as heavy. */
-export function computeRunningBufferMB(host: Pick<ElasticHostInput, "runningCount" | "running" | "sessions">): number {
-  const runningCount = typeof host.runningCount === "number" && Number.isFinite(host.runningCount) && host.runningCount > 0 ? Math.floor(host.runningCount) : 0;
+export interface RunningBufferContext {
+  /** Controller-local observation time. Omitted/non-finite means "cannot prove maturity" => conservative. */
+  now?: number;
+  /** Host key inside observationMemory; defaults to host.serverId or the single-host bucket. */
+  serverId?: string;
+  /** Full bounded observation memory (direct pure callers) or already-advanced per-host entries. */
+  observationMemory?: HostObservationMemory | null;
+  memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null;
+  monotonicNow?: number | null;
+}
+
+type RunningBufferHostInput = Pick<ElasticHostInput, "runningCount" | "running" | "sessions"> & {
+  serverId?: string;
+  now?: number;
+  monotonicNow?: number | null;
+  observationMemory?: HostObservationMemory | null;
+  memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null;
+};
+
+function isActiveSessionStatus(value: unknown): boolean {
+  const status = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return status === "running" || status === "initializing";
+}
+
+/**
+ * R178 — startup buffer only, never a second charge for mature steady sessions.
+ *
+ * A session that has already served HOST_WARMUP_MS is steady state: its real RSS is already
+ * reflected in the target's OS availMemMB, so charging a synthetic buffer again would double-count
+ * it. Only active sessions still inside their warmup window reserve TASK_MEMORY_BUFFER_MB[weight].
+ * Maturity is proven by (in order): the explicit observation-memory pacing progress
+ * (pacingServedMs + monotonic/wall delta, or the legacy firstObservedAt anchor), or a clamped
+ * createdAt/updatedAt timestamp from the session itself. Static legacy inputs without any
+ * observation timestamp (`running: ["heavy"]`, unlabeled/short-list remainders, temporal-less
+ * mocks) cannot prove maturity and keep the conservative full startup buffer.
+ */
+function remainingEntryWarmupMs(
+  entry: ObservedSessionMemoryEntry,
+  now: number,
+  hasMonotonic: boolean,
+  monotonicNow: number | undefined,
+): number | null {
+  if (
+    typeof entry.pacingServedMs !== "number" ||
+    !Number.isFinite(entry.pacingServedMs) ||
+    typeof entry.lastWallClockAt !== "number" ||
+    !Number.isFinite(entry.lastWallClockAt)
+  ) {
+    return null;
+  }
+  let extra = 0;
+  if (hasMonotonic && typeof entry.lastMonotonicAt === "number" && Number.isFinite(entry.lastMonotonicAt)) {
+    extra = Math.max(0, (monotonicNow as number) - entry.lastMonotonicAt);
+  } else if (Number.isFinite(now) && now > entry.lastWallClockAt) {
+    extra = now - entry.lastWallClockAt;
+  }
+  const servedMs = Math.min(HOST_WARMUP_MS, Math.max(0, entry.pacingServedMs) + extra);
+  return Math.max(0, HOST_WARMUP_MS - servedMs);
+}
+
+function remainingTimestampWarmupMs(
+  descriptor: Pick<ObservedSessionSummary, "createdAt" | "updatedAt" | "status"> | null | undefined,
+  now: number,
+  entry?: ObservedSessionMemoryEntry,
+): number {
+  if (!Number.isFinite(now) || !descriptor) return HOST_WARMUP_MS;
+  const clock = resolveObservedSessionClock(descriptor, now, entry?.firstObservedAt ?? null);
+  if (clock.rawCreatedAt === null || clock.effectiveCreatedAt === null) return HOST_WARMUP_MS;
+  let startedAt = clock.effectiveCreatedAt;
+  const anchor = entry?.firstObservedAt;
+  if (typeof anchor === "number" && Number.isFinite(anchor)) {
+    const rawAge = now - startedAt;
+    const anchorApplies = entry?.reservationId !== undefined || rawAge < HOST_WARMUP_MS;
+    if (anchorApplies) startedAt = Math.max(startedAt, anchor);
+  }
+  return Math.max(0, HOST_WARMUP_MS - (now - startedAt));
+}
+
+/**
+ * Σ startup buffers of active running/initializing sessions still inside HOST_WARMUP_MS.
+ * Mature steady sessions contribute 0. Unlisted/unlabelled/short-list remainders count as heavy;
+ * static inputs without observation timestamps remain conservative (compatibility contract).
+ */
+export function computeRunningBufferMB(
+  host: RunningBufferHostInput,
+  context?: RunningBufferContext | number | null,
+): number {
+  const runningCount =
+    typeof host.runningCount === "number" && Number.isFinite(host.runningCount) && host.runningCount > 0
+      ? Math.floor(host.runningCount)
+      : 0;
   if (runningCount === 0) return 0;
+  const ctx: RunningBufferContext = typeof context === "number" ? { now: context } : (context ?? {});
+  const now =
+    typeof ctx.now === "number"
+      ? ctx.now
+      : typeof host.now === "number"
+        ? host.now
+        : Number.NaN;
+  const monotonicRaw =
+    typeof ctx.monotonicNow === "number"
+      ? ctx.monotonicNow
+      : typeof host.monotonicNow === "number"
+        ? host.monotonicNow
+        : undefined;
+  const monotonicNow = typeof monotonicRaw === "number" && Number.isFinite(monotonicRaw) ? monotonicRaw : undefined;
+  const hasMonotonic = monotonicNow !== undefined;
   const tasks = runningTasksOf(host);
+  const activeSessions = Array.isArray(host.sessions)
+    ? host.sessions.filter((candidate) => candidate && typeof candidate === "object" && isActiveSessionStatus(candidate.status))
+    : [];
+  const serverId =
+    typeof ctx.serverId === "string" && ctx.serverId.length > 0
+      ? ctx.serverId
+      : typeof host.serverId === "string" && host.serverId.length > 0
+        ? host.serverId
+        : "__single_host__";
+  const memoryEntries =
+    ctx.memoryEntries ?? host.memoryEntries ?? undefined;
+  const fullMemory = ctx.observationMemory ?? host.observationMemory ?? null;
+
   let buffer = 0;
   for (let index = 0; index < runningCount; index += 1) {
-    const task = index < tasks.length ? tasks[index] : undefined;
-    buffer += TASK_MEMORY_BUFFER_MB[getRunningTaskWeight(task)];
+    const rawTask = index < tasks.length ? tasks[index] : undefined;
+    const taskId =
+      rawTask && typeof rawTask === "object" && typeof rawTask.id === "string" && rawTask.id.length > 0
+        ? rawTask.id
+        : null;
+    const matchedSession =
+      taskId !== null
+        ? activeSessions.find((candidate) => typeof candidate.id === "string" && candidate.id === taskId)
+        : activeSessions[index];
+    const rawAsSession = rawTask && typeof rawTask === "object" ? (rawTask as unknown as ObservedSessionSummary) : undefined;
+    const descriptor: Pick<ObservedSessionSummary, "createdAt" | "updatedAt" | "status"> | null =
+      matchedSession ?? rawAsSession ?? null;
+
+    let weight: TaskWeight;
+    if (typeof rawTask === "string") {
+      weight = getRunningTaskWeight(rawTask);
+    } else if (rawTask && typeof rawTask === "object") {
+      const objectTask = rawTask as ElasticRunningTask;
+      const explicit =
+        (objectTask.weight !== undefined && objectTask.weight !== null) ||
+        (objectTask.taskWeight !== undefined && objectTask.taskWeight !== null) ||
+        (objectTask.labels !== undefined && objectTask.labels !== null);
+      if (!explicit && matchedSession && (matchedSession.weight !== undefined || matchedSession.taskWeight !== undefined || matchedSession.labels !== undefined)) {
+        weight = getRunningTaskWeight(matchedSession as ElasticRunningTask);
+      } else {
+        weight = getRunningTaskWeight(objectTask);
+      }
+    } else if (matchedSession) {
+      weight = getRunningTaskWeight(matchedSession as ElasticRunningTask);
+    } else {
+      weight = "heavy";
+    }
+
+    const status = descriptor && typeof descriptor.status === "string" ? descriptor.status.trim().toLowerCase() : "";
+    if (status.length > 0 && status !== "running" && status !== "initializing" && status !== "idle") {
+      // Unknown/non-active status cannot prove steady state: keep the conservative startup buffer.
+      buffer += TASK_MEMORY_BUFFER_MB[weight];
+      continue;
+    }
+
+    const sessionId =
+      taskId ??
+      (matchedSession && typeof matchedSession.id === "string" && matchedSession.id.length > 0 ? matchedSession.id : null);
+    let entry: ObservedSessionMemoryEntry | undefined;
+    if (sessionId !== null) {
+      if (memoryEntries !== undefined) {
+        entry = memoryEntries[sessionId];
+      } else if (fullMemory) {
+        entry = fullMemory.hosts?.[serverId]?.[sessionId] ?? fullMemory.hosts?.["__single_host__"]?.[sessionId];
+      }
+    }
+    let remainingMs: number;
+    if (entry) {
+      const fromMemory = remainingEntryWarmupMs(entry, now, hasMonotonic, monotonicNow);
+      remainingMs = fromMemory !== null ? fromMemory : remainingTimestampWarmupMs(descriptor, now, entry);
+    } else {
+      remainingMs = remainingTimestampWarmupMs(descriptor, now, undefined);
+    }
+    if (remainingMs > 0) buffer += TASK_MEMORY_BUFFER_MB[weight];
   }
   return buffer;
 }
@@ -701,8 +874,8 @@ export function advanceObservationMemory(
         newlyCreated.add(id);
         const seenEpoch = ++hostNextEpoch;
         // r9 R8-01: only on cold start (!hostInitialized) do pre-existing historical sessions
-        // (>= 45s old, not future-clamped) start at HOST_WARMUP_MS to avoid false restart locks;
-        // on any hot host a newly appearing session always starts at 0 and serves the full 45s.
+        // (>= 20s old, not future-clamped) start at HOST_WARMUP_MS to avoid false restart locks;
+        // on any hot host a newly appearing session always starts at 0 and serves the full 20s.
         const historicalOnFirstSight =
           !hostInitialized &&
           clock.effectiveCreatedAt !== null &&
@@ -1187,11 +1360,11 @@ export const observeHostFeedback = deriveObservedHostFeedback;
  * Most recent observed dispatch/pacing start from real active sessions. Start is
  * max(clamped createdAt, local first-observed anchor) for fresh sessions and for sessions whose
  * reservation was converted to observed (anchor=claimedAt). Already-historical sessions whose
- * raw/clamped createdAt is outside the 45s window are not re-locked merely because a restarted
+ * raw/clamped createdAt is outside the 20s window are not re-locked merely because a restarted
  * controller sees them for the first time.
  */
 /**
- * Remaining 45s startup warmup pacing lock (ms) across all active observed sessions.
+ * Remaining 20s startup warmup pacing lock (ms) across all active observed sessions.
  *
  * r8 R7-01: when memory entries carry monotonic `pacingServedMs` + `lastWallClockAt`, remaining
  * time is derived from `HOST_WARMUP_MS - min(HOST_WARMUP_MS, pacingServedMs + extra)` (using
@@ -1435,7 +1608,12 @@ function evaluateHost(
   const status: TelemetryStatus = signal === null ? "unavailable" : fresh ? "valid" : "stale";
   evaluation.telemetryStatus = status;
 
-  const runningBufferMB = computeRunningBufferMB(host);
+  const runningBufferMB = computeRunningBufferMB(host, {
+    now,
+    serverId,
+    memoryEntries: context.memoryEntries,
+    ...(context.monotonicNow !== undefined ? { monotonicNow: context.monotonicNow } : {}),
+  });
   if (signal) {
     evaluation.cpuCores = signal.cpuCores;
     evaluation.cpuAvg60s = signal.cpuAvg60s;
@@ -1459,7 +1637,7 @@ function evaluateHost(
     return notAdmitted(evaluation, "backing_off", `退避中(${feedback.reason ?? "上次异常"},剩${remainingSec}s)`);
   }
 
-  // Local reservations: pending memory buffers and a local 45s pacing timestamp.
+  // Local reservations: pending memory buffers and a local 20s pacing timestamp.
   const activeReservations = getActiveHostReservations(context.reservations, host, now, context.monotonicNow);
   const pendingReservationBufferMB = activeReservations.reduce((sum, reservation) => sum + TASK_MEMORY_BUFFER_MB[normalizeTaskWeight(reservation.taskWeight)], 0);
   const pendingTaskBufferMB = TASK_MEMORY_BUFFER_MB[context.taskWeight];
@@ -1666,5 +1844,5 @@ export const evaluateHostElasticSchedule = evaluateElasticSchedule;
 export const planElasticSchedule = evaluateElasticSchedule;
 
 /** Re-exported so pure scheduler consumers can recognize role defaults without another import. */
-export { buildHostTelemetrySignal, DEFAULT_HOST_ROLE, DEFAULT_TELEMETRY_TTL_MS, getHostRoleProfile };
+export { buildHostTelemetrySignal, DEFAULT_HOST_ROLE, DEFAULT_TELEMETRY_TTL_MS, getHostRoleProfile, HOST_ROLE_PROFILES };
 export type { HostCapacityState, HostRole, HostTelemetrySignal };

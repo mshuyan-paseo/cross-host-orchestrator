@@ -7,7 +7,7 @@ import { join } from "node:path";
 /**
  * R151 layer 3 — one atomic scheduler tool (`list_host_load`) plus the one-shot capacity doorbell.
  *
- * Everything is exercised against the REAL HostLoadService (pure elastic engine + 45s local
+ * Everything is exercised against the REAL HostLoadService (pure elastic engine + 20s local
  * reservations) with only the host boundary faked: in-memory facts snapshots, the public agents
  * list, a controllable clock, injected timers and a captured wake sender. No workspace metadata or
  * legacy telemetry transport is involved anywhere.
@@ -204,7 +204,7 @@ function labelOf(outcome) {
   return outcome.structuredContent?.doorbell ?? null;
 }
 
-test("R151 tool: top-level hostPolicy filters query, 45s claim and waitKey bell by registered label or serverId", async () => {
+test("R151 tool: top-level hostPolicy filters query, 20s claim and waitKey bell by registered label or serverId", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
     const byLabel = await h.call({ hostPolicy: { include: ["公司-pc"] }, claim: true, waitKey: "R141" });
@@ -233,7 +233,7 @@ test("R151 tool: waitKey bell is bound to the identical hostPolicy and never rin
   const h = await harness({ sendWake: capturedWake });
   try {
     // 公司-pc lacks capacity while 家-pc is wide open.
-    h.mutate(COMPANY, { availMemMB: 7000, memPercent: 89, runningCount: 0 });
+    h.mutate(COMPANY, { availMemMB: 3000, memPercent: 89, runningCount: 0 });
     h.mutate(HOME, { availMemMB: 50000, runningCount: 0 });
     const armed = await h.call({ weight: "heavy", hostPolicy: { include: [COMPANY] }, waitKey: "R141", waitLabel: "R141 共享母版 r4" });
     assert.equal(armed.isError, undefined);
@@ -281,7 +281,7 @@ test("R151 requireZeroDsh: only hosts with dshRunningCount === 0 are admissible 
     const g = await harness({ sendWake: capturedWake });
     try {
       // Both hosts full for normal tasks; only 公司-pc is a DSH zero-window candidate later.
-      g.mutate(COMPANY, { runningCount: 1, dshRunningCount: 1, availMemMB: 10000, memPercent: 85 });
+      g.mutate(COMPANY, { runningCount: 1, dshRunningCount: 1, availMemMB: 3000, memPercent: 85 });
       g.mutate(HOME, { runningCount: 0, dshRunningCount: 1, availMemMB: 40000 });
       const armed = await g.call({ requireZeroDsh: true, waitKey: "R-ZERO", waitLabel: "零 DSH 升级窗口" });
       assert.equal(labelOf(armed)?.action, "armed");
@@ -306,8 +306,8 @@ test("R151 claim + waitKey: claim atomically clears only the caller's same waitK
   const h = await harness({ sendWake: capturedWake });
   try {
     // No capacity anywhere: arm three bells.
-    h.mutate(COMPANY, { availMemMB: 7000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     assert.equal(labelOf(await h.call({ waitKey: "R141" }, A))?.action, "armed");
     assert.equal(labelOf(await h.call({ waitKey: "R138" }, A))?.action, "armed");
     assert.equal(labelOf(await h.call({ waitKey: "R141" }, B))?.action, "armed");
@@ -328,7 +328,7 @@ test("R151 claim + waitKey: claim atomically clears only the caller's same waitK
     assert.equal(labelOf(plain)?.action, "not_needed");
     remaining = h.scheduler.getDoorbells();
     assert.deepEqual(remaining.map((bell) => `${bell.controllerAgentId}:${bell.waitKey}`), [`${B}:R141`]);
-    assert.equal(h.service.getActiveReservations().filter((r) => r.serverId === COMPANY).length, 1, "the 45s claim lock remains active");
+    assert.equal(h.service.getActiveReservations().filter((r) => r.serverId === COMPANY).length, 1, "the 20s claim lock remains active");
   } finally {
     h.dispose();
   }
@@ -337,8 +337,8 @@ test("R151 claim + waitKey: claim atomically clears only the caller's same waitK
 test("R151 limit: each controller keeps at most 4 distinct waitKeys; refresh is idempotent and the 5th is a structured error that preserves all existing bells", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
-    h.mutate(COMPANY, { availMemMB: 7000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     for (const key of ["K1", "K2", "K3", "K4"]) {
       const result = await h.call({ waitKey: key, waitLabel: `任务 ${key}` }, A);
       assert.equal(labelOf(result)?.action, "armed");
@@ -374,8 +374,8 @@ test("R151 one-shot + 60s cooldown: re-arming the same waitKey is allowed but ca
   const h = await harness({ sendWake: capturedWake });
   try {
     // 公司-pc is full because of its running session memory buffer.
-    h.mutate(COMPANY, { runningCount: 1, availMemMB: 10000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { runningCount: 1, availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     const first = await h.call({ waitKey: "R141", waitLabel: "R141", hostPolicy: { include: [COMPANY] } });
     assert.equal(labelOf(first)?.action, "armed");
     await h.idle(A);
@@ -387,7 +387,7 @@ test("R151 one-shot + 60s cooldown: re-arming the same waitKey is allowed but ca
     assert.equal(h.scheduler.getDoorbells().length, 0);
 
     // Re-arm same key immediately while the host is full again.
-    h.mutate(COMPANY, { availMemMB: 7000 });
+    h.mutate(COMPANY, { availMemMB: 3000 });
     h.clock.now = tRing1 + 5_000;
     const again = await h.call({ waitKey: "R141", waitLabel: "R141 retry", hostPolicy: { include: [COMPANY] } });
     assert.equal(labelOf(again)?.action, "armed", "same key may be armed again inside the cooldown");
@@ -414,8 +414,8 @@ test("R151 FIFO + same-beat merge: one freed host slot wakes only the earliest m
   const h = await harness({ sendWake: capturedWake });
   try {
     // 公司-pc full by running session memory; 家-pc also without capacity so only one slot will free.
-    h.mutate(COMPANY, { runningCount: 1, availMemMB: 10000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { runningCount: 1, availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     assert.equal(labelOf(await h.call({ waitKey: "R141", waitLabel: "A-first" }, A))?.action, "armed");
     assert.equal(labelOf(await h.call({ waitKey: "R138", waitLabel: "A-second" }, A))?.action, "armed");
     assert.equal(labelOf(await h.call({ waitKey: "R139", waitLabel: "B-waiter" }, B))?.action, "armed");
@@ -431,7 +431,7 @@ test("R151 FIFO + same-beat merge: one freed host slot wakes only the earliest m
     let remaining = h.scheduler.getDoorbells();
     assert.deepEqual(remaining.map((bell) => `${bell.controllerAgentId}:${bell.waitKey}`), [`${B}:R139`], "merged bells are all consumed; later controller stays armed on the single slot");
     // Another slot frees on 家-pc (two beats: baseline sees its running session, then the exit edge).
-    h.mutate(HOME, { runningCount: 1, availMemMB: 10000 });
+    h.mutate(HOME, { runningCount: 1, availMemMB: 3000 });
     await h.beat();
     await h.idle(B);
     h.mutate(HOME, { runningCount: 0, availMemMB: 40000 });
@@ -449,8 +449,8 @@ test("R151 debounce: pure hardware recovery requires two consecutive beats, whil
   const h = await harness({ sendWake: capturedWake });
   try {
     // Hardware-only refusal: CPU average is high, running counts never change.
-    h.mutate(COMPANY, { cpuAvg60s: 0.55, cpuPercent: 55, cpuUsageRatio: 0.55 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { cpuAvg60s: 0.72, cpuPercent: 72, cpuUsageRatio: 0.72 });
+    h.mutate(HOME, { availMemMB: 3000 });
     assert.equal(labelOf(await h.call({ waitKey: "HW", hostPolicy: { include: [COMPANY] } }))?.action, "armed");
     await h.idle(A);
     await h.beat();
@@ -472,13 +472,13 @@ test("R151 debounce: pure hardware recovery requires two consecutive beats, whil
     // Edge-only: the very first beat that observes a running-count drop rings immediately.
     const g = await harness({ sendWake: capturedWake });
     try {
-      g.mutate(COMPANY, { runningCount: 2, availMemMB: 10000 });
-      g.mutate(HOME, { availMemMB: 7000 });
+      g.mutate(COMPANY, { runningCount: 2, availMemMB: 3000 });
+      g.mutate(HOME, { availMemMB: 3000 });
       assert.equal(labelOf(await g.call({ waitKey: "EDGE", hostPolicy: { include: [COMPANY] } }))?.action, "armed");
       await g.idle(A);
       await g.beat();
       assert.equal(g.sends.length, 0);
-      g.mutate(COMPANY, { runningCount: 1, availMemMB: 10000 }); // still not enough memory, count dropped -> streak not satisfied
+      g.mutate(COMPANY, { runningCount: 1, availMemMB: 3000 }); // still not enough memory, count dropped -> streak not satisfied
       await g.beat();
       assert.equal(g.sends.length, 0);
       g.mutate(COMPANY, { runningCount: 0, availMemMB: 40000 });
@@ -496,8 +496,8 @@ test("R151 debounce: pure hardware recovery requires two consecutive beats, whil
 test("R151 delivery gate: only alive, non-archived controllers idle for >=2s receive a queued (never interrupt) wake", async () => {
   const h = await harness();
   try {
-    h.mutate(COMPANY, { runningCount: 1, availMemMB: 10000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { runningCount: 1, availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     const armed = await h.call({ waitKey: "IDLE" });
     assert.equal(labelOf(armed)?.action, "armed");
     // Capacity appears while the controller is still executing the tool/turn.
@@ -536,8 +536,8 @@ test("R151 delivery gate: only alive, non-archived controllers idle for >=2s rec
 test("R151 no collateral clearing: chatting, other waitKeys, other controllers and explicit clear only touch their own bells", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
-    h.mutate(COMPANY, { availMemMB: 7000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     for (const [agent, key] of [[A, "R1"], [A, "R2"], [B, "R1"]]) {
       assert.equal(labelOf(await h.call({ waitKey: key }, agent))?.action, "armed");
     }
@@ -572,8 +572,8 @@ test("R151 no collateral clearing: chatting, other waitKeys, other controllers a
 test("R151 validation: waitKey is a trimmed non-empty <=64 char key, waitLabel is sanitized and bounded, invalid requests never arm", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
-    h.mutate(COMPANY, { availMemMB: 7000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     for (const bad of ["", "   ", "x".repeat(65), "bad\nkey"]) {
       const result = await h.call({ waitKey: bad });
       assert.equal(result.isError, true, `invalid key ${JSON.stringify(bad)} must error`);
@@ -598,8 +598,8 @@ test("R151 validation: waitKey is a trimmed non-empty <=64 char key, waitLabel i
 test("R151 timeout: an alive controller is told once when its bell waited 60 minutes; archived/disappeared owners are cleaned silently", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
-    h.mutate(COMPANY, { availMemMB: 7000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     assert.equal(labelOf(await h.call({ waitKey: "OLD-A", waitLabel: "老任务A" }, A))?.action, "armed");
     assert.equal(labelOf(await h.call({ waitKey: "OLD-B", waitLabel: "老任务B" }, B))?.action, "armed");
     await h.idle(A);
@@ -628,8 +628,8 @@ test("R151 timeout: an alive controller is told once when its bell waited 60 min
 test("R151 timeout while running: an alive but busy owner keeps its overdue bell and receives the single timeout notice only after returning to idle >=2s", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
-    h.mutate(COMPANY, { availMemMB: 7000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     await h.call({ waitKey: "LATE", waitLabel: "超时任务" }, A);
     // Controller never becomes idle: still running at expiry.
     h.clock.now += 60 * 60 * 1000;
@@ -656,8 +656,8 @@ test("R151 timeout while running: an alive but busy owner keeps its overdue bell
 test("R151 pause gate: doorbellPaused stops all wakes without losing armed bells, and resume re-evaluates real capacity", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
-    h.mutate(COMPANY, { runningCount: 1, availMemMB: 10000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { runningCount: 1, availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     await h.call({ waitKey: "PAUSED" }, A);
     await h.idle(A);
     h.mutate(COMPANY, { runningCount: 0, availMemMB: 40000 });
@@ -685,8 +685,8 @@ test("R151 persistence: paused + active bells survive restart through atomic tmp
   const first = await harness({ dataDir: dir, sendWake: capturedWake });
   const second = { dispose() {} };
   try {
-    first.mutate(COMPANY, { availMemMB: 7000 });
-    first.mutate(HOME, { availMemMB: 7000 });
+    first.mutate(COMPANY, { availMemMB: 3000 });
+    first.mutate(HOME, { availMemMB: 3000 });
     const secretish = "R152 私有任务 token=abc123456 C:\\Users\\Alice\\private\\file.txt";
     assert.equal(labelOf(await first.call({ waitKey: "R152", waitLabel: secretish, hostPolicy: { include: [COMPANY] }, requireZeroDsh: true, weight: "normal" }, A, "主控A"))?.action, "armed");
     assert.equal(labelOf(await first.call({ waitKey: "R153", waitLabel: "R153 家机任务", hostPolicy: { exclude: [COMPANY] } }, B, "主控B"))?.action, "armed");
@@ -795,8 +795,8 @@ test("R151 persistence: paused + active bells survive restart through atomic tmp
 test("R151 wake text: merged capacity wake is concise, lists each waitKey/waitLabel and the matched host", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
-    h.mutate(COMPANY, { runningCount: 1, availMemMB: 10000 });
-    h.mutate(HOME, { availMemMB: 7000 });
+    h.mutate(COMPANY, { runningCount: 1, availMemMB: 3000 });
+    h.mutate(HOME, { availMemMB: 3000 });
     await h.call({ waitKey: "R160", waitLabel: "母版合并" }, A);
     await h.call({ waitKey: "R161", waitLabel: "补丁验收" }, A);
     await h.idle(A);
@@ -874,7 +874,7 @@ test("R151 view: server single source returns deterministic role, full physical 
 });
 
 test("R151 view status: cooling after claim, memory safety line, high CPU, RPC backoff, offline and pause summary are all deterministic server phrases without countdowns", async () => {
-  // Cooling: a fresh 45s claim is shown as cooling, never a ticking countdown.
+  // Cooling: a fresh 20s claim is shown as cooling, never a ticking countdown.
   const cool = await harness({ sendWake: capturedWake });
   try {
     cool.mutate(COMPANY, { runningCount: 2 });
@@ -896,23 +896,23 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
   // High CPU average.
   const cpu = await harness({ sendWake: capturedWake });
   try {
-    cpu.mutate(COMPANY, { runningCount: 2, cpuAvg60s: 0.52, cpuPercent: 52, cpuUsageRatio: 0.52 });
+    cpu.mutate(COMPANY, { runningCount: 2, cpuAvg60s: 0.72, cpuPercent: 72, cpuUsageRatio: 0.72 });
     const view = await cpu.scheduler.buildView(cpu.paseo);
     const company = view.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(company.statusText, "CPU 偏高 · 2 在跑");
     assert.equal(company.statusTone, "warn");
-    assert.equal(company.cpuAvg60s, 0.52);
+    assert.equal(company.cpuAvg60s, 0.72);
   } finally {
     cpu.dispose();
   }
 
-  // Memory floor (6G interactive reserve + running/pending buffers).
+  // Memory floor (3G interactive reserve + running/pending buffers).
   const mem = await harness({ sendWake: capturedWake });
   try {
-    mem.mutate(COMPANY, { runningCount: 3, availMemMB: 12000, usedMemMB: 53536, memPercent: 82 });
+    mem.mutate(COMPANY, { runningCount: 3, availMemMB: 7000, usedMemMB: 58536, memPercent: 89 });
     const view = await mem.scheduler.buildView(mem.paseo);
     const company = view.hosts.find((host) => host.serverId === COMPANY);
-    assert.equal(company.statusText, "达内存安全线（留 6G 保底）· 3 在跑");
+    assert.equal(company.statusText, "达内存安全线（留 3G 保底）· 3 在跑");
     assert.equal(company.statusTone, "busy");
   } finally {
     mem.dispose();
@@ -961,8 +961,8 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
 test("R151 view summary + doorbells: pending count and FIFO rows with filterSummary/label/controllerTitle/armedAt; paused summary keeps waiting count", async () => {
   const h = await harness({ sendWake: capturedWake });
   try {
-    h.mutate(COMPANY, { runningCount: 2, availMemMB: 7000 });
-    h.mutate(HOME, { runningCount: 0, availMemMB: 7000 });
+    h.mutate(COMPANY, { runningCount: 2, availMemMB: 3000 });
+    h.mutate(HOME, { runningCount: 0, availMemMB: 3000 });
     assert.equal(labelOf(await h.call({ waitKey: "K-ANY", waitLabel: "任意任务" }, A, "主控A"))?.action, "armed");
     h.clock.now += 10;
     assert.equal(labelOf(await h.call({ waitKey: "K-ONLY", waitLabel: "只等家机", hostPolicy: { include: [HOME] } }, A, "主控A"))?.action, "armed");
@@ -1004,8 +1004,8 @@ test("R151 view summary + doorbells: pending count and FIFO rows with filterSumm
 
   const paused = await harness({ sendWake: capturedWake });
   try {
-    paused.mutate(COMPANY, { runningCount: 2, availMemMB: 7000 });
-    paused.mutate(HOME, { availMemMB: 7000 });
+    paused.mutate(COMPANY, { runningCount: 2, availMemMB: 3000 });
+    paused.mutate(HOME, { availMemMB: 3000 });
     await paused.call({ waitKey: "P1" });
     paused.scheduler.setPaused(true);
     const view = await paused.scheduler.buildView(paused.paseo);

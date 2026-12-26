@@ -1,4 +1,14 @@
 import { z } from "zod";
+import {
+  formatHostRoleOptionLabel,
+  getHostRoleProfile,
+  HOST_ROLE_PROFILES,
+  type HostRole,
+  type HostRoleProfile,
+} from "../shared/scheduler-policy.ts";
+
+export { formatHostRoleOptionLabel, getHostRoleProfile, HOST_ROLE_PROFILES };
+export type { HostRole, HostRoleProfile };
 
 /**
  * R151 layer 1/2 boundary — pure capacity projection used by the deterministic elastic scheduler.
@@ -18,27 +28,7 @@ export const DEFAULT_TELEMETRY_TTL_MS = HOST_TELEMETRY_TIMING.ttlMs;
 export const TELEMETRY_MEM_BUCKET_MB = 2048;
 export const DEFAULT_HOST_ROLE = "interactive" as const;
 
-export type HostRole = "interactive" | "worker";
 export type HostCapacityState = "open" | "cruise" | "full" | "paused";
-
-export interface HostRoleProfile {
-  readonly role: HostRole;
-  /** At or above this CPU average a closed host would cruise; open hosts leave open. */
-  readonly admitThreshold: number;
-  /** At or above this CPU average an open/cruising host becomes full. */
-  readonly stopThreshold: number;
-  /** Memory at or below this reserve forces full; reopen requires strictly more. */
-  readonly baseReserveMB: number;
-}
-
-export const HOST_ROLE_PROFILES: Readonly<Record<HostRole, HostRoleProfile>> = Object.freeze({
-  interactive: Object.freeze({ role: "interactive", admitThreshold: 0.45, stopThreshold: 0.6, baseReserveMB: 6144 }),
-  worker: Object.freeze({ role: "worker", admitThreshold: 0.65, stopThreshold: 0.8, baseReserveMB: 4096 }),
-});
-
-export function getHostRoleProfile(role: HostRole | string | null | undefined): HostRoleProfile {
-  return role === "worker" ? HOST_ROLE_PROFILES.worker : HOST_ROLE_PROFILES.interactive;
-}
 
 export const hostTelemetrySignalSchema = z
   .object({
