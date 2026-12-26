@@ -31,16 +31,19 @@ import {
 
 /**
 /**
- * R168 — PC sidebar 24px dual-style resource footer + desktop scheduler detail panel.
+ * R168/R178 — PC sidebar 28px dual-style resource footer aligned with official UsageSidebarItem
+ * trigger geometry + desktop scheduler detail panel.
  * React Native cross-platform primitives only; all usage colors come from the single R164
  * usage-intensity gradient and all style preferences come from the single device store.
- *  - Footer: frameless transparent exact 24px single row (no expandable legacy rows, no dots);
+ *  - Footer: frameless transparent exact 28px single row (official row height, padding 8/4, no
+ *    expandable legacy rows, no dots);
  *    up to four equal hosts with 12px aliases and tabular gradient values, +K for the fifth+.
  *    bars use twin rounded vertical columns; rings use pure-RN concentric arcs. Clicking the row
  *    opens the desktop detail popover directly.
  *  - Popover: fixed title/scheduler header + ScrollView body (overview, optional doorbell waiting
- *    list, 2-column host cards >=420px or single column <=419px) + fixed wrapping style/refresh
- *    controls. The body scrolls so footer controls are never clipped in short or tall-content cases.
+ *    list, 2-column host cards >=420px or single column <=419px) + fixed style/interval/refresh
+ *    footer (one row at standard 540/500/420 widths, safe wrap at 320). The body scrolls so footer
+ *    controls are never clipped in short or tall-content cases.
  *  - Values are honest: unready CPU/memory renders an em dash, never a fabricated zero; remaining
  *    cores/memory are bounded by authoritative totals.
  */
@@ -139,11 +142,11 @@ function hostFullLabel(view: HostResourcesView): string {
 }
 
 /* ------------------------------------------------------------------------------------------- */
-/* R168 — PC sidebar 24px dual-style resource footer + desktop 2×2 scheduler popover.           */
+/* R168/R178 — PC sidebar 28px dual-style resource footer + desktop 2×2 scheduler popover.      */
 /* Both surfaces consume the same device ResourceBarStyle store and usage gradient as mobile.   */
 /* ------------------------------------------------------------------------------------------- */
 
-export const PC_RESOURCE_BAR_HEIGHT = 24;
+export const PC_RESOURCE_BAR_HEIGHT = 28;
 export const PC_METER_ALIAS_FONT_SIZE = 12;
 export const PC_METER_ALIAS_LINE_HEIGHT = 16;
 export const PC_METER_VALUES_FONT_SIZE = 9.5;
@@ -299,14 +302,13 @@ function PcMeterItem({
     <View
       testID={`host-resources-pc-chip-${meter.serverId}`}
       style={{
-        flexGrow: 1,
+        flexGrow: 0,
         flexShrink: 1,
-        flexBasis: 0,
         minWidth: 0,
         height: PC_RESOURCE_BAR_HEIGHT,
         flexDirection: "row",
         alignItems: "center",
-        justifyContent: "center",
+        justifyContent: "flex-start",
         gap: styleVariant === "rings" ? 1.5 : 2.5,
       }}
     >
@@ -332,8 +334,10 @@ function PcMeterItem({
 }
 
 /**
- * R168 PC sidebar footer. Fixed 24px single row (same visual rhythm as the two native quota rows
- * above it), no status dots, no expansion. A click anywhere opens the desktop scheduler popover.
+ * R168/R178 PC sidebar footer. Fixed 28px trigger matching official UsageSidebarItem.trigger
+ * (height/minHeight 28, paddingHorizontal 8, paddingVertical 4, space-between/center), left-edge
+ * aligned with the native quota items above it. No status dots, no expansion. Click opens the
+ * desktop scheduler popover.
  */
 export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarItemProps) {
   const resources = useHostResources();
@@ -361,6 +365,7 @@ export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarIt
         paddingHorizontal: 0,
         paddingVertical: 0,
         overflow: "hidden",
+        margin: 0,
       }}
     >
       <Pressable
@@ -376,10 +381,10 @@ export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarIt
           height: PC_RESOURCE_BAR_HEIGHT,
           minHeight: PC_RESOURCE_BAR_HEIGHT,
           maxHeight: PC_RESOURCE_BAR_HEIGHT,
-          paddingHorizontal: 0,
-          paddingVertical: 0,
+          paddingHorizontal: 8,
+          paddingVertical: 4,
           margin: 0,
-          gap: 2.5,
+          gap: 2,
           backgroundColor: "transparent",
         }}
       >
@@ -687,8 +692,9 @@ function PcSchedulerHostCard({ model, theme, widthStyle }: { model: PcHostCardMo
 }
 
 /**
- * R168 desktop popover: 540px (shrinks with viewport), one-screen 2×2 host grid, style radio and
- * refresh controls in a single footer. Reads only the authoritative orchestrator view/snapshots.
+ * R168/R178 desktop popover: 540px (shrinks with viewport), one-screen 2×2 host grid, style
+ * radio + interval + refresh controls in one footer row at standard desktop widths (safe wrap at
+ * 320px). Reads only the authoritative orchestrator view/snapshots.
  */
 export function HostResourcesDetailPopover(props: PluginPopoverProps) {
   const { theme, layout } = props;
@@ -890,7 +896,7 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0, minWidth: 0 }}>
-          <Text style={{ fontSize: 11, lineHeight: 16, color: footerTextColor }}>样式</Text>
+          <Text style={{ fontSize: 11, lineHeight: 16, color: footerTextColor }}>顶栏样式</Text>
           <View
             testID="host-resources-style-switch"
             accessibilityRole="radiogroup"
@@ -930,6 +936,7 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 5, rowGap: 6, flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
           <View
             testID="host-resources-interval-switch"
+            accessibilityLabel="刷新间隔"
             style={{ flexDirection: "row", alignItems: "center", padding: 2, borderRadius: 7, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }}
           >
             {resources.intervalOptions.map((seconds) => {
@@ -991,6 +998,9 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
 
 /** RWS v0.13.2 display boundary parity: native iOS/Android, compact layout or <=640px viewport. */
 export const MOBILE_HOST_RESOURCE_BAR_MAX_WIDTH = 640;
+/** R178: polished official touch-target row metrics (Paseo 0.22.4 mobile trigger minHeight 44, padding 8/4). */
+export const MOBILE_RESOURCE_BAR_HEIGHT = 44;
+export const MOBILE_RESOURCE_BAR_PADDING_HORIZONTAL = 8;
 
 export function shouldRenderMobileHostResourceBar(input: {
   readonly platformOS?: string | null;
@@ -1324,13 +1334,12 @@ function MobileMeterItem({ meter, theme, styleVariant }: { meter: MobileMeterMod
     <View
       testID={`host-resource-chip-${meter.serverId}`}
       style={{
-        flexGrow: 1,
+        flexGrow: 0,
         flexShrink: 1,
-        flexBasis: 0,
         minWidth: 0,
         flexDirection: "row",
         alignItems: "center",
-        justifyContent: "center",
+        justifyContent: "flex-start",
         gap: 5,
       }}
     >
@@ -1740,6 +1749,26 @@ function MobileHostResourceDrawer({
                 </Pressable>
               ) : null}
               <Pressable
+                testID="host-resource-refresh"
+                accessibilityRole="button"
+                accessibilityLabel="手动刷新"
+                hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                onPress={() => { void resources.refreshNow(); void resources.refreshOrchestratorView(); }}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: resources.refreshing ? 0.6 : 1,
+                }}
+              >
+                <Icon name="RefreshCw" size={14} color={colors.foreground} />
+              </Pressable>
+              <Pressable
                 testID="host-resource-close"
                 accessibilityRole="button"
                 accessibilityLabel="关闭"
@@ -1794,114 +1823,88 @@ function MobileHostResourceDrawer({
             </View>
           </NativeScrollView>
 
-          <View testID="host-resource-footer" style={{ gap: 8, paddingTop: 2 }}>
+          <View
+            testID="host-resource-footer"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingTop: 2,
+              minWidth: 0,
+            }}
+          >
             <View
               testID="host-resource-style-group"
               accessibilityRole="radiogroup"
               accessibilityLabel="顶栏样式"
-              style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}
+              style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 2, padding: 2, borderRadius: 8, backgroundColor: colors.surface2 }}
             >
-              <Text numberOfLines={1} style={{ flexShrink: 0, fontSize: 11, lineHeight: 15, fontWeight: "500", color: colors.foregroundMuted }}>
-                顶栏样式
-              </Text>
-              <View
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  flexDirection: "row",
-                  gap: 2,
-                  padding: 2,
-                  borderRadius: 8,
-                  backgroundColor: colors.surface2,
-                }}
-              >
-                {MOBILE_RESOURCE_BAR_STYLE_OPTIONS.map((option) => {
-                  const selected = option.value === styleVariant;
-                  return (
-                    <Pressable
-                      key={option.value}
-                      testID={`host-resource-style-${option.value}`}
-                      accessibilityRole="radio"
-                      accessibilityLabel={option.label}
-                      accessibilityState={{ checked: selected }}
-                      aria-checked={selected}
-                      onPress={() => { setMobileResourceBarStyle(option.value); }}
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        height: 36,
-                        minHeight: 36,
-                        paddingHorizontal: 4,
-                        borderRadius: 6,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: selected ? colors.surface0 : "transparent",
-                      }}
+              {MOBILE_RESOURCE_BAR_STYLE_OPTIONS.map((option) => {
+                const selected = option.value === styleVariant;
+                return (
+                  <Pressable
+                    key={option.value}
+                    testID={`host-resource-style-${option.value}`}
+                    accessibilityRole="radio"
+                    accessibilityLabel={option.label}
+                    accessibilityState={{ checked: selected }}
+                    aria-checked={selected}
+                    onPress={() => { setMobileResourceBarStyle(option.value); }}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      height: 36,
+                      minHeight: 36,
+                      paddingHorizontal: 4,
+                      borderRadius: 6,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: selected ? colors.surface0 : "transparent",
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: 12, lineHeight: 16, fontWeight: selected ? "600" : "500", color: selected ? colors.foreground : colors.foregroundMuted }}
                     >
-                      <Text
-                        numberOfLines={1}
-                        style={{ fontSize: 12, lineHeight: 16, fontWeight: selected ? "600" : "500", color: selected ? colors.foreground : colors.foregroundMuted }}
-                      >
-                        {option.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
+                      {option.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </View>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <View
-                testID="host-resource-interval-group"
-                style={{ flex: 1, minWidth: 0, flexDirection: "row", backgroundColor: colors.surface2, borderRadius: 8, padding: 2 }}
-              >
-                {resources.intervalOptions.map((seconds) => {
-                  const selected = resources.intervalSec === seconds;
-                  return (
-                    <Pressable
-                      key={seconds}
-                      testID={`host-resource-interval-${seconds}`}
-                      accessibilityRole="button"
-                      accessibilityLabel={`刷新周期 ${seconds} 秒`}
-                      accessibilityState={{ selected }}
-                      aria-selected={selected}
-                      onPress={() => { resources.setIntervalSec(seconds); }}
-                      style={{
-                        flex: 1,
-                        height: 30,
-                        borderRadius: 6,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: selected ? colors.surface0 : "transparent",
-                      }}
-                    >
-                      <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: selected ? "600" : "500", color: selected ? colors.foreground : colors.foregroundMuted }}>
-                        {`${seconds}s`}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              <Pressable
-                testID="host-resource-refresh"
-                accessibilityRole="button"
-                accessibilityLabel="手动刷新"
-                onPress={() => { void resources.refreshNow(); void resources.refreshOrchestratorView(); }}
-                style={{
-                  flexShrink: 0,
-                  height: 34,
-                  paddingHorizontal: 14,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface0,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ fontSize: 12.5, lineHeight: 17, fontWeight: "600", color: colors.foreground }}>
-                  {resources.refreshing ? "刷新中…" : "手动刷新"}
-                </Text>
-              </Pressable>
+            <View
+              testID="host-resource-interval-group"
+              accessibilityLabel="刷新间隔"
+              style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", backgroundColor: colors.surface2, borderRadius: 8, padding: 2 }}
+            >
+              {resources.intervalOptions.map((seconds) => {
+                const selected = resources.intervalSec === seconds;
+                return (
+                  <Pressable
+                    key={seconds}
+                    testID={`host-resource-interval-${seconds}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`刷新周期 ${seconds} 秒`}
+                    accessibilityState={{ selected }}
+                    aria-selected={selected}
+                    onPress={() => { resources.setIntervalSec(seconds); }}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      height: 36,
+                      borderRadius: 6,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: selected ? colors.surface0 : "transparent",
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: selected ? "600" : "500", color: selected ? colors.foreground : colors.foregroundMuted }}>
+                      {`${seconds}s`}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </View>
           </View>
         </View>
@@ -1923,7 +1926,8 @@ function MobileHostResourceBarConnected({ theme }: { theme: any }) {
   const colors = theme.colors;
   const shortNames = shortHostNames(resources.hosts.map((host) => host.label));
   const meters = resources.hosts.map((view, index) => mobileMeterModel(view, shortNames[index] ?? "?"));
-  // RWS v0.13.2 information architecture: four hosts in equal flex:1 columns with a 6px gap;
+  // R178: up to four host chips flow from the same left inscription line as the native mobile
+  // usage trigger (outer strip padding 8 + trigger padding 8), distributed by space-between;
   // a fifth+ host never squeezes the row — the tail folds into one compact +K badge.
   const visibleMeters = meters.slice(0, 4);
   const hiddenCount = Math.max(0, meters.length - visibleMeters.length);
@@ -1933,7 +1937,12 @@ function MobileHostResourceBarConnected({ theme }: { theme: any }) {
   return (
     <View
       testID="host-resource-bar"
-      style={{ backgroundColor: colors.surface2, borderBottomWidth: 1, borderBottomColor: colors.border }}
+      style={{
+        backgroundColor: colors.surface2,
+        borderBottomWidth: 1,
+        borderBottomColor: colors.border,
+        paddingHorizontal: MOBILE_RESOURCE_BAR_PADDING_HORIZONTAL,
+      }}
     >
       <Pressable
         testID="host-resource-summary"
@@ -1942,17 +1951,17 @@ function MobileHostResourceBarConnected({ theme }: { theme: any }) {
         hitSlop={{ top: 4, bottom: 4, left: 0, right: 0 }}
         onPress={() => { setDrawerOpen(true); }}
         style={{
-          minHeight: 36,
-          paddingHorizontal: 16,
-          paddingVertical: 6,
+          minHeight: MOBILE_RESOURCE_BAR_HEIGHT,
+          paddingHorizontal: MOBILE_RESOURCE_BAR_PADDING_HORIZONTAL,
+          paddingVertical: 4,
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "center",
+          justifyContent: "space-between",
         }}
       >
         <View
           testID="host-resource-summary-row"
-          style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}
+          style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 2 }}
         >
           {visibleMeters.map((meter) => (
             <MobileMeterItem key={meter.serverId} meter={meter} theme={theme} styleVariant={styleVariant} />

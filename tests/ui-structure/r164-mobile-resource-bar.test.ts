@@ -166,30 +166,37 @@ test("R164 mobile slot: wide desktop returns null, compact/narrow renders surfac
     assert.equal(rootStyle.backgroundColor, lightTheme.colors.surface2, "surface2 same-gray top bar");
     assert.equal(rootStyle.borderBottomWidth, 1, "only a bottom hairline");
     assert.equal(rootStyle.borderBottomColor, lightTheme.colors.border);
+    assert.equal(rootStyle.paddingHorizontal, 8, "R178: outer strip starts at the official 8px horizontal padding");
     const summary = nodeByTestID(renderer, "host-resource-summary");
     const summaryStyle = flattenStyle(summary.props.style);
     assert.equal(summary.props.accessibilityRole, "button");
     assert.match(String(summary.props.accessibilityLabel), /主机资源用量/);
-    assert.equal(summaryStyle.minHeight, 36);
-    assert.equal(summaryStyle.paddingHorizontal, 16, "16px horizontal padding");
-    assert.equal(summaryStyle.paddingVertical, 6);
+    assert.equal(summaryStyle.minHeight, 44, "R178: mobile resource row matches the official 44px touch trigger height");
+    assert.equal(summaryStyle.paddingHorizontal, 8, "R178: trigger keeps its own 8px horizontal padding inside the 8px strip");
+    assert.equal(summaryStyle.paddingVertical, 4);
     assert.equal(summaryStyle.flexDirection, "row");
+    assert.equal(summaryStyle.alignItems, "center");
+    assert.equal(summaryStyle.justifyContent, "space-between");
     assert.deepEqual(summary.props.hitSlop, { top: 4, bottom: 4, left: 0, right: 0 }, "invisible vertical hitSlop keeps >=44px touch");
     assert.equal(summary.props["aria-expanded"], undefined, "no intermediate expanded layer");
     assert.equal(summary.props.accessibilityState?.expanded, undefined);
-    // Four hosts are equal flex:1 columns with 6px gap and no status dots.
+    // R178: four hosts are natural-width flex-start chips distributed by space-between, no dots.
     const chips = HOST_LIST.map((entry) => nodeByTestID(renderer, `host-resource-chip-${entry.serverId}`));
     for (const chip of chips) {
       const chipStyle = flattenStyle(chip.props.style);
-      assert.equal(chipStyle.flexGrow, 1);
+      assert.equal(chipStyle.flexGrow, 0);
       assert.equal(chipStyle.flexShrink, 1);
-      assert.equal(chipStyle.flexBasis, 0);
+      assert.equal(chipStyle.flexBasis, undefined, "flexBasis stays auto so flexGrow:0 keeps intrinsic chip width");
       assert.equal(chipStyle.minWidth, 0);
       assert.equal(chipStyle.flexDirection, "row");
+      assert.equal(chipStyle.alignItems, "center");
+      assert.equal(chipStyle.justifyContent, "flex-start");
       assert.equal(chipStyle.gap, 5);
     }
     const row = nodeByTestID(renderer, "host-resource-summary-row");
-    assert.equal(flattenStyle(row.props.style).gap, 6, "6px gap between equal host columns");
+    const rowStyle = flattenStyle(row.props.style);
+    assert.equal(rowStyle.gap, 2, "R178: row uses a compact minimum gap; remaining space is distributed by space-between");
+    assert.equal(rowStyle.justifyContent, "space-between");
     assert.equal((renderer.root.findAll((n: any) => typeof n.type === "string" && typeof n.props?.testID === "string" && n.props.testID.startsWith("host-resource-dot-"))).length, 0, "top bar has no status dots");
     const aliasNames: Record<string, string> = { "srv-ben": "本", "srv-gong": "公", "srv-jia": "家", "srv-long": "笼" };
     for (const entry of HOST_LIST) {
@@ -396,9 +403,10 @@ test("R164 mobile drawer: tapping the bar opens the drawer directly; vector Paus
         assert.equal(flattenStyle(percentText.props.style).fontWeight, "600");
       }
     }
-    // Footer: compact radiogroup directly above the 5/10/15/30s + manual refresh row.
+    // R178: single-row footer has only style radios + interval buttons; refresh moved to title bar.
     const group = nodeByTestID(renderer, "host-resource-style-group");
     assert.equal(group.props.accessibilityRole, "radiogroup");
+    assert.equal(group.props.accessibilityLabel, "顶栏样式");
     const barsRadio = () => nodeByTestID(renderer, "host-resource-style-bars");
     const ringsRadio = () => nodeByTestID(renderer, "host-resource-style-rings");
     assert.equal(barsRadio().props.accessibilityRole, "radio");
@@ -412,7 +420,20 @@ test("R164 mobile drawer: tapping the bar opens the drawer directly; vector Paus
     assert.ok(flattenStyle(barsRadio().props.style).minHeight >= 36, "style radios keep >=36px touch height");
     assert.ok(flattenStyle(ringsRadio().props.style).minHeight >= 36);
     for (const seconds of [5, 10, 15, 30]) assert.equal(nodesByTestID(renderer, `host-resource-interval-${seconds}`).length, 1);
+    const footer = nodeByTestID(renderer, "host-resource-footer");
+    const footerStyle = flattenStyle(footer.props.style);
+    assert.equal(footerStyle.flexDirection, "row");
+    assert.equal(footerStyle.alignItems, "center");
+    assert.equal(footerStyle.justifyContent, "space-between");
+    assert.equal(footer.findAll((child: any) => child.props?.testID === "host-resource-refresh").length, 0, "footer no longer contains the manual refresh button");
+    const intervalGroup = nodeByTestID(renderer, "host-resource-interval-group");
+    assert.equal(intervalGroup.props.accessibilityLabel, "刷新间隔");
+    assert.equal(flattenStyle(intervalGroup.props.style).flexDirection, "row");
     assert.equal(nodesByTestID(renderer, "host-resource-refresh").length, 1);
+    const refresh = nodeByTestID(renderer, "host-resource-refresh");
+    assert.equal(refresh.props.accessibilityLabel, "手动刷新");
+    assert.equal(refresh.findAll((child: any) => child.type === "Icon").length, 1);
+    assert.equal(refresh.findAll((child: any) => child.type === "Icon")[0].props.name, "RefreshCw", "R178: manual refresh uses the monochrome vector RefreshCw icon");
     // Quick switch in the drawer updates the shared device preference and re-renders the top bar live.
     await act(async () => { ringsRadio().props.onPress(); });
     await settle(2);

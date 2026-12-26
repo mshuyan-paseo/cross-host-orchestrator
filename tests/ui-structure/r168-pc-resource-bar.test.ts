@@ -1,4 +1,4 @@
-/** R168 — PC 24px dual-style footer and 2×2 scheduler popover structure/interactions. */
+/** R168/R178 — PC 28px dual-style footer aligned to official UsageSidebarItem and 2×2 scheduler popover. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement as h } from "react";
@@ -68,7 +68,7 @@ function nodes(root: any, prefix: string): any[] { return root.findAll((n: any) 
 function text(n: any): string { if (typeof n === "string" || typeof n === "number") return String(n); if (Array.isArray(n)) return n.map(text).join(""); return n?.props ? text(n.props.children) : ""; }
 function gradient(percent: number, role: "graphic" | "number" | "alias") { return resolveUsageIntensityColor(percent, { isDark: true, role, colors: darkTheme.colors }); }
 
-test("R168 PC footer: bars default is exactly 24px high with 12px aliases, 4px×16px twin columns, 9.5/10.5px values, gradient colors, no dots and click opens popover directly", async () => {
+test("R168/R178 PC footer: bars default is exactly 28px high with 12px aliases, 4px×16px twin columns, 9.5/10.5px values, gradient colors, no dots and click opens popover directly", async () => {
   reset();
   harness.hosts = HOSTS.map((x) => ({ ...x, status: "online" }));
   for (const entry of HOSTS) registerHostResourcesExecutor(async () => snapshot(entry.serverId), globalThis, { invokeView: async () => controllerView() }).setServerId(entry.serverId);
@@ -77,9 +77,12 @@ test("R168 PC footer: bars default is exactly 24px high with 12px aliases, 4px×
   try {
     await settle(); assertCleanStructure(r.toJSON());
     const bar = node(r.root, "host-resources-bar"); const bs = flat(bar.props.style);
-    assert.equal(bs.height, 24); assert.equal(bs.minHeight, 24); assert.equal(bs.maxHeight, 24);
+    assert.equal(bs.height, 28); assert.equal(bs.minHeight, 28); assert.equal(bs.maxHeight, 28);
+    assert.equal(bs.paddingHorizontal, 0); assert.equal(bs.paddingVertical, 0); assert.equal(bs.margin, 0);
     const summary = node(r.root, "host-resources-summary"); const ss = flat(summary.props.style);
-    assert.equal(ss.height, 24); assert.equal(ss.paddingVertical, 0); assert.equal(ss.flexDirection, "row"); assert.equal(ss.backgroundColor, "transparent");
+    assert.equal(ss.height, 28); assert.equal(ss.minHeight, 28); assert.equal(ss.maxHeight, 28);
+    assert.equal(ss.paddingHorizontal, 8, "R178: official trigger horizontal padding 8"); assert.equal(ss.paddingVertical, 4, "R178: official trigger vertical padding 4");
+    assert.equal(ss.flexDirection, "row"); assert.equal(ss.alignItems, "center"); assert.equal(ss.justifyContent, "space-between"); assert.equal(ss.margin, 0); assert.equal(ss.backgroundColor, "transparent");
     assert.equal(summary.props.accessibilityRole, "button"); assert.match(String(summary.props.accessibilityLabel), /点击打开主机资源与调度面板/);
     assert.equal(nodes(r.root, "host-resource-dot-").length, 0, "footer has no status dots");
     assert.equal(nodes(r.root, "host-resources-detail-area").length, 0, "old expandable 4-row area is gone");
@@ -88,7 +91,8 @@ test("R168 PC footer: bars default is exactly 24px high with 12px aliases, 4px×
     for (const entry of HOSTS) {
       const [cpu, mem] = VALUES[entry.serverId]!; const peak = Math.max(cpu, mem);
       const chip = styleOf(node(r.root, `host-resources-pc-chip-${entry.serverId}`));
-      assert.equal(chip.flexGrow, 1); assert.equal(chip.flexShrink, 1); assert.equal(chip.flexBasis, 0); assert.equal(chip.height, 24);
+      assert.equal(chip.flexGrow, 0); assert.equal(chip.flexShrink, 1); assert.equal(chip.flexBasis, undefined); assert.equal(chip.height, 28);
+      assert.equal(chip.justifyContent, "flex-start");
       const name = node(r.root, `host-resources-pc-name-${entry.serverId}`); const ns = flat(name.props.style);
       assert.equal(text(name.props.children), aliases[entry.serverId]); assert.equal(ns.fontSize, 12); assert.equal(ns.color, gradient(peak, "alias"));
       for (const [kind, pct] of [["cpu", cpu], ["mem", mem]] as const) {

@@ -1056,12 +1056,12 @@ async function r164ReadTopBar() {
     const ids = ['srv-ben', 'srv-gong', 'srv-jia', 'srv-long'];
     return {
       viewport: { width: window.innerWidth, height: window.innerHeight },
-      bar: bar ? { rect: rect(bar), css: css(bar, ['backgroundColor', 'borderBottomWidth', 'borderBottomColor', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderTopLeftRadius']) } : null,
+      bar: bar ? { rect: rect(bar), css: css(bar, ['backgroundColor', 'borderBottomWidth', 'borderBottomColor', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderTopLeftRadius', 'paddingLeft', 'paddingRight', 'borderTopLeftRadius']) } : null,
       summary: summary ? {
-        rect: rect(summary), css: css(summary, ['paddingLeft', 'paddingRight', 'paddingTop', 'paddingBottom', 'flexDirection', 'alignItems', 'backgroundColor']),
+        rect: rect(summary), css: css(summary, ['paddingLeft', 'paddingRight', 'paddingTop', 'paddingBottom', 'flexDirection', 'alignItems', 'justifyContent', 'backgroundColor']),
         hitSlop: summary.getAttribute('data-hitslop'), ariaExpanded: summary.getAttribute('aria-expanded'), label: summary.getAttribute('aria-label'), text: summary.textContent,
       } : null,
-      row: row ? { rect: rect(row), css: css(row, ['gap', 'flexDirection', 'alignItems', 'width', 'paddingLeft', 'paddingRight']), scrollWidth: row.scrollWidth, clientWidth: row.clientWidth } : null,
+      row: row ? { rect: rect(row), css: css(row, ['gap', 'flexDirection', 'alignItems', 'justifyContent', 'width', 'paddingLeft', 'paddingRight']), scrollWidth: row.scrollWidth, clientWidth: row.clientWidth } : null,
       chips: ids.map((id) => {
         const chip = q(`host-resource-chip-${id}`);
         if (!chip) return null;
@@ -1101,29 +1101,40 @@ function r164AssertBars(data, isDark) {
   assert.equal(data.bar.css.borderLeftWidth, '0px');
   assert.equal(data.bar.css.borderRightWidth, '0px');
   assert.equal(data.bar.rect.width, 390, 'top bar spans the full 390px shell width');
-  assert.ok(Math.abs(data.summary.rect.height - 36) <= 0.6, `top row visual height is 36px, got ${data.summary.rect.height}`);
-  assert.ok(Math.abs(data.bar.rect.height - (data.summary.rect.height + 1)) <= 0.6, 'bar adds only the 1px bottom hairline below the 36px row');
-  assert.equal(data.summary.css.paddingLeft, '16px');
-  assert.equal(data.summary.css.paddingRight, '16px');
-  assert.deepEqual(JSON.parse(data.summary.hitSlop), { top: 4, bottom: 4, left: 0, right: 0 }, 'vertical hitSlop 4+4 keeps the 36px visual row at >=44px touch');
+  assert.equal(data.bar.css.paddingLeft, '8px', 'R178: outer mobile strip starts at 8px horizontal padding');
+  assert.equal(data.bar.css.paddingRight, '8px');
+  assert.ok(Math.abs(data.summary.rect.height - 44) <= 0.6, `R178: top row visual height matches the official 44px touch trigger, got ${data.summary.rect.height}`);
+  assert.ok(Math.abs(data.bar.rect.height - (data.summary.rect.height + 1)) <= 0.6, 'bar adds only the 1px bottom hairline below the 44px row');
+  assert.equal(data.summary.css.paddingLeft, '8px', 'R178: trigger keeps its own 8px horizontal padding (16px inscription line incl. outer strip)');
+  assert.equal(data.summary.css.paddingRight, '8px');
+  assert.equal(data.summary.css.paddingTop, '4px');
+  assert.equal(data.summary.css.paddingBottom, '4px');
+  assert.equal(data.summary.css.justifyContent, 'space-between');
+  assert.equal(data.summary.css.alignItems, 'center');
+  assert.deepEqual(JSON.parse(data.summary.hitSlop), { top: 4, bottom: 4, left: 0, right: 0 }, 'vertical hitSlop keeps comfortable touch around the 44px visual row');
+  assert.equal(data.row.css.justifyContent, 'space-between');
   assert.equal(data.summary.ariaExpanded, null, 'no intermediate collapsed/expanded layer on mobile');
   assert.equal(data.dots, 0, 'top bar never paints status dots');
   assert.equal(data.bars, 4, 'four equal host meter groups render');
   assert.equal(data.rings, 0);
-  const widths = data.chips.map((chip) => chip.rect.width);
-  assert.ok(Math.max(...widths) - Math.min(...widths) <= 0.6, `all four host columns have equal widths: ${widths.join(',')}`);
+  const expectedLeft = data.bar.rect.left + 16;
+  assert.ok(Math.abs(data.chips[0].rect.left - expectedLeft) <= 0.75, `R178: first chip starts on the 16px inscription line ${expectedLeft}, got ${data.chips[0].rect.left}`);
+  const gaps = data.chips.slice(1).map((chip, index) => chip.rect.left - data.chips[index].rect.right);
+  assert.ok(gaps.every((gap) => gap > 0), `R178: chips never overlap: ${gaps.join(',')}`);
+  assert.ok(Math.max(...gaps) - Math.min(...gaps) <= 1.25, `R178: space-between distributes chips evenly: ${gaps.join(',')}`);
+  const lastChip = data.chips[data.chips.length - 1];
+  assert.ok(lastChip.rect.right <= data.bar.rect.right - 16 + 0.75, `R178: last chip respects right inscription line`);
   for (let index = 0; index < data.chips.length; index += 1) {
     const chip = data.chips[index];
     assert.ok(chip, `chip ${index} exists`);
-    assert.equal(chip.css.flexGrow, '1');
+    assert.equal(chip.css.flexGrow, '0', 'R178: chips keep intrinsic flex-start width');
     assert.equal(chip.css.flexShrink, '1');
-    assert.equal(chip.css.flexBasis, '0px');
+    assert.notEqual(chip.css.flexBasis, '0px');
     assert.equal(chip.css.minWidth, '0px');
     assert.equal(chip.css.gap, '5px');
-    if (index > 0) {
-      const gap = chip.rect.left - data.chips[index - 1].rect.right;
-      assert.ok(Math.abs(gap - 6) <= 0.6, `gap between chip ${index - 1} and ${index} is 6px, got ${gap}`);
-    }
+    assert.ok(['flex-start', 'flow-start'].includes(chip.css.justifyContent), `R178: chip justifies flex-start, got ${chip.css.justifyContent}`);
+    assert.ok(chip.rect.left >= expectedLeft - 0.75, `R178: chip ${index} starts before inscription line`);
+    assert.ok(chip.rect.right <= data.bar.rect.right - 16 + 0.75, `R178: chip ${index} escapes right inscription line`);
     const values = R164_VALUES[chip.id];
     const peak = Math.max(values.cpu, values.mem);
     assert.equal(chip.name.text, R164_ALIASES[chip.id], '14px short alias follows the R148 alias rules');
@@ -1358,7 +1369,7 @@ test('R164 real Edge 390×844 dark bars+rings: dark surfaces brighten normal num
   await fx(() => window.fixture.r144Unmount());
 });
 
-test('R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play, statusText badges, gradient bars, style toggle above bottom interval bar', async () => {
+test('R164/R178 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play, statusText badges, gradient bars, title-bar refresh and single-row style+interval toolbar', async () => {
   await page.setViewportSize({ width: 390, height: 844 });
   await r164MountMobile();
   // Tap anywhere on the top bar: drawer opens directly with zero intermediate expanded layer.
@@ -1470,7 +1481,7 @@ test('R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play,
       assert.match(metric.sub, kind === 'cpu' ? /\d+\.\d \/ 8 核/ : /\d+\.\d \/ 32\.0 GB/);
     }
   }
-  // Style segmented radio sits directly above the bottom refresh interval row.
+  // R178: refresh moved into the title bar; the bottom toolbar is one compact row with style + interval.
   const footer390 = await fx(() => {
     const q = (id) => document.querySelector(`[data-testid="${id}"]`);
     const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
@@ -1480,13 +1491,20 @@ test('R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play,
     const rings = q('host-resource-style-rings');
     const interval = q('host-resource-interval-group');
     const refresh = q('host-resource-refresh');
+    const footer = q('host-resource-footer');
+    const close = q('host-resource-close');
+    const title = q('host-resource-drawer-title');
+    const header = title.parentElement;
     const drawer = q('host-resource-drawer');
     const buttons = [bars, rings].map((el) => ({ rect: rect(el), css: css(el, ['minHeight', 'height', 'paddingLeft', 'paddingRight', 'flexDirection', 'alignItems', 'justifyContent']), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, text: el.textContent, spanRects: el.querySelectorAll('span').length ? [...el.querySelectorAll('span')].map((span) => ({ rect: rect(span), lineRects: span.getClientRects().length })) : [] }));
     return {
       group: { rect: rect(group), css: css(group, ['flexDirection', 'alignItems', 'gap']), role: group.getAttribute('role'), label: group.getAttribute('aria-label') },
       buttons,
-      interval: { rect: rect(interval), css: css(interval, ['flexDirection', 'height', 'padding']) },
-      refresh: { rect: rect(refresh), text: refresh.textContent },
+      interval: { rect: rect(interval), css: css(interval, ['flexDirection', 'height', 'padding']), ariaLabel: interval.getAttribute('aria-label') },
+      footer: { rect: rect(footer), css: css(footer, ['flexDirection', 'alignItems', 'justifyContent']), containsRefresh: footer.contains(refresh), scrollWidth: footer.scrollWidth, clientWidth: footer.clientWidth },
+      header: { rect: rect(header), containsRefresh: header.contains(refresh), containsClose: header.contains(close), scrollWidth: header.scrollWidth, clientWidth: header.clientWidth },
+      close: { rect: rect(close) },
+      refresh: { rect: rect(refresh), text: refresh.textContent.trim(), ariaLabel: refresh.getAttribute('aria-label'), icon: refresh.querySelector('[data-icon]')?.getAttribute('data-icon') ?? null },
       drawerScrollWidth: drawer.scrollWidth,
       drawerClientWidth: drawer.clientWidth,
       drawerRect: rect(drawer),
@@ -1502,9 +1520,23 @@ test('R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play,
     for (const span of button.spanRects) assert.equal(span.lineRects, 1, 'style radio text stays single-line');
   }
   assert.ok(Math.abs(footer390.buttons[0].rect.top - footer390.buttons[1].rect.top) <= 0.5, 'both radios on one single line');
-  assert.ok(footer390.group.rect.bottom <= footer390.interval.rect.top + 0.5, 'style row is above the bottom interval row');
-  assert.ok(footer390.interval.rect.top - footer390.group.rect.bottom <= 12, 'style row sits directly above the interval row');
-  assert.ok(footer390.refresh.rect.top >= footer390.interval.rect.top - 0.5 && footer390.refresh.rect.bottom <= footer390.drawerRect.bottom, 'manual refresh shares the bottom row');
+  assert.equal(footer390.footer.css.flexDirection, 'row');
+  assert.equal(footer390.footer.css.alignItems, 'center');
+  assert.equal(footer390.footer.css.justifyContent, 'space-between');
+  assert.equal(footer390.interval.ariaLabel, '刷新间隔');
+  assert.ok(Math.abs(footer390.group.rect.top - footer390.interval.rect.top) <= 0.75, `R178: style and interval groups share one row, tops ${footer390.group.rect.top}/${footer390.interval.rect.top}`);
+  assert.ok(footer390.group.rect.right <= footer390.interval.rect.left + 0.75, 'R178: style group sits left of interval group without overlap');
+  assert.ok(footer390.footer.rect.height <= 44, `R178: single-line footer height ${footer390.footer.rect.height}`);
+  assert.ok(footer390.footer.scrollWidth <= footer390.footer.clientWidth + 0.5, 'R178: footer zero horizontal overflow');
+  assert.ok(footer390.footer.rect.left <= footer390.group.rect.left + 0.5 && footer390.interval.rect.right <= footer390.footer.rect.right + 0.5, 'R178: both groups stay inside footer');
+  assert.equal(footer390.header.containsRefresh, true, 'R178: manual refresh moved to title bar');
+  assert.equal(footer390.header.containsClose, true);
+  assert.equal(footer390.footer.containsRefresh, false, 'R178: bottom toolbar no longer contains refresh');
+  assert.equal(footer390.refresh.ariaLabel, '手动刷新');
+  assert.equal(footer390.refresh.icon, 'RefreshCw', 'R178: manual refresh is a vector icon button');
+  assert.equal(footer390.refresh.text, '', 'R178: title-bar refresh is icon-only');
+  assert.ok(Math.abs((footer390.refresh.rect.top + footer390.refresh.rect.bottom) / 2 - (footer390.close.rect.top + footer390.close.rect.bottom) / 2) <= 1, 'R178: refresh and close share the title row');
+  assert.ok(footer390.header.scrollWidth <= footer390.header.clientWidth + 0.5, 'R178: title bar zero horizontal overflow');
   assert.ok(footer390.drawerScrollWidth <= footer390.drawerClientWidth + 0.5, 'drawer has zero horizontal overflow at 390px');
   assert.equal(await page.getByTestId('host-resource-style-bars').getAttribute('aria-checked'), 'true');
   assert.equal(await page.getByTestId('host-resource-style-rings').getAttribute('aria-checked'), 'false');
@@ -1519,12 +1551,20 @@ test('R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play,
     const drawer = q('host-resource-drawer');
     const group = q('host-resource-style-group');
     const interval = q('host-resource-interval-group');
+    const footer = q('host-resource-footer');
+    const refresh = q('host-resource-refresh');
+    const close = q('host-resource-close');
+    const title = q('host-resource-drawer-title');
+    const header = title.parentElement;
     return {
-      drawer: rect(drawer), group: rect(group), interval: rect(interval),
+      drawer: rect(drawer), group: rect(group), interval: rect(interval), footer: rect(footer),
+      footerContainsRefresh: footer.contains(refresh),
       scrollWidth: drawer.scrollWidth, clientWidth: drawer.clientWidth,
+      header: { rect: rect(header), containsRefresh: header.contains(refresh), containsClose: header.contains(close), scrollWidth: header.scrollWidth, clientWidth: header.clientWidth },
+      close: rect(close),
       buttons: [q('host-resource-style-bars'), q('host-resource-style-rings')].map((el) => ({ rect: rect(el), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, height: rect(el).height, top: rect(el).top, spanLineRects: [...el.querySelectorAll('span')].flatMap((span) => [...span.getClientRects()].map((r) => ({ top: Math.round(r.top), height: r.height }))) })),
       intervalButtons: [...interval.querySelectorAll('[data-testid^="host-resource-interval-"]')].map((el) => ({ text: el.textContent, rect: rect(el), top: rect(el).top, height: rect(el).height })),
-      refresh: rect(q('host-resource-refresh')),
+      refresh: rect(refresh),
     };
   });
   assert.equal(footer320.drawer.width, 320);
@@ -1535,11 +1575,20 @@ test('R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play,
     assert.ok(button.scrollWidth <= button.clientWidth + 0.5, '320px style radio label fits');
     assert.ok(button.spanLineRects.length >= 1 && Math.max(...button.spanLineRects.map((r) => r.top)) - Math.min(...button.spanLineRects.map((r) => r.top)) <= 1, '320px style radio text is strictly one line');
   }
-  assert.ok(footer320.group.bottom <= footer320.interval.top + 0.5, '320px style row stays above interval row');
+  assert.ok(Math.abs(footer320.group.top - footer320.interval.top) <= 0.75, `320px: style and interval groups stay on one row ${footer320.group.top}/${footer320.interval.top}`);
+  assert.ok(footer320.group.right <= footer320.interval.left + 0.75, '320px: style and interval groups never overlap');
+  assert.ok(footer320.footer.height <= 44, `320px: footer remains a compact single row ${footer320.footer.height}`);
+  assert.ok(footer320.refresh.width > 0 && footer320.refresh.height > 0, '320px: title-bar refresh remains visible');
+  assert.equal(footer320.header.containsRefresh, true, '320px: refresh remains in title bar');
+  assert.equal(footer320.footerContainsRefresh, false);
+  assert.ok(Math.abs((footer320.refresh.top + footer320.refresh.bottom) / 2 - (footer320.close.top + footer320.close.bottom) / 2) <= 1, '320px: refresh and close share one row');
+  assert.ok(footer320.header.scrollWidth <= footer320.header.clientWidth + 0.5, '320px: title bar zero horizontal overflow');
   const intervalTops = footer320.intervalButtons.map((item) => item.top);
   assert.ok(Math.max(...intervalTops) - Math.min(...intervalTops) <= 0.5, '320px: 5/10/15/30s buttons remain on one row');
-  assert.ok(Math.abs(footer320.intervalButtons[0].top - footer320.refresh.top) <= 0.5 || Math.abs((footer320.intervalButtons[0].rect.top + footer320.intervalButtons[0].height / 2) - (footer320.refresh.top + footer320.refresh.height / 2)) <= 6, '320px: manual refresh stays in the bottom row');
-  assert.ok(footer320.interval.right <= footer320.refresh.left + 1, '320px interval group and refresh button do not overlap');
+  for (const item of footer320.intervalButtons) {
+    assert.ok(item.rect.left >= footer320.footer.left - 0.5 && item.rect.right <= footer320.footer.right + 0.5, `320px: ${item.text} stays inside footer`);
+    assert.ok(item.rect.left >= footer320.interval.left - 0.5 && item.rect.right <= footer320.interval.right + 0.5, `320px: ${item.text} stays inside interval group`);
+  }
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(80);
   // Drawer quick switch is live and persists to CHO's own device key.
@@ -1609,8 +1658,16 @@ test('R164 real Edge settings↔drawer live sync: settings radio switches the mo
 process.env.CHO_R168_VERIFY_HOST = '1';
 const { R168_EDGE_CASES } = await import('./r168-pc-resource-bar.mjs');
 if (R168_EDGE_CASES.length !== 8) throw new Error('R168 real Edge callback count mismatch');
-test('R168 real Edge footer bars dark: 260px and 318px sidebars keep exact24px three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel', R168_EDGE_CASES[0][1]);
-test('R168 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted footer and persists; screenshot', R168_EDGE_CASES[1][1]);
+process.env.CHO_R178_R2_VERIFY_HOST = '1';
+const { R178_R2_EDGE_CASES, closeR178R2Browser } = await import('./r178-r2-ui-alignment.mjs');
+if (R178_R2_EDGE_CASES.length !== 4) throw new Error('R178 r2 real Edge callback count mismatch');
+test('R178 r2 real Edge PC footer: exact 28px trigger aligns first chip with official UsageSidebarItem content at 260/318/320/360', R178_R2_EDGE_CASES[0][1]);
+test('R178 r2 real Edge mobile bar: 44px trigger left-aligns first chip with official touch UsageSidebarItem at 320/375/390', R178_R2_EDGE_CASES[1][1]);
+test('R178 r2 real Edge mobile drawer: refresh moves into title bar and style + interval groups share one line at 390/375/320 with zero overflow', R178_R2_EDGE_CASES[2][1]);
+test('R178 r2 real Edge PC popover: 顶栏样式 + 刷新间隔 share one row at 540/500/420 and wrap safely at 320 with zero overflow', R178_R2_EDGE_CASES[3][1]);
+after(closeR178R2Browser);
+test('R168/R178 real Edge footer bars dark: 260px and 318px sidebars keep exact28px official three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel', R168_EDGE_CASES[0][1]);
+test('R168/R178 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted 28px footer and persists; screenshot', R168_EDGE_CASES[1][1]);
 test('R168 r2 real Edge migrated scheduler controls: controller summary, per-host status badges, vector Pause/Play, doorbell cancel, interval and manual refresh remain active on the new 2×2 panel', R168_EDGE_CASES[2][1]);
 test('R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash', R168_EDGE_CASES[3][1]);
 test('R168 r3 REV168-01 real Edge: viewport 420/421/460/500/540px is a genuine equal two-column grid and 419px is single column with zero horizontal overflow', R168_EDGE_CASES[4][1]);
