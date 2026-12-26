@@ -46,6 +46,8 @@ export const DEFAULT_HOST_RESOURCES_MAX_DIRECTORY_DEBOUNCE_MS = 500;
 export const HOST_RESOURCES_RUNTIME_KEY: symbol = Symbol.for(
   "paseo.plugin.cross-host-orchestrator.host-resources-runtime.v1",
 );
+/** R168: capabilities required from a singleton shared across Paseo plugin hot reloads. */
+export const HOST_RESOURCES_RUNTIME_API_VERSION = 2 as const;
 
 export interface HostResourcesPreferences {
   collapsed: boolean;
@@ -110,6 +112,8 @@ export interface HostResourcesControllerOptions {
 }
 
 export class HostResourcesController {
+  /** Immutable capability contract version checked by getSharedHostResourcesRuntime. */
+  readonly apiVersion = HOST_RESOURCES_RUNTIME_API_VERSION;
   root: RootObject;
   storage: HostResourcesPreferenceStorage | null;
   now: () => number;
@@ -206,6 +210,9 @@ export class HostResourcesController {
   };
 
   getState = (): HostResourcesState => this.state;
+
+  /** useSyncExternalStore-compatible alias used by the runtime capability contract. */
+  getSnapshot = (): HostResourcesState => this.state;
 
   computeState(): HostResourcesState {
     const hosts: HostResourcesView[] = [];
@@ -689,14 +696,43 @@ export class HostResourcesController {
 
 export function getSharedHostResourcesRuntime(options: HostResourcesControllerOptions = {}): HostResourcesController {
   const root = options.root ?? (globalThis as unknown as RootObject);
-  const existing = root[HOST_RESOURCES_RUNTIME_KEY] as HostResourcesController | undefined;
-  if (existing && typeof existing.getState === "function" && typeof existing.subscribe === "function") {
+  const existing = root[HOST_RESOURCES_RUNTIME_KEY] as Partial<HostResourcesController> | undefined;
+  if (isCurrentHostResourcesRuntime(existing)) {
     if (options.storage && existing.storage !== options.storage) existing.setStorage(options.storage);
     return existing;
   }
-  const controller = new HostResourcesController(options);
+  // R168: Paseo hot-updates plugin client bundles without restarting the desktop JS process. A
+  // previous bundle may have left an instance without newer methods (refreshOrchestratorView,
+  // controlScheduler, ...). Migrate what is safe to read, stop old timers/subscriptions, then
+  // replace the singleton in place so every current component receives the complete API.
+  const migrated: Partial<HostResourcesPreferences> = {};
+  if (existing && typeof existing === "object") {
+    const legacyInterval = Number(existing.intervalSec);
+    if ((HOST_RESOURCES_INTERVALS as readonly number[]).includes(legacyInterval)) {
+      migrated.intervalSec = legacyInterval as HostResourcesIntervalSec;
+    }
+    if (typeof existing.collapsed === "boolean") migrated.collapsed = existing.collapsed;
+    if (typeof existing.dispose === "function") {
+      try { existing.dispose(); } catch { /* a broken legacy instance must never block self-heal */ }
+    }
+  }
+  const controller = new HostResourcesController({
+    ...options,
+    initialPreferences: { ...migrated, ...(options.initialPreferences ?? {}) },
+  });
   root[HOST_RESOURCES_RUNTIME_KEY] = controller;
   return controller;
+}
+
+function isCurrentHostResourcesRuntime(candidate: Partial<HostResourcesController> | undefined): candidate is HostResourcesController {
+  if (!candidate || typeof candidate !== "object") return false;
+  return candidate.apiVersion === HOST_RESOURCES_RUNTIME_API_VERSION
+    && candidate.apiVersion >= 2
+    && typeof candidate.refreshOrchestratorView === "function"
+    && typeof candidate.controlScheduler === "function"
+    && typeof candidate.refresh === "function"
+    && typeof candidate.getSnapshot === "function"
+    && typeof candidate.subscribe === "function";
 }
 
 export function resetSharedHostResourcesRuntime(root: RootObject = globalThis as unknown as RootObject): void {

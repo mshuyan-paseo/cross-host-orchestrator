@@ -422,6 +422,15 @@ export const SettingsInput = forwardRef(function SettingsInput({ initialValue, o
   );
 });
 export function Icon({ name, size = 16, color }) {
+  if (name === 'X') {
+    return (
+      <span data-icon="X" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: size, height: size, flexShrink: 0, color: color ?? 'currentColor' }}>
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </span>
+    );
+  }
   if (name === 'Pause' || name === 'Play') {
     // R164: faithful monochrome line icon doubles (Lucide geometry) so visual screenshots show
     // real pause bars / play triangle rather than an empty placeholder square.

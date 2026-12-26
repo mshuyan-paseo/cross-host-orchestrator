@@ -802,34 +802,14 @@
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148 format: CPU/memory summary pairs use — for unready samples, keep genuine 0%, and severity thresholds follow normal/warning/danger tiers`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148 format: wide-row exact used/total core and GB values keep their precision`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148 preferences: default collapsed on first run, explicit expanded preference persists across controllers and is shared across host instances`
-  - `tests/ui-structure/host-resources.test.ts` :: `R148 Style A summary: default collapsed single row shows four hosts with short names and per-metric colors, no legacy wording/arrows, and the whole row toggles expand/collapse`
-  - `tests/ui-structure/host-resources.test.ts` :: `R144 detail popover: Header + single ScrollView flex:1 under flex:1 minHeight:0 root, all status badges, interval switch and manual refresh`
   - `tests/ui-structure/host-resources.test.ts` :: `R144 hook wiring: AppState background stops polling and active resumes it; unmount clears listeners/timers`
   - `tests/ui-structure/host-resources.test.ts` :: `R148 index.client: desktop/web registers sidebar FOOTER item only, iOS/Android register neither header nor footer while executor/RPC stays registered on every platform`
-  - `tests/ui-structure/host-resources-r2.test.ts` :: `R148 M-03 UI: cpuReady:false shows — placeholders in summary and rows (never fake 0%), keeps valid memory values and honest 采样中… detail`
-  - `tests/ui-structure/host-resources-r2.test.ts` :: `R148 M-04: CPU/memory percentages use theme foreground normally (<65%), warning amber (65–84%) and soft red (>=85%) from theme.colors`
   - `tests/ui-structure/host-resources-r2.test.ts` :: `R144-r2 M-06: index.client subscribes to host directory observation and rebinds serverId as soon as the directory recovers; cleanup releases observation`
   - `tests/ui-structure/host-resources-r2.test.ts` :: `R144-r2 suggest-2: with Platform.OS='ios' and poisoned window/localStorage/document getters, web/store/hook paths never touch DOM and delete-any-guard mutations fail loudly`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148 desktop 1280×800: frameless transparent Style A footer blends with quota/sidebar, defaults collapsed with four ultra-short host chips, whole row toggles, and clicking anywhere in expanded rows opens the detail popover`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148 persistence: first run defaults collapsed, clicking the row expands and remembers expanded across remount, clicking again remembers collapsed`
   - `tests/ui-browser/verify-ui.mjs` :: `R148 mobile 390×844: addSidebarHeaderItem/addSidebarFooterItem are never registered on iOS/Android, no 插件 header row, while getHostResources executor stays registered and invocable`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148 sampling placeholders: cpuReady:false shows —/88 in summary and CPU — in rows, never a fabricated 0%, while valid memory and honest detail remain`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148 continuous real Edge sweep 240..360px (every integer width, step 1px) under 100% extreme load — collapsed Style A <=36px and expanded rows <=30px, strict single line, zero clipping/overflow, full names + percentages everywhere, exact used/total on wide widths`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148-r2 X-01: summary layout budget keeps four common chips fully visible and deterministically truncates 5/6/10 hosts to prefix + compact +K inside every measured width`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148-r2 W-01: null cpuUsedCores never produces a fabricated 0.0/16核 exact value`
-  - `tests/ui-structure/r148-r2-resource-bar.test.ts` :: `R148-r2 X-01 structure: measured narrow width budget truncates 5 extreme hosts to prefix + +K while expanded rows still list all five`
-  - `tests/ui-structure/r148-r2-resource-bar.test.ts` :: `R148-r2 X-02 structure: long host name in expanded row shrinks with single-line tail ellipsis inside hidden-overflow parent while right metric columns stay flexShrink:0`
-  - `tests/ui-structure/r148-r2-resource-bar.test.ts` :: `R148-r2 W-01 structure: cpuReady:true with cpuUsedCores:null shows CPU percentage only, never a fabricated 0.0/16核 exact value, while memory exact stays visible`
-  - `tests/ui-structure/r148-r2-resource-bar.test.ts` :: `R148-r2 S-02: summary toggle exposes boolean accessibilityState.expanded and every refresh-interval button exposes exclusive boolean accessibilityState.selected`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148-r2 X-01: real Edge 240..360px every-width sweep for 5 extreme / 6 normal / 10 hosts — summary deterministically truncates to prefix + compact +K within <=36px, while expanded rows still show every host`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148-r2 X-02: real Edge 240..360px every-width sweep for 4 unknown long Chinese/English host names — expanded rows ellipsize the name inside <=30px strict single line with zero overflow and full name in aria-label`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148-r2 X-03: real Edge 240..360px every-width sweep for alias-collision two-char short names 研/零/零三/零四 — budget measures true CJK widths, collapsed shows all four <=36px and expanded rows never overflow`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148-r2 W-01: real Edge 240..360px every-width sweep with cpuReady:true and cpuUsedCores:null — wide expanded rows never fabricate 0.0/16核, degrade to CPU percentage while memory exact/percent stays honest and the popover shows the known percentage with honest used placeholder`
-  - `tests/ui-structure/r148-r3-seal.test.ts` :: `R148-r3 S-02 web: summary row exposes explicit aria-expanded and interval buttons expose exclusive explicit aria-selected while retaining accessibilityState for native hosts`
-  - `tests/ui-structure/r148-r3-seal.test.ts` :: `R148-r3 W-01 UI: known cpuReady:true cpuPercent:50 with cpuUsedCores:null shows unified 50% percentage, 50% fill bar and severity color in the popover matching the expanded row`
-  - `tests/ui-structure/r148-r3-seal.test.ts` :: `R148-r3 W-01 honesty: cpuReady:false stays 采样中 with 0% muted fill in the popover and — in the row, never a fabricated 0% or 0.0 core value`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148-r3 S-02 real DOM: explicit aria-expanded on the summary row toggles false→true→false and explicit aria-selected marks only the active refresh interval without any accessibilityState synthesis`
-  - `tests/ui-browser/verify-ui.mjs` :: `R148-r3 W-01 real DOM: known cpuReady:true cpuPercent:50 with cpuUsedCores:null renders unified 50% in the row and popover with a real 50% severity-colored fill bar and honest — used placeholder; cpuReady:false stays 采样中 with 0% muted fill`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified`
 ### REQ-19：R151 最终收敛极简架构——单一纯内存物理事实层 + 一次性空位门铃状态机 + 唯一原子调度工具 `list_host_load` + 单源权威视图/控制 RPC 与极简 PC 详情弹层（派单 242-CHO-r151，基线 `origin/main`=`origin/dev`=`v0.10.1^{commit}`=`c4663c80f43fdfe98d47f7d87153bc893f020b15`，分支 `feat/r151-minimal-doorbell-scheduler`，版本保持 `0.10.1`，后续发版 `v0.11.0`；退役旧项见 REQ-12..REQ-17）
 - 状态：`active`
 - 渲染面：`host-native`（理由：服务端 RPC/工具由宿主原生工具与消息渲染；`client/host-resources.tsx` 在严格保留 R148 Style A 顶栏/底栏与 4 行展开态全部视觉/ARIA/零溢出不变量的前提下，为已打开 PC 详情弹层增加极简单源状态条、每机 `statusText` 徽标与仅 `doorbells.length>0` 时的紧凑等待空位区块；手机条与设置屏原生组件保持）。
@@ -875,7 +855,7 @@
   - `tests/r151-architecture-contract.test.mjs` :: `R151 retirement: obsolete telemetry, 90s reminder broadcast, cross-plugin SW projection and idle-spin modules are physically deleted`
   - `tests/r151-architecture-contract.test.mjs` :: `R151 retirement: production sources contain no old metadata telemetry keys, SW projection reads/leases, idle-spin or periodic broadcast symbols`
   - `tests/r151-architecture-contract.test.mjs` :: `R151 prompt + tool schema dual-write: both describe the single atomic list_host_load scheduler and one-shot waitKey doorbell with the anti-misuse red line`
-  - `tests/r151-architecture-contract.test.mjs` :: `R151/R159/R164 version lock: branch keeps released 0.11.1 and protected release/redaction gate files are untouched in content shape`
+  - `tests/r151-architecture-contract.test.mjs` :: `R151/R159/R164/R168 version lock: branch keeps released 0.12.0 and protected release/redaction gate files are untouched in content shape`
   - `tests/elastic-scheduler.test.mjs` :: `R123/R151 scheduler: dynamic light/normal/heavy memory floor (light=512MB, normal=1024MB, heavy=2048MB, unlabeled=heavy) with strict > comparison`
   - `tests/r115-host-load-contract.test.mjs` :: `R151 contract: doorbell wakes only use non-interrupting queued follow-ups with idle>=2s, cooldown, timeout and edge/hardware invariants; turn hooks stay observe-only`
   - `tests/r123-settings-prompt-contract.test.mjs` :: `R123/R151 settings: hostRole/paused/preferredTargetHost keep safe defaults and legacy settings stay compatible; retired telemetry workspace carrier is gone and stripped`
@@ -883,8 +863,6 @@
   - `tests/prompt-render.test.mjs` :: `section nine renumbers the old items 2 and 3 to 3 and 4 and appends the R151 doorbell item 5 only when list_host_load is mounted`
   - `tests/model-escalation.test.mjs` :: `派单166 长度（R151 重新计量）: 剔除已获批R50单行后，模型升级等既有规则保持原样，新增的一次性门铃段落后核心与默认渲染锁定在 R151 实测精确基线`
   - `tests/requirement-order-prompt.test.mjs` :: `R66/R50/207B/R151 长度：剔除已获批的R50规则单行后，核心规则与基准渲染锁定在 R151 实测精确基线；总长度恰为该基线加 R50 单行`
-  - `tests/ui-browser/verify-ui.mjs` :: `R151 real Edge PC detail popover: controller discovery, server summary/status badges, pause/resume + cancel click flows, refresh controls, no overflow`
-  - `tests/ui-browser/verify-ui.mjs` :: `R151 real Edge fallback: old/erroring get-orchestrator-view gracefully falls back to get-host-resources without breaking the R148 popover`
   - `tests/r151-r2-reliability.test.mjs` :: `R151 r2 M-01 real SDK: createHostFactsReader uses real DaemonClient.invokePluginRpc over routed wire frames; getSnapshot/admit/claim/doorbell all work`
   - `tests/r151-r2-reliability.test.mjs` :: `R151 r2 M-02: setPaused(true) while first group is in flight commits only that group; unsent groups stay armed and ring after resume`
   - `tests/r151-r2-reliability.test.mjs` :: `R151 r2 M-02 disk: only successfully sent group is removed while paused; resume retries remaining group`
@@ -897,6 +875,7 @@
   - `tests/r151-r3-resilience.test.mjs` :: `R151 r3 F-02 silent routed peer: three consecutive per-host timeouts each leave activeRoutes zero, then normal facts recover with no residue`
   - `tests/r151-r3-resilience.test.mjs` :: `R151 r3 F-02 open-route hang: timeout during a silent hosts.route.open cancels scope and leaves activeRoutes zero`
   - `tests/r151-r3-resilience.test.mjs` :: `R151 r3 F-03 legacy snapshot over real WS: missing cpuAvg60s/counts is not admitted, recommendedOrder empty, claim denied and reason explains`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash`
 
 ### REQ-20：R159 P0 紧急修复——显式锁定官方 `@getpaseo/client@0.22.4` 运行时依赖与托管构建 + `loadHostClientSdk()` 解析路径确定性 + 本地 daemon 监听解析（逗号多监听/纯端口/IPv6/通配/wss(s)/tcp/Unix socket/Windows named pipe；r2 协议 URL 字面逗号不截断 + `tcp://` 保协议防 TLS 降级） + PC 暂停/恢复唤醒原生矢量图标（派单 242-CHO-r159，基线 `origin/main`=`origin/dev`=`v0.11.0^{commit}`=`fa9421dc5e621ec2322a843a050de15a1e78dd0f`，分支 `feat/r159-bundle-paseo-client-and-clean-pause-icon`，版本保持 `0.11.0`；取代 R151 r2 M-01 的运行时加载口径）
 - 状态：`active`
@@ -929,7 +908,7 @@
   - `tests/r159-r2-protocol-url.test.mjs` :: `R159 r2 B1: protocol URLs with literal commas are never split (ws/wss parse equivalently to the original URL; http→ws and https→wss keep full path/query; ssh/relay pass through)`
   - `tests/r159-r2-protocol-url.test.mjs` :: `R159 r2 B2: tcp:// URLs keep the tcp:// scheme so real parseHostTarget preserves TLS ssl=true→wss; wildcard hosts rewrite only the host while keeping ssl, path and comma-bearing password/query`
   - `tests/ui-structure/r159-pause-icon.test.ts` :: `R159 PC pause/resume control: native Pause/Play vector icons, clean text labels, and zero pause/play emoji glyphs in any button`
-  - `tests/ui-browser/verify-ui.mjs` :: `R159 real Edge pause/resume control: native Pause/Play vector icons with clean text labels and zero pause/play emoji glyphs in any button`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash`
 
 ### REQ-21：R164 跨主机统筹主控 v0.12.0 手机端顶部资源条迁回 CHO 自有通用插槽契约 + 「主机资源与调度」抽屉快捷样式切换 + 设置页双向实时同步 + 混合由浅到深梯度配色（派单 242-CHO-r164，c-25 + c-26，基线 `origin/main`=`v0.11.1^{commit}`=`3ead595c75b744c1af640e9cbf37143e9a1e182f`，分支 `feat/r164-cho-mobile-resource-bar-and-gradient`，版本保持 `0.11.1`）
 - 状态：`active`
@@ -975,7 +954,36 @@
   - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge 390×844 dark bars+rings: dark surfaces brighten normal numbers and use dark amber/red ramps`
   - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play, statusText badges, gradient bars, style toggle above bottom interval bar`
   - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge settings↔drawer live sync: settings radio switches the mounted top bar, drawer switch syncs settings back without remount`
-  - `tests/r151-architecture-contract.test.mjs` :: `R151/R159/R164 version lock: branch keeps released 0.11.1 and protected release/redaction gate files are untouched in content shape`
+  - `tests/r151-architecture-contract.test.mjs` :: `R151/R159/R164/R168 version lock: branch keeps released 0.12.0 and protected release/redaction gate files are untouched in content shape`
+
+### REQ-22：R168 PC 端 CPU/内存底栏与 2×2 桌面调度详情面板统一设计 + 根治热重载 `runtime.refreshOrchestratorView is not a function`（派单 242-CHO-r168，用户确认卡片 `c-28`，基线 `a2d79bee73dc73664351d6c76d2a390d27d8a1e7`（`v0.12.0^{commit}`），分支 `feat/r168-pc-resource-bar-and-hot-reload-fix`，版本保持 `0.12.0`）
+- 状态：`active`
+- 来源：用户 2026-12-27 派单 `R168`（公司-pc 仓外隔离克隆 `artifacts/work-242-cho-r168/repo`；基于 R164 手机端迁移分支 `a20808cc…` 切独立新分支，严禁改推 R164 分支/正式仓）。用户 `c-28` 拍板 1:1 设计预览并显式补充 PC 三行等高硬约束。
+- 原始需求：① 根治桌面热更新插件后旧客户端单例缺方法导致 `Plugin failed: runtime.refreshOrchestratorView is not a function`；② 取消旧 PC 底栏点击展开四行列表，点击任意位置直接打开桌面调度详情弹层，释放约100px给工作区树；③ PC 第四行 CPU/内存底栏严格 `height:24,minHeight:24,maxHeight:24,paddingVertical:0`，与上方两行原生额度（约24px）三行等高，240–360px侧栏零换行零截断零溢出，无状态圆点；④ 默认双竖立柱（12px短名 + 4px×16px双柱圆角2/间距3 + 右侧9.5px/10.5px等宽两行数字，左CPU右内存），可即切双同心圆环（外20px/内13px/线宽2.5px，外CPU内内存），复用 `resolveUsageIntensityColor` 混合梯度与同一设备样式偏好；⑤ 桌面详情面板推荐520–548px（实现540px，窄窗自适应），2×2四机卡片（<420px单列）含在线点/主机名/调度状态徽章、CPU/内存百分比梯度进度条/精确核数·GB、会话数/统筹主控与诚实净余资源；顶栏标题/自动刷新副标题/矢量 Pause·Play 暂停恢复/关闭；总览调度摘要/运行徽章/等待门铃单条取消；底栏一行样式竖柱·圆环分段单选 + 5/10/15/30s + 手动刷新；设置页文案「资源条样式（PC 与移动端同步）」双向实时同步并持久化。
+- 验收场景与真实宿主契约：
+  1. 真实 Edge 在 260/318px 暗色桌面侧栏验证 24px底栏行高（≤26px）、零换行截断溢出、bars 4×16与rings 20/13/2.5真实布局。
+  2. 真实点击打开540px 2×2面板、样式radio/刷新间隔/暂停/关闭生效且本地存储持久化。
+  3. 热更新预置旧全局单例后挂载新钩子/弹层由新版完整实例自愈零TypeError、零page/console error。
+- 验收边界：不修改 `package.json`/`package-lock.json`/`paseo-plugin.json`/`scripts/**`/共享脱敏母版与向量；不引入 `react-native-web` 等任何新依赖；版本保持 `0.12.0`；仅提交源码/测试/文档，不改正式 `cross-host-orchestrator`；不发版不更新插件不重启 Paseo。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 runtime self-heal: incomplete legacy singleton is disposed, intervalSec migrated and replaced in place`
+  - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 runtime self-heal: throwing/broken legacy dispose never blocks recovery and invalid interval falls back`
+  - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 runtime self-heal: apiVersion 2 impostor missing a required method is still rejected`
+  - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 style preference: generic PC/mobile aliases share one live store and persist rings`
+  - `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168 PC footer: bars default is exactly 24px high with 12px aliases, 4px×16px twin columns, 9.5/10.5px values, gradient colors, no dots and click opens popover directly`
+  - `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168 PC footer: shared rings switch is live and renders pure-RN 20px outer / 13px inner circles with 2.5px strokes; >4 hosts folds to +K`
+  - `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168 hot reload + PC popover: stale Symbol.for singleton missing refreshOrchestratorView self-heals on mount (zero throw), 2×2 cards/footer controls render and switch/persist`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge footer bars dark: 260px and 318px sidebars keep exact24px three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted footer and persists; screenshot`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash`
+### REQ-23：已永久退役的 R148 旧 PC 可展开四行底栏/旧单弹层 DOM 契约（R168 r2 取代）
+- 状态：`retired`
+- 来源：用户 `c-28` 统一设计确认与 R168 r2 主控复核指令。
+- 原始需求：旧 R148 系列要求可点击展开四行纯文字明细、持久 expanded、`aria-expanded` 行切换与旧430px单列/单 ScrollView详情；这些行为已被永久取代。
+- 退役原因：R168 将 PC 底栏永久改为固定24px单行竖柱/圆环并单击直接打开540px 2×2桌面调度面板；对应废弃旧用例已从测试源清理。其仍有效的能力（24px三行等高、bars/rings梯度、cpuReady:false诚实占位、离线/失败降级、暂停/恢复、取消门铃、刷新间隔、手动刷新、设置双向同步、R164移动全量、通用顶部插槽）由 REQ-22 R168 新结构/真实Edge及 R164 活跃套件接管。
 
 ## 非目标与显式取舍
 

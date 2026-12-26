@@ -311,13 +311,13 @@ export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
 
       <SettingsCard>
         <SettingsRow
-          label="手机顶部资源条样式"
-          hint="仅保存在本设备并实时生效，与「主机资源与调度」抽屉内的顶栏样式单选双向同步。双竖立柱为均衡器 + 百分比；双同心圆环为外环 CPU、内环内存 + 百分比。"
+          label="资源条样式（PC 与移动端同步）"
+          hint="保存在本设备并实时生效，PC 侧栏底栏、PC「主机资源与调度」面板与移动端抽屉/手机顶部资源条共用同一偏好、双向同步。竖柱为双竖立柱（左 CPU、右内存）+ 百分比；圆环为双同心圆环（外环 CPU、内环内存）+ 百分比。"
         >
           <View
             testID="mobile-resource-bar-style-control"
             accessibilityRole="radiogroup"
-            accessibilityLabel="手机顶部资源条样式"
+            accessibilityLabel="资源条样式（PC 与移动端同步）"
             style={{ alignItems: "flex-start", gap: 6 }}
           >
             {MOBILE_RESOURCE_BAR_STYLE_OPTIONS.map((option) => {

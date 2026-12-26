@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### 派单 242-CHO-r168 / R168：PC 端 CPU/内存底栏统一双风格 + 2×2 桌面调度详情面板 + 根治热重载 `refreshOrchestratorView is not a function`（基线 `a2d79bee73dc73664351d6c76d2a390d27d8a1e7` = `v0.12.0^{commit}`，分支 `feat/r168-pc-resource-bar-and-hot-reload-fix`，版本保持 `0.12.0`，不发版）
+- **热重载自愈（`client/host-resources-store.ts`）**：`HostResourcesController` 增加不可伪造 `apiVersion=2`、`getSnapshot`；`getSharedHostResourcesRuntime` 校验 `apiVersion>=2` 及 `refreshOrchestratorView/controlScheduler/refresh/getSnapshot/subscribe` 全部函数；旧版残缺单例先安全迁移合法 `intervalSec`/折叠偏好，再 try/catch `dispose`，原地写回完整新实例；`useHostResources`/桌面弹层不再对旧实例调用缺失方法。
+- **PC 24px 双风格底栏（`client/host-resources.tsx`）**：删除旧展开四行明细区，单击整行直接打开 `HostResourcesDetailPopover`；根/热区严格 `height/minHeight/maxHeight=24,paddingVertical:0`，无状态点；4台等宽 `flex:1` 间距2.5，>4台折 `+K`；默认风格A竖柱（短名12px、轨宽4×高16圆角2柱距3、右侧9.5/10.5px 500 tabular minWidth18）；风格B双同心纯RN View圆环（外20/内13/线宽2.5、12点顺时针）；复用R164 `resolveUsageIntensityColor` 与统一设备偏好（`mobile-resource-bar-style.ts` 新通用别名 `useResourceBarStyle/setResourceBarStyle` 等）。
+- **桌面向导面板（`HostResourcesDetailPopover`）**：540px自适应宽、暗色/亮色主题；顶栏「主机资源与调度」+ 自动刷新副标题 + 矢量 Pause/Play「暂停唤醒/恢复唤醒」+ 关闭；调度摘要/调度运行中·已暂停徽章与等待门铃取消；2×2等宽卡片（窄窗<420px单列）展示在线点、主机名、statusText徽章、CPU/内存百分比梯度条、核数/GB精确值、运行会话数/统筹主控、基于权威视图/快照的诚实净余核数与内存；底栏一行样式竖柱/圆环 radio + 5/10/15/30s 分段 + 手动刷新，切换实时持久同步设置页（文案更新「资源条样式（PC 与移动端同步）」）。
+- **先红后绿与回归**：在未改源码的 `a20808cc…` 上新增 `tests/r168-hot-reload-runtime.test.mjs`（4项）真实红；修复后纯Node 4/4、新增 `tests/ui-structure/r168-pc-resource-bar.test.ts` 3/3、真实 Edge `tests/ui-browser/r168-pc-resource-bar.mjs` 3/3；替代 R148/R151 旧展开行/430px单列 DOM 断言（旧脚本仅仓外存档，不提交 artifacts）。真实 Edge 260/318px暗色底栏 bars/rings实测24px硬约束、20/13圆环、540px 2×2卡片/一行控件/热重载自愈零报错；3张截图由 `CHO_R168_SCREENSHOT_DIR` 写到仓外 `artifacts/work-242-cho-r168/screenshots/`。`package.json`/lock/清单/版本/scripts/共享母版与向量相对 `a2d79bee` 零改动。
+
+- **r2 阻断根治与干净变基**：分支变基到已发布 `v0.12.0`（`a2d79bee73dc73664351d6c76d2a390d27d8a1e7`），版本保持 `0.12.0`；`package.json`/lock/清单/scripts/共享母版与向量零 diff。**净余资源物理上界**：`pcRemainingText` 对总核数/已用核数、总内存/已用内存与 `availMemMB` 统一协调，净余核数 ≤ 总核数，净余 GB 优先实测可用量且以 `total-used` 与 `total` 为硬上界；夹具改为同一物理字节源（每台 `usedMB+availMB===totalMB`、GiB 同源），消除 r1 截图中净余大于总内存的矛盾，并新增显示值物理自洽断言。**测试零 skip**：移除所有 skip 包装，恢复并实际执行 R164 移动全量 UI/真实 Edge、通用顶部插槽、设置同步、暂停/恢复、取消门铃、刷新间隔/手动刷新与降级展示；迁移旧 R151/R159 有效能力断言到新 R168 控制器；永久退役的 R148 旧可展开四行/旧430px弹层用例已清理并以 `REQ-23 retired` 登记，`npm test` 三段均 `fail=0 skipped=0`。
+
 ## v0.12.0（2026-12-27）
 
 ### 派单 242-CHO-r164 / R164：跨主机统筹主控 v0.12.0 手机端顶部资源条迁回 CHO 自有插槽契约 + 抽屉快捷样式切换 + 混合由浅到深梯度配色（基线 `origin/main` v0.11.1 `3ead595c75b744c1af640e9cbf37143e9a1e182f`，分支 `feat/r164-cho-mobile-resource-bar-and-gradient`，版本保持 `0.11.1`，不发版、不更新线上插件、不重启 Paseo）

@@ -285,3 +285,13 @@ function getDefaultSnapshot(): MobileResourceBarStyle {
 export function useMobileResourceBarStyle(): MobileResourceBarStyle {
   return useSyncExternalStore(subscribeDefault, getDefaultSnapshot, getDefaultSnapshot);
 }
+
+/* R168: the same per-device preference now drives PC sidebar footers, PC detail popovers and
+ * mobile resource bars/drawers. Generic aliases keep both surfaces on one authority. */
+export type ResourceBarStyle = MobileResourceBarStyle;
+export const DEFAULT_RESOURCE_BAR_STYLE = DEFAULT_MOBILE_RESOURCE_BAR_STYLE;
+export const RESOURCE_BAR_STYLE_OPTIONS = MOBILE_RESOURCE_BAR_STYLE_OPTIONS;
+export const useResourceBarStyle = useMobileResourceBarStyle;
+export const setResourceBarStyle = setMobileResourceBarStyle;
+export const getResourceBarStyle = getMobileResourceBarStyle;
+export const subscribeResourceBarStyle = subscribeMobileResourceBarStyle;
