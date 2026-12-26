@@ -69,7 +69,31 @@ interface WorkspaceEntryLike {
 
 interface WorkspaceListLike {
   list?: (options?: Record<string, unknown>) => Promise<{ entries?: unknown; pageInfo?: { hasMore?: unknown; nextCursor?: unknown } | null } | null | undefined> | unknown;
-  ref?: (id: string | WorkspaceEntryLike) => { setMetadata?: (patch: Record<string, unknown>) => Promise<unknown> | unknown } | null | undefined;
+  ref?: (id: string | WorkspaceEntryLike) => WorkspaceHandleLike | null | undefined;
+}
+
+/**
+ * The real Paseo 0.22.4 `workspaces.ref(id)` handle exposes the authoritative single-workspace
+ * read `refresh(): Promise<PaseoWorkspace | null>` (and `setMetadata`). `get` is accepted as an
+ * equivalent single-object reader for compatible transports; neither existing => fail-closed.
+ */
+interface WorkspaceHandleLike {
+  refresh?: () => Promise<unknown> | unknown;
+  get?: () => Promise<unknown> | unknown;
+  setMetadata?: (patch: Record<string, unknown>) => Promise<unknown> | unknown;
+}
+
+interface CarrierCacheEntry {
+  directoryKey: string;
+  workspaceId: string;
+  generation: number;
+}
+
+interface ApiCarrierCacheState {
+  /** Monotonic high-water mark of write-attempt generations observed for this api instance. */
+  generation: number;
+  /** Last authoritatively validated successful carrier, or null when invalidated/missing. */
+  entry: CarrierCacheEntry | null;
 }
 
 const DEFAULT_PAGE_LIMIT = 100;
@@ -101,6 +125,9 @@ function directoryOf(entry: WorkspaceEntryLike): string {
 
 function normalizeDirectory(value: string): string {
   let normalized = value.trim().replace(/\\/g, "/");
+  // W-04 (R133 r2): preserve a Windows drive root as "c:/" instead of stripping the slash and
+  // leaving an uppercase drive letter ("C:") that never compares equal to "c:".
+  if (/^[a-zA-Z]:\/+$/.test(normalized)) return `${normalized[0].toLowerCase()}:/`;
   while (normalized.length > 1 && normalized.endsWith("/")) normalized = normalized.slice(0, -1);
   // Windows drive-letter paths compare case-insensitively; POSIX paths stay exact.
   return /^[a-zA-Z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
@@ -167,6 +194,27 @@ export function selectTelemetryWorkspace(entries: readonly unknown[] | null | un
   return rankTelemetryWorkspaces(entries, preferredDirectory)[0] ?? null;
 }
 
+/**
+ * F1 (R133 r2): authoritative eligibility gate for a cached carrier. It re-runs the exact reader
+ * predicates on the single fresh descriptor returned by `workspaces.ref(cachedId).refresh()`:
+ *   - the descriptor is a present object for the expected workspace id;
+ *   - `activeWorkspaces` accepts it (rejects archivedAt / archivingAt / background and invalid ids);
+ *   - `internal !== true` and its directory is not temporary;
+ *   - when a preferredDirectory is configured its directory still matches that preference.
+ * Anything else is fail-closed: the caller invalidates the cache and falls back to a full listing.
+ */
+function isAuthoritativeTelemetryCarrier(descriptor: unknown, expectedWorkspaceId: string, preferredDirectory?: string | null): boolean {
+  if (!descriptor || typeof descriptor !== "object" || Array.isArray(descriptor)) return false;
+  const entry = descriptor as WorkspaceEntryLike;
+  if (entry.id !== expectedWorkspaceId) return false;
+  if (activeWorkspaces([entry]).length !== 1) return false;
+  if (entry.internal === true) return false;
+  const directory = directoryOf(entry);
+  if (isTemporaryWorkspaceDirectory(directory)) return false;
+  if (typeof preferredDirectory === "string" && preferredDirectory.trim().length > 0 && !sameDirectory(directory, preferredDirectory)) return false;
+  return true;
+}
+
 /** Validate one workspace metadata object strictly; forged/extra fields reject the whole signal. */
 export function parseHostTelemetryMetadata(metadata: unknown): HostTelemetrySignal | null {
   if (!metadata || typeof metadata !== "object") return null;
@@ -231,10 +279,31 @@ async function withOptionalDeadline<T>(options: { deadline?: QueryDeadline; sign
 }
 
 export function createWorkspaceMetadataTelemetryTransport(factoryOptions: WorkspaceMetadataTelemetryTransportOptions = {}): HostTelemetryTransport {
-  // CHO-O2 (R133): the last successfully written carrier workspaceId, keyed by the normalized
-  // preferred directory. Single-entry on purpose: a preferredDirectory change invalidates the
-  // previous cache outright instead of retaining stale carriers for old directories.
-  let carrierCache: { directoryKey: string; workspaceId: string } | null = null;
+  // CHO-O2 (R133) + F1/W-03 (R133 r2): one cache state per api INSTANCE via WeakMap. Each
+  // CacheEntry is keyed by the normalized preferred directory and carries the monotonic generation
+  // of its successful write. A newer write for the same api advances the high-water generation, so
+  // a late older success can never overwrite the newer directory's carrier and a late older
+  // failure can never clear a newer carrier. Different api objects never share cached ids.
+  const carrierCaches = new WeakMap<object, ApiCarrierCacheState>();
+  let carrierGenerationSeq = 0;
+
+  function commitCarrier(state: ApiCarrierCacheState, generation: number, directoryKey: string, workspaceId: string): void {
+    // Only the latest generation observed for this api may write a carrier back to the cache.
+    if (state.generation !== generation) return;
+    const current = state.entry;
+    if (current && generation < current.generation) return;
+    state.entry = { directoryKey, workspaceId, generation };
+  }
+
+  function invalidateCarrier(state: ApiCarrierCacheState, generation: number, expectedWorkspaceId?: string): void {
+    // Invalidation is generation-guarded: an older write that settles late must not clear a newer
+    // carrier. When expectedWorkspaceId is supplied, only that exact cached carrier is cleared.
+    if (state.generation !== generation) return;
+    const current = state.entry;
+    if (!current) return;
+    if (expectedWorkspaceId !== undefined && current.workspaceId !== expectedWorkspaceId) return;
+    state.entry = null;
+  }
 
   const read: HostTelemetryTransport["read"] = async (api, options = {}) => {
     try {
@@ -251,6 +320,7 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
   const write: HostTelemetryTransport["write"] = async (api, signal, options = {}) => {
     const parsed = hostTelemetrySignalSchema.safeParse(signal);
     if (!parsed.success) return false;
+    const generation = ++carrierGenerationSeq;
     try {
       let preferred = options.preferredDirectory;
       if ((typeof preferred !== "string" || preferred.trim().length === 0) && typeof factoryOptions.getPreferredDirectory === "function") {
@@ -262,27 +332,80 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
       }
       const directoryKey = typeof preferred === "string" && preferred.trim().length > 0 ? normalizeDirectory(preferred) : "";
       const workspaces = workspacesOf(api);
-      // A preferredDirectory change invalidates the previous carrier cache immediately.
-      if (carrierCache && carrierCache.directoryKey !== directoryKey) carrierCache = null;
-      if (carrierCache) {
-        // Cache hit: write straight through the remembered carrier with ZERO workspaces.list() calls.
-        const cachedId = carrierCache.workspaceId;
-        let wrote = false;
-        if (workspaces && typeof workspaces.ref === "function") {
-          try {
-            const handle = workspaces.ref(cachedId);
-            if (handle && typeof handle.setMetadata === "function") {
-              await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
-              wrote = true;
-            }
-          } catch {
-            // The cached carrier was archived/deleted or rejected the write: invalidate and fall back.
-          }
+      let state: ApiCarrierCacheState | null = null;
+      if (api && typeof api === "object") {
+        const existingState = carrierCaches.get(api as object);
+        if (existingState) {
+          // Generation is allocated synchronously at entry, so this is the newest attempt for the api.
+          existingState.generation = generation;
+          state = existingState;
+        } else {
+          state = { generation, entry: null };
+          carrierCaches.set(api as object, state);
         }
-        if (wrote) return true;
-        // Metadata write failure: invalidate the cache, then fall through to one full bounded,
-        // paginated reselection pass that retries through the deterministic candidate ranking.
-        carrierCache = null;
+      }
+      let cachedEntry = state?.entry ?? null;
+      // A preferredDirectory change invalidates the previous carrier for this api immediately.
+      if (cachedEntry && cachedEntry.directoryKey !== directoryKey) {
+        if (state) invalidateCarrier(state, generation, cachedEntry.workspaceId);
+        cachedEntry = null;
+      }
+      const excludedCarrierIds = new Set<string>();
+      if (cachedEntry) {
+        // Cache hit: BEFORE any setMetadata the cached carrier must pass an authoritative O(1)
+        // single-workspace descriptor read (real Paseo handle.refresh(); `get` accepted as alias).
+        // Real Paseo 0.22.4 setMetadata only checks workspace existence, so writing an archiving/
+        // archived/background/internal carrier would silently succeed while readers filter it out.
+        const cachedId = cachedEntry.workspaceId;
+        let wrote = false;
+        let authoritativelyEligible = false;
+        try {
+          const handle = workspaces && typeof workspaces.ref === "function" ? workspaces.ref(cachedId) : null;
+          const readSingle: (() => Promise<unknown> | unknown) | null = handle
+            ? typeof handle.refresh === "function"
+              ? () => handle.refresh!()
+              : typeof handle.get === "function"
+                ? () => handle.get!()
+                : null
+            : null;
+          if (handle && typeof handle.setMetadata === "function" && readSingle) {
+            let descriptor: unknown = null;
+            try {
+              descriptor = await withOptionalDeadline(options, factoryOptions.timeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS, (deadline) =>
+                deadline.race(Promise.resolve().then(() => readSingle())),
+              );
+            } catch {
+              // Missing/empty/throwing/timed-out single-workspace read: fail closed below.
+              descriptor = null;
+            }
+            if (isAuthoritativeTelemetryCarrier(descriptor, cachedId, preferred)) {
+              authoritativelyEligible = true;
+              try {
+                await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
+                wrote = true;
+              } catch {
+                // Eligible carrier rejected this metadata write: invalidate and fall back once.
+              }
+            }
+          }
+        } catch {
+          wrote = false;
+        }
+        if (wrote) {
+          if (state) commitCarrier(state, generation, directoryKey, cachedId);
+          return true;
+        }
+        // A newer write attempt for this api has superseded this one while it was awaiting the
+        // authoritative refresh / metadata write. Its late failure must neither invalidate the
+        // newer cache nor run a stale full-list fallback against the newer generation.
+        if (state && state.generation !== generation) return false;
+        // Fail-closed: this exact cached carrier is invalidated (generation-guarded), then fall back.
+        if (state) invalidateCarrier(state, generation, cachedId);
+        // A carrier that failed authoritative eligibility (unavailable/stale/ineligible descriptor)
+        // must NEVER be written by this invocation's fallback pass, even if a stale full listing
+        // still presents it as usable. A merely failed metadata write on an eligible carrier stays
+        // eligible for the one reselected retry.
+        if (!authoritativelyEligible) excludedCarrierIds.add(cachedId);
       }
       if (!workspaces || typeof workspaces.list !== "function" || typeof workspaces.ref !== "function") return false;
       const entries = await withOptionalDeadline(options, factoryOptions.timeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS, (deadline) =>
@@ -292,12 +415,13 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
       // the next resident workspace instead of giving up on the first candidate.
       for (const candidate of rankTelemetryWorkspaces(entries, preferred)) {
         if (typeof candidate.id !== "string" || candidate.id.length === 0) continue;
+        if (excludedCarrierIds.has(candidate.id)) continue;
         try {
           const handle = workspaces.ref(candidate.id);
           if (!handle || typeof handle.setMetadata !== "function") continue;
           await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
           // Remember only a genuinely successful carrier so later publishes can skip enumeration.
-          carrierCache = { directoryKey, workspaceId: candidate.id };
+          if (state) commitCarrier(state, generation, directoryKey, candidate.id);
           return true;
         } catch {
           // try the next eligible workspace; never log raw errors/paths/credentials

@@ -206,7 +206,7 @@ function createReminderWorld(options = {}) {
   const snapshotCalls = [];
   const refreshCalls = new Map();
   const logs = { log: [], logError: [] };
-  const settings = reminderSettings();
+  let settings = reminderSettings();
   const snapshot = makeAdmittedSnapshot();
 
   function ensureAgent(agentId, init = {}) {
@@ -288,6 +288,12 @@ function createReminderWorld(options = {}) {
     paseo,
     reminder,
     ensureAgent,
+    get settings() {
+      return settings;
+    },
+    setSettings(next) {
+      settings = next;
+    },
     async settle(rounds = 6) {
       for (let i = 0; i < rounds; i += 1) {
         await flush(24);
@@ -732,6 +738,7 @@ test("R133 CHO-O2: telemetry writes reuse the cached carrier workspaceId with ze
         return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
       },
       ref: (id) => ({
+        refresh: async () => structuredClone(entries.find((entry) => entry.id === id) ?? null),
         setMetadata: async (patch) => {
           writes.push({ id, patch });
         },
@@ -830,6 +837,8 @@ test("R133 CHO-O2: a failed cached carrier write invalidates the cache, falls ba
         return { entries: [{ id: "w-b", workspaceDirectory: "E:\\ai-workspace\\b" }], pageInfo: { hasMore: false, nextCursor: null } };
       },
       ref: (id) => ({
+        // R133-r2: cached hits now require an authoritative single-workspace refresh first.
+        refresh: async () => ({ id, workspaceDirectory: id === "w-a" ? "E:\\ai-workspace\\a" : "E:\\ai-workspace\\b" }),
         setMetadata: async (patch) => {
           const succeeds = !(id === "w-a" && phase !== 1);
           attempts.push({ id, succeeds, phase });
@@ -884,6 +893,8 @@ test("R133 CHO-O2: a persistently failing carrier is bounded to one cached attem
         return { entries: [{ id: "w-a", workspaceDirectory: "E:\\ai-workspace\\a" }], pageInfo: { hasMore: false, nextCursor: null } };
       },
       ref: (id) => ({
+        // R133-r2: the cached carrier is still authoritatively present here; its metadata write fails.
+        refresh: async () => ({ id, workspaceDirectory: "E:\\ai-workspace\\a" }),
         setMetadata: async (patch) => {
           const succeeds = phase !== 2;
           attempts.push({ id, succeeds, phase });
@@ -912,4 +923,701 @@ test("R133 CHO-O2: a persistently failing carrier is bounded to one cached attem
     attempts.filter((attempt) => attempt.phase === 3),
     [{ id: "w-a", succeeds: true, phase: 3 }],
   );
+});
+
+/* --------------------------------------------------------------------------------------------- */
+/* R133 r2 review fixes: F1 authoritative carrier eligibility, api isolation, generations, W-04  */
+/* --------------------------------------------------------------------------------------------- */
+
+test("R133-r2 F1: a cached carrier turned background/internal/archiving/archived/temporary is never written; the cache is invalidated and w-b is reselected", async () => {
+  const scenarios = [
+    { name: "background", mutate: (entry) => { entry.background = true; } },
+    { name: "internal", mutate: (entry) => { entry.internal = true; } },
+    { name: "archivingAt", mutate: (entry) => { entry.archivingAt = iso(T0); } },
+    { name: "archivedAt", mutate: (entry) => { entry.archivedAt = iso(T0); } },
+    { name: "temporary_directory", mutate: (entry) => { entry.workspaceDirectory = "C:\\Users\\alice\\AppData\\Local\\Temp\\scratch"; } },
+  ];
+  const failures = [];
+  for (const scenario of scenarios) {
+    try {
+      const entries = [
+        { id: "w-a", workspaceDirectory: "E:\\ai-workspace\\a" },
+        { id: "w-b", workspaceDirectory: "E:\\ai-workspace\\b" },
+      ];
+      let listCalls = 0;
+      let listAllowed = true;
+      const writes = [];
+      const refreshCalls = [];
+      const api = {
+        workspaces: {
+          list: async () => {
+            listCalls += 1;
+            // A full list is only allowed on the first publish or after a cached hit failed its authoritative recheck.
+            assert.equal(listAllowed, true, `${scenario.name}: workspaces.list must not run for a valid cache hit`);
+            return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+          },
+          ref: (id) => ({
+            refresh: async () => {
+              refreshCalls.push(id);
+              const entry = entries.find((candidate) => candidate.id === id);
+              return entry ? structuredClone(entry) : null;
+            },
+            // Models real Paseo 0.22.4: metadata updates on an ineligible workspace still resolve successfully.
+            setMetadata: async (patch) => {
+              writes.push({ id, patch });
+            },
+          }),
+        },
+      };
+      const transport = createWorkspaceMetadataTelemetryTransport();
+      assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 })), true, `${scenario.name}: initial publish caches w-a`);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a"], `${scenario.name}: initial carrier is w-a`);
+      assert.equal(listCalls, 1);
+
+      scenario.mutate(entries[0]);
+      listAllowed = true;
+      const second = telemetrySignal({ sampledAt: T0 + 60_000 });
+      assert.equal(await transport.write(api, second), true, `${scenario.name}: fallback carrier w-b succeeds`);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b"], `${scenario.name}: the ineligible cached w-a is never written after invalidation`);
+      assert.equal(listCalls, 2, `${scenario.name}: invalidated cache falls back to exactly one full list traversal`);
+      assert.ok(refreshCalls.includes("w-a"), `${scenario.name}: cached hit performed the authoritative single-workspace refresh before rejecting w-a`);
+      assert.deepEqual(writes[1].patch[HOST_TELEMETRY_METADATA_KEY], second);
+
+      // The fallback carrier is now cached and legally hits on the next publish: refresh only, zero list.
+      listAllowed = false;
+      const wbRefreshes = refreshCalls.filter((id) => id === "w-b").length;
+      const third = telemetrySignal({ sampledAt: T0 + 120_000 });
+      assert.equal(await transport.write(api, third), true, `${scenario.name}: later valid w-b cache hit succeeds`);
+      assert.equal(listCalls, 2, `${scenario.name}: a valid cache hit adds zero workspaces.list calls`);
+      assert.equal(refreshCalls.filter((id) => id === "w-b").length, wbRefreshes + 1, `${scenario.name}: valid cache hit revalidates w-b through refresh`);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b", "w-b"]);
+      assert.deepEqual(writes[2].patch[HOST_TELEMETRY_METADATA_KEY], third);
+    } catch (error) {
+      failures.push(`${scenario.name}: ${error.message}`);
+    }
+  }
+  assert.deepEqual(failures, [], `F1 matrix failures:\n${failures.join("\n")}`);
+});
+
+test("R133-r2 F1: a cached carrier whose authoritative refresh is missing, throws, returns null or hangs is never written and w-b is reselected", async () => {
+  const scenarios = [
+    { name: "refresh_missing", mode: "missing" },
+    { name: "refresh_throws", mode: "throws" },
+    { name: "refresh_returns_null", mode: "null" },
+    { name: "refresh_hangs", mode: "hang" },
+  ];
+  const failures = [];
+  for (const scenario of scenarios) {
+    try {
+      const entries = [
+        { id: "w-a", workspaceDirectory: "E:\\ai-workspace\\a" },
+        { id: "w-b", workspaceDirectory: "E:\\ai-workspace\\b" },
+      ];
+      let listCalls = 0;
+      let listAllowed = true;
+      const writes = [];
+      const refreshCalls = [];
+      const api = {
+        workspaces: {
+          list: async () => {
+            listCalls += 1;
+            assert.equal(listAllowed, true, `${scenario.name}: workspaces.list must only run on the first publish or the fail-closed fallback`);
+            return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+          },
+          ref: (id) => {
+            const handle = {
+              // Real Paseo setMetadata still resolves for ineligible/invalid targets; writes are recorded.
+              setMetadata: async (patch) => {
+                writes.push({ id, patch });
+              },
+            };
+            if (id === "w-a" && scenario.mode === "missing") return handle;
+            handle.refresh = async () => {
+              refreshCalls.push(id);
+              if (id === "w-b") return structuredClone(entries[1]);
+              if (scenario.mode === "throws") throw new Error("single workspace refresh failed E:\\ai-workspace\\a token=abc123");
+              if (scenario.mode === "null") return null;
+              if (scenario.mode === "hang") return new Promise(() => {});
+              return structuredClone(entries[0]);
+            };
+            return handle;
+          },
+        },
+      };
+      // Short real deadline so the hanging-refresh scenario is proven bounded end-to-end.
+      const transport = createWorkspaceMetadataTelemetryTransport({ timeoutMs: 25 });
+      assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 })), true, `${scenario.name}: initial publish caches w-a`);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a"]);
+      assert.equal(listCalls, 1);
+
+      listAllowed = true;
+      const second = telemetrySignal({ sampledAt: T0 + 60_000 });
+      assert.equal(await transport.write(api, second), true, `${scenario.name}: fail-closed fallback reselects and writes w-b`);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b"], `${scenario.name}: w-a is never written when its authoritative refresh is unavailable`);
+      assert.equal(listCalls, 2, `${scenario.name}: unavailable authoritative read falls back to one full list traversal`);
+      if (scenario.mode === "missing") {
+        assert.equal(refreshCalls.includes("w-a"), false, `${scenario.name}: no refresh method exists on the cached handle`);
+      } else {
+        assert.ok(refreshCalls.includes("w-a"), `${scenario.name}: the cached hit invoked the single-workspace refresh before failing closed`);
+      }
+      assert.deepEqual(writes[1].patch[HOST_TELEMETRY_METADATA_KEY], second);
+
+      listAllowed = false;
+      const wbRefreshes = refreshCalls.filter((id) => id === "w-b").length;
+      const third = telemetrySignal({ sampledAt: T0 + 120_000 });
+      assert.equal(await transport.write(api, third), true, `${scenario.name}: later valid w-b cache hit succeeds`);
+      assert.equal(listCalls, 2, `${scenario.name}: valid w-b cache hit uses refresh with zero extra workspaces.list`);
+      assert.equal(refreshCalls.filter((id) => id === "w-b").length, wbRefreshes + 1);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b", "w-b"]);
+    } catch (error) {
+      failures.push(`${scenario.name}: ${error.message}`);
+    }
+  }
+  assert.deepEqual(failures, [], `F1 refresh-unavailable matrix failures:\n${failures.join("\n")}`);
+});
+
+test("R133-r2 F1: a cached carrier whose directory no longer matches the configured preferredDirectory is rejected and reselected", async () => {
+  const entries = [
+    { id: "w-a", workspaceDirectory: "E:\\ai-workspace\\a" },
+    { id: "w-b", workspaceDirectory: "E:\\ai-workspace\\b" },
+  ];
+  let listCalls = 0;
+  let listAllowed = true;
+  const writes = [];
+  const refreshCalls = [];
+  const api = {
+    workspaces: {
+      list: async () => {
+        listCalls += 1;
+        assert.equal(listAllowed, true, "workspaces.list must not run for a valid cache hit");
+        // Fresh listing ranks the new resident w-b (now at the preferred directory) first; w-a moved away.
+        return { entries: [structuredClone(entries[1]), structuredClone(entries[0])], pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref: (id) => ({
+        refresh: async () => {
+          refreshCalls.push(id);
+          const entry = entries.find((candidate) => candidate.id === id);
+          return entry ? structuredClone(entry) : null;
+        },
+        setMetadata: async (patch) => {
+          writes.push({ id, patch });
+        },
+      }),
+    },
+  };
+  let preferred = "E:\\ai-workspace\\a";
+  const transport = createWorkspaceMetadataTelemetryTransport({ getPreferredDirectory: () => preferred });
+  assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 })), true);
+  assert.deepEqual(writes.map((write) => write.id), ["w-a"]);
+  assert.equal(listCalls, 1);
+
+  // Same preferredDirectory stays configured, but the cached workspace moved elsewhere.
+  entries[0].workspaceDirectory = "E:\\ai-workspace\\moved";
+  entries[1].workspaceDirectory = "E:\\ai-workspace\\a";
+  listAllowed = true;
+  const second = telemetrySignal({ sampledAt: T0 + 60_000 });
+  assert.equal(await transport.write(api, second), true, "mismatched cached directory fails closed and reselects w-b");
+  assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b"], "w-a is never written after drifting away from preferredDirectory");
+  assert.equal(listCalls, 2, "preferred-directory mismatch triggers exactly one full list fallback");
+  assert.ok(refreshCalls.includes("w-a"), "the cached hit first refreshed w-a and detected the directory drift");
+
+  listAllowed = false;
+  const third = telemetrySignal({ sampledAt: T0 + 120_000 });
+  assert.equal(await transport.write(api, third), true);
+  assert.equal(listCalls, 2, "fallback carrier w-b then serves cache hits through refresh with zero list calls");
+  assert.ok(refreshCalls.filter((id) => id === "w-b").length >= 1);
+  assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b", "w-b"]);
+});
+
+test("R133-r2 F1: telemetry carrier cache is isolated per api instance and apiB never reuses apiA's workspaceId", async () => {
+  function makeApi(workspaceId, directory) {
+    const entries = [{ id: workspaceId, workspaceDirectory: directory }];
+    const state = { listCalls: 0, writes: [], refreshCalls: [] };
+    const api = {
+      workspaces: {
+        list: async () => {
+          state.listCalls += 1;
+          return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+        },
+        ref: (id) => ({
+          refresh: async () => {
+            state.refreshCalls.push(id);
+            return id === workspaceId ? structuredClone(entries[0]) : null;
+          },
+          setMetadata: async (patch) => {
+            state.writes.push({ id, patch });
+          },
+        }),
+      },
+    };
+    return { api, state };
+  }
+  const apiA = makeApi("w-a", "E:\\ai-workspace\\a");
+  const apiB = makeApi("w-b", "E:\\ai-workspace\\b");
+  const transport = createWorkspaceMetadataTelemetryTransport();
+
+  assert.equal(await transport.write(apiA.api, telemetrySignal({ sampledAt: T0 })), true);
+  assert.equal(await transport.write(apiB.api, telemetrySignal({ sampledAt: T0 + 60_000 })), true);
+  assert.deepEqual(apiA.state.writes.map((write) => write.id), ["w-a"]);
+  assert.deepEqual(apiB.state.writes.map((write) => write.id), ["w-b"], "apiB must never write apiA's cached workspaceId");
+  assert.equal(apiB.state.listCalls, 1, "apiB starts with its own cache miss and enumerates its own workspaces");
+  assert.equal(apiB.state.refreshCalls.includes("w-a"), false, "apiB never probes apiA's cached carrier id");
+  assert.equal(apiB.state.refreshCalls.length, 0, "apiB's first write is a miss so no cached-hit refresh is needed");
+
+  // Both api instances keep independent cached carriers and hit them with refresh only.
+  const sigThird = telemetrySignal({ sampledAt: T0 + 120_000 });
+  const sigFourth = telemetrySignal({ sampledAt: T0 + 180_000 });
+  assert.equal(await transport.write(apiA.api, sigThird), true);
+  assert.equal(await transport.write(apiB.api, sigFourth), true);
+  assert.equal(apiA.state.listCalls, 1, "apiA still hits its own cache");
+  assert.equal(apiB.state.listCalls, 1, "apiB still hits its own cache");
+  assert.deepEqual(apiA.state.refreshCalls, ["w-a"]);
+  assert.deepEqual(apiB.state.refreshCalls, ["w-b"]);
+  assert.deepEqual(apiA.state.writes.map((write) => write.id), ["w-a", "w-a"]);
+  assert.deepEqual(apiB.state.writes.map((write) => write.id), ["w-b", "w-b"]);
+});
+
+test("R133-r2 W-03: a late older write cannot overwrite the newer directory's cached carrier", async () => {
+  const entries = [
+    { id: "w-a", workspaceDirectory: "E:\\ai-workspace\\a" },
+    { id: "w-b", workspaceDirectory: "E:\\ai-workspace\\b" },
+  ];
+  let listCalls = 0;
+  const writes = [];
+  const refreshCalls = [];
+  const firstListGate = createDeferred();
+  const api = {
+    workspaces: {
+      list: async () => {
+        listCalls += 1;
+        if (listCalls === 1) await firstListGate.promise;
+        return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref: (id) => ({
+        refresh: async () => {
+          refreshCalls.push(id);
+          const entry = entries.find((candidate) => candidate.id === id);
+          return entry ? structuredClone(entry) : null;
+        },
+        setMetadata: async (patch) => {
+          writes.push({ id, patch });
+        },
+      }),
+    },
+  };
+  let preferred = "E:\\ai-workspace\\a";
+  const transport = createWorkspaceMetadataTelemetryTransport({ getPreferredDirectory: () => preferred });
+  try {
+    const oldWrite = transport.write(api, telemetrySignal({ sampledAt: T0 }));
+    await flush(20);
+    assert.equal(listCalls, 1, "older dir-A write is paused in its workspaces.list");
+
+    preferred = "E:\\ai-workspace\\b";
+    const newerWrite = await transport.write(api, telemetrySignal({ sampledAt: T0 + 60_000 }));
+    assert.equal(newerWrite, true, "newer dir-B write completes while the older dir-A write is still pending");
+    assert.deepEqual(writes.map((write) => write.id), ["w-b"], "the newer directory selects and caches w-b");
+
+    firstListGate.resolve();
+    assert.equal(await oldWrite, true, "the older dir-A write itself still completes for its own caller");
+    assert.deepEqual(writes.map((write) => write.id), ["w-b", "w-a"], "older write physically targets its own dir-A carrier");
+    assert.equal(listCalls, 2);
+
+    const third = await transport.write(api, telemetrySignal({ sampledAt: T0 + 120_000 }));
+    assert.equal(third, true);
+    assert.equal(listCalls, 2, "late older success must not overwrite dir-B's cached w-b; next dir-B publish stays cache-only");
+    assert.deepEqual(writes.map((write) => write.id), ["w-b", "w-a", "w-b"]);
+    assert.ok(refreshCalls.includes("w-b"), "the third publish validated the newer cached w-b through authoritative refresh");
+  } finally {
+    firstListGate.resolve();
+  }
+});
+
+test("R133-r2 W-03: a late failure of the older directory's write cannot clear the newer directory's cached carrier", async () => {
+  const entries = [
+    { id: "w-a", workspaceDirectory: "E:\\ai-workspace\\a" },
+    { id: "w-b", workspaceDirectory: "E:\\ai-workspace\\b" },
+  ];
+  let listCalls = 0;
+  const writes = [];
+  const refreshCalls = [];
+  let failureGate = null;
+  let deferNextWAWrite = false;
+  let failWrites = false;
+  const api = {
+    workspaces: {
+      list: async () => {
+        listCalls += 1;
+        return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref: (id) => ({
+        refresh: async () => {
+          refreshCalls.push(id);
+          const entry = entries.find((candidate) => candidate.id === id);
+          return entry ? structuredClone(entry) : null;
+        },
+        setMetadata: async (patch) => {
+          if (id === "w-a" && deferNextWAWrite) {
+            deferNextWAWrite = false;
+            await failureGate.promise;
+            writes.push({ id, patch, failed: true });
+            throw new Error("late transient metadata failure EACCES token=abc123");
+          }
+          if (id === "w-a" && failWrites) {
+            writes.push({ id, patch, failed: true });
+            throw new Error("late transient metadata failure EACCES token=abc123");
+          }
+          writes.push({ id, patch });
+        },
+      }),
+    },
+  };
+  let preferred = "E:\\ai-workspace\\a";
+  const transport = createWorkspaceMetadataTelemetryTransport({ getPreferredDirectory: () => preferred });
+  assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 })), true);
+  assert.deepEqual(writes.map((write) => write.id), ["w-a"]);
+  assert.equal(listCalls, 1);
+
+  failureGate = createDeferred();
+  deferNextWAWrite = true;
+  failWrites = true;
+  const oldFailing = transport.write(api, telemetrySignal({ sampledAt: T0 + 60_000 }));
+  await flush(20);
+  assert.ok(refreshCalls.includes("w-a"), "older dir-A cached write passed its authoritative refresh and is now waiting on setMetadata");
+  assert.equal(listCalls, 1, "the cached hit has not enumerated the full list");
+
+  preferred = "E:\\ai-workspace\\b";
+  assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 + 120_000 })), true, "newer dir-B write succeeds and caches w-b");
+  assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b"]);
+  assert.equal(listCalls, 2);
+
+  failureGate.resolve();
+  assert.equal(await oldFailing, false, "the older cached write's late failure degrades to false");
+  assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b", "w-a"], "the failed late write is recorded as failed and never as a success");
+  assert.equal(writes[2].failed, true);
+
+  const third = await transport.write(api, telemetrySignal({ sampledAt: T0 + 180_000 }));
+  assert.equal(third, true);
+  assert.equal(listCalls, 2, "late older failure must not clear newer cached w-b; next dir-B publish stays cache-only");
+  assert.deepEqual(writes.filter((write) => !write.failed).map((write) => write.id), ["w-a", "w-b", "w-b"]);
+  assert.ok(refreshCalls.filter((id) => id === "w-b").length >= 1, "next publish revalidated w-b through refresh");
+});
+
+test("R133-r2 W-04: drive-root preferred directories C:\\, C:/ and c:/ normalize to one lowercase cache key", async () => {
+  const entries = [{ id: "w-root", workspaceDirectory: "C:\\" }];
+  let listCalls = 0;
+  const writes = [];
+  const refreshCalls = [];
+  const api = {
+    workspaces: {
+      list: async () => {
+        listCalls += 1;
+        return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref: (id) => ({
+        refresh: async () => {
+          refreshCalls.push(id);
+          return structuredClone(entries[0]);
+        },
+        setMetadata: async (patch) => {
+          writes.push({ id, patch });
+        },
+      }),
+    },
+  };
+  let preferred = "C:\\";
+  const transport = createWorkspaceMetadataTelemetryTransport({ getPreferredDirectory: () => preferred });
+  assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 })), true);
+  assert.equal(listCalls, 1, "the first publish enumerates once");
+  assert.deepEqual(writes.map((write) => write.id), ["w-root"]);
+
+  let tick = 1;
+  for (const variant of ["C:/", "c:/", "C:\\", "c:\\"]) {
+    preferred = variant;
+    assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 + tick * 60_000 })), true, `publish under ${variant}`);
+    assert.equal(listCalls, 1, `${variant} normalizes to the same lowercase root key and stays cache-only`);
+    assert.equal(writes.length, 1 + tick);
+    assert.equal(writes.at(-1).id, "w-root");
+    assert.equal(refreshCalls.at(-1), "w-root", `${variant} cache hit still performs authoritative refresh`);
+    tick += 1;
+  }
+  assert.equal(refreshCalls.length, 4, "four root-spelling variants all took the validated cache-hit path");
+});
+
+/* --------------------------------------------------------------------------------------------- */
+/* R133 r2 review fixes: S1 single-flight per controller + cancellable waiting timeouts           */
+/* --------------------------------------------------------------------------------------------- */
+
+test("R133-r2 S1: a timed-out underlying controller read stays single-flight across rounds and resumes only after it settles", async () => {
+  const gate = createDeferred();
+  let calls = 0;
+  const world = createReminderWorld({
+    agentIds: ["ctrl-single"],
+    controllerRefreshTimeoutMs: 25,
+    readController: () => {
+      calls += 1;
+      return gate.promise;
+    },
+  });
+  try {
+    world.reminder.onVerified("ctrl-single", world.paseo);
+    world.clock.advance(0);
+    await flush(40);
+    assert.equal(calls, 1, "round 1 launches the underlying read once");
+    assert.equal(world.clock.active().filter((timer) => timer.ms === 25).length, 1, "round 1 armed its bounded timeout");
+
+    world.clock.advance(25);
+    await world.settle();
+    assert.equal(calls, 1);
+    assert.equal(world.reminder.getDiagnostics().controllers.find((controller) => controller.agentId === "ctrl-single")?.projectionStatus, "unknown", "round 1 timed out fail-closed");
+    assert.equal(world.clock.active().filter((timer) => timer.ms === 25).length, 0, "round 1 timeout timer is gone after timeout");
+
+    // Round 2 starts while the sole underlying read from round 1 is still pending.
+    world.reminder.settingsChanged();
+    world.clock.advance(0);
+    await flush(40);
+    assert.equal(calls, 1, "round 2 must NOT launch a duplicate underlying read while round 1's in-flight request is still pending");
+    // The fake clock drains the round-2 wait immediately because the original 25ms budget is
+    // already exhausted (remaining = 0ms): the current round still fails closed as unknown.
+    assert.equal(
+      world.reminder.getDiagnostics().controllers.find((controller) => controller.agentId === "ctrl-single")?.projectionStatus,
+      "unknown",
+      "round 2 remains bounded by the remaining original budget (0ms) and degrades unknown",
+    );
+    assert.equal(world.clock.active().filter((timer) => timer.ms <= 25).length, 0, "round 2's remaining-budget timer was cleared after expiry");
+    await world.settle();
+    assert.equal(calls, 1, "round 2 expiry still performed no duplicate underlying refresh");
+    assert.equal(world.reminder.getDiagnostics().controllers.find((controller) => controller.agentId === "ctrl-single")?.projectionStatus, "unknown", "round 2 fail-closed unknown while the shared read is pending");
+    assert.equal(world.sends.length, 0);
+
+    // The sole in-flight request finally settles: the slot auto-clears and a later round refreshes again.
+    gate.resolve(healthyReadResult("ctrl-single", validControllerMetadata()));
+    await flush(40);
+    world.reminder.settingsChanged();
+    world.clock.advance(0);
+    await world.settle();
+    assert.equal(calls, 2, "after the unique in-flight read settles, the next round launches exactly one fresh underlying read");
+    assert.equal(world.reminder.getDiagnostics().controllers.find((controller) => controller.agentId === "ctrl-single")?.projectionStatus, "valid");
+    assert.deepEqual(world.sends.map((send) => send.agentId), ["ctrl-single"], "the post-settle healthy read wakes normally");
+    assert.equal(world.clock.active().filter((timer) => timer.ms <= 25).length, 0);
+  } finally {
+    gate.resolve({ ok: false });
+    world.dispose();
+    await flush(20);
+  }
+});
+
+test("R133-r2 S1: untrack immediately clears the waiting 5000ms refresh timeout and settles the race so healthy peers still wake", async () => {
+  const hangGate = createDeferred();
+  let hangCalls = 0;
+  let okCalls = 0;
+  const world = createReminderWorld({
+    agentIds: ["ctrl-hang", "ctrl-ok"],
+    readController: (_paseo, agentId) => {
+      if (agentId === "ctrl-hang") {
+        hangCalls += 1;
+        return hangGate.promise;
+      }
+      okCalls += 1;
+      return Promise.resolve(healthyReadResult(agentId, validControllerMetadata()));
+    },
+  });
+  try {
+    world.reminder.onVerified("ctrl-hang", world.paseo);
+    world.reminder.onVerified("ctrl-ok", world.paseo);
+    world.clock.advance(0);
+    await flush(60);
+    assert.equal(hangCalls, 1);
+    assert.equal(okCalls, 1);
+    const armed = world.clock.active().filter((timer) => timer.ms === 5000);
+    assert.equal(armed.length, 1, "only the hung controller still holds a waiting 5000ms timeout timer");
+    assert.equal(world.sends.length, 0, "the evaluation is still waiting on the hung peer");
+
+    world.reminder.untrack("ctrl-hang");
+    assert.equal(world.clock.active().filter((timer) => timer.ms === 5000).length, 0, "untrack clears the waiting 5000ms timer immediately, before any 5s expiry");
+    assert.ok(armed.every((timer) => world.clock.cleared.includes(timer.id)), "the untracked controller's timeout timer was explicitly cleared");
+
+    await world.settle();
+    assert.deepEqual(world.sends.map((send) => send.agentId), ["ctrl-ok"], "cancelling the hung wait settles Promise.allSettled so the healthy peer still wakes");
+    const diagnostics = world.reminder.getDiagnostics();
+    assert.equal(diagnostics.controllers.some((controller) => controller.agentId === "ctrl-hang"), false);
+    assert.equal(diagnostics.controllers.find((controller) => controller.agentId === "ctrl-ok")?.projectionStatus, "valid");
+    assert.equal(world.clock.active().filter((timer) => timer.ms === 5000).length, 0);
+  } finally {
+    hangGate.resolve({ ok: false });
+    world.dispose();
+    await flush(20);
+  }
+});
+
+test("R133-r2 S1: dispose immediately clears every waiting 5000ms refresh timeout timer and settles the race", async () => {
+  const gate = createDeferred();
+  let calls = 0;
+  const world = createReminderWorld({
+    agentIds: ["ctrl-dispose"],
+    readController: () => {
+      calls += 1;
+      return gate.promise;
+    },
+  });
+  try {
+    world.reminder.onVerified("ctrl-dispose", world.paseo);
+    world.clock.advance(0);
+    await flush(40);
+    const armed = world.clock.active().filter((timer) => timer.ms === 5000);
+    assert.equal(calls, 1);
+    assert.equal(armed.length, 1, "the pending read holds one 5000ms timeout timer");
+
+    world.reminder.dispose();
+    assert.equal(world.clock.active().filter((timer) => timer.ms === 5000).length, 0, "dispose clears the waiting 5000ms timeout immediately, not at its 5s expiry");
+    assert.ok(armed.every((timer) => world.clock.cleared.includes(timer.id)), "dispose explicitly cleared the registered read timeout handle");
+    await flush(20);
+    assert.equal(world.sends.length, 0);
+    assert.equal(world.clock.active().filter((timer) => timer.ms === 5000).length, 0, "no timeout timer is left behind after dispose");
+  } finally {
+    gate.resolve({ ok: false });
+    world.dispose();
+    await flush(10);
+  }
+});
+
+test("R133-r2 S1: disabling the reminder cancels waiting refresh timeout timers immediately", async () => {
+  const gate = createDeferred();
+  let calls = 0;
+  const world = createReminderWorld({
+    agentIds: ["ctrl-disable"],
+    readController: () => {
+      calls += 1;
+      return gate.promise;
+    },
+  });
+  try {
+    world.reminder.onVerified("ctrl-disable", world.paseo);
+    world.clock.advance(0);
+    await flush(40);
+    const armed = world.clock.active().filter((timer) => timer.ms === 5000);
+    assert.equal(calls, 1);
+    assert.equal(armed.length, 1, "the pending read holds one 5000ms timeout timer before disable");
+
+    world.setSettings({ ...reminderSettings(), enabled: false });
+    world.reminder.settingsChanged();
+    assert.equal(world.clock.active().filter((timer) => timer.ms === 5000).length, 0, "the disable path clears waiting refresh timeouts immediately");
+    assert.ok(armed.every((timer) => world.clock.cleared.includes(timer.id)));
+    await flush(30);
+    assert.equal(world.sends.length, 0);
+    assert.equal(world.clock.active().filter((timer) => timer.ms === 5000).length, 0);
+  } finally {
+    gate.resolve({ ok: false });
+    world.dispose();
+    await flush(10);
+  }
+});
+
+/* --------------------------------------------------------------------------------------------- */
+/* R133 r2 review fixes: O1 failure / throw / cross-turn stale responses never retire the prefix  */
+/* --------------------------------------------------------------------------------------------- */
+
+test("R133-r2 O1: a promoted:false result marks only the target stale and never retires earlier prefix entries", async () => {
+  const attempts = [];
+  const harness = createDeliveryHarness(async (agentId, messageId, behavior) => {
+    attempts.push({ agentId, messageId, behavior, at: harness.clock.now() });
+    if (messageId === "m2") return { promoted: false };
+    return { promoted: true };
+  });
+  try {
+    const controller = await harness.runningController("ctrl-false");
+    harness.clock.advance(4000);
+    controller.emitQueue({
+      items: [qItem("m1", { seq: 1, enqueuedAt: iso(0) }), qItem("m2", { seq: 2, enqueuedAt: iso(0) })],
+    });
+    controller.emitTimeline(toolGapEvent("ctrl-false", "gap-1"));
+    await flush(20);
+    assert.deepEqual(attempts.map((attempt) => attempt.messageId), ["m2"], "the first gap targets seq2");
+    assert.equal(attempts[0].behavior, "interrupt");
+
+    // promoted:false is not a successful prefix release: m1 must stay eligible for the next gap.
+    controller.emitTimeline(toolGapEvent("ctrl-false", "gap-2"));
+    await flush(20);
+    assert.deepEqual(attempts.map((attempt) => attempt.messageId), ["m2", "m1"], "a promoted:false response never retires the earlier seq1 prefix entry");
+  } finally {
+    harness.delivery.dispose();
+  }
+});
+
+test("R133-r2 O1: a throwing promote never retires earlier prefix entries and the remaining candidate is still delivered after backoff", async () => {
+  const attempts = [];
+  let failFirst = true;
+  const harness = createDeliveryHarness(async (agentId, messageId, behavior) => {
+    attempts.push({ agentId, messageId, behavior, at: harness.clock.now() });
+    if (messageId === "m2" && failFirst) {
+      failFirst = false;
+      throw new Error("daemon timeout E:\\ai-workspace\\secret token=abc123");
+    }
+    return { promoted: true };
+  });
+  try {
+    const controller = await harness.runningController("ctrl-throw");
+    harness.clock.advance(4000);
+    controller.emitQueue({
+      items: [qItem("m1", { seq: 1, enqueuedAt: iso(0) }), qItem("m2", { seq: 2, enqueuedAt: iso(0) })],
+    });
+    controller.emitTimeline(toolGapEvent("ctrl-throw", "gap-1"));
+    await flush(20);
+    assert.deepEqual(attempts.map((attempt) => attempt.messageId), ["m2"], "the first gap targets seq2 and throws");
+
+    // The target is no longer present in a fresh snapshot; only the earlier seq1 candidate remains.
+    controller.emitQueue({ items: [qItem("m1", { seq: 1, enqueuedAt: iso(0) })] });
+    await flush(10);
+    // Fixed retry backoff elapses; the retry path must still find m1 because the throw never retired it.
+    harness.clock.advance(5000);
+    await flush(20);
+    assert.deepEqual(attempts.map((attempt) => attempt.messageId), ["m2", "m1"], "a throwing promote leaves the earlier prefix entry eligible for delivery");
+    assert.equal(attempts[1].at, 9000, "the earlier entry is delivered via the normal 5s retry backoff");
+  } finally {
+    harness.delivery.dispose();
+  }
+});
+
+test("R133-r2 O1: a success response from the previous turn arriving after the turn boundary never retires the new turn's prefix", async () => {
+  const attempts = [];
+  const oldTurnGate = createDeferred();
+  const harness = createDeliveryHarness(async (agentId, messageId, behavior) => {
+    attempts.push({ agentId, messageId, behavior, at: harness.clock.now() });
+    if (messageId === "old-b") return oldTurnGate.promise;
+    return { promoted: true };
+  });
+  try {
+    const controller = await harness.runningController("ctrl-turn");
+    harness.clock.advance(4000);
+    controller.emitQueue({
+      items: [qItem("old-a", { seq: 1, enqueuedAt: iso(0) }), qItem("old-b", { seq: 2, enqueuedAt: iso(0) })],
+    });
+    controller.emitTimeline(toolGapEvent("ctrl-turn", "gap-old"));
+    await flush(20);
+    assert.deepEqual(attempts.map((attempt) => attempt.messageId), ["old-b"], "the old turn promote is in flight");
+
+    // Old turn ends, then a new turn starts with its own seq prefix (new-a seq1, new-b seq2).
+    await harness.fireHook("agent.turn.after", { agent: { id: "ctrl-turn" }, outcome: { kind: "completed" } });
+    await flush(10);
+    await harness.fireHook("agent.turn.before", { agent: { id: "ctrl-turn" }, turnId: "turn-r133-r2-next" });
+    await flush(10);
+    controller.emitQueue({
+      items: [qItem("new-a", { seq: 1, enqueuedAt: iso(4000) }), qItem("new-b", { seq: 2, enqueuedAt: iso(4000) })],
+    });
+    await flush(10);
+
+    // The stale success from the old turn lands only now, after the turn boundary.
+    oldTurnGate.resolve({ promoted: true });
+    await flush(20);
+    harness.clock.advance(4000); // t = 8000: both new-turn candidates are past the stuck grace
+    controller.emitTimeline(toolGapEvent("ctrl-turn", "gap-new"));
+    await flush(20);
+    assert.deepEqual(
+      attempts.map((attempt) => attempt.messageId),
+      ["old-b", "new-b"],
+      "the late old-turn success must not retire new-a/new-b; the new turn still delivers its largest candidate",
+    );
+  } finally {
+    oldTurnGate.resolve({ promoted: true });
+    harness.delivery.dispose();
+  }
 });

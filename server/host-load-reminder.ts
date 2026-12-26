@@ -285,43 +285,110 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
   const readController = options.readController ?? defaultReadController;
   const writeLeaseMetadata = options.writeLeaseMetadata ?? defaultWriteLeaseMetadata;
 
+  type UnderlyingControllerRead =
+    | { kind: "result"; result: ControllerReadResult | null | undefined }
+    | { kind: "failed" };
+  interface InFlightControllerRead {
+    promise: Promise<UnderlyingControllerRead>;
+    /** Monotonic instant when the unique underlying read was launched. */
+    startedAtMono: number;
+  }
+  // S1-REV-SUG-01 (R133 r2): per-controller single-flight table for the REAL underlying read
+  // (`readController` / `handle.refresh()`). A timed-out round leaves the unique request running;
+  // later rounds join it instead of stacking duplicate RPCs, and the slot clears itself only when
+  // that unique request settles.
+  const inFlightControllerReads = new Map<string, InFlightControllerRead>();
+  // W-02 (R133 r2): every bounded wait registers a cancellable handle so dispose/untrack/disable
+  // can clear its timeout timer immediately and settle the race instead of waiting for expiry.
+  const activeControllerRefreshWaits = new Set<{ agentId: string; cancel: () => void }>();
+
+  function startOrJoinControllerRead(paseo: PaseoApiLike, agentId: string): InFlightControllerRead {
+    const existing = inFlightControllerReads.get(agentId);
+    if (existing) return existing;
+    const inflight: InFlightControllerRead = {
+      promise: Promise.resolve({ kind: "failed" as const }),
+      startedAtMono: monotonicNow(),
+    };
+    const base: Promise<UnderlyingControllerRead> = Promise.resolve()
+      .then(() => readController(paseo, agentId))
+      .then(
+        (result): UnderlyingControllerRead => ({ kind: "result", result }),
+        (): UnderlyingControllerRead => ({ kind: "failed" }),
+      );
+    inflight.promise = base.finally(() => {
+      // Only the unique request that still owns the slot may clear it.
+      if (inFlightControllerReads.get(agentId) === inflight) inFlightControllerReads.delete(agentId);
+    });
+    inFlightControllerReads.set(agentId, inflight);
+    return inflight;
+  }
+
+  function cancelControllerRefreshWaits(agentId?: string): void {
+    for (const handle of Array.from(activeControllerRefreshWaits)) {
+      if (agentId === undefined || handle.agentId === agentId) handle.cancel();
+    }
+  }
+
   /**
    * CHO-S1 (R133): run ONE controller read under a bounded timer. The timer is always cleared in
    * `finally` (zero timer leaks). Both settlements of the underlying read are observed up front, so
    * a resolve/reject arriving after the timeout is absorbed here and can never become an
-   * unhandledRejection, resurrect the degraded state or leak into a later evaluation round.
+   * unhandledRejection, resurrect the degraded state or leak into a later evaluation round. R133 r2
+   * adds per-controller single-flight for the underlying request and a cancellable wait handle for
+   * immediate dispose/untrack/disable cleanup.
    */
   async function readControllerBounded(
     paseo: PaseoApiLike,
     agentId: string,
-  ): Promise<{ timedOut: boolean; result: ControllerReadResult | null | undefined }> {
+  ): Promise<{ timedOut: boolean; cancelled?: boolean; result: ControllerReadResult | null | undefined }> {
     let timeoutTimer: TimerHandle | null = null;
     let timeoutArmed = false;
+    let finished = false;
+    let resolveCancel: ((value: { kind: "cancelled" }) => void) | null = null;
+    const cancelled = new Promise<{ kind: "cancelled" }>((resolve) => {
+      resolveCancel = resolve;
+    });
+    const waitHandle = {
+      agentId,
+      cancel: () => {
+        if (finished) return;
+        if (timeoutArmed) {
+          clearTimer(timeoutTimer);
+          timeoutTimer = null;
+          timeoutArmed = false;
+        }
+        resolveCancel?.({ kind: "cancelled" });
+        activeControllerRefreshWaits.delete(waitHandle);
+      },
+    };
+    activeControllerRefreshWaits.add(waitHandle);
     try {
       let fireTimeout: (() => void) | null = null;
       const timeout = new Promise<{ kind: "timeout" }>((resolveTimeout) => {
         fireTimeout = () => resolveTimeout({ kind: "timeout" });
       });
+      const inflight = startOrJoinControllerRead(paseo, agentId);
+      // The timeout is the REMAINING budget of the unique underlying request, so repeated rounds
+      // joining a hung request never extend its deadline nor launch a duplicate refresh.
+      const elapsedMs = Math.max(0, monotonicNow() - inflight.startedAtMono);
+      const remainingMs = Math.max(0, controllerRefreshTimeoutMs - elapsedMs);
       timeoutTimer = setTimer(() => {
         fireTimeout?.();
-      }, controllerRefreshTimeoutMs);
+      }, remainingMs);
       timeoutArmed = true;
-      // Observe BOTH settlement channels of the underlying read immediately. Even after the timeout
-      // wins the race below, a late rejection is still handled here (no unhandledRejection) and a
-      // late resolve is simply ignored.
-      const observed = Promise.resolve()
-        .then(() => readController(paseo, agentId))
-        .then(
-          (result) => ({ kind: "result" as const, result }),
-          () => ({ kind: "failed" as const }),
-        );
-      const outcome = await Promise.race([observed, timeout]);
+      // The shared underlying request observes BOTH settlement channels up front. Even after a
+      // round's timeout wins the race, a late rejection stays handled (no unhandledRejection) and a
+      // late resolve can only feed a later round that explicitly joins the still-pending request.
+      const outcome = await Promise.race([inflight.promise, timeout, cancelled]);
       if (outcome.kind === "timeout") return { timedOut: true, result: { ok: false } };
+      if (outcome.kind === "cancelled") return { timedOut: false, cancelled: true, result: { ok: false } };
       if (outcome.kind === "failed") return { timedOut: false, result: { ok: false } };
       return { timedOut: false, result: outcome.result };
     } catch {
       return { timedOut: false, result: { ok: false } };
     } finally {
+      finished = true;
+      activeControllerRefreshWaits.delete(waitHandle);
       if (timeoutArmed) {
         clearTimer(timeoutTimer);
         timeoutTimer = null;
@@ -529,12 +596,16 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       const outcome = settled[index];
       let result: ControllerReadResult | null | undefined;
       let timedOut = false;
+      let cancelled = false;
       if (outcome.status === "fulfilled") {
         result = outcome.value.result;
         timedOut = outcome.value.timedOut === true;
+        cancelled = outcome.value.cancelled === true;
       } else {
         result = { ok: false };
       }
+      // W-02: dispose/untrack/disable cancelled this wait; it must not degrade or resurrect state.
+      if (cancelled) continue;
       // A timed-out refresh is metadata unavailable: degrade only this controller and continue.
       if (timedOut || !result || result.ok === false) {
         state.lastReadOk = false;
@@ -978,6 +1049,8 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       }
     },
     untrack(agentId) {
+      // W-02 (R133 r2): clear this controller's waiting refresh timeout immediately and settle race.
+      cancelControllerRefreshWaits(agentId);
       const state = states.get(agentId);
       if (state) {
         state.tracked = false;
@@ -999,6 +1072,8 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       if (disposed) return;
       if (!isApplicable(options.getSettings())) {
         clearEvaluationTimer();
+        // W-02: disabling the reminder cancels every waiting bounded refresh immediately.
+        cancelControllerRefreshWaits();
         wakeState = createElasticWakeState();
         for (const state of states.values()) {
           state.runtimeGeneration += 1;
@@ -1115,6 +1190,8 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     dispose() {
       if (disposed) return;
       disposed = true;
+      // W-02 (R133 r2): clear all registered waiting refresh timeouts and settle their races now.
+      cancelControllerRefreshWaits();
       clearEvaluationTimer();
       pendingReevaluate = false;
       for (const state of states.values()) {
