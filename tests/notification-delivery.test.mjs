@@ -1189,12 +1189,26 @@ test("force firing during an in-flight promote neither tight-loops nor drops the
   await flush();
   assert.equal(harness.promoteCalls.length, 1, "no second promote while the first is in flight");
   assert.equal(harness.clock.pending(), 0, "no zero-delay re-fire loop while busy");
+  // R133 CHO-O1: a later candidate c (seq 3 > targetSeq 2) arrives in a fresh snapshot while the
+  // promote of b is still in flight. Once b succeeds the released prefix {a,b} is retired locally,
+  // and c is the remaining chain that must still be promoted by its own force deadline.
+  controller.emitQueue({ held: false, items: [
+    qItem("a", { seq: 1, enqueuedAt: new Date(0).toISOString() }),
+    qItem("b", { seq: 2, enqueuedAt: new Date(6000).toISOString() }),
+    qItem("c", { seq: 3, enqueuedAt: new Date(6000).toISOString() }),
+  ] });
+  await flush();
   resolvePromote({ promoted: true });
   await flush();
-  // The settle path re-evaluates: "a" is still pending and its deadline has passed → force now.
+  // The settle path re-evaluates: earlier prefix items "a"/"b" are retired, while "c" keeps its own
+  // full 10s wait measured from its enqueuedAt (6000 + 10000 = 16000).
   harness.clock.advance(0);
   await flush();
-  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["b", "a"]);
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["b"], "released prefix items a/b are never re-promoted");
+  harness.clock.advance(6000); // t = 16000 = c.enqueuedAt + 10s
+  await flush();
+  assert.deepEqual(interrupts(harness).map((c) => c.messageId), ["b", "c"], "the later remaining chain c is not dropped");
+  assert.equal(interrupts(harness)[1].at, 16000);
   harness.delivery.dispose();
 });
 

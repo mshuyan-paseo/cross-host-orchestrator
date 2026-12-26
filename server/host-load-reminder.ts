@@ -68,6 +68,8 @@ import {
 export const HOST_LOAD_REMINDER_MAX_CHARS = HOST_LOAD_REMINDER_CHAR_BUDGET;
 export const DEFAULT_SINGLE_STEP_WAKE_LEASE_TTL_MS = DEFAULT_SINGLE_STEP_WAKE_LEASE_MS;
 export const DEFAULT_HOST_LOAD_REMINDER_WITHDRAW_BACKOFF_MS = 1000;
+/** CHO-S1 (R133): plugin-side upper bound for one managed controller refresh (default 5000ms). */
+export const DEFAULT_CONTROLLER_REFRESH_TIMEOUT_MS = 5_000;
 export const WAKE_SEND_FAILURE_BACKOFF_MS: readonly number[] = Object.freeze([5_000, 15_000, 60_000, 300_000]);
 export const ONBOARDING_NOTICE_TEXT =
   "[跨主机弹性调度] 未检测到 session-workbench 需求唤醒投影，本主控暂不会被自动唤醒，也不会反复催办。如希望接入跨主机精准单次唤醒：请启用或升级 session-workbench 并建立需求清单；登记完成后将自动按可推进需求与主机余量精准唤醒。此为一次性登记提示，不会重复发送。";
@@ -138,6 +140,12 @@ export interface HostLoadReminderOptions {
   writeTimeoutMs?: number;
   /** Injectable metadata reader; default uses public `handle.refresh()` and only reads metadata. */
   readController?: (paseo: PaseoApiLike, agentId: string) => Promise<ControllerReadResult | null | undefined>;
+  /**
+   * CHO-S1 (R133): bounded monotonic timeout for one managed controller refresh (default 5000ms).
+   * A slow/hung controller degrades to metadata_unavailable on timeout; it never blocks the other
+   * controllers, the SW yield-lease sync, target scanning or the single-step wake.
+   */
+  controllerRefreshTimeoutMs?: number;
   /** Injectable metadata writer; default patches only the exclusive lease top-level key. */
   writeLeaseMetadata?: (paseo: PaseoApiLike, agentId: string, patch: RequirementWakeLeasePatch) => Promise<void>;
   /** Injectable sender; default sends a non-interrupting queued message and withdraws on raced wakes. */
@@ -236,6 +244,12 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
   const defaultClearTimer = (handle: TimerHandle) => clearTimeout(handle as ReturnType<typeof setTimeout>);
   const setTimer = options.setTimer ?? defaultSetTimer;
   const clearTimer = options.clearTimer ?? defaultClearTimer;
+  const controllerRefreshTimeoutMs =
+    typeof options.controllerRefreshTimeoutMs === "number" &&
+    Number.isFinite(options.controllerRefreshTimeoutMs) &&
+    options.controllerRefreshTimeoutMs >= 0
+      ? options.controllerRefreshTimeoutMs
+      : DEFAULT_CONTROLLER_REFRESH_TIMEOUT_MS;
   const logError = options.logError ?? ((line: string) => process.stderr.write(`${line}\n`));
   const log = options.log ?? (() => {});
 
@@ -270,6 +284,51 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
 
   const readController = options.readController ?? defaultReadController;
   const writeLeaseMetadata = options.writeLeaseMetadata ?? defaultWriteLeaseMetadata;
+
+  /**
+   * CHO-S1 (R133): run ONE controller read under a bounded timer. The timer is always cleared in
+   * `finally` (zero timer leaks). Both settlements of the underlying read are observed up front, so
+   * a resolve/reject arriving after the timeout is absorbed here and can never become an
+   * unhandledRejection, resurrect the degraded state or leak into a later evaluation round.
+   */
+  async function readControllerBounded(
+    paseo: PaseoApiLike,
+    agentId: string,
+  ): Promise<{ timedOut: boolean; result: ControllerReadResult | null | undefined }> {
+    let timeoutTimer: TimerHandle | null = null;
+    let timeoutArmed = false;
+    try {
+      let fireTimeout: (() => void) | null = null;
+      const timeout = new Promise<{ kind: "timeout" }>((resolveTimeout) => {
+        fireTimeout = () => resolveTimeout({ kind: "timeout" });
+      });
+      timeoutTimer = setTimer(() => {
+        fireTimeout?.();
+      }, controllerRefreshTimeoutMs);
+      timeoutArmed = true;
+      // Observe BOTH settlement channels of the underlying read immediately. Even after the timeout
+      // wins the race below, a late rejection is still handled here (no unhandledRejection) and a
+      // late resolve is simply ignored.
+      const observed = Promise.resolve()
+        .then(() => readController(paseo, agentId))
+        .then(
+          (result) => ({ kind: "result" as const, result }),
+          () => ({ kind: "failed" as const }),
+        );
+      const outcome = await Promise.race([observed, timeout]);
+      if (outcome.kind === "timeout") return { timedOut: true, result: { ok: false } };
+      if (outcome.kind === "failed") return { timedOut: false, result: { ok: false } };
+      return { timedOut: false, result: outcome.result };
+    } catch {
+      return { timedOut: false, result: { ok: false } };
+    } finally {
+      if (timeoutArmed) {
+        clearTimer(timeoutTimer);
+        timeoutTimer = null;
+        timeoutArmed = false;
+      }
+    }
+  }
 
   const leaseCoordinator: RequirementWakeLeaseCoordinator = createRequirementWakeLeaseCoordinator({
     instanceId: options.requirementLeaseInstanceId,
@@ -451,16 +510,33 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
   }
 
   async function refreshControllers(at: number): Promise<void> {
-    for (const state of Array.from(states.values())) {
-      if (!state.tracked || !state.verified) continue;
+    const targets = Array.from(states.values()).filter((state) => state.tracked && state.verified);
+    if (targets.length === 0) return;
+    // CHO-S1 (R133): start every managed controller refresh at once. Each read is individually
+    // bounded by readControllerBounded and Promise.allSettled isolates every outcome, so one slow
+    // or hung controller can delay this refresh pass by at most controllerRefreshTimeoutMs and can
+    // never freeze the other controllers, the lease sync, the target scan or the wake.
+    const settled = await Promise.allSettled(
+      targets.map((state) => readControllerBounded(state.paseo, state.agentId)),
+    );
+    if (disposed) return;
+    // Apply outcomes strictly in the original registration order captured above, never in
+    // completion order: projection decisions, degraded logs and the planner rotation/lease grant
+    // sequence stay deterministic even when concurrent refreshes settle in a different order.
+    for (let index = 0; index < targets.length; index += 1) {
+      const state = targets[index];
+      if (disposed || states.get(state.agentId) !== state || !state.tracked || !state.verified) continue;
+      const outcome = settled[index];
       let result: ControllerReadResult | null | undefined;
-      try {
-        result = await readController(state.paseo, state.agentId);
-      } catch {
+      let timedOut = false;
+      if (outcome.status === "fulfilled") {
+        result = outcome.value.result;
+        timedOut = outcome.value.timedOut === true;
+      } else {
         result = { ok: false };
       }
-      if (disposed || states.get(state.agentId) !== state) continue;
-      if (!result || result.ok === false) {
+      // A timed-out refresh is metadata unavailable: degrade only this controller and continue.
+      if (timedOut || !result || result.ok === false) {
         state.lastReadOk = false;
         state.projectionStatus = "unknown";
         continue;

@@ -93,12 +93,14 @@ test("R123 prompt: list_host_load guidance stays concise within the existing cha
   assert.ok(unmounted.length <= rendered.length);
 });
 
-test("R123/R124 version red lines: package.json, package-lock.json and paseo-plugin.json stay on 0.8.0", () => {
+test("R123/R124 version red lines: package.json, package-lock.json and paseo-plugin.json stay on 0.9.0", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
   const manifest = JSON.parse(readFileSync(join(root, "paseo-plugin.json"), "utf8"));
-  assert.equal(pkg.version, "0.8.0");
-  assert.equal(lock.version, "0.8.0");
-  assert.equal(lock.packages[""].version, "0.8.0");
-  assert.match(manifest.description, /^v0\.8\.0 · /);
+  // R133: the released v0.9.0 version files are the protected baseline; this red-line test was
+  // still pinned to the previous v0.8.0 release line and is aligned to the actual shipped version.
+  assert.equal(pkg.version, "0.9.0");
+  assert.equal(lock.version, "0.9.0");
+  assert.equal(lock.packages[""].version, "0.9.0");
+  assert.match(manifest.description, /^v0\.9\.0 · /);
 });

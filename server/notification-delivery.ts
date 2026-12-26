@@ -224,6 +224,19 @@ function targetCandidate(state: ControllerState): PaseoAgentQueueItem | undefine
   return eligible[eligible.length - 1];
 }
 
+/**
+ * CHO-O1 (R133): a successful `promote(targetSeq, "interrupt")` releases the whole host-side
+ * `seq <= targetSeq` prefix. Retire every local queue entry in that prefix right away so a queue
+ * snapshot arriving later than the RPC answer can never make armForceTimer or a tool gap
+ * re-promote an already-released earlier item. Entries with `seq > targetSeq` (including ones
+ * that appeared in a snapshot while the RPC was in flight) are deliberately left untouched.
+ */
+function retirePromotedPrefix(state: ControllerState, targetSeq: number): void {
+  for (const item of state.items) {
+    if (item.seq <= targetSeq) state.attemptedInterrupt.add(item.id);
+  }
+}
+
 export function createNotificationDelivery(deps: NotificationDeliveryDeps): NotificationDelivery {
   const now = deps.now ?? (() => Date.now());
   const setTimer = deps.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
@@ -329,11 +342,11 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     // Mark before the call so the same item is not re-picked while in flight; removed again on throw.
     state.attemptedInterrupt.add(target.id);
     state.inFlight = { messageId: target.id };
-    void doPromote(state, target.id);
+    void doPromote(state, target.id, target.seq);
     return true;
   }
 
-  async function doPromote(state: ControllerState, messageId: string): Promise<void> {
+  async function doPromote(state: ControllerState, messageId: string, targetSeq: number): Promise<void> {
     const handle = state.handle;
     if (!handle) {
       state.inFlight = null;
@@ -364,6 +377,9 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
         evaluate(state);
         return;
       }
+      // CHO-O1: the host released every queued item with seq <= targetSeq. Retire that whole local
+      // prefix now, before any late snapshot replaces state.items or a timer/tool gap can re-pick it.
+      retirePromotedPrefix(state, targetSeq);
       evaluate(state);
     } catch (error) {
       if (stale()) return;

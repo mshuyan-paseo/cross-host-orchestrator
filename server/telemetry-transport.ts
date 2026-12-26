@@ -231,6 +231,11 @@ async function withOptionalDeadline<T>(options: { deadline?: QueryDeadline; sign
 }
 
 export function createWorkspaceMetadataTelemetryTransport(factoryOptions: WorkspaceMetadataTelemetryTransportOptions = {}): HostTelemetryTransport {
+  // CHO-O2 (R133): the last successfully written carrier workspaceId, keyed by the normalized
+  // preferred directory. Single-entry on purpose: a preferredDirectory change invalidates the
+  // previous cache outright instead of retaining stale carriers for old directories.
+  let carrierCache: { directoryKey: string; workspaceId: string } | null = null;
+
   const read: HostTelemetryTransport["read"] = async (api, options = {}) => {
     try {
       const entries = await withOptionalDeadline(options, factoryOptions.timeoutMs ?? DEFAULT_READ_TIMEOUT_MS, (deadline) =>
@@ -247,11 +252,6 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
     const parsed = hostTelemetrySignalSchema.safeParse(signal);
     if (!parsed.success) return false;
     try {
-      const workspaces = workspacesOf(api);
-      if (!workspaces || typeof workspaces.list !== "function" || typeof workspaces.ref !== "function") return false;
-      const entries = await withOptionalDeadline(options, factoryOptions.timeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS, (deadline) =>
-        listBoundedEntries(api, deadline, options.pageLimit ?? factoryOptions.pageLimit ?? DEFAULT_PAGE_LIMIT, options.maxPages ?? factoryOptions.maxPages ?? DEFAULT_MAX_PAGES),
-      );
       let preferred = options.preferredDirectory;
       if ((typeof preferred !== "string" || preferred.trim().length === 0) && typeof factoryOptions.getPreferredDirectory === "function") {
         try {
@@ -260,6 +260,34 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
           preferred = undefined;
         }
       }
+      const directoryKey = typeof preferred === "string" && preferred.trim().length > 0 ? normalizeDirectory(preferred) : "";
+      const workspaces = workspacesOf(api);
+      // A preferredDirectory change invalidates the previous carrier cache immediately.
+      if (carrierCache && carrierCache.directoryKey !== directoryKey) carrierCache = null;
+      if (carrierCache) {
+        // Cache hit: write straight through the remembered carrier with ZERO workspaces.list() calls.
+        const cachedId = carrierCache.workspaceId;
+        let wrote = false;
+        if (workspaces && typeof workspaces.ref === "function") {
+          try {
+            const handle = workspaces.ref(cachedId);
+            if (handle && typeof handle.setMetadata === "function") {
+              await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
+              wrote = true;
+            }
+          } catch {
+            // The cached carrier was archived/deleted or rejected the write: invalidate and fall back.
+          }
+        }
+        if (wrote) return true;
+        // Metadata write failure: invalidate the cache, then fall through to one full bounded,
+        // paginated reselection pass that retries through the deterministic candidate ranking.
+        carrierCache = null;
+      }
+      if (!workspaces || typeof workspaces.list !== "function" || typeof workspaces.ref !== "function") return false;
+      const entries = await withOptionalDeadline(options, factoryOptions.timeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS, (deadline) =>
+        listBoundedEntries(api, deadline, options.pageLimit ?? factoryOptions.pageLimit ?? DEFAULT_PAGE_LIMIT, options.maxPages ?? factoryOptions.maxPages ?? DEFAULT_MAX_PAGES),
+      );
       // S-01: try candidates in deterministic order; a permission/write failure falls through to
       // the next resident workspace instead of giving up on the first candidate.
       for (const candidate of rankTelemetryWorkspaces(entries, preferred)) {
@@ -268,6 +296,8 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
           const handle = workspaces.ref(candidate.id);
           if (!handle || typeof handle.setMetadata !== "function") continue;
           await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
+          // Remember only a genuinely successful carrier so later publishes can skip enumeration.
+          carrierCache = { directoryKey, workspaceId: candidate.id };
           return true;
         } catch {
           // try the next eligible workspace; never log raw errors/paths/credentials
