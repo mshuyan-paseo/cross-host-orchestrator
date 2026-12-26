@@ -9,6 +9,7 @@ import {
 import { sanitizeErrorText } from "./sanitize.ts";
 import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
 import { buildHostTelemetrySignal, roundCpuAvg60s, type HostTelemetrySignal } from "./capacity-signal.ts";
+import { createHostFactsReader, type HostFactsReader } from "./host-facts-client.ts";
 import {
   advanceObservationMemory,
   cloneHostObservationMemory,
@@ -182,6 +183,11 @@ export interface HostLoadServiceOptions {
    * remote hosts are read through the bounded get-host-resources plugin RPC. Injectable for tests.
    */
   readHostFacts?: (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string }) => Promise<HostResourcesSnapshot | unknown>;
+  /**
+   * R151 r2 M-01: real DaemonClient-backed facts reader used when no explicit readHostFacts
+   * callback is injected. Production wires the same reader for remote hosts.
+   */
+  hostFactsReader?: Pick<HostFactsReader, "read">;
   /** Bounded per-host error backoff for the facts RPC (defaults to 5s/15s/30s/60s). */
   factsBackoffScheduleMs?: readonly number[];
   /** R123 r2: local reservation TTL (defaults to 45s; tests may shorten). */
@@ -315,9 +321,6 @@ interface MeasuredAgents {
   facts?: HostResourcesSnapshot;
 }
 
-const FACTS_PLUGIN_ID = "cross-host-orchestrator";
-const FACTS_RPC_NAME = "cross-host-orchestrator.get-host-resources";
-
 /** Internal marker: the agents scan succeeded but the physical facts RPC failed/invalidated. */
 class HostFactsReadError extends Error {
   constructor(message: string) {
@@ -327,13 +330,6 @@ class HostFactsReadError extends Error {
 }
 
 type FactsReader = (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string }) => Promise<HostResourcesSnapshot | unknown>;
-
-/** Remote facts RPC boundary: bounded by the caller's QueryDeadline, never writes anything. */
-export async function invokeHostFactsRpc(input: { serverId: string; api: PaseoApiLike }): Promise<unknown> {
-  const invoker = (input.api as unknown as { invokePluginRpc?: (pluginId: string, method: string, payload: unknown) => Promise<unknown> }).invokePluginRpc;
-  if (typeof invoker !== "function") throw new Error("主机资源事实 RPC 不可用");
-  return await invoker.call(input.api, FACTS_PLUGIN_ID, FACTS_RPC_NAME, {});
-}
 
 async function readValidatedFacts(
   reader: FactsReader,
@@ -957,9 +953,16 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       factsFailureState.delete(serverId);
     },
   };
+  // M-01: remote facts travel through a real DaemonClient.invokePluginRpc (never through the
+  // high-level createPaseoApi facade, which has no such method in @getpaseo/client 0.22.4).
+  const ownedFactsReader = !options.readHostFacts && !options.hostFactsReader ? createHostFactsReader() : null;
+  const factsReader = options.hostFactsReader ?? ownedFactsReader;
   const readFacts: FactsReader = options.readHostFacts
     ? async (input) => await options.readHostFacts!(input)
-    : async (input) => await invokeHostFactsRpc(input);
+    : async (input) => {
+        if (!factsReader) throw new Error("主机资源事实读取器不可用");
+        return await factsReader.read(input.serverId);
+      };
   const config = {
     perHostTimeoutMs: options.perHostTimeoutMs ?? DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS,
     directoryTimeoutMs: options.directoryTimeoutMs ?? DEFAULT_HOST_LOAD_DIRECTORY_TIMEOUT_MS,
@@ -1149,6 +1152,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       lastRaw = null;
       observationMemory = createHostObservationMemory();
       factsFailureState.clear();
+      if (ownedFactsReader) void ownedFactsReader.dispose().catch(() => undefined);
     },
     tryClaimDispatch(host, taskWeight) {
       const claimTime = now();

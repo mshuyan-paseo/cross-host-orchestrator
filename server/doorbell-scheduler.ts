@@ -51,6 +51,8 @@ export const DOORBELL_IDLE_MIN_MS = 2_000;
 export const DOORBELL_HARDWARE_RECOVERY_BEATS = 2;
 export const DOORBELL_BEAT_INTERVAL_MS = 1_000;
 export const DOORBELL_WAKE_MAX_CHARS = 400;
+/** r2 M-03: bounded per-controller retry delays after a transient queued-send failure. */
+export const DOORBELL_DELIVERY_RETRY_MS: readonly number[] = Object.freeze([1_000, 2_000, 5_000, 15_000, 30_000]);
 export const SCHEDULER_STATE_FILE = "scheduler-state.json";
 const PERSISTED_VERSION = 1 as const;
 const LOCAL_EDGE_KEY = "\u0000local-host";
@@ -155,6 +157,8 @@ export interface DoorbellScheduler {
   noteControllerTurnStarted(agentId: string, title?: string | null): void;
   noteControllerTurnEnded(agentId: string, title?: string | null): void;
   noteControllerGone(agentId: string): void;
+  /** r2 M-04: authoritative ownership check against live doorbell storage (includes restored bells). */
+  hasDoorbellsForOwner(agentId: string): boolean;
   /** Target-side session end/exit/archive edge. serverId omitted means the local controller host. */
   noteTargetEdge(serverId?: string | null): void;
   /** Prime/refresh the session-count edge baseline from a fresh tool query without clearing bells. */
@@ -341,6 +345,10 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   let lastPaseo: PaseoApiLike | null = null;
   let runningPromise: Promise<void> | null = null;
   let rerunRequested = false;
+  /** r2 M-03: delivery attempts are locked per planned group until the awaited send settles. */
+  const inFlightGroups = new Set<string>();
+  /** r2 M-03: controller -> transient send failure count and next retry instant. */
+  const deliveryBackoff = new Map<string, { failures: number; until: number }>();
   const runtime = new Map<string, ControllerRuntime>();
   const edgeRevisions = new Map<string, number>();
   const lastRangAt = new Map<string, number>();
@@ -546,6 +554,21 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     state.running = false;
     state.idleSince = null;
     state.turnKnown = true;
+    deliveryBackoff.delete(id);
+    // r2 M-04: gone/archived owners are cleaned immediately and silently from authoritative
+    // storage. This never depends on lifecycle `roots`: restored owners are found here too.
+    const before = bells.length;
+    bells = bells.filter((bell) => bell.controllerAgentId !== id);
+    if (bells.length !== before) {
+      persist();
+      if (bells.length === 0) clearScheduledTimer();
+    }
+  }
+
+  function hasDoorbellsForOwner(agentId: string): boolean {
+    if (typeof agentId !== "string" || agentId.trim().length === 0) return false;
+    const id = agentId.trim();
+    return bells.some((bell) => bell.controllerAgentId === id);
   }
 
   function bumpEdge(key: string): void {
@@ -668,18 +691,66 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     return blank(true, at - state.idleSince >= DOORBELL_IDLE_MIN_MS, title);
   }
 
+  /** r2 M-03: propagate send failures to the state machine; only the caller may consume a bell. */
   async function sendWake(input: Omit<DoorbellWakeDeliveryInput, "activeTurnBehavior" | "messageId"> & { activeTurnBehavior: "queue"; messageId: string }): Promise<void> {
-    try {
-      if (options.sendWake) {
-        await options.sendWake(input);
-        return;
-      }
-      const handle = input.paseo.agents?.ref?.(input.controllerAgentId);
-      if (!handle || typeof handle.send !== "function") throw new Error("controller send handle unavailable");
-      await handle.send(input.text, { activeTurnBehavior: "queue", messageId: input.messageId });
-    } catch (error) {
-      logError(`[doorbell] 唤醒投递失败（${input.kind}）：${describeError(error)}`);
+    if (options.sendWake) {
+      const result = await options.sendWake(input);
+      if (result && result.ok === false) throw new Error(result.detail || "wake sender rejected delivery");
+      return;
     }
+    const handle = input.paseo.agents?.ref?.(input.controllerAgentId);
+    if (!handle || typeof handle.send !== "function") throw new Error("controller send handle unavailable");
+    await handle.send(input.text, { activeTurnBehavior: "queue", messageId: input.messageId });
+  }
+
+  /**
+   * r2 M-03: conservative terminal-owner classifier. Only an explicit archived/not-found signal
+   * for the controller/session/agent silently cleans its bells; generic network/timeout errors
+   * always remain retryable so a transient blip can never lose a wake or timeout notice.
+   */
+  function isTerminalOwnerDeliveryError(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    const candidate = error as { code?: unknown; reason?: unknown; message?: unknown };
+    const code = typeof candidate.code === "string" ? candidate.code.toUpperCase() : "";
+    const reason = typeof candidate.reason === "string" ? candidate.reason.toUpperCase() : "";
+    const tokens = `${code} ${reason}`;
+    if (/\b(?:AGENT|CONTROLLER|SESSION|OWNER)_(?:ARCHIVED|NOT_FOUND|GONE|MISSING|UNKNOWN)\b/.test(tokens)) return true;
+    if (/\bARCHIVED\b/.test(tokens) && /\b(?:AGENT|CONTROLLER|SESSION|OWNER|ARCHIVED)\b/.test(tokens)) return true;
+    const message = typeof candidate.message === "string" ? candidate.message : "";
+    if (/\b(?:agent|controller|session|owner)\b[^.!?\n]{0,80}\b(?:was |is |has been )?(?:archived|not found|missing|gone|no longer exists|does not exist|unknown)\b/i.test(message)) return true;
+    return /(主控|会话|智能体|控制器)[^。！？\n]{0,30}(已归档|不存在|找不到|已消失)/.test(message);
+  }
+
+  function retryDelayFor(failures: number): number {
+    const index = Math.min(Math.max(1, failures) - 1, DOORBELL_DELIVERY_RETRY_MS.length - 1);
+    return DOORBELL_DELIVERY_RETRY_MS[index] ?? DOORBELL_DELIVERY_RETRY_MS[DOORBELL_DELIVERY_RETRY_MS.length - 1] ?? 1_000;
+  }
+
+  function recordDeliveryFailure(controllerAgentId: string, at: number): number {
+    const failures = (deliveryBackoff.get(controllerAgentId)?.failures ?? 0) + 1;
+    const delay = retryDelayFor(failures);
+    deliveryBackoff.set(controllerAgentId, { failures, until: at + delay });
+    return delay;
+  }
+
+  function deliveryBlockedUntil(controllerAgentId: string, at: number): number {
+    const backoff = deliveryBackoff.get(controllerAgentId);
+    if (!backoff || backoff.until <= at) return 0;
+    return backoff.until - at;
+  }
+
+  function nextRetryDelay(fallbackMs: number): number {
+    let delay = fallbackMs;
+    const at = now();
+    for (const [controllerAgentId, backoff] of deliveryBackoff) {
+      if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) {
+        deliveryBackoff.delete(controllerAgentId);
+        continue;
+      }
+      const remaining = backoff.until - at;
+      if (remaining > 0) delay = Math.min(delay, remaining);
+    }
+    return Math.max(0, delay);
   }
 
   function wakeItemLabel(bell: DoorbellRecord): string {
@@ -818,8 +889,9 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     }
 
     const deliverabilityCache = new Map<string, Deliverability>();
+    /** Only dead-owner silent cleanup is committed before delivery; live bells stay until success. */
     const toRemove = new Set<InternalDoorbell>();
-    const deliveries: Array<{ controllerAgentId: string; title: string; kind: "capacity" | "timeout"; bells: DoorbellRecord[]; hostLabels: string[] }> = [];
+    const deliveries: Array<{ controllerAgentId: string; title: string; kind: "capacity" | "timeout"; bells: InternalDoorbell[]; hostLabels: string[] }> = [];
     const sorted = [...bells].sort((left, right) => left.seq - right.seq || left.armedAt - right.armedAt);
 
     // Second: 60-minute overdue handling. Archived/disappeared owners are cleaned silently; alive
@@ -835,8 +907,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
         continue;
       }
       if (!state.deliverable) continue;
-      toRemove.add(bell);
-      deliveries.push({ controllerAgentId: bell.controllerAgentId, title: state.title || bell.controllerTitle, kind: "timeout", bells: [cloneDoorbell(bell)], hostLabels: [] });
+      deliveries.push({ controllerAgentId: bell.controllerAgentId, title: state.title || bell.controllerTitle, kind: "timeout", bells: [bell], hostLabels: [] });
     }
 
     // Third: FIFO capacity wake, one freed host slot -> one wake group; same controller's other
@@ -851,11 +922,13 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       if (existingGroup) {
         existingGroup.bells.push(bell);
         for (const host of info.accepted) if (!existingGroup.hostLabels.includes(host.label)) existingGroup.hostLabels.push(host.label);
-        toRemove.add(bell);
         continue;
       }
       const state = await deliverabilityOf(bell.controllerAgentId, paseo, at, deliverabilityCache);
-      if (!state.alive) continue;
+      if (!state.alive) {
+        toRemove.add(bell);
+        continue;
+      }
       if (!state.deliverable) break; // strict FIFO: the earliest matching controller waits for its idle window
       const freeHosts = info.accepted.filter((host) => !usedHosts.has(host.serverId));
       if (freeHosts.length === 0) continue;
@@ -863,41 +936,110 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       const hostLabels: string[] = [];
       for (const host of info.accepted) if (!hostLabels.includes(host.label)) hostLabels.push(host.label);
       groups.set(bell.controllerAgentId, { controllerAgentId: bell.controllerAgentId, title: state.title || bell.controllerTitle, bells: [bell], hostLabels });
-      toRemove.add(bell);
     }
     for (const group of groups.values()) {
-      deliveries.push({ controllerAgentId: group.controllerAgentId, title: group.title, kind: "capacity", bells: group.bells.map(cloneDoorbell), hostLabels: group.hostLabels });
+      deliveries.push({ controllerAgentId: group.controllerAgentId, title: group.title, kind: "capacity", bells: group.bells, hostLabels: group.hostLabels });
     }
-    if (toRemove.size === 0) return;
+    // Dead-owner cleanup is the only pre-delivery mutation; it never sends and never touches a
+    // live owner's bells. Persist it atomically before awaiting any network work.
+    if (toRemove.size > 0) {
+      bells = bells.filter((bell) => !toRemove.has(bell));
+      for (const controllerAgentId of Array.from(deliveryBackoff.keys())) {
+        if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) deliveryBackoff.delete(controllerAgentId);
+      }
+      persist();
+      if (bells.length === 0) clearScheduledTimer();
+    }
+    if (deliveries.length === 0) {
+      if (!disposed && !doorbellPaused && bells.length > 0) armTimer(nextRetryDelay(beatIntervalMs));
+      return;
+    }
 
-    // Atomic in-memory commit before any async delivery: bells are consumed exactly once.
+    // r2 M-02/M-03 — reliable single-flight delivery state machine:
+    //   lock group -> re-check pause -> await sendWake -> ONLY on success delete that group's
+    //   bells + update cooldown + persist. A paused gate leaves every not-yet-started group
+    //   untouched; any failure leaves its bells armed and schedules a bounded retry.
     for (const delivery of deliveries) {
-      for (const bell of delivery.bells) {
-        lastRangAt.set(cooldownKey(bell.controllerAgentId, bell.waitKey), at);
+      if (disposed || doorbellPaused) break;
+      const liveBells = delivery.bells.filter((planned) =>
+        bells.some((bell) => bell.controllerAgentId === planned.controllerAgentId && bell.waitKey === planned.waitKey && bell.seq === planned.seq));
+      if (liveBells.length === 0) continue;
+      const controllerAgentId = delivery.controllerAgentId;
+      const blockedFor = deliveryBlockedUntil(controllerAgentId, now());
+      if (blockedFor > 0) continue;
+      const groupKey = `${controllerAgentId}\u0000${delivery.kind}\u0000${liveBells.map((bell) => bell.seq).join(",")}`;
+      if (inFlightGroups.has(groupKey)) continue;
+      inFlightGroups.add(groupKey);
+      const messageId = `cho-doorbell-${randomId()}`;
+      const text = delivery.kind === "capacity" ? capacityWakeText(liveBells, delivery.hostLabels) : timeoutWakeText(liveBells[0]);
+      try {
+        await sendWake({
+          paseo,
+          controllerAgentId,
+          controllerTitle: delivery.title,
+          kind: delivery.kind,
+          waitKeys: liveBells.map((bell) => bell.waitKey),
+          hostLabels: delivery.hostLabels,
+          messageId,
+          text,
+          activeTurnBehavior: "queue",
+        });
+        if (disposed) break;
+        // Success commit (even if setPaused(true) arrived during the await: the already-started
+        // send is complete and must be recorded exactly once; later groups remain untouched).
+        const completedAt = now();
+        for (const bell of liveBells) {
+          lastRangAt.set(cooldownKey(bell.controllerAgentId, bell.waitKey), completedAt);
+        }
+        const deliveredSeqs = new Map<string, Set<number>>();
+        for (const bell of liveBells) {
+          const set = deliveredSeqs.get(bell.controllerAgentId) ?? new Set<number>();
+          set.add(bell.seq);
+          deliveredSeqs.set(bell.controllerAgentId, set);
+        }
+        bells = bells.filter((bell) => !(deliveredSeqs.get(bell.controllerAgentId)?.has(bell.seq) ?? false));
+        deliveryBackoff.delete(controllerAgentId);
+        // Prune stale cooldown entries opportunistically (kept in memory only, never persisted).
+        for (const [key, last] of lastRangAt) if (completedAt - last >= DOORBELL_COOLDOWN_MS * 2) lastRangAt.delete(key);
+        persist();
+        if (bells.length === 0) clearScheduledTimer();
+      } catch (error) {
+        if (disposed) break;
+        if (isTerminalOwnerDeliveryError(error)) {
+          // Explicit archived/missing owner: silently clean, never retry a dead recipient.
+          deliveryBackoff.delete(controllerAgentId);
+          const before = bells.length;
+          bells = bells.filter((bell) => bell.controllerAgentId !== controllerAgentId);
+          const gone = ensureRuntime(controllerAgentId);
+          gone.alive = false;
+          gone.archived = true;
+          gone.running = false;
+          gone.idleSince = null;
+          gone.turnKnown = true;
+          if (bells.length !== before) {
+            persist();
+            if (bells.length === 0) clearScheduledTimer();
+          }
+        } else {
+          // Transient failure: keep every bell of this group (no cooldown, no deletion), record a
+          // sanitized diagnostic and bounded backoff. Other groups may still proceed this round.
+          const delay = recordDeliveryFailure(controllerAgentId, now());
+          logError(`[doorbell] 唤醒投递失败（${delivery.kind}）：${describeError(error)}；保留门铃，${delay}ms 后重试`);
+          if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) deliveryBackoff.delete(controllerAgentId);
+        }
+      } finally {
+        inFlightGroups.delete(groupKey);
       }
     }
-    bells = bells.filter((bell) => !toRemove.has(bell));
-    // Prune stale cooldown entries opportunistically (kept in memory only, never persisted).
-    for (const [key, last] of lastRangAt) if (at - last >= DOORBELL_COOLDOWN_MS * 2) lastRangAt.delete(key);
-    persist();
-    if (bells.length === 0) clearScheduledTimer();
-
-    for (const delivery of deliveries) {
-      if (disposed || doorbellPaused) continue;
-      const messageId = `cho-doorbell-${randomId()}`;
-      const text = delivery.kind === "capacity" ? capacityWakeText(delivery.bells, delivery.hostLabels) : timeoutWakeText(delivery.bells[0]);
-      await sendWake({
-        paseo,
-        controllerAgentId: delivery.controllerAgentId,
-        controllerTitle: delivery.title,
-        kind: delivery.kind,
-        waitKeys: delivery.bells.map((bell) => bell.waitKey),
-        hostLabels: delivery.hostLabels,
-        messageId,
-        text,
-        activeTurnBehavior: "queue",
-      });
+    if (disposed) return;
+    if (doorbellPaused) return;
+    if (bells.length === 0) {
+      clearScheduledTimer();
+      return;
     }
+    // If any retained bell is cooling down its retry backoff, wake at the earliest due time;
+    // otherwise keep the normal beat cadence for hardware debounce/edge observation.
+    armTimer(nextRetryDelay(beatIntervalMs));
   }
 
   async function runEvaluation(mode: "beat" | "event", explicitPaseo?: PaseoApiLike | null): Promise<void> {
@@ -936,6 +1078,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       if (info.alive === false || info.archived === true) {
         const before = bells.length;
         bells = bells.filter((bell) => bell.controllerAgentId !== agentId);
+        deliveryBackoff.delete(agentId);
         if (bells.length !== before) changed = true;
         const gone = ensureRuntime(agentId, info.title);
         gone.alive = false;
@@ -1210,6 +1353,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     noteControllerTurnStarted,
     noteControllerTurnEnded,
     noteControllerGone,
+    hasDoorbellsForOwner,
     noteTargetEdge,
     observeSnapshot,
     restore,
@@ -1231,6 +1375,8 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       if (disposed) return;
       disposed = true;
       clearScheduledTimer();
+      inFlightGroups.clear();
+      deliveryBackoff.clear();
       runtime.clear();
       lastRunningByHost.clear();
       lastProbeHosts = [];

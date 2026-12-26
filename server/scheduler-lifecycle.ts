@@ -16,7 +16,7 @@ export interface SchedulerLifecycle {
 
 export function registerSchedulerLifecycle(
   server: Pick<PluginLifecycleRegistration, "addHook">,
-  scheduler: Pick<DoorbellScheduler, "attachPaseo" | "noteControllerSeen" | "noteControllerTurnStarted" | "noteControllerTurnEnded" | "noteControllerGone" | "noteTargetEdge">,
+  scheduler: Pick<DoorbellScheduler, "attachPaseo" | "noteControllerSeen" | "noteControllerTurnStarted" | "noteControllerTurnEnded" | "noteControllerGone" | "noteTargetEdge" | "hasDoorbellsForOwner">,
   onPaseoObserved?: (paseo: unknown) => void,
 ): SchedulerLifecycle {
   const roots = new Set<string>();
@@ -48,7 +48,9 @@ export function registerSchedulerLifecycle(
   const removeClose = server.addHook("agent.close.after", async ({ agent }, context) => {
     trackPaseo(context?.paseo);
     if (!agent || typeof agent.id !== "string" || agent.id.length === 0) return;
-    if (roots.has(agent.id)) {
+    // r2 M-04: authoritative ownership lives in the scheduler's live doorbell storage, which
+    // includes owners restored from disk; never rely solely on this process's `roots` set.
+    if (roots.has(agent.id) || scheduler.hasDoorbellsForOwner(agent.id)) {
       roots.delete(agent.id);
       scheduler.noteControllerGone(agent.id);
     } else {
@@ -58,7 +60,10 @@ export function registerSchedulerLifecycle(
   const removeArchive = server.addHook("agent.archive.after", async ({ agent }, context) => {
     trackPaseo(context?.paseo);
     if (!agent || typeof agent.id !== "string" || agent.id.length === 0) return;
-    if (roots.has(agent.id)) {
+    // r2 M-04: query doorbell storage directly for every archive event. A restored persisted owner
+    // is absent from `roots`, yet still owns active bells and MUST be cleaned silently right now
+    // (no future capacity wake and no +60min timeout notice may ever be sent to it).
+    if (roots.has(agent.id) || scheduler.hasDoorbellsForOwner(agent.id)) {
       roots.delete(agent.id);
       scheduler.noteControllerGone(agent.id);
     } else {

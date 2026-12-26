@@ -8,7 +8,8 @@ import { buildCrossHostPrompt, shouldInjectCrossHostOrchestrator } from "./share
 import { createListTargetProjectsTool } from "./server/target-projects-tool.ts";
 import { createArchiveRemoteAgentTool, createArchiveRemoteWorkspaceTool } from "./server/remote-archive-tools.ts";
 import { createNotificationDelivery } from "./server/notification-delivery.ts";
-import { createHostLoadService, invokeHostFactsRpc } from "./server/host-load.ts";
+import { createHostLoadService } from "./server/host-load.ts";
+import { createHostFactsReader } from "./server/host-facts-client.ts";
 import { createListHostLoadTool } from "./server/host-load-tool.ts";
 import { applySchedulerControl, createDoorbellScheduler } from "./server/doorbell-scheduler.ts";
 import { registerSchedulerLifecycle } from "./server/scheduler-lifecycle.ts";
@@ -53,11 +54,14 @@ export default function contribute(server: PluginServerContext) {
 
   // R151 layer 3: the controller aggregates pure facts (local direct read, remote bounded RPC with
   // error backoff) for list_host_load, the one-shot doorbell state machine and the authoritative view.
+  // M-01: remote reads use a real DaemonClient.invokePluginRpc-backed reader; createPaseoApi itself
+  // exposes no such method in @getpaseo/client 0.22.4.
+  const hostFactsReader = createHostFactsReader();
   const hostLoadService = createHostLoadService({
     getSettings: () => (state.status === "ready" ? state.values : null),
     readHostFacts: async ({ serverId, api, isSelf }) => {
       if (isSelf) return await hostResourcesService.getSnapshot(api as unknown as HostResourcesPaseoLike);
-      return await invokeHostFactsRpc({ serverId, api });
+      return await hostFactsReader.read(serverId);
     },
   });
   const resolveRole = (): OrchestratorRole => {
@@ -179,5 +183,6 @@ export default function contribute(server: PluginServerContext) {
     hostResourcesService.dispose();
     notificationDelivery.dispose();
     hostLoadService.dispose();
+    void hostFactsReader.dispose().catch(() => undefined);
   };
 }
