@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.12.0（2026-12-27）
 
 ### 派单 242-CHO-r164 / R164：跨主机统筹主控 v0.12.0 手机端顶部资源条迁回 CHO 自有插槽契约 + 抽屉快捷样式切换 + 混合由浅到深梯度配色（基线 `origin/main` v0.11.1 `3ead595c75b744c1af640e9cbf37143e9a1e182f`，分支 `feat/r164-cho-mobile-resource-bar-and-gradient`，版本保持 `0.11.1`，不发版、不更新线上插件、不重启 Paseo）
 
