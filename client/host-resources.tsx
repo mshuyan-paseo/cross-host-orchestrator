@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Modal, Platform, Pressable, ScrollView as NativeScrollView, Text, View, useWindowDimensions } from "react-native";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginPopoverProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { HostResourceCapacityState, HostResourcesSnapshot } from "../shared/host-resources.ts";
@@ -14,15 +14,11 @@ import {
   formatCpuUsedTotal,
   formatMemUsedTotal,
   formatMetricPercent,
-  formatUsedG,
-  metricSeverity,
-  planHostSummaryLayout,
   readyCpuPercent,
   readyMemPercent,
   resolveUsageIntensityColor,
   isDarkColor,
   shortHostNames,
-  type HostSummaryChipModel,
 } from "./host-resources-format.ts";
 import {
   MOBILE_RESOURCE_BAR_STYLE_OPTIONS,
@@ -34,27 +30,20 @@ import {
 } from "./mobile-resource-bar-style.ts";
 
 /**
- * R148 — integrated PC sidebar resource bar (React Native cross-platform primitives only).
- *
- * Style A, fully blended with the official quota bar / sidebar:
- *  - Same background, frameless: the root bar, the whole-row summary hot zone and the expanded
- *    four-host area are all `transparent` with zero borders / zero capsule background.
- *  - Collapsed (first-run default, remembered per user): one compact single visual row (<=36px at
- *    every PC sidebar width 240..360px) listing all four hosts as ultra-short chips
- *    `●公 44/68 ●家 18/51 ●本 26/48 ●笼 14/51`. No 多机资源 / 主机资源 heading, no 在线 badge, no
- *    chevron / arrow glyph, no 详情 button row — full Chinese semantics remain in accessibilityLabel.
- *  - CPU/memory percentages are honest: an unready sample renders `—` (never a fabricated 0%); a
- *    genuine ready 0% still renders `0`. Normal values use theme.colors.foreground, >=65% warm
- *    amber (statusWarning), >=85% soft red (statusDanger); unavailable values are muted.
- *  - Clicking the whole summary row toggles expand/collapse. Expanded rows (<=30px each, strictly
- *    single-line at 240..360px) show the complete host name and CPU/memory percentages; wide bars
- *    additionally show exact used/total cores and GB. Clicking anywhere in the expanded area opens
- *    the detail popover (interval 5/10/15/30s, manual refresh, exact metrics + capacity badges).
- *  - Mobile no longer mounts this sidebar item (index.client only registers addSidebarFooterItem on
- *    non-mobile); R149 renders the integrated mobile bar inside the host sidebar view. The shared
- *    executor pool and server getHostResources RPC remain registered on every platform.
+/**
+ * R168 — PC sidebar 24px dual-style resource footer + desktop scheduler detail panel.
+ * React Native cross-platform primitives only; all usage colors come from the single R164
+ * usage-intensity gradient and all style preferences come from the single device store.
+ *  - Footer: frameless transparent exact 24px single row (no expandable legacy rows, no dots);
+ *    up to four equal hosts with 12px aliases and tabular gradient values, +K for the fifth+.
+ *    bars use twin rounded vertical columns; rings use pure-RN concentric arcs. Clicking the row
+ *    opens the desktop detail popover directly.
+ *  - Popover: fixed title/scheduler header + ScrollView body (overview, optional doorbell waiting
+ *    list, 2-column host cards >=420px or single column <=419px) + fixed wrapping style/refresh
+ *    controls. The body scrolls so footer controls are never clipped in short or tall-content cases.
+ *  - Values are honest: unready CPU/memory renders an em dash, never a fabricated zero; remaining
+ *    cores/memory are bounded by authoritative totals.
  */
-
 type FontScale = {
   sm: number;
   base: number;
@@ -73,15 +62,6 @@ function fontScale(theme: PluginTheme): FontScale {
 
 const NUMERIC = { fontVariant: ["tabular-nums"] as const };
 /** Before the first onLayout callback desktop assumes the default 320px sidebar (measured 304px). */
-const PC_DEFAULT_MEASURED_WIDTH = 304;
-/**
- * R148: measured bar width at which expanded rows additionally show exact used/total cores + GB.
- * Verified in real Edge under 100%/100% extreme load with the longest host name `公司-pc-cage`,
- * `16.0/16核` and `64.0/64G`: the natural row needs 299px at the narrowest wide-row font, so 302px
- * keeps headroom while the default 320px sidebar (bar 304px) shows exact values and every narrower
- * width stays clean percentages only.
- */
-const PC_WIDE_USED_VALUES_MIN_WIDTH = 302;
 const GPU_SAMPLING_TEXT = "采样中…";
 
 function clampPercent(value: number): number {
@@ -89,42 +69,6 @@ function clampPercent(value: number): number {
 }
 
 /** R164: a theme is dark when any of its surface tokens is a dark color. */
-function isDarkTheme(theme: PluginTheme): boolean {
-  const colors = (theme as { colors?: Record<string, unknown> } | null | undefined)?.colors ?? {};
-  return isDarkColor(colors.surface0) || isDarkColor(colors.surface1) || isDarkColor(colors.surface2);
-}
-
-/** Single gradient entry point for every progress/percent/bar/ring/alias in this module. */
-function usageColor(theme: PluginTheme, percent: number | null | undefined, role: "graphic" | "number" | "alias"): string {
-  return resolveUsageIntensityColor(percent, {
-    isDark: isDarkTheme(theme),
-    role,
-    colors: theme.colors as unknown as { foreground?: string; foregroundMuted: string; [key: string]: unknown },
-  });
-}
-
-/** R148 Style A value color: normal follows theme foreground; >=65 warm amber; >=85 soft red. */
-function metricTextColor(theme: PluginTheme, percent: number | null): string {
-  const severity = metricSeverity(percent);
-  if (severity === "danger") return theme.colors.statusDanger;
-  if (severity === "warning") return theme.colors.statusWarning;
-  if (severity === "normal") return theme.colors.foreground;
-  return theme.colors.foregroundMuted;
-}
-
-function hostDotColor(theme: PluginTheme, cpuPercent: number | null, memPercent: number | null): string {
-  const values = [cpuPercent, memPercent].filter((value): value is number => value !== null);
-  if (values.length === 0) return theme.colors.foregroundMuted;
-  return metricTextColor(theme, Math.max(...values));
-}
-
-function isCpuAvailable(snapshot: HostResourcesSnapshot): boolean {
-  // R148-r3 W-01: the known CPU percentage is authoritative whenever cpuReady is true and the
-  // percentage is a real number. A missing cpuUsedCores only removes the exact used-core text;
-  // it must never turn a known percentage into 采样中… / a 0% muted fill bar.
-  return readyCpuPercent(snapshot) !== null;
-}
-
 /** W-01: cpuReady:true may still carry cpuUsedCores:null — only a finite non-negative number is usable exact data. */
 function hasCpuUsedCores(snapshot: Pick<HostResourcesSnapshot, "cpuUsedCores"> | null | undefined): boolean {
   const used = snapshot?.cpuUsedCores;
@@ -173,11 +117,6 @@ function notReadyInfo(theme: PluginTheme, status: HostResourcesHostStatus): Badg
   return { label, color };
 }
 
-function viewBadge(theme: PluginTheme, view: HostResourcesView): BadgeInfo {
-  if (view.status === "ready" && view.snapshot) return capacityBadge(theme, view.snapshot.capacityState);
-  return notReadyInfo(theme, view.status);
-}
-
 /**
  * Full Chinese host semantics used by accessibilityLabel everywhere (summary row and expanded
  * rows): exact percentages + used/total values for ready samples, honest sampling words for an
@@ -197,178 +136,6 @@ function hostFullLabel(view: HostResourcesView): string {
     ? `内存 ${GPU_SAMPLING_TEXT}`
     : `内存 ${memPercent}%，${formatMemUsedTotal(snapshot)}`;
   return `${view.label} ${cpuPart}，${memPart}`;
-}
-
-function detailCpuValue(snapshot: HostResourcesSnapshot): string {
-  const cpuPercent = readyCpuPercent(snapshot);
-  if (cpuPercent === null) return GPU_SAMPLING_TEXT;
-  if (!hasCpuUsedCores(snapshot)) {
-    // Known percentage, unknown used cores: show the known percent and an honest dash only in
-    // the used-core slot (never 0.0/16核 and never collapse the whole metric to 采样中…).
-    return `${cpuPercent}% · 已用 — / 共 ${formatCoresTotal(snapshot.cpuCores)} 核`;
-  }
-  return `${cpuPercent}% · 已用 ${(snapshot.cpuUsedCores as number).toFixed(1)} 核 / 共 ${formatCoresTotal(snapshot.cpuCores)} 核`;
-}
-
-function detailMemValue(snapshot: HostResourcesSnapshot): string {
-  return `${clampPercent(snapshot.memPercent)}% · 已用 ${formatUsedG(snapshot.usedMemMB)} GB / 共 ${(Math.max(0, snapshot.totalMemMB) / 1024).toFixed(1)} GB`;
-}
-
-function SummaryHostChip({
-  view,
-  theme,
-  shortName,
-  fontSize,
-  dotSize,
-}: {
-  view: HostResourcesView;
-  theme: PluginTheme;
-  shortName: string;
-  fontSize: number;
-  dotSize: number;
-}) {
-  const ready = view.status === "ready" && Boolean(view.snapshot);
-  const snapshot = ready ? (view.snapshot as HostResourcesSnapshot) : null;
-  const cpuPercent = snapshot ? readyCpuPercent(snapshot) : null;
-  const memPercent = snapshot ? readyMemPercent(snapshot) : null;
-  return (
-    <View
-      testID={`host-resources-summary-host-${view.serverId}`}
-      style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}
-    >
-      <View
-        testID={`host-resources-summary-dot-${view.serverId}`}
-        style={{
-          width: dotSize,
-          height: dotSize,
-          borderRadius: dotSize / 2,
-          flexShrink: 0,
-          marginRight: dotSize <= 4 ? 1.5 : 2,
-          backgroundColor: snapshot ? hostDotColor(theme, cpuPercent, memPercent) : theme.colors.foregroundMuted,
-        }}
-      />
-      <Text
-        testID={`host-resources-summary-name-${view.serverId}`}
-        style={[{ flexShrink: 0, fontSize, fontWeight: "500", color: ready ? theme.colors.foreground : theme.colors.foregroundMuted }, NUMERIC]}
-      >
-        {`${shortName} `}
-      </Text>
-      <Text
-        testID={`host-resources-summary-cpu-${view.serverId}`}
-        style={[{ flexShrink: 0, fontSize, fontWeight: "500", color: snapshot ? metricTextColor(theme, cpuPercent) : theme.colors.foregroundMuted }, NUMERIC]}
-      >
-        {formatMetricPercent(cpuPercent)}
-      </Text>
-      <Text
-        testID={`host-resources-summary-slash-${view.serverId}`}
-        style={{ flexShrink: 0, fontSize, color: theme.colors.foregroundMuted }}
-      >
-        /
-      </Text>
-      <Text
-        testID={`host-resources-summary-mem-${view.serverId}`}
-        style={[{ flexShrink: 0, fontSize, fontWeight: "500", color: snapshot ? metricTextColor(theme, memPercent) : theme.colors.foregroundMuted }, NUMERIC]}
-      >
-        {formatMetricPercent(memPercent)}
-      </Text>
-    </View>
-  );
-}
-
-function ExpandedHostRow({
-  view,
-  theme,
-  fontSize,
-  showExactValues,
-}: {
-  view: HostResourcesView;
-  theme: PluginTheme;
-  fontSize: number;
-  showExactValues: boolean;
-}) {
-  const ready = view.status === "ready" && Boolean(view.snapshot);
-  const snapshot = ready ? (view.snapshot as HostResourcesSnapshot) : null;
-  const cpuPercent = snapshot ? readyCpuPercent(snapshot) : null;
-  const memPercent = snapshot ? readyMemPercent(snapshot) : null;
-  const showCpuExact = hasCpuUsedCores(snapshot);
-  const muted = theme.colors.foregroundMuted;
-  const gap = (
-    <Text style={[{ flexShrink: 0, fontSize, color: muted }, NUMERIC]}>{" "}</Text>
-  );
-  return (
-    <View
-      testID={`host-resources-row-${view.serverId}`}
-      accessibilityLabel={hostFullLabel(view)}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        width: "100%",
-        minHeight: 24,
-        paddingVertical: 3,
-        paddingHorizontal: 0,
-        borderWidth: 0,
-        minWidth: 0,
-        overflow: "hidden",
-        backgroundColor: "transparent",
-      }}
-    >
-      <View
-        testID={`host-resources-row-dot-${view.serverId}`}
-        style={{
-          width: 5,
-          height: 5,
-          borderRadius: 2.5,
-          flexShrink: 0,
-          marginRight: 4,
-          backgroundColor: snapshot ? hostDotColor(theme, cpuPercent, memPercent) : muted,
-        }}
-      />
-      <Text
-        testID={`host-resources-row-name-${view.serverId}`}
-        numberOfLines={1}
-        ellipsizeMode="tail"
-        style={[{ flexShrink: 1, minWidth: 0, fontSize, fontWeight: "500", color: ready ? theme.colors.foreground : muted }, NUMERIC]}
-      >
-        {view.label}
-      </Text>
-      {gap}
-      <Text
-        testID={`host-resources-row-cpu-${view.serverId}`}
-        style={[{ flexShrink: 0, fontSize, fontWeight: "500", color: snapshot ? metricTextColor(theme, cpuPercent) : muted }, NUMERIC]}
-      >
-        {`CPU ${cpuPercent === null ? "—" : `${cpuPercent}%`}`}
-      </Text>
-      {showExactValues && snapshot && cpuPercent !== null && showCpuExact ? (
-        <>
-          {gap}
-          <Text
-            testID={`host-resources-row-cpu-exact-${view.serverId}`}
-            style={[{ flexShrink: 0, fontSize, color: muted }, NUMERIC]}
-          >
-            {formatCpuUsedTotal(snapshot)}
-          </Text>
-        </>
-      ) : null}
-      {gap}
-      <Text
-        testID={`host-resources-row-mem-${view.serverId}`}
-        style={[{ flexShrink: 0, fontSize, fontWeight: "500", color: snapshot ? metricTextColor(theme, memPercent) : muted }, NUMERIC]}
-      >
-        {`内存 ${memPercent === null ? "—" : `${memPercent}%`}`}
-      </Text>
-      {showExactValues && snapshot && memPercent !== null ? (
-        <>
-          {gap}
-          <Text
-            testID={`host-resources-row-mem-exact-${view.serverId}`}
-            style={[{ flexShrink: 0, fontSize, color: muted }, NUMERIC]}
-          >
-            {formatMemUsedTotal(snapshot)}
-          </Text>
-        </>
-      ) : null}
-    </View>
-  );
 }
 
 /* ------------------------------------------------------------------------------------------- */
@@ -932,6 +699,10 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
   const compact = Boolean(layout?.compact);
   const windowDimensions = useWindowDimensions();
   const viewportWidth = Number.isFinite(windowDimensions?.width) && windowDimensions.width > 0 ? windowDimensions.width : PC_DETAIL_PANEL_MAX_WIDTH;
+  const viewportHeight = Number.isFinite(windowDimensions?.height) && windowDimensions.height > 0 ? windowDimensions.height : 850;
+  // Explicit pixel cap (matched to the host popover safe inset) makes the flex column height
+  // definite so the middle ScrollView shrinks/scrolls while header and controls never clip.
+  const panelMaxHeight = Math.max(220, viewportHeight - 140);
   const twoColumns = viewportWidth >= PC_DETAIL_TWO_COLUMN_MIN_VIEWPORT;
   const styleVariant = useResourceBarStyle();
   const updatedText = resources.lastUpdatedAt !== null ? "刚刚更新" : "等待首次更新";
@@ -952,7 +723,15 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
   const cards: PcHostCardModel[] = resources.hosts.length > 0
     ? resources.hosts.map((hostView) => pcCardModel(hostView, schedulerHosts.get(hostView.serverId), theme))
     : (view?.hosts ?? []).map((host) => pcCardFromSchedulerOnly(host, theme));
-  const columnStyle = twoColumns ? { width: "48.8%" as const, flexGrow: 1 } : { width: "100%" as const };
+  // R168 r3: deterministic paired rows give a true 2-column grid at every viewport >=420px;
+  // only <=419px collapses to one column. No percentage + gap rounding overflow is possible.
+  const cardRows: PcHostCardModel[][] = [];
+  if (twoColumns) {
+    for (let index = 0; index < cards.length; index += 2) cardRows.push(cards.slice(index, index + 2));
+  } else {
+    for (const card of cards) cardRows.push([card]);
+  }
+  const cardColumnStyle = { width: "100%" as const, minWidth: 0 };
   const footerTextColor = theme.colors.foregroundMuted;
   const refresh = () => { void resources.refreshNow(); void resources.refreshOrchestratorView(); };
 
@@ -964,6 +743,8 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
         maxWidth: PC_DETAIL_PANEL_MAX_WIDTH,
         alignSelf: "center",
         minHeight: 0,
+        maxHeight: panelMaxHeight,
+        flexDirection: "column",
         backgroundColor: theme.colors.surface0,
         borderWidth: 1,
         borderColor: theme.colors.border,
@@ -971,7 +752,7 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
         overflow: "hidden",
       }}
     >
-      <View style={{ paddingHorizontal: compact ? 12 : 16, paddingTop: compact ? 10 : 14, paddingBottom: 10, gap: 10 }}>
+      <View testID="host-resources-popover-header" style={{ flexShrink: 0, paddingHorizontal: compact ? 12 : 16, paddingTop: compact ? 10 : 14, paddingBottom: 10 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
             <Text testID="host-resources-popover-title" style={{ fontSize: fonts.lg, lineHeight: 22, fontWeight: "700", color: theme.colors.foreground }}>主机资源与调度</Text>
@@ -1023,7 +804,13 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
             </Pressable>
           </View>
         </View>
+      </View>
 
+      <NativeScrollView
+        testID="host-resources-popover-scroll"
+        style={{ flexShrink: 1, minHeight: 0 }}
+        contentContainerStyle={{ paddingHorizontal: compact ? 12 : 16, paddingBottom: 10, gap: 10 }}
+      >
         <View
           testID="host-resources-orchestrator-bar"
           style={{
@@ -1069,21 +856,32 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
         {cards.length === 0 ? (
           <Text style={{ fontSize: fonts.sm, color: theme.colors.foregroundMuted, paddingVertical: 10 }}>暂无已配置主机</Text>
         ) : (
-          <View testID="host-resources-pc-grid" style={{ width: "100%", flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-            {cards.map((card) => (
-              <PcSchedulerHostCard key={card.serverId} model={card} theme={theme} widthStyle={columnStyle} />
+          <View testID="host-resources-pc-grid" style={{ width: "100%", minWidth: 0, flexDirection: "column", gap: 10 }}>
+            {cardRows.map((row, rowIndex) => (
+              <View key={row[0]?.serverId ?? rowIndex} testID={`host-resources-pc-row-${rowIndex}`} style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "stretch", gap: 10 }}>
+                {row.map((card) => (
+                  <View key={card.serverId} style={{ flex: 1, minWidth: 0 }}>
+                    <PcSchedulerHostCard model={card} theme={theme} widthStyle={cardColumnStyle} />
+                  </View>
+                ))}
+                {twoColumns && row.length === 1 ? <View style={{ flex: 1, minWidth: 0 }} /> : null}
+              </View>
             ))}
           </View>
         )}
-      </View>
+      </NativeScrollView>
 
       <View
         testID="host-resources-pc-controls"
         style={{
           flexDirection: "row",
+          flexWrap: "wrap",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 8,
+          rowGap: 8,
+          minWidth: 0,
+          flexShrink: 0,
           borderTopWidth: 1,
           borderTopColor: theme.colors.border,
           paddingHorizontal: compact ? 10 : 16,
@@ -1091,7 +889,7 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
           backgroundColor: theme.colors.surface1,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0, minWidth: 0 }}>
           <Text style={{ fontSize: 11, lineHeight: 16, color: footerTextColor }}>样式</Text>
           <View
             testID="host-resources-style-switch"
@@ -1129,7 +927,7 @@ export function HostResourcesDetailPopover(props: PluginPopoverProps) {
           </View>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 1, minWidth: 0 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 5, rowGap: 6, flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
           <View
             testID="host-resources-interval-switch"
             style={{ flexDirection: "row", alignItems: "center", padding: 2, borderRadius: 7, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }}

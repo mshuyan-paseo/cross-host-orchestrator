@@ -70,8 +70,8 @@ function R144Popover({ content: Content, theme, hostInfo, layout, close, mobile 
         <div
           data-testid="r144-popover"
           style={{
-            position: 'fixed', left: 332, bottom: 110, zIndex: 21, width: 548, maxWidth: 'calc(100vw - 24px)',
-            maxHeight: 'calc(100vh - 140px)', display: 'flex', flexDirection: 'column',
+            position: 'fixed', left: 'max(0px, min(332px, calc(100vw - 548px)))', bottom: 110, zIndex: 21, width: 548, maxWidth: '100vw',
+            boxSizing: 'border-box', maxHeight: 'calc(100vh - 140px)', display: 'flex', flexDirection: 'column',
             background: theme.colors.surface0, borderRadius: 12,
             border: `1px solid ${theme.colors.border}`, overflow: 'hidden',
             boxShadow: '0 12px 32px rgba(0,0,0,0.24)',

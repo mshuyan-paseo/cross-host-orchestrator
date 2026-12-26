@@ -95,3 +95,41 @@ test("R168 style preference: generic PC/mobile aliases share one live store and 
   assert.deepEqual(notifications, ["bars"]);
   off();
 });
+
+test("R168 r3 runtime contract: REQUIRED_RUNTIME_METHODS enumerates all 17 actually invoked capabilities and rejects any apiVersion>=2 impostor missing exactly one", async () => {
+  const mod = await loadStore();
+  const expected = [
+    "refreshOrchestratorView", "controlScheduler", "refresh", "getSnapshot", "subscribe",
+    "setStorage", "getState", "setHosts", "attachConsumer", "detachConsumer",
+    "setConsumerForeground", "setIntervalSec", "setCollapsed", "refreshNow", "setSchedulerPaused",
+    "cancelDoorbell", "dispose",
+  ];
+  assert.deepEqual(mod.REQUIRED_RUNTIME_METHODS, expected, "single authoritative capability list must cover every invoked method");
+  const healthy = new mod.HostResourcesController({ root: {} });
+  try {
+    for (const method of expected) assert.equal(typeof healthy[method], "function", `real HostResourcesController must implement ${method}`);
+  } finally { healthy.dispose(); }
+  for (const missing of expected) {
+    const root = {};
+    let disposed = 0;
+    const impostor = { apiVersion: mod.HOST_RESOURCES_RUNTIME_API_VERSION, intervalSec: 15 };
+    for (const method of expected) {
+      impostor[method] = method === "dispose" ? () => { disposed += 1; } : () => {};
+    }
+    delete impostor[missing];
+    root[mod.HOST_RESOURCES_RUNTIME_KEY] = impostor;
+    const runtime = mod.getSharedHostResourcesRuntime({ root });
+    assert.notEqual(runtime, impostor, `missing ${missing} must invalidate the singleton even with apiVersion 2`);
+    assert.equal(root[mod.HOST_RESOURCES_RUNTIME_KEY], runtime, `missing ${missing}: replacement written back`);
+    assert.equal(disposed, missing === "dispose" ? 0 : 1, `missing ${missing}: old dispose is best-effort exactly once when available`);
+    assert.ok(runtime.apiVersion >= mod.HOST_RESOURCES_RUNTIME_API_VERSION);
+    for (const method of expected) assert.equal(typeof runtime[method], "function", `healed runtime implements ${method}`);
+    assert.equal(runtime.intervalSec, 15, `missing ${missing}: valid legacy interval migrated`);
+    runtime.dispose();
+  }
+  const futureRoot = {};
+  const futureCandidate = { apiVersion: mod.HOST_RESOURCES_RUNTIME_API_VERSION + 1 };
+  for (const method of expected) futureCandidate[method] = () => {};
+  futureRoot[mod.HOST_RESOURCES_RUNTIME_KEY] = futureCandidate;
+  assert.equal(mod.getSharedHostResourcesRuntime({ root: futureRoot }), futureCandidate, "newer compatible apiVersion>=required is reused");
+});

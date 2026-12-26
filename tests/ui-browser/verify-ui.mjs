@@ -1579,12 +1579,16 @@ test('R164 real Edge settings↔drawer live sync: settings radio switches the mo
   await fx(() => window.fixture.r144Unmount());
 });
 
-// R168 active real-Edge gate (registered by the imported module below).
-const __R168_ACTIVE_REAL_EDGE_TITLES = [
-  "R168 real Edge footer bars dark: 260px and 318px sidebars keep exact24px three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel",
-  "R168 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted footer and persists; screenshot",
-  "R168 r2 real Edge migrated scheduler controls: controller summary, per-host status badges, vector Pause/Play, doorbell cancel, interval and manual refresh remain active on the new 2×2 panel",
-  "R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash",
-  "R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified"
-];
-void __R168_ACTIVE_REAL_EDGE_TITLES;
+// R168 real Edge suite: import the actual callbacks from its canonical module, then register
+// every one on a real literal node:test definition in this process. No title placeholder array.
+process.env.CHO_R168_VERIFY_HOST = '1';
+const { R168_EDGE_CASES } = await import('./r168-pc-resource-bar.mjs');
+if (R168_EDGE_CASES.length !== 8) throw new Error('R168 real Edge callback count mismatch');
+test('R168 real Edge footer bars dark: 260px and 318px sidebars keep exact24px three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel', R168_EDGE_CASES[0][1]);
+test('R168 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted footer and persists; screenshot', R168_EDGE_CASES[1][1]);
+test('R168 r2 real Edge migrated scheduler controls: controller summary, per-host status badges, vector Pause/Play, doorbell cancel, interval and manual refresh remain active on the new 2×2 panel', R168_EDGE_CASES[2][1]);
+test('R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash', R168_EDGE_CASES[3][1]);
+test('R168 r3 REV168-01 real Edge: viewport 420/421/460/500/540px is a genuine equal two-column grid and 419px is single column with zero horizontal overflow', R168_EDGE_CASES[4][1]);
+test('R168 r3 REV168-01 real Edge: 320px narrow desktop wraps footer controls safely with zero clipped buttons and all remain clickable', R168_EDGE_CASES[5][1]);
+test('R168 r3 REV168-02 real Edge: fixed header and footer with dedicated scrollable body keep every control visible and clickable for tall 12-host/6-host+4-doorbell/8-host panels and short 650–700px windows', R168_EDGE_CASES[6][1]);
+test('R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified', R168_EDGE_CASES[7][1]);

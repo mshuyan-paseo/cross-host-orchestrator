@@ -48,6 +48,26 @@ export const HOST_RESOURCES_RUNTIME_KEY: symbol = Symbol.for(
 );
 /** R168: capabilities required from a singleton shared across Paseo plugin hot reloads. */
 export const HOST_RESOURCES_RUNTIME_API_VERSION = 2 as const;
+/** R168 r3: single authoritative list of every method the current hook/components may invoke. */
+export const REQUIRED_RUNTIME_METHODS = [
+  "refreshOrchestratorView",
+  "controlScheduler",
+  "refresh",
+  "getSnapshot",
+  "subscribe",
+  "setStorage",
+  "getState",
+  "setHosts",
+  "attachConsumer",
+  "detachConsumer",
+  "setConsumerForeground",
+  "setIntervalSec",
+  "setCollapsed",
+  "refreshNow",
+  "setSchedulerPaused",
+  "cancelDoorbell",
+  "dispose",
+] as const;
 
 export interface HostResourcesPreferences {
   collapsed: boolean;
@@ -323,6 +343,19 @@ export class HostResourcesController {
         this.emit();
       }
     }
+  }
+
+  /** Convenience capabilities part of the hot-reload runtime contract. */
+  refreshNow(): Promise<void> {
+    return this.refresh();
+  }
+
+  setSchedulerPaused(paused: boolean): Promise<boolean> {
+    return this.controlScheduler({ action: "set_paused", paused });
+  }
+
+  cancelDoorbell(controllerAgentId: string, waitKey: string): Promise<boolean> {
+    return this.controlScheduler({ action: "cancel_doorbell", controllerAgentId, waitKey });
   }
 
   emit(): void {
@@ -726,13 +759,9 @@ export function getSharedHostResourcesRuntime(options: HostResourcesControllerOp
 
 function isCurrentHostResourcesRuntime(candidate: Partial<HostResourcesController> | undefined): candidate is HostResourcesController {
   if (!candidate || typeof candidate !== "object") return false;
-  return candidate.apiVersion === HOST_RESOURCES_RUNTIME_API_VERSION
-    && candidate.apiVersion >= 2
-    && typeof candidate.refreshOrchestratorView === "function"
-    && typeof candidate.controlScheduler === "function"
-    && typeof candidate.refresh === "function"
-    && typeof candidate.getSnapshot === "function"
-    && typeof candidate.subscribe === "function";
+  if (typeof candidate.apiVersion !== "number" || candidate.apiVersion < HOST_RESOURCES_RUNTIME_API_VERSION) return false;
+  const record = candidate as unknown as Record<string, unknown>;
+  return REQUIRED_RUNTIME_METHODS.every((method) => typeof record[method] === "function");
 }
 
 export function resetSharedHostResourcesRuntime(root: RootObject = globalThis as unknown as RootObject): void {

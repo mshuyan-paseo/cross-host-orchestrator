@@ -876,6 +876,9 @@
   - `tests/r151-r3-resilience.test.mjs` :: `R151 r3 F-02 open-route hang: timeout during a silent hosts.route.open cancels scope and leaves activeRoutes zero`
   - `tests/r151-r3-resilience.test.mjs` :: `R151 r3 F-03 legacy snapshot over real WS: missing cpuAvg60s/counts is not admitted, recommendedOrder empty, claim denied and reason explains`
   - `tests/ui-browser/verify-ui.mjs` :: `R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 r3 REV168-01 real Edge: viewport 420/421/460/500/540px is a genuine equal two-column grid and 419px is single column with zero horizontal overflow`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 r3 REV168-01 real Edge: 320px narrow desktop wraps footer controls safely with zero clipped buttons and all remain clickable`
+  - `tests/ui-browser/verify-ui.mjs` :: `R168 r3 REV168-02 real Edge: fixed header and footer with dedicated scrollable body keep every control visible and clickable for tall 12-host/6-host+4-doorbell/8-host panels and short 650–700px windows`
 
 ### REQ-20：R159 P0 紧急修复——显式锁定官方 `@getpaseo/client@0.22.4` 运行时依赖与托管构建 + `loadHostClientSdk()` 解析路径确定性 + 本地 daemon 监听解析（逗号多监听/纯端口/IPv6/通配/wss(s)/tcp/Unix socket/Windows named pipe；r2 协议 URL 字面逗号不截断 + `tcp://` 保协议防 TLS 降级） + PC 暂停/恢复唤醒原生矢量图标（派单 242-CHO-r159，基线 `origin/main`=`origin/dev`=`v0.11.0^{commit}`=`fa9421dc5e621ec2322a843a050de15a1e78dd0f`，分支 `feat/r159-bundle-paseo-client-and-clean-pause-icon`，版本保持 `0.11.0`；取代 R151 r2 M-01 的运行时加载口径）
 - 状态：`active`
@@ -908,7 +911,7 @@
   - `tests/r159-r2-protocol-url.test.mjs` :: `R159 r2 B1: protocol URLs with literal commas are never split (ws/wss parse equivalently to the original URL; http→ws and https→wss keep full path/query; ssh/relay pass through)`
   - `tests/r159-r2-protocol-url.test.mjs` :: `R159 r2 B2: tcp:// URLs keep the tcp:// scheme so real parseHostTarget preserves TLS ssl=true→wss; wildcard hosts rewrite only the host while keeping ssl, path and comma-bearing password/query`
   - `tests/ui-structure/r159-pause-icon.test.ts` :: `R159 PC pause/resume control: native Pause/Play vector icons, clean text labels, and zero pause/play emoji glyphs in any button`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash`
+  - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play, statusText badges, gradient bars, style toggle above bottom interval bar`
 
 ### REQ-21：R164 跨主机统筹主控 v0.12.0 手机端顶部资源条迁回 CHO 自有通用插槽契约 + 「主机资源与调度」抽屉快捷样式切换 + 设置页双向实时同步 + 混合由浅到深梯度配色（派单 242-CHO-r164，c-25 + c-26，基线 `origin/main`=`v0.11.1^{commit}`=`3ead595c75b744c1af640e9cbf37143e9a1e182f`，分支 `feat/r164-cho-mobile-resource-bar-and-gradient`，版本保持 `0.11.1`）
 - 状态：`active`
@@ -958,12 +961,15 @@
 
 ### REQ-22：R168 PC 端 CPU/内存底栏与 2×2 桌面调度详情面板统一设计 + 根治热重载 `runtime.refreshOrchestratorView is not a function`（派单 242-CHO-r168，用户确认卡片 `c-28`，基线 `a2d79bee73dc73664351d6c76d2a390d27d8a1e7`（`v0.12.0^{commit}`），分支 `feat/r168-pc-resource-bar-and-hot-reload-fix`，版本保持 `0.12.0`）
 - 状态：`active`
-- 来源：用户 2026-12-27 派单 `R168`（公司-pc 仓外隔离克隆 `artifacts/work-242-cho-r168/repo`；基于 R164 手机端迁移分支 `a20808cc…` 切独立新分支，严禁改推 R164 分支/正式仓）。用户 `c-28` 拍板 1:1 设计预览并显式补充 PC 三行等高硬约束。
+- 来源：用户 2026-12-27 派单 `R168`（公司-pc 仓外隔离克隆 `artifacts/work-242-cho-r168/repo`；基于 R164 手机端迁移分支 `a20808cc…` 切独立新分支，严禁改推 R164 分支/正式仓）。用户 `c-28` 拍板 1:1 设计预览并显式补充 PC 三行等高硬约束。 **r3 追加**：家-pc `eedcb7e3` 跨机独立终审 REV168-01/02/03/04 四项必修及 W1 清理，在 `526ff0e2` 之上普通提交修复，不 amend/rebase/force；真实 Edge 由 `verify-ui.mjs` 静态 import 实际执行，不再使用标题占位数组。
 - 原始需求：① 根治桌面热更新插件后旧客户端单例缺方法导致 `Plugin failed: runtime.refreshOrchestratorView is not a function`；② 取消旧 PC 底栏点击展开四行列表，点击任意位置直接打开桌面调度详情弹层，释放约100px给工作区树；③ PC 第四行 CPU/内存底栏严格 `height:24,minHeight:24,maxHeight:24,paddingVertical:0`，与上方两行原生额度（约24px）三行等高，240–360px侧栏零换行零截断零溢出，无状态圆点；④ 默认双竖立柱（12px短名 + 4px×16px双柱圆角2/间距3 + 右侧9.5px/10.5px等宽两行数字，左CPU右内存），可即切双同心圆环（外20px/内13px/线宽2.5px，外CPU内内存），复用 `resolveUsageIntensityColor` 混合梯度与同一设备样式偏好；⑤ 桌面详情面板推荐520–548px（实现540px，窄窗自适应），2×2四机卡片（<420px单列）含在线点/主机名/调度状态徽章、CPU/内存百分比梯度进度条/精确核数·GB、会话数/统筹主控与诚实净余资源；顶栏标题/自动刷新副标题/矢量 Pause·Play 暂停恢复/关闭；总览调度摘要/运行徽章/等待门铃单条取消；底栏一行样式竖柱·圆环分段单选 + 5/10/15/30s + 手动刷新；设置页文案「资源条样式（PC 与移动端同步）」双向实时同步并持久化。
 - 验收场景与真实宿主契约：
   1. 真实 Edge 在 260/318px 暗色桌面侧栏验证 24px底栏行高（≤26px）、零换行截断溢出、bars 4×16与rings 20/13/2.5真实布局。
   2. 真实点击打开540px 2×2面板、样式radio/刷新间隔/暂停/关闭生效且本地存储持久化。
   3. 热更新预置旧全局单例后挂载新钩子/弹层由新版完整实例自愈零TypeError、零page/console error。
+  4. R168 r3：viewport >=420px（420/421/460/500/540）始终真实等宽两列，<=419单列；320px窄屏底栏控件安全wrap且全部完整可点击、无水平溢出；1200×850 12机、1200×700 6机+4门铃、1200×650 8机+4门铃时固定头/底栏，中部ScrollView实际可滚且所有控件完整可点击。
+  5. R168 r3：REQUIRED_RUNTIME_METHODS 为标准17方法单一权威数组，逐一缺失（含apiVersion2冒充）都被判不兼容、安全dispose并原地替换，真实HostResourcesController实现全部17方法。
+  6. R168 r3：`npm run verify:ui` 真实执行总数=旧活跃21项+R168 8项=29项，全部pass/fail0/skipped0；三段npm test零skip。
 - 验收边界：不修改 `package.json`/`package-lock.json`/`paseo-plugin.json`/`scripts/**`/共享脱敏母版与向量；不引入 `react-native-web` 等任何新依赖；版本保持 `0.12.0`；仅提交源码/测试/文档，不改正式 `cross-host-orchestrator`；不发版不更新插件不重启 Paseo。
 - 验证级别：`auto`
 - 自动化验证：
@@ -971,14 +977,12 @@
   - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 runtime self-heal: throwing/broken legacy dispose never blocks recovery and invalid interval falls back`
   - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 runtime self-heal: apiVersion 2 impostor missing a required method is still rejected`
   - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 style preference: generic PC/mobile aliases share one live store and persist rings`
+  - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 r3 runtime contract: REQUIRED_RUNTIME_METHODS enumerates all 17 actually invoked capabilities and rejects any apiVersion>=2 impostor missing exactly one`
   - `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168 PC footer: bars default is exactly 24px high with 12px aliases, 4px×16px twin columns, 9.5/10.5px values, gradient colors, no dots and click opens popover directly`
   - `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168 PC footer: shared rings switch is live and renders pure-RN 20px outer / 13px inner circles with 2.5px strokes; >4 hosts folds to +K`
   - `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168 hot reload + PC popover: stale Symbol.for singleton missing refreshOrchestratorView self-heals on mount (zero throw), 2×2 cards/footer controls render and switch/persist`
   - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge footer bars dark: 260px and 318px sidebars keep exact24px three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel`
   - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted footer and persists; screenshot`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash`
 ### REQ-23：已永久退役的 R148 旧 PC 可展开四行底栏/旧单弹层 DOM 契约（R168 r2 取代）
 - 状态：`retired`
 - 来源：用户 `c-28` 统一设计确认与 R168 r2 主控复核指令。

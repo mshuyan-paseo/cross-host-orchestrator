@@ -10,6 +10,8 @@
 
 - **r2 阻断根治与干净变基**：分支变基到已发布 `v0.12.0`（`a2d79bee73dc73664351d6c76d2a390d27d8a1e7`），版本保持 `0.12.0`；`package.json`/lock/清单/scripts/共享母版与向量零 diff。**净余资源物理上界**：`pcRemainingText` 对总核数/已用核数、总内存/已用内存与 `availMemMB` 统一协调，净余核数 ≤ 总核数，净余 GB 优先实测可用量且以 `total-used` 与 `total` 为硬上界；夹具改为同一物理字节源（每台 `usedMB+availMB===totalMB`、GiB 同源），消除 r1 截图中净余大于总内存的矛盾，并新增显示值物理自洽断言。**测试零 skip**：移除所有 skip 包装，恢复并实际执行 R164 移动全量 UI/真实 Edge、通用顶部插槽、设置同步、暂停/恢复、取消门铃、刷新间隔/手动刷新与降级展示；迁移旧 R151/R159 有效能力断言到新 R168 控制器；永久退役的 R148 旧可展开四行/旧430px弹层用例已清理并以 `REQ-23 retired` 登记，`npm test` 三段均 `fail=0 skipped=0`。
 
+- **r3 跨机终审四项阻断根治（在 `526ff0e2` 之上单笔普通提交）**：`REV168-01` 确定配对行双列（>=420px 始终等宽两列，<=419px单列），底栏控件安全 wrap/minWidth0，320px无水平裁切全部可点。`REV168-02` 弹层改固定标题栏 + `NativeScrollView` 可滚中部（总览/门铃/卡片）+ 固定底栏，按视口显式高度上限；真实 Edge 验证1200×850 12机、1200×700 6机+4门铃、1200×650 8机+4门铃时底栏全部完整可点。`REV168-03` `REQUIRED_RUNTIME_METHODS` 单一权威17方法数组并逐一校验，全类实现，缺任一（含apiVersion2冒充）安全dispose并原地替换。`REV168-04` 删除假标题占位数组，`verify-ui.mjs` 真正导入 `r168-pc-resource-bar.mjs` 导出的8个真实回调并以字面 `test(title, callback)` 注册执行；`verify:ui` 实际总数29（旧活跃21+R1688）全pass；requirements零弱绑定reminder。W1清理顶部R148旧展开行注释及未用旧辅助函数/导入。
+
 ## v0.12.0（2026-12-27）
 
 ### 派单 242-CHO-r164 / R164：跨主机统筹主控 v0.12.0 手机端顶部资源条迁回 CHO 自有插槽契约 + 抽屉快捷样式切换 + 混合由浅到深梯度配色（基线 `origin/main` v0.11.1 `3ead595c75b744c1af640e9cbf37143e9a1e182f`，分支 `feat/r164-cho-mobile-resource-bar-and-gradient`，版本保持 `0.11.1`，不发版、不更新线上插件、不重启 Paseo）

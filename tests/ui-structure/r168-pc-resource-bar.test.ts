@@ -141,10 +141,14 @@ test("R168 hot reload + PC popover: stale Symbol.for singleton missing refreshOr
     assert.equal(runtime.apiVersion, 2); assert.equal(typeof runtime.refreshOrchestratorView, "function"); assert.equal(typeof runtime.controlScheduler, "function"); assert.equal(disposed, 1);
     assert.equal(text(node(r.root, "host-resources-popover-title").props.children), "主机资源与调度");
     assert.equal(text(node(r.root, "host-resources-popover-subtitle").props.children), "每 15s 自动刷新 · 刚刚更新");
-    const rootStyle = flat(node(r.root, "host-resources-popover").props.style); assert.equal(rootStyle.maxWidth, 540); assert.equal(rootStyle.width, "100%");
+    const rootStyle = flat(node(r.root, "host-resources-popover").props.style); assert.equal(rootStyle.maxWidth, 540); assert.equal(rootStyle.width, "100%"); assert.equal(rootStyle.flexDirection, "column"); assert.ok(typeof rootStyle.maxHeight === "number" && rootStyle.maxHeight > 0); assert.equal(flat(node(r.root, "host-resources-popover-scroll").props.style).flexShrink, 1);
     assert.equal(text(node(r.root, "host-resources-orchestrator-summary").props.children), "当前无任务被主机资源卡住 · 3 个运行中会话");
     assert.equal(text(node(r.root, "host-resources-scheduler-badge").props.children), "调度运行中");
-    const grid = flat(node(r.root, "host-resources-pc-grid").props.style); assert.equal(grid.flexDirection, "row"); assert.equal(grid.flexWrap, "wrap"); assert.equal(grid.gap, 10);
+    // R168 r3: deterministic paired rows, each child flex:1/minWidth:0, give a true two-column layout.
+    const grid = flat(node(r.root, "host-resources-pc-grid").props.style); assert.equal(grid.flexDirection, "column"); assert.equal(grid.gap, 10);
+    for (let rowIndex = 0; rowIndex < 2; rowIndex += 1) {
+      const row = flat(node(r.root, `host-resources-pc-row-${rowIndex}`).props.style); assert.equal(row.flexDirection, "row"); assert.equal(row.gap, 10); assert.equal(row.minWidth, 0);
+    }
     for (const entry of HOSTS) {
       const [cpu, mem] = VALUES[entry.serverId]!;
       const card = node(r.root, `host-resources-pc-card-${entry.serverId}`); assert.match(String(flat(card.props.style).width), /%$/);
@@ -172,7 +176,7 @@ test("R168 hot reload + PC popover: stale Symbol.for singleton missing refreshOr
     assert.match(text(node(r.root, "host-resources-pc-sub-cpu-srv-gong").props.children), /7\.0 \/ 8 核/);
     assert.match(text(node(r.root, "host-resources-pc-sub-mem-srv-gong").props.children), /39\.5 \/ 63\.7 GB/);
     // One-line footer: style radiogroup + interval group + manual refresh.
-    const controls = flat(node(r.root, "host-resources-pc-controls").props.style); assert.equal(controls.flexDirection, "row"); assert.equal(controls.justifyContent, "space-between");
+    const controls = flat(node(r.root, "host-resources-pc-controls").props.style); assert.equal(controls.flexDirection, "row"); assert.equal(controls.flexWrap, "wrap"); assert.equal(controls.minWidth, 0); assert.equal(controls.justifyContent, "space-between");
     assert.equal(node(r.root, "host-resources-style-switch").props.accessibilityRole, "radiogroup");
     assert.equal(node(r.root, "host-resources-style-bars").props.accessibilityRole, "radio"); assert.equal(node(r.root, "host-resources-style-bars").props.accessibilityState.checked, true);
     await act(async () => { node(r.root, "host-resources-style-rings").props.onPress(); }); await settle(3);

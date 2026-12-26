@@ -9,6 +9,16 @@ import { fileURLToPath } from 'node:url';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
 import { describeError } from '../../server/sanitize.ts';
 
+// Standalone `node --test r168-pc-resource-bar.mjs` registers each case immediately. When
+// verify-ui.mjs hosts the suite, it imports this module, receives the real test callbacks and
+// registers all eight literal titles into its own `node --test` process.
+const r168DeferredCases = [];
+const r168Deferred = process.env.CHO_R168_VERIFY_HOST === '1';
+function r168Test(name, fn) {
+  if (r168Deferred) r168DeferredCases.push([name, fn]);
+  else test(name, fn);
+}
+
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const hostFile = join(repoRoot, 'tests', 'ui-browser', 'browser-host.jsx');
 const screenshotDir = process.env.CHO_R168_SCREENSHOT_DIR;
@@ -95,7 +105,7 @@ function assertFooterGeometry(m, style) {
   assert.equal(m.bar.bottom <= m.summary.bottom + 0.6 && m.summary.bottom - m.summary.top <= 26, true);
 }
 
-test('R168 real Edge footer bars dark: 260px and 318px sidebars keep exact24px three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel', async () => {
+r168Test('R168 real Edge footer bars dark: 260px and 318px sidebars keep exact24px three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel', async () => {
   for (const width of [260, 318, 240, 360]) {
     pageErrors.length = 0; consoleErrors.length = 0;
     await mount(width);
@@ -113,7 +123,7 @@ test('R168 real Edge footer bars dark: 260px and 318px sidebars keep exact24px t
   }
 });
 
-test('R168 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted footer and persists; screenshot', async () => {
+r168Test('R168 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted footer and persists; screenshot', async () => {
   pageErrors.length = 0; consoleErrors.length = 0;
   await mount(318);
   await injectTwoQuotaRows();
@@ -133,7 +143,7 @@ test('R168 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings wi
   await fx(() => window.fixture.r144Unmount());
 });
 
-test('R168 r2 real Edge migrated scheduler controls: controller summary, per-host status badges, vector Pause/Play, doorbell cancel, interval and manual refresh remain active on the new 2×2 panel', async () => {
+r168Test('R168 r2 real Edge migrated scheduler controls: controller summary, per-host status badges, vector Pause/Play, doorbell cancel, interval and manual refresh remain active on the new 2×2 panel', async () => {
   pageErrors.length = 0; consoleErrors.length = 0;
   await mount(318, { views: { 'srv-gong': viewWithBell(false) } });
   await page.getByTestId('host-resources-summary').click();
@@ -168,7 +178,7 @@ test('R168 r2 real Edge migrated scheduler controls: controller summary, per-hos
   await fx(() => window.fixture.r144Unmount());
 });
 
-test('R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash', async () => {
+r168Test('R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash', async () => {
   pageErrors.length = 0; consoleErrors.length = 0;
   const degraded = { ...SNAPSHOTS, 'srv-gong': { ...SNAPSHOTS['srv-gong'], cpuReady: false, cpuPercent: null, cpuUsageRatio: null, cpuUsedCores: null } };
   await mount(318, { views: {}, viewFailures: HOSTS.map((h) => h.serverId), snapshots: degraded, allowUnknownCpu: true });
@@ -188,7 +198,123 @@ test('R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpu
   await fx(() => window.fixture.r144Unmount());
 });
 
-test('R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified', async () => {
+function r3ManyHosts(total) {
+  const hosts = [...HOSTS];
+  for (let i = hosts.length + 1; i <= total; i += 1) hosts.push({ serverId: `srv-extra-${i}`, label: `扩展主机${i}`, status: 'online' });
+  return hosts;
+}
+function r3ManySnapshots(hosts) {
+  const snapshots = { ...SNAPSHOTS };
+  for (const host of hosts) if (!snapshots[host.serverId]) snapshots[host.serverId] = { ...SNAPSHOTS['srv-jia'], serverId: host.serverId, hostname: `${host.serverId}-host` };
+  return snapshots;
+}
+function r3ExpandedView(hosts, doorbells = 0) {
+  const v = view(false);
+  const template = v.hosts[1];
+  for (const host of hosts) if (!v.hosts.some((h) => h.serverId === host.serverId)) v.hosts.push({ ...template, serverId: host.serverId, label: host.label });
+  v.summaryLine = doorbells > 0 ? `${doorbells} 项任务正等主机空位 · 3 个会话在跑` : `当前无任务被主机资源卡住 · ${hosts.length} 台主机在线 · 3 个运行中会话`;
+  for (let i = 1; i <= doorbells; i += 1) v.doorbells.push({ waitKey: `R3-${i}`, controllerAgentId: 'ctrl-r168-r3', controllerTitle: `主控${i}`, label: `R168 r3 等待门铃 ${i}`, filterSummary: '仅公司-pc', armedAt: 1_800_000_000_000 + i });
+  return v;
+}
+async function r3OpenPanel(width, height, options = {}) {
+  await mount(318, { viewportWidth: width, height, ...options });
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-popover').waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resources-pc-card-"]').length >= 4);
+}
+async function r3Layout() {
+  return await fx(() => {
+    const r = (el) => { const b = el.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height, right: b.right, bottom: b.bottom }; };
+    const pop = document.querySelector('[data-testid="host-resources-popover"]');
+    const controls = document.querySelector('[data-testid="host-resources-pc-controls"]');
+    const cards = [...document.querySelectorAll('[data-testid^="host-resources-pc-card-"]')].map((el) => ({ id: el.dataset.testid, ...r(el) }));
+    return { vw: window.innerWidth, vh: window.innerHeight, pop: r(pop), controls: { ...r(controls), scrollWidth: controls.scrollWidth, clientWidth: controls.clientWidth, flexWrap: getComputedStyle(controls).flexWrap }, cards };
+  });
+}
+
+r168Test('R168 r3 REV168-01 real Edge: viewport 420/421/460/500/540px is a genuine equal two-column grid and 419px is single column with zero horizontal overflow', async () => {
+  pageErrors.length = 0; consoleErrors.length = 0;
+  for (const width of [420, 421, 460, 500, 540]) {
+    await r3OpenPanel(width, 850);
+    const l = await r3Layout();
+    assert.equal(l.cards.length, 4, `width ${width}: four cards`);
+    const [a, b, c, d] = l.cards;
+    assert.ok(Math.abs(a.y - b.y) <= 1, `width ${width}: first row must be two columns ${JSON.stringify([a, b])}`);
+    assert.ok(Math.abs(c.y - d.y) <= 1, `width ${width}: second row must be two columns`);
+    assert.ok(b.x > a.x + 20 && Math.abs(a.w - b.w) <= 1 && Math.abs(a.w - c.w) <= 1, `width ${width}: equal two-column widths ${JSON.stringify([a.w, b.w])}`);
+    assert.ok(Math.abs(a.x - c.x) <= 1 && Math.abs(b.x - d.x) <= 1, `width ${width}: aligned columns`);
+    assert.ok(c.y >= a.bottom - 0.5 && d.y >= b.bottom - 0.5, `width ${width}: second row below first`);
+    for (const card of l.cards) assert.ok(card.x >= l.pop.x - 0.5 && card.right <= l.pop.right + 0.5, `width ${width}: ${card.id} inside panel`);
+    assert.ok(l.controls.scrollWidth <= l.controls.clientWidth + 1, `width ${width}: controls no horizontal overflow`);
+    assert.deepEqual(pageErrors, []); assert.deepEqual(consoleErrors, []);
+    await fx(() => window.fixture.r144Unmount());
+  }
+  await r3OpenPanel(419, 850);
+  const narrow = await r3Layout();
+  assert.ok(narrow.cards[1].y >= narrow.cards[0].bottom - 0.5 && narrow.cards[2].y >= narrow.cards[1].bottom - 0.5 && Math.abs(narrow.cards[0].x - narrow.cards[1].x) <= 1, `419px must be single column ${JSON.stringify(narrow.cards)}`);
+  assert.ok(narrow.controls.scrollWidth <= narrow.controls.clientWidth + 1);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+r168Test('R168 r3 REV168-01 real Edge: 320px narrow desktop wraps footer controls safely with zero clipped buttons and all remain clickable', async () => {
+  pageErrors.length = 0; consoleErrors.length = 0;
+  await r3OpenPanel(320, 650);
+  const l = await r3Layout();
+  assert.equal(l.vw, 320); assert.ok(l.pop.x >= 0 && l.pop.right <= 320.5, `panel fits 320px viewport ${JSON.stringify(l.pop)}`);
+  assert.equal(l.controls.flexWrap, 'wrap', 'controls advertise safe wrapping');
+  assert.ok(l.controls.scrollWidth <= l.controls.clientWidth + 1, `controls overflow ${l.controls.scrollWidth}/${l.controls.clientWidth}`);
+  for (const id of ['host-resources-style-bars', 'host-resources-style-rings', 'host-resources-interval-5', 'host-resources-interval-10', 'host-resources-interval-15', 'host-resources-interval-30', 'host-resources-refresh']) {
+    const box = await page.getByTestId(id).boundingBox();
+    assert.ok(box && box.width > 0 && box.height > 0, `${id} has layout box`);
+    assert.ok(box.x >= l.controls.x - 0.5 && box.x + box.width <= l.controls.right + 0.5, `${id} clipped horizontally at 320px: ${JSON.stringify(box)} vs ${JSON.stringify(l.controls)}`);
+    assert.ok(box.y >= l.controls.y - 0.5 && box.y + box.height <= l.controls.bottom + 0.5, `${id} clipped vertically at 320px`);
+    assert.ok(box.x >= 0 && box.x + box.width <= l.vw + 0.5 && box.y + box.height <= l.vh + 0.5, `${id} outside viewport`);
+  }
+  await page.getByTestId('host-resources-style-rings').click(); await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resources-pc-rings-"]').length === 4);
+  await page.getByTestId('host-resources-interval-30').click(); await page.waitForFunction(() => /^每 30s 自动刷新/.test(document.querySelector('[data-testid="host-resources-popover-subtitle"]').textContent));
+  await page.getByTestId('host-resources-refresh').click();
+  assert.deepEqual(pageErrors, []); assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+r168Test('R168 r3 REV168-02 real Edge: fixed header and footer with dedicated scrollable body keep every control visible and clickable for tall 12-host/6-host+4-doorbell/8-host panels and short 650–700px windows', async () => {
+  pageErrors.length = 0; consoleErrors.length = 0;
+  const scenarios = [
+    { name: '1200x850 12 hosts', width: 1200, height: 850, hosts: r3ManyHosts(12), doorbells: 0, total: 12 },
+    { name: '1200x700 6 hosts + 4 doorbells', width: 1200, height: 700, hosts: r3ManyHosts(6), doorbells: 4, total: 6 },
+    { name: '1200x650 8 hosts + 4 doorbells', width: 1200, height: 650, hosts: r3ManyHosts(8), doorbells: 4, total: 8 },
+  ];
+  for (const s of scenarios) {
+    await r3OpenPanel(s.width, s.height, { hosts: s.hosts, snapshots: r3ManySnapshots(s.hosts), views: { 'srv-gong': r3ExpandedView(s.hosts, s.doorbells) } });
+    await page.waitForFunction(({ total, doorbells }) => document.querySelectorAll('[data-testid^="host-resources-pc-card-"]').length === total && document.querySelectorAll('[data-testid^="host-resources-doorbell-R3-"]').length === doorbells, { total: s.total, doorbells: s.doorbells });
+    const scroll = await fx(() => { const el = document.querySelector('[data-testid="host-resources-popover-scroll"]'); return el ? { scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, overflowY: getComputedStyle(el).overflowY } : null; });
+    assert.ok(scroll, `${s.name}: dedicated scroll body [data-testid=host-resources-popover-scroll] exists (fixed header/footer around it)`);
+    assert.ok(scroll.scrollHeight > scroll.clientHeight + 20, `${s.name}: content actually overflows and must scroll: ${JSON.stringify(scroll)}`);
+    const l = await r3Layout();
+    assert.equal(l.cards.length, s.total, `${s.name}: all ${s.total} host cards rendered in body`);
+    assert.ok(l.pop.bottom <= s.height + 0.5, `${s.name}: panel inside viewport height ${l.pop.bottom}/${s.height}`);
+    assert.ok(l.controls.bottom <= l.pop.bottom + 0.5 && l.controls.bottom <= s.height + 0.5, `${s.name}: fixed controls fully inside viewport ${JSON.stringify(l.controls)}`);
+    assert.ok(l.controls.scrollWidth <= l.controls.clientWidth + 1, `${s.name}: fixed controls no horizontal clipping`);
+    for (const id of ['host-resources-style-bars', 'host-resources-style-rings', 'host-resources-interval-5', 'host-resources-interval-10', 'host-resources-interval-15', 'host-resources-interval-30', 'host-resources-refresh']) {
+      const box = await page.getByTestId(id).boundingBox();
+      assert.ok(box && box.width > 0 && box.height > 0, `${s.name}: ${id} laid out`);
+      assert.ok(box.y >= l.controls.y - 0.5 && box.y + box.height <= l.controls.bottom + 0.5, `${s.name}: ${id} vertically inside fixed footer`);
+      assert.ok(box.x >= l.controls.x - 0.5 && box.x + box.width <= l.controls.right + 0.5, `${s.name}: ${id} horizontally inside fixed footer`);
+      assert.ok(box.y >= 0 && box.y + box.height <= s.height + 0.5, `${s.name}: ${id} visible in viewport`);
+    }
+    // Real clicks on the fixed footer still work at the smallest height and with overflowed body.
+    const before = await fx(() => window.fixture.r144.invocations.filter((entry) => entry.name === 'cross-host-orchestrator.get-orchestrator-view').length);
+    await page.getByTestId('host-resources-style-rings').click(); await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resources-pc-rings-"]').length === 4);
+    await page.getByTestId('host-resources-style-bars').click(); await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resources-pc-bars-"]').length === 4);
+    await page.getByTestId('host-resources-interval-15').click(); await page.waitForFunction(() => /^每 15s 自动刷新/.test(document.querySelector('[data-testid="host-resources-popover-subtitle"]').textContent));
+    await page.getByTestId('host-resources-refresh').click();
+    await page.waitForFunction((count) => window.fixture.r144.invocations.filter((entry) => entry.name === 'cross-host-orchestrator.get-orchestrator-view').length > count, before);
+    assert.deepEqual(pageErrors, []); assert.deepEqual(consoleErrors, []);
+    await fx(() => window.fixture.r144Unmount());
+  }
+});
+
+r168Test('R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified', async () => {
   pageErrors.length = 0; consoleErrors.length = 0;
   await mount(318, { height: 850 });
   // Simulate desktop hot update: dispose current healthy instance and leave a previous bundle's
@@ -251,3 +377,6 @@ test('R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale globa
   assert.deepEqual(pageErrors, []); assert.deepEqual(consoleErrors, []);
   await fx(() => window.fixture.r144Unmount());
 });
+
+// Real deferred callbacks consumed by verify-ui.mjs (empty when run standalone).
+export const R168_EDGE_CASES = r168DeferredCases;
