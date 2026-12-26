@@ -126,13 +126,14 @@ test("R144-r2 M-03 UI: cpuReady:false renders 采样中… / — everywhere (row
   assert.equal(/(^|[^\d])0%/.test(body), false, `must never display 0% for an unready CPU: ${body}`);
   assert.equal(/(^|[^\d.])0\.0\//.test(body), false, `must never display 0.0 used cores for an unready CPU: ${body}`);
   assert.equal(/(^|[^\d.])0\.0核/.test(body), false, `must never display 0.0核 for an unready CPU: ${body}`);
-  assert.ok(body.includes("88%") && body.includes("14.1/16G"), "valid memory metrics stay visible while CPU is sampling");
+  assert.ok(body.includes("M88%") && !body.includes("14.1/16G"), "compact visible row keeps the valid memory percentage while exact used/total values stay in aria-label/detail below the 316px used-values threshold");
 
   const row = nodesByTestID(renderer, "host-resources-row-srv-sampling")[0];
   const label = String(row.props.accessibilityLabel);
   assert.ok(label.includes("采样中"), `accessibility label must announce sampling: ${label}`);
   assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(label), false, `accessibility label must not announce fake 0% / 0.0核: ${label}`);
   assert.ok(label.includes("内存 88%"), "accessibility label keeps valid memory info");
+  assert.ok(label.includes("14.1/16G"), "accessibility label keeps exact memory used/total while CPU is sampling");
 
   // Mixed hosts: CPU peak comes from the CPU-ready host, memory peak from the sampling host.
   await act(async () => { nodesByTestID(renderer, "host-resources-collapse")[0].props.onPress(); });

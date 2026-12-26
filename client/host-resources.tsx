@@ -13,7 +13,8 @@ import { useHostResources } from "./use-host-resources.ts";
  * r2 state fixes + r3 layout fixes:
  *  - PC sidebar widths 240–320px measure their own card width via onLayout and stay STRICTLY
  *    single-line: compact header wording (full Chinese semantics in accessibilityLabel/tooltip),
- *    compact host rows <=30px (micro C/M labels at 240–280px, compact used values at 320px) and a
+ *    compact host rows <=30px (micro C/M labels below measured card 316px — including 281–315px
+ *    and default 320px sidebar — compact used values only from 316px measured with headroom) and a
  *    strictly single-row collapsed bar <=44px with micro/wide compact peak wording. Full Chinese
  *    peak/metrics always remain in accessibilityLabel/tooltip and the detail popover. Mobile 390px
  *    keeps its verified single-line full rows and bottom sheet.
@@ -45,6 +46,17 @@ function fontScale(theme: PluginTheme): FontScale {
 
 const NUMERIC = { fontVariant: ["tabular-nums"] as const };
 const NARROW_CARD_WIDTH = 340;
+/** Micro wording for header/collapsed formatting at the validated ultra-narrow widths (240–280px). */
+const PC_MICRO_FORMAT_MAX_WIDTH = 264;
+/**
+ * r4 X-04: continuous real-Edge sweep 240..360px under 100%/100% worst-case load (longest host
+ * name `公司-pc-cage` + `16.0/16核` / `64.0/64G`) shows row used values only fit without host-name
+ * clamping from measured card width 314px; keep a 2px safety margin and enable row used values
+ * only from 316px (sidebar >=332px). Header/collapsed micro-vs-wide wording keeps its own r3
+ * validated threshold (<=264px micro, 304px wide: `每10s` / `峰值 x%/y%`), decoupled from showUsed.
+ * Below 316px rows show compact C/M percentages while exact values stay in accessibilityLabel/details.
+ */
+const PC_USED_VALUES_MIN_WIDTH = 316;
 const GPU_SAMPLING_TEXT = "采样中…";
 
 function severityColor(theme: PluginTheme, percent: number): string {
@@ -160,6 +172,7 @@ function HostRow({
   fonts,
   pcCompact,
   pcUltra,
+  showUsed,
   onPress,
 }: {
   view: HostResourcesView;
@@ -167,6 +180,7 @@ function HostRow({
   fonts: FontScale;
   pcCompact: boolean;
   pcUltra: boolean;
+  showUsed: boolean;
   onPress: () => void;
 }) {
   const ready = view.status === "ready" && Boolean(view.snapshot);
@@ -184,13 +198,13 @@ function HostRow({
     ? severityColor(theme, cpuReady && cpuPercent !== null ? Math.max(cpuPercent, memPercent) : memPercent)
     : theme.colors.foregroundMuted;
 
-  // r3 Y-01: strict single-line PC rows at every measured width (240–320px sidebar).
-  // Micro widths show compact C/M percentages only; 320px adds compact used/total values. The full
-  // Chinese metrics remain in accessibilityLabel and the detail popover.
+  // r3 Y-01 + r4 X-04: strict single-line PC rows at every measured width (240–360px+ sweep).
+  // Micro widths (measured card <316px) show compact C/M percentages only; compact used/total values
+  // appear only from measured 316px with safety margin. Full Chinese metrics and exact values remain
+  // in accessibilityLabel and the detail popover at every width.
   if (pcCompact) {
     const metricFont = Math.max(10, fonts.sm - 1);
     const barWidth = pcUltra ? 12 : 14;
-    const showUsed = !pcUltra;
     return (
       <Pressable
         testID={`host-resources-row-${view.serverId}`}
@@ -317,8 +331,12 @@ export function HostResourcesSidebarItem({ theme, layout, openPopover }: PluginS
   // mobile assumes its verified 390px form; once measured, every PC card below 340px uses the
   // strict single-line compact layout (micro <=264px measured: sidebar 240/260/280; 320px measured 304).
   const effectiveWidth = measuredWidth !== null ? measuredWidth : compact ? 374 : 304;
-  const pcCompact = effectiveWidth < NARROW_CARD_WIDTH;
-  const pcUltra = pcCompact && effectiveWidth <= 264;
+  // All desktop (non-compact layout) cards use the strict single-line PC layout; mobile compact
+  // layout keeps its verified full single-line rows unless it actually measures below 340px.
+  const pcCompact = !compact || effectiveWidth < NARROW_CARD_WIDTH;
+  const pcUltra = pcCompact && effectiveWidth <= PC_MICRO_FORMAT_MAX_WIDTH;
+  // Row used/total values only with headroom; decoupled from header/collapsed micro formatting.
+  const pcShowUsed = pcCompact && effectiveWidth >= PC_USED_VALUES_MIN_WIDTH;
   const openDetail = () => { openPopover(HostResourcesDetailPopover); };
   const badgeText = `${resources.onlineCount} 在线`;
   const peakText = peakSummaryText(resources.peakCpuPercent, resources.peakMemPercent);
@@ -451,7 +469,7 @@ export function HostResourcesSidebarItem({ theme, layout, openPopover }: PluginS
         </Pressable>
       </View>
       {resources.hosts.map((view) => (
-        <HostRow key={view.serverId} view={view} theme={theme} fonts={fonts} pcCompact={pcCompact} pcUltra={pcUltra} onPress={openDetail} />
+        <HostRow key={view.serverId} view={view} theme={theme} fonts={fonts} pcCompact={pcCompact} pcUltra={pcUltra} showUsed={pcShowUsed} onPress={openDetail} />
       ))}
     </View>
   );

@@ -530,9 +530,16 @@ test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand
   assert.ok(shell.overflowX <= 1, `desktop has no horizontal overflow: ${shell.overflowX}`);
 
   const expandedText = await card.textContent();
-  for (const needle of ['主机资源', '3 在线', '每10s', '详情', '▴', '公司-笔记本', '公司-pc', '家里-pc', '公司-pc-cage', '32%', '2.6/8核', '53%', '17.0/32G', '离线']) {
+  // r4 X-04: default 320px card (measured 304px < 316px) shows compact percentages only; exact
+  // used/total values stay in each row's accessibilityLabel and the detail popover (asserted below).
+  for (const needle of ['主机资源', '3 在线', '每10s', '详情', '▴', '公司-笔记本', '公司-pc', '家里-pc', '公司-pc-cage', 'C32%', 'M53%', '离线']) {
     assert.ok(expandedText.includes(needle), `desktop expanded overview must show ${needle}`);
   }
+  const expandedRowsA11y = await fx(() => Object.fromEntries(
+    [...document.querySelectorAll('[data-testid^="host-resources-row-srv-"]')].map((row) => [row.getAttribute('data-testid'), row.getAttribute('aria-label')]),
+  ));
+  assert.ok(String(expandedRowsA11y['host-resources-row-srv-laptop']).includes('CPU 32%，2.6/8核，内存 53%，17.0/32G'), `desktop row a11y keeps exact used/total values: ${expandedRowsA11y['host-resources-row-srv-laptop']}`);
+  assert.ok(String(expandedRowsA11y['host-resources-row-srv-pc']).includes('CPU 72%，11.5/16核，内存 64%，41.0/64G'));
   // r3 X-01: the compact visible header keeps the full Chinese wording in accessibility labels.
   const headerA11y = await fx(() => ({
     title: document.querySelector('[data-testid="host-resources-title"]')?.getAttribute('aria-label'),
@@ -998,11 +1005,12 @@ test('R144-r2 M-03 real browser: cpuReady:false shows 采样中… / memory-only
   await card.waitFor({ state: 'visible' });
   const rowText = await page.getByTestId('host-resources-row-srv-sampling').textContent();
   assert.ok(rowText.includes('采样中…'), `row must show 采样中…: ${rowText}`);
-  assert.ok(rowText.includes('88%') && rowText.includes('14.1/16G'), `memory metrics remain visible: ${rowText}`);
+  assert.ok(rowText.includes('M88%') && rowText.includes('采样中…'), `valid compact memory percentage remains visible while CPU is sampling: ${rowText}`);
   assert.equal(/0%|0\.0\//.test(rowText), false, `row must not contain fake 0% / 0.0 used cores: ${rowText}`);
   const ariaLabel = await page.getByTestId('host-resources-row-srv-sampling').getAttribute('aria-label');
   assert.ok(ariaLabel.includes('采样中…'), `aria-label announces sampling: ${ariaLabel}`);
   assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(ariaLabel), false, `aria-label must not announce fake 0% / 0.0核: ${ariaLabel}`);
+  assert.ok(ariaLabel.includes('内存 88%，14.1/16G'), `aria-label keeps full exact memory metrics while compact row shows percentage only: ${ariaLabel}`);
 
   await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
   const collapsed = page.getByTestId('host-resources-collapsed');
@@ -1201,6 +1209,149 @@ test('R144-r3 X-01/Y-01: real Edge full visible-text scan + strict single-line h
     await fx(() => window.fixture.r144Unmount());
   }
   assert.deepEqual(violations, [], `R144 r3 X-01/Y-01 real-browser violations:\n${violations.join('\n')}`);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * R144 r4 X-04: continuous PC sidebar width sweep 240..360px (step <= 2px plus explicit 281, 290,
+ * 300, 307, 315, 316) under a 100%/100% worst-case load with the longest host name and largest
+ * legitimate used values (16.0/16核, 64.0/64G). Every visible text node must remain unclipped and
+ * every expanded row / collapsed bar must stay strict single-line at EVERY width — no threshold gaps.
+ * ---------------------------------------------------------------------------------------------- */
+const R144_R4_EXTREME_CPU = { cpuUsageRatio: 1, cpuPercent: 100, cpuReady: true };
+const R144_R4_EXTREME_MEM = { memUsageRatio: 1, memPercent: 100, availMemMB: 0 };
+const R144_R4_EXTREME_HOSTS = [
+  { serverId: 'srv-laptop', label: '公司-笔记本', status: 'online' },
+  { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
+  { serverId: 'srv-home', label: '家里-pc', status: 'online' },
+  { serverId: 'srv-cage', label: '公司-pc-cage', status: 'online' },
+];
+const R144_R4_EXTREME_SNAPSHOTS = {
+  'srv-laptop': r144Snapshot('srv-laptop', {
+    ...R144_R4_EXTREME_CPU, ...R144_R4_EXTREME_MEM,
+    cpuCores: 8, cpuUsedCores: 8.0, totalMemMB: 32768, usedMemMB: 32768,
+  }),
+  'srv-pc': r144Snapshot('srv-pc', {
+    ...R144_R4_EXTREME_CPU, ...R144_R4_EXTREME_MEM,
+    cpuCores: 16, cpuUsedCores: 16.0, totalMemMB: 65536, usedMemMB: 65536, capacityState: 'full',
+  }),
+  'srv-home': r144Snapshot('srv-home', {
+    ...R144_R4_EXTREME_CPU, ...R144_R4_EXTREME_MEM,
+    cpuCores: 8, cpuUsedCores: 8.0, totalMemMB: 32768, usedMemMB: 32768,
+  }),
+  'srv-cage': r144Snapshot('srv-cage', {
+    ...R144_R4_EXTREME_CPU, ...R144_R4_EXTREME_MEM,
+    cpuCores: 16, cpuUsedCores: 16.0, totalMemMB: 65536, usedMemMB: 65536, capacityState: 'full',
+  }),
+};
+
+test('R144-r4 X-04: continuous real Edge sweep 240..360px (step<=2px + 281/290/300/307/315/316) under 100% extreme load — every visible text node unclipped and strict single-line at every width', async () => {
+  const sweepWidths = new Set();
+  for (let width = 240; width <= 360; width += 2) sweepWidths.add(width);
+  for (const width of [281, 290, 300, 307, 315, 316]) sweepWidths.add(width);
+  const widths = [...sweepWidths].sort((a, b) => a - b);
+  assert.ok(widths.length >= 60, 'sweep covers continuous widths');
+  for (let i = 1; i < widths.length; i += 1) assert.ok(widths[i] - widths[i - 1] <= 2, `sweep gap <=2px at ${widths[i - 1]}..${widths[i]}`);
+
+  const violations = [];
+  const metrics = [];
+  await page.setViewportSize({ width: 1280, height: 800 });
+  for (const sidebarWidth of widths) {
+    await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+      mobile: false, compact: false, themeName: 'light', sidebarWidth,
+      hosts: R144_R4_EXTREME_HOSTS, snapshots: R144_R4_EXTREME_SNAPSHOTS,
+    });
+    const card = page.getByTestId('host-resources-card');
+    await card.waitFor({ state: 'visible' });
+
+    const expandedGeometry = await collectR3TextGeometry('[data-testid="host-resources-card"]', `r4 PC ${sidebarWidth}px expanded card`);
+    violations.push(...r3TextViolations(expandedGeometry));
+    const expanded = await fx(({ rowIds }) => {
+      const cardEl = document.querySelector('[data-testid="host-resources-card"]');
+      const cr = cardEl.getBoundingClientRect();
+      const rows = rowIds.map((id) => {
+        const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
+        if (!row) return { id, missing: true };
+        const rr = row.getBoundingClientRect();
+        const name = row.querySelector(`[data-testid="host-resources-row-name-${id}"]`);
+        const nr = name.getBoundingClientRect();
+        return {
+          id, missing: false, top: rr.top, bottom: rr.bottom, left: rr.left, right: rr.right, width: rr.width, height: rr.height,
+          scrollOverflow: row.scrollWidth - row.clientWidth,
+          nameText: name.textContent, aria: row.getAttribute('aria-label'),
+          nameScrollOverflow: name.scrollWidth - name.clientWidth, nameClientWidth: name.clientWidth, nameScrollWidth: name.scrollWidth,
+          nameHeight: nr.height, rowText: row.textContent,
+        };
+      });
+      return {
+        cardLeft: cr.left, cardRight: cr.right, cardWidth: cr.width, cardScrollOverflow: cardEl.scrollWidth - cardEl.clientWidth,
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth, rows,
+      };
+    }, { rowIds: R144_R4_EXTREME_HOSTS.map((host) => host.serverId) });
+    if (!(expanded.docOverflow <= 0)) violations.push(`r4 PC ${sidebarWidth}px: document horizontal overflow ${expanded.docOverflow}px`);
+    if (!(expanded.cardScrollOverflow <= 0)) violations.push(`r4 PC ${sidebarWidth}px: card horizontal overflow ${expanded.cardScrollOverflow}px`);
+    for (const row of expanded.rows) {
+      const expected = R144_R4_EXTREME_HOSTS.find((host) => host.serverId === row.id).label;
+      if (row.missing) { violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} missing`); continue; }
+      if (row.nameText !== expected) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} host name changed "${row.nameText}" !== "${expected}"`);
+      if (row.nameScrollWidth > row.nameClientWidth) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} name "${row.nameText}" line-clamped/truncated (scrollWidth ${row.nameScrollWidth} > clientWidth ${row.nameClientWidth})`);
+      if (!(row.height > 0 && row.height <= 30)) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} height ${row.height}px violates strict single-line <=30px`);
+      if (row.scrollOverflow > 0) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} horizontal overflow ${row.scrollOverflow}px`);
+      if (row.left < expanded.cardLeft - 1 || row.right > expanded.cardRight + 1) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} escapes card horizontally`);
+    }
+    // Full Chinese/accurate semantics for the longest-name extreme host remain in accessibilityLabel.
+    const cageRow = expanded.rows.find((row) => row.id === 'srv-cage');
+    if (cageRow && !cageRow.missing) {
+      for (const needle of ['CPU 100%', '16.0/16核', '内存 100%', '64.0/64G']) {
+        if (!String(cageRow.aria || '').includes(needle)) violations.push(`r4 PC ${sidebarWidth}px: srv-cage aria-label missing "${needle}" (${cageRow.aria})`);
+      }
+      const showsCageUsed = cageRow.rowText.includes('16.0/16核') || cageRow.rowText.includes('64.0/64G');
+      if (expanded.cardWidth < 316) {
+        if (showsCageUsed) violations.push(`r4 PC ${sidebarWidth}px: measured card ${expanded.cardWidth}px < 316px must stay in micro C/M form, but used values are visible (${cageRow.rowText})`);
+        if (!cageRow.rowText.includes('C100%') || !cageRow.rowText.includes('M100%')) violations.push(`r4 PC ${sidebarWidth}px: micro row must still show compact CPU/memory percentages (${cageRow.rowText})`);
+      } else if (!showsCageUsed) {
+        violations.push(`r4 PC ${sidebarWidth}px: measured card ${expanded.cardWidth}px >= 316px should show compact used values with headroom (${cageRow.rowText})`);
+      }
+    }
+    const metricsEntry = { width: sidebarWidth, cardWidth: expanded.cardWidth, maxRowHeight: Math.max(...expanded.rows.map((row) => row.height)) };
+
+    await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
+    const collapsedLocator = page.getByTestId('host-resources-collapsed');
+    await collapsedLocator.waitFor({ state: 'visible' });
+    const collapsedGeometry = await collectR3TextGeometry('[data-testid="host-resources-collapsed"]', `r4 PC ${sidebarWidth}px collapsed bar`);
+    violations.push(...r3TextViolations(collapsedGeometry));
+    const collapsed = await fx(() => {
+      const bar = document.querySelector('[data-testid="host-resources-collapsed"]');
+      const br = bar.getBoundingClientRect();
+      const peak = bar.querySelector('[data-testid="host-resources-collapsed-peak"]');
+      const title = bar.querySelector('[data-testid="host-resources-collapsed-title"]') || [...bar.querySelectorAll('span')].find((span) => /多机资源|主机资源/.test(span.textContent || ''));
+      if (!peak || !title) return { missing: true, height: br.height };
+      const pr = peak.getBoundingClientRect();
+      const tr = title.getBoundingClientRect();
+      return {
+        missing: false, height: br.height, width: br.width, peakText: peak.textContent, titleText: title.textContent,
+        aria: bar.getAttribute('aria-label'),
+        overlap: Math.min(tr.bottom, pr.bottom) - Math.max(tr.top, pr.top),
+        centerDelta: Math.abs((tr.top + tr.bottom) / 2 - (pr.top + pr.bottom) / 2),
+        peakRect: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right, height: pr.height },
+        titleRect: { top: tr.top, bottom: tr.bottom, left: tr.left, right: tr.right, height: tr.height },
+      };
+    });
+    if (collapsed.missing) {
+      violations.push(`r4 PC ${sidebarWidth}px: collapsed title/peak missing`);
+    } else {
+      if (!(collapsed.height > 0 && collapsed.height <= 44)) violations.push(`r4 PC ${sidebarWidth}px: collapsed bar height ${collapsed.height}px violates strict single-line <=44px`);
+      if (!(collapsed.overlap > 0 && collapsed.centerDelta <= 2.5)) violations.push(`r4 PC ${sidebarWidth}px: collapsed title/peak not same visual row (overlap ${collapsed.overlap.toFixed(1)}, centerDelta ${collapsed.centerDelta.toFixed(1)}, title ${JSON.stringify(collapsed.titleRect)}, peak ${JSON.stringify(collapsed.peakRect)})`);
+      for (const needle of ['峰值 CPU 100% · 内存 100%', '每10秒刷新']) {
+        if (!String(collapsed.aria || '').includes(needle)) violations.push(`r4 PC ${sidebarWidth}px: collapsed aria-label missing "${needle}" (${collapsed.aria})`);
+      }
+    }
+    metricsEntry.collapsedHeight = collapsed.height;
+    metrics.push(metricsEntry);
+    await fx(() => window.fixture.r144Unmount());
+  }
+  assert.deepEqual(violations, [], `R144 r4 continuous sweep violations (${violations.length}) across ${widths.length} widths:\n${violations.slice(0, 60).join('\n')}${violations.length > 60 ? `\n... and ${violations.length - 60} more` : ''}`);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
 });

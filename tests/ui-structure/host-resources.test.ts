@@ -135,8 +135,13 @@ test("R144 sidebar item: expanded multi-host overview shows all four hosts, thre
   assert.equal(nodesByTestID(renderer, "host-resources-header-refresh")[0].props.accessibilityLabel, "每10秒自动刷新");
   assert.equal(nodesByTestID(renderer, "host-resources-row-srv-a").length, 2);
   assert.equal(nodesByTestID(renderer, "host-resources-row-srv-d").length, 2);
-  for (const needle of ["公司-笔记本", "公司-pc", "家里-pc", "公司-pc-cage", "32%", "2.6/8核", "53%", "17.0/32G", "离线"]) {
+  for (const needle of ["公司-笔记本", "公司-pc", "家里-pc", "公司-pc-cage", "C32%", "M53%", "离线"]) {
     assert.ok(body.includes(needle), `expanded overview must include ${needle}`);
+  }
+  // r4 X-04: default 320px card width304 <316 stays compact; exact values remain in aria-label/detail.
+  const laptopA11y = String(nodesByTestID(renderer, "host-resources-row-srv-a")[0].props.accessibilityLabel);
+  for (const needle of ["CPU 32%", "2.6/8核", "内存 53%", "17.0/32G"]) {
+    assert.ok(laptopA11y.includes(needle), `compact row accessibilityLabel must preserve ${needle}: ${laptopA11y}`);
   }
   // r2 M-04 threshold colors come from theme.colors: semantic green normal <65%, yellow 65–84%, red >=85%.
   const normalBar = nodesByTestID(renderer, "host-resources-row-srv-a")[0].findAll((n: any) => n.props?.testID === "host-resources-row-cpu-fill")[0];
