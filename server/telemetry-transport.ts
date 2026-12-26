@@ -78,6 +78,10 @@ interface WorkspaceListLike {
  * equivalent single-object reader for compatible transports; neither existing => fail-closed.
  */
 interface WorkspaceHandleLike {
+  /**
+   * Real Paseo 0.22.4 handle refresh: internally a directed findWorkspace -> fetchWorkspaces
+   * query by workspaceId, NOT a strict single-object RPC and NOT a zero-read operation.
+   */
   refresh?: () => Promise<unknown> | unknown;
   get?: () => Promise<unknown> | unknown;
   setMetadata?: (patch: Record<string, unknown>) => Promise<unknown> | unknown;
@@ -87,6 +91,13 @@ interface CarrierCacheEntry {
   directoryKey: string;
   workspaceId: string;
   generation: number;
+  /**
+   * R2-MUST-01 (R133 r3): true only when this carrier was selected because its directory matched
+   * the configured preferredDirectory. A legal resident fallback (false) stays reusable on cache
+   * hits without re-requiring a preferred-directory match; a preferred carrier (true) must still
+   * match the configured preferredDirectory when revalidated.
+   */
+  preferenceMatched: boolean;
 }
 
 interface ApiCarrierCacheState {
@@ -200,10 +211,18 @@ export function selectTelemetryWorkspace(entries: readonly unknown[] | null | un
  *   - the descriptor is a present object for the expected workspace id;
  *   - `activeWorkspaces` accepts it (rejects archivedAt / archivingAt / background and invalid ids);
  *   - `internal !== true` and its directory is not temporary;
- *   - when a preferredDirectory is configured its directory still matches that preference.
+ *   - only when `requirePreferredMatch` is true (the cached entry was itself a preference match)
+ *     its directory must still match the configured preferredDirectory. A legal fallback entry
+ *     (preferenceMatched=false) only needs the real active/non-internal/non-temporary checks above
+ *     so it is reused stably instead of oscillating.
  * Anything else is fail-closed: the caller invalidates the cache and falls back to a full listing.
  */
-function isAuthoritativeTelemetryCarrier(descriptor: unknown, expectedWorkspaceId: string, preferredDirectory?: string | null): boolean {
+function isAuthoritativeTelemetryCarrier(
+  descriptor: unknown,
+  expectedWorkspaceId: string,
+  preferredDirectory?: string | null,
+  requirePreferredMatch = false,
+): boolean {
   if (!descriptor || typeof descriptor !== "object" || Array.isArray(descriptor)) return false;
   const entry = descriptor as WorkspaceEntryLike;
   if (entry.id !== expectedWorkspaceId) return false;
@@ -211,7 +230,14 @@ function isAuthoritativeTelemetryCarrier(descriptor: unknown, expectedWorkspaceI
   if (entry.internal === true) return false;
   const directory = directoryOf(entry);
   if (isTemporaryWorkspaceDirectory(directory)) return false;
-  if (typeof preferredDirectory === "string" && preferredDirectory.trim().length > 0 && !sameDirectory(directory, preferredDirectory)) return false;
+  // R2-MUST-01 (R133 r3): only a carrier cached AS A PREFERENCE MATCH must keep matching the
+  // configured preferredDirectory. A legal fallback carrier (preferenceMatched=false) only needs
+  // to stay a genuinely active/non-temporary/non-internal workspace, so it is reused stably
+  // instead of being rejected, excluded and re-enumerated on every publish.
+  if (requirePreferredMatch === true) {
+    if (typeof preferredDirectory !== "string" || preferredDirectory.trim().length === 0) return false;
+    if (!sameDirectory(directory, preferredDirectory)) return false;
+  }
   return true;
 }
 
@@ -287,12 +313,18 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
   const carrierCaches = new WeakMap<object, ApiCarrierCacheState>();
   let carrierGenerationSeq = 0;
 
-  function commitCarrier(state: ApiCarrierCacheState, generation: number, directoryKey: string, workspaceId: string): void {
+  function commitCarrier(
+    state: ApiCarrierCacheState,
+    generation: number,
+    directoryKey: string,
+    workspaceId: string,
+    preferenceMatched: boolean,
+  ): void {
     // Only the latest generation observed for this api may write a carrier back to the cache.
     if (state.generation !== generation) return;
     const current = state.entry;
     if (current && generation < current.generation) return;
-    state.entry = { directoryKey, workspaceId, generation };
+    state.entry = { directoryKey, workspaceId, generation, preferenceMatched: preferenceMatched === true };
   }
 
   function invalidateCarrier(state: ApiCarrierCacheState, generation: number, expectedWorkspaceId?: string): void {
@@ -352,8 +384,10 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
       }
       const excludedCarrierIds = new Set<string>();
       if (cachedEntry) {
-        // Cache hit: BEFORE any setMetadata the cached carrier must pass an authoritative O(1)
-        // single-workspace descriptor read (real Paseo handle.refresh(); `get` accepted as alias).
+        // Cache hit: BEFORE any setMetadata the cached carrier must pass the directed refresh()
+        // authoritative eligibility recheck (real Paseo handle.refresh(); `get` accepted as alias).
+        // This avoids full candidate reselection and repeated list pagination; the SDK's refresh
+        // itself still performs a directed findWorkspace/fetchWorkspaces query by workspaceId.
         // Real Paseo 0.22.4 setMetadata only checks workspace existence, so writing an archiving/
         // archived/background/internal carrier would silently succeed while readers filter it out.
         const cachedId = cachedEntry.workspaceId;
@@ -378,7 +412,7 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
               // Missing/empty/throwing/timed-out single-workspace read: fail closed below.
               descriptor = null;
             }
-            if (isAuthoritativeTelemetryCarrier(descriptor, cachedId, preferred)) {
+            if (isAuthoritativeTelemetryCarrier(descriptor, cachedId, preferred, cachedEntry.preferenceMatched === true)) {
               authoritativelyEligible = true;
               try {
                 await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
@@ -392,7 +426,7 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
           wrote = false;
         }
         if (wrote) {
-          if (state) commitCarrier(state, generation, directoryKey, cachedId);
+          if (state) commitCarrier(state, generation, directoryKey, cachedId, cachedEntry.preferenceMatched === true);
           return true;
         }
         // A newer write attempt for this api has superseded this one while it was awaiting the
@@ -421,7 +455,13 @@ export function createWorkspaceMetadataTelemetryTransport(factoryOptions: Worksp
           if (!handle || typeof handle.setMetadata !== "function") continue;
           await handle.setMetadata({ [HOST_TELEMETRY_METADATA_KEY]: parsed.data });
           // Remember only a genuinely successful carrier so later publishes can skip enumeration.
-          if (state) commitCarrier(state, generation, directoryKey, candidate.id);
+          // preferenceMatched records whether this carrier matched the configured preferred
+          // directory; a legal resident fallback is cached with false and reused stably.
+          const preferenceMatched =
+            typeof preferred === "string" &&
+            preferred.trim().length > 0 &&
+            sameDirectory(directoryOf(candidate), preferred);
+          if (state) commitCarrier(state, generation, directoryKey, candidate.id, preferenceMatched);
           return true;
         } catch {
           // try the next eligible workspace; never log raw errors/paths/credentials

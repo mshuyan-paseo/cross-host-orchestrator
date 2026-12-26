@@ -1051,6 +1051,12 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
     untrack(agentId) {
       // W-02 (R133 r2): clear this controller's waiting refresh timeout immediately and settle race.
       cancelControllerRefreshWaits(agentId);
+      // R2-SUG-01 (R133 r3): detach the cancelled controller's single-flight slot. If the same
+      // agentId registers again before the old underlying read settles, it must launch a fresh
+      // read with a fresh timeout budget instead of joining the cancelled old request. The old
+      // request's finally only clears the slot when it still owns it (identity check), so it
+      // cannot delete the new registration's entry.
+      inFlightControllerReads.delete(agentId);
       const state = states.get(agentId);
       if (state) {
         state.tracked = false;
@@ -1192,6 +1198,8 @@ export function createHostLoadReminder(options: HostLoadReminderOptions): HostLo
       disposed = true;
       // W-02 (R133 r2): clear all registered waiting refresh timeouts and settle their races now.
       cancelControllerRefreshWaits();
+      // R2-SUG-01 (R133 r3): dispose detaches every single-flight slot as well.
+      inFlightControllerReads.clear();
       clearEvaluationTimer();
       pendingReevaluate = false;
       for (const state of states.values()) {

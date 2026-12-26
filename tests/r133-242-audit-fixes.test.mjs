@@ -1621,3 +1621,189 @@ test("R133-r2 O1: a success response from the previous turn arriving after the t
     harness.delivery.dispose();
   }
 });
+
+/* --------------------------------------------------------------------------------------------- */
+/* R133 r3 review fixes: R2-MUST-01 fallback carrier preferenceMatched + R2-SUG-01 slot cleanup   */
+/* --------------------------------------------------------------------------------------------- */
+
+test("R133-r3 R2-MUST-01: a single fallback carrier with an unmatched configured preferredDirectory is reused for six consecutive writes with one workspaces.list call", async () => {
+  const entries = [{ id: "w-other", workspaceDirectory: "E:\\ai-workspace\\other" }];
+  let listCalls = 0;
+  const writes = [];
+  const refreshCalls = [];
+  const api = {
+    workspaces: {
+      list: async () => {
+        listCalls += 1;
+        return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref: (id) => ({
+        refresh: async () => {
+          refreshCalls.push(id);
+          const entry = entries.find((candidate) => candidate.id === id);
+          return entry ? structuredClone(entry) : null;
+        },
+        setMetadata: async (patch) => {
+          writes.push({ id, patch });
+        },
+      }),
+    },
+  };
+  // Configured on this host, but no active workspace lives there: w-other is a legal resident fallback.
+  const preferred = "Z:\\no-such-preferred-directory";
+  const transport = createWorkspaceMetadataTelemetryTransport({ getPreferredDirectory: () => preferred });
+  for (let tick = 0; tick < 6; tick += 1) {
+    const signal = telemetrySignal({ sampledAt: T0 + tick * 60_000 });
+    assert.equal(await transport.write(api, signal), true, `consecutive fallback write ${tick + 1}/6 must stay true (no heartbeat loss)`);
+    assert.equal(writes.length, tick + 1);
+    assert.equal(writes.at(-1).id, "w-other", `write ${tick + 1}/6 reuses the legal fallback carrier`);
+    assert.deepEqual(writes.at(-1).patch[HOST_TELEMETRY_METADATA_KEY], signal);
+  }
+  assert.equal(listCalls, 1, "six consecutive writes through the fallback carrier perform exactly one workspaces.list call");
+  assert.equal(refreshCalls.length, 5, "writes 2..6 each run the directed refresh() authoritative eligibility recheck");
+  assert.deepEqual(refreshCalls, ["w-other", "w-other", "w-other", "w-other", "w-other"]);
+});
+
+test("R133-r3 R2-MUST-01: two fallback carriers stay on the first fallback for five consecutive writes with one workspaces.list call (no oscillation)", async () => {
+  const entries = [
+    { id: "w-other-1", workspaceDirectory: "E:\\ai-workspace\\other-1" },
+    { id: "w-other-2", workspaceDirectory: "E:\\ai-workspace\\other-2" },
+  ];
+  let listCalls = 0;
+  const writes = [];
+  const refreshCalls = [];
+  const api = {
+    workspaces: {
+      list: async () => {
+        listCalls += 1;
+        return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref: (id) => ({
+        refresh: async () => {
+          refreshCalls.push(id);
+          const entry = entries.find((candidate) => candidate.id === id);
+          return entry ? structuredClone(entry) : null;
+        },
+        setMetadata: async (patch) => {
+          writes.push({ id, patch });
+        },
+      }),
+    },
+  };
+  const preferred = "Z:\\no-such-preferred-directory";
+  const transport = createWorkspaceMetadataTelemetryTransport({ getPreferredDirectory: () => preferred });
+  for (let tick = 0; tick < 5; tick += 1) {
+    const signal = telemetrySignal({ sampledAt: T0 + tick * 60_000 });
+    assert.equal(await transport.write(api, signal), true, `consecutive double-fallback write ${tick + 1}/5 must stay true`);
+    assert.equal(writes.at(-1).id, "w-other-1", `write ${tick + 1}/5 stays on the first legal fallback carrier without alternating`);
+  }
+  assert.deepEqual(writes.map((write) => write.id), ["w-other-1", "w-other-1", "w-other-1", "w-other-1", "w-other-1"]);
+  assert.equal(listCalls, 1, "five consecutive writes on the stable fallback perform exactly one workspaces.list call");
+  assert.deepEqual(refreshCalls, ["w-other-1", "w-other-1", "w-other-1", "w-other-1"]);
+});
+
+test("R133-r3 R2-MUST-01: preferred carrier w-a losing eligibility via background/archivingAt falls back to w-b, which then serves writes 3 and 4 without extra listing", async () => {
+  const scenarios = [
+    { name: "background", mutate: (entry) => { entry.background = true; } },
+    { name: "archivingAt", mutate: (entry) => { entry.archivingAt = iso(T0); } },
+  ];
+  const failures = [];
+  for (const scenario of scenarios) {
+    try {
+      const entries = [
+        { id: "w-a", workspaceDirectory: "E:\\ai-workspace\\preferred" },
+        { id: "w-b", workspaceDirectory: "E:\\ai-workspace\\fallback" },
+      ];
+      let listCalls = 0;
+      const writes = [];
+      const refreshCalls = [];
+      const api = {
+        workspaces: {
+          list: async () => {
+            listCalls += 1;
+            return { entries: structuredClone(entries), pageInfo: { hasMore: false, nextCursor: null } };
+          },
+          ref: (id) => ({
+            refresh: async () => {
+              refreshCalls.push(id);
+              const entry = entries.find((candidate) => candidate.id === id);
+              return entry ? structuredClone(entry) : null;
+            },
+            // Real Paseo 0.22.4 accepts setMetadata even on an ineligible workspace; the transport must not call it for w-a.
+            setMetadata: async (patch) => {
+              writes.push({ id, patch });
+            },
+          }),
+        },
+      };
+      const preferred = "E:\\ai-workspace\\preferred";
+      const transport = createWorkspaceMetadataTelemetryTransport({ getPreferredDirectory: () => preferred });
+
+      assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 })), true, `${scenario.name}: write 1 caches preferred w-a`);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a"]);
+      assert.equal(listCalls, 1);
+
+      scenario.mutate(entries[0]);
+      assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 + 60_000 })), true, `${scenario.name}: write 2 invalidates w-a and falls back to w-b`);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b"], `${scenario.name}: ineligible preferred w-a is never written again`);
+      assert.equal(listCalls, 2, `${scenario.name}: write 2 performs the one fail-closed full list fallback`);
+
+      assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 + 120_000 })), true, `${scenario.name}: write 3 must keep reusing the legal fallback w-b (must not fail)`);
+      assert.equal(await transport.write(api, telemetrySignal({ sampledAt: T0 + 180_000 })), true, `${scenario.name}: write 4 must keep reusing the legal fallback w-b`);
+      assert.deepEqual(writes.map((write) => write.id), ["w-a", "w-b", "w-b", "w-b"], `${scenario.name}: writes 3 and 4 stay on fallback w-b`);
+      assert.equal(listCalls, 2, `${scenario.name}: writes 3 and 4 add zero workspaces.list calls after the fallback`);
+      assert.equal(refreshCalls.filter((id) => id === "w-a").length, 1, `${scenario.name}: only write 2 rechecked and rejected the former preferred carrier w-a`);
+      assert.equal(refreshCalls.filter((id) => id === "w-b").length, 2, `${scenario.name}: writes 3 and 4 each performed directed refresh() on cached fallback w-b`);
+    } catch (error) {
+      failures.push(`${scenario.name}: ${error.message}`);
+    }
+  }
+  assert.deepEqual(failures, [], `R2-MUST-01 fallback recovery failures:\n${failures.join("\n")}`);
+});
+
+test("R133-r3 R2-SUG-01: untrack clears the in-flight single-flight slot so the same agentId re-registers with a new underlying read and fresh timeout budget", async () => {
+  const gate1 = createDeferred();
+  const gate2 = createDeferred();
+  let calls = 0;
+  const world = createReminderWorld({
+    agentIds: ["ctrl-reuse"],
+    controllerRefreshTimeoutMs: 25,
+    readController: () => {
+      calls += 1;
+      return calls === 1 ? gate1.promise : gate2.promise;
+    },
+  });
+  try {
+    world.reminder.onVerified("ctrl-reuse", world.paseo);
+    world.clock.advance(0);
+    await flush(40);
+    assert.equal(calls, 1, "first registration launches underlying read #1");
+    assert.ok(world.clock.active().some((timer) => timer.ms === 25), "first registration holds a 25ms bounded timeout timer");
+
+    world.reminder.untrack("ctrl-reuse");
+    await flush(20);
+    assert.equal(world.clock.active().filter((timer) => timer.ms <= 25).length, 0, "untrack cancels the old wait timer immediately");
+    // 10ms pass while old read #1 is still unsettled; it must no longer own ctrl-reuse's slot.
+    world.clock.advance(10);
+    await flush(10);
+
+    world.reminder.onVerified("ctrl-reuse", world.paseo);
+    world.clock.advance(0);
+    await flush(40);
+    assert.equal(calls, 2, "re-registering the same agentId after untrack must launch a fresh underlying read, never join the cancelled old request");
+    const freshTimers = world.clock.active().filter((timer) => timer.ms <= 25);
+    assert.equal(freshTimers.length, 1, "re-registered controller holds exactly one bounded timeout timer");
+    assert.equal(freshTimers[0].ms, 25, "new registration gets the full fresh 25ms budget, not the old request's remaining 15ms budget");
+
+    gate2.resolve(healthyReadResult("ctrl-reuse", validControllerMetadata()));
+    await world.settle();
+    assert.equal(world.reminder.getDiagnostics().controllers.find((controller) => controller.agentId === "ctrl-reuse")?.projectionStatus, "valid");
+    assert.deepEqual(world.sends.map((send) => send.agentId), ["ctrl-reuse"], "the fresh underlying read settles normally and wakes the re-registered controller");
+    assert.equal(world.clock.active().filter((timer) => timer.ms <= 25).length, 0);
+  } finally {
+    gate1.resolve({ ok: false });
+    gate2.resolve({ ok: false });
+    world.dispose();
+    await flush(20);
+  }
+});
