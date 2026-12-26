@@ -5,12 +5,14 @@ import {
   advanceObservationMemory,
   buildHostTelemetrySignal,
   computeRunningBufferMB,
+  computeRunningVirtualBuffers,
   createHostObservationMemory,
   deriveObservedHostFeedback,
   evaluateElasticSchedule,
   getActiveHostReservations,
   HOST_RESERVATION_TTL_MS,
   HOST_WARMUP_MS,
+  resolveObservedSessionClock,
   TASK_MEMORY_BUFFER_MB,
 } from "../server/elastic-scheduler.ts";
 import {
@@ -690,4 +692,124 @@ test("R178-P3 16 Z1 legacy non-authoritative degraded branch never admits a seco
   assert.equal(control.elasticState, "degraded");
   assert.equal(control.admitted, true);
   assert.equal(control.reason, "未装采集降级(0在跑可接1路)");
+});
+
+test("R178-P3 17 REV178-01-R4 positive +3000ms target clock skew: future-clamped sessions keep same-host rawCreatedAt order z-old-child(14.0s) before a-new-child(14.8s) in both weight directions", () => {
+  const now = T0 + 12_000;
+  const serverId = "srv-r5-skew";
+  // Target clock is +3000ms fast: both raw target timestamps lie ahead of controller now+12.0s
+  // (but inside the +5s tolerance), so both clamp to the SAME effectiveCreatedAt=now.
+  const zOld = session("z-old-child", "running", T0 + 14_000, { weight: "heavy" });
+  const aNew = session("a-new-child", "running", T0 + 14_800, { weight: "light" });
+  const zClock = resolveObservedSessionClock(zOld, now);
+  const aClock = resolveObservedSessionClock(aNew, now);
+  assert.equal(zClock.rawCreatedAt, T0 + 14_000);
+  assert.equal(aClock.rawCreatedAt, T0 + 14_800);
+  assert.equal(zClock.effectiveCreatedAt, now, "future raw timestamp must still clamp to controller now");
+  assert.equal(aClock.effectiveCreatedAt, now, "future raw timestamp must still clamp to controller now");
+  assert.equal(zClock.createdFutureClamped, true);
+  assert.equal(aClock.createdFutureClamped, true);
+  assert.ok("a-new-child" < "z-old-child", "id tie-break alone would put the newer session first");
+
+  for (const [oldWeight, newWeight] of [["heavy", "light"], ["light", "heavy"]]) {
+    const rOld = reservation("r-old", serverId, oldWeight, T0, { knownSessionIds: [] });
+    const rNew = reservation("r-new", serverId, newWeight, T0 + 2_000, { knownSessionIds: [] });
+    const zTask = { id: "z-old-child", weight: oldWeight };
+    const aTask = { id: "a-new-child", weight: newWeight };
+    for (const sessions of [[zOld, aNew], [aNew, zOld]]) {
+      const host = { serverId, sessions };
+      assert.deepEqual(getActiveHostReservations([rOld, rNew], host, now).map((entry) => entry.id), [], `both reservations retire for ${oldWeight}->${newWeight}`);
+      const memory = advanceObservationMemory(createHostObservationMemory(), [host], now, [rOld, rNew], undefined);
+      const entries = memory.hosts[serverId];
+      assert.equal(entries["z-old-child"].reservationId, "r-old", `raw target 14.0s is older than 14.8s even though ids are reversed (${oldWeight}/${newWeight})`);
+      assert.equal(entries["a-new-child"].reservationId, "r-new");
+      // Anchors/pacing still derive from controller-local reservation times, never from the fast
+      // target raw timestamps: raw only breaks ties between otherwise identical clamped instants.
+      assert.equal(entries["z-old-child"].firstObservedAt, T0);
+      assert.equal(entries["a-new-child"].firstObservedAt, T0 + 2_000);
+      assert.equal(entries["z-old-child"].pacingServedMs, 12_000);
+      assert.equal(entries["a-new-child"].pacingServedMs, 10_000);
+    }
+    const evalOrder = (running, sessions) => evaluateElasticSchedule({
+      now, taskWeight: "heavy", reservations: [rOld, rNew], observationMemory: createHostObservationMemory(),
+      hosts: [{
+        serverId, online: true, reachable: true, status: "ok", runningCount: 2, running, sessions,
+        telemetry: signal(serverId, { sampledAt: now, cpuAvg60s: 0.1, cpuShortRatio: 0.1, availMemMB: 32_768 }),
+      }],
+    }).hosts[0];
+    const forward = evalOrder([zTask, aTask], [zOld, aNew]);
+    // Controller-local anchors: r-old at T0 served 12s → w=0.40; r-new at T0+2s served 10s → w=0.50.
+    const expectedRunningMB = TASK_MEMORY_BUFFER_MB[oldWeight] * 0.4 + TASK_MEMORY_BUFFER_MB[newWeight] * 0.5;
+    const expectedRunningCores = policy.TASK_CPU_CORES_BUFFER[oldWeight] * 0.4 + policy.TASK_CPU_CORES_BUFFER[newWeight] * 0.5;
+    close(forward.pendingBufferMB, 0, 1e-12);
+    close(forward.runningBufferMB, expectedRunningMB, 1e-9, `clamped effective time still decays by controller anchors (${oldWeight}->${newWeight})`);
+    close(forward.virtualCores, expectedRunningCores + 1, 1e-12);
+    assert.equal(forward.elasticState, "open");
+    assert.equal(forward.admitted, true);
+    for (const [running, sessions] of [
+      [[zTask, aTask], [aNew, zOld]],
+      [[aTask, zTask], [zOld, aNew]],
+      [[aTask, zTask], [aNew, zOld]],
+    ]) {
+      const permuted = evalOrder(running, sessions);
+      assert.equal(permuted.runningBufferMB, forward.runningBufferMB, `exact runningBufferMB for ${oldWeight}->${newWeight}`);
+      assert.equal(permuted.virtualCores, forward.virtualCores, `exact virtualCores for ${oldWeight}->${newWeight}`);
+      assert.equal(permuted.projectedCpu60s, forward.projectedCpu60s);
+      assert.equal(permuted.score, forward.score);
+      assert.equal(permuted.admitted, true);
+    }
+  }
+});
+
+test("R178-P3 18 REV178-01-BIT raw IEEE-754 bit-identical accumulation: heavy 9153ms / normal 14765ms / light 2617ms across all 6 running x 6 sessions permutations", () => {
+  const now = T0 + 100_000;
+  const serverId = "srv-r5-bit";
+  const specs = [
+    { id: "child-heavy", weight: "heavy", servedMs: 9_153 },
+    { id: "child-normal", weight: "normal", servedMs: 14_765 },
+    { id: "child-light", weight: "light", servedMs: 2_617 },
+  ];
+  const permutations = (items) => items.length <= 1 ? [items] : items.flatMap((item, index) => permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]));
+  const tasks = specs.map(({ id, weight }) => ({ id, weight }));
+  const sessions = specs.map(({ id, weight, servedMs }) => session(id, "running", now - servedMs, { weight }));
+  const runningPermutations = permutations(tasks);
+  const sessionPermutations = permutations(sessions);
+  assert.equal(runningPermutations.length, 6);
+  assert.equal(sessionPermutations.length, 6);
+  const bitsOf = (value) => {
+    assert.equal(typeof value, "number", `expected an actual numeric public field, got ${typeof value}`);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setFloat64(0, value, false);
+    return view.getBigUint64(0, false).toString(16).padStart(16, "0");
+  };
+  const fields = ["runningBufferMB", "virtualMemMB", "virtualCores", "projectedCpu60s", "projectedCpuPeak", "netFreeCores", "netFreeMemGB", "score"];
+  let referenceBits = null;
+  let referenceDirect = null;
+  let cases = 0;
+  for (const running of runningPermutations) {
+    for (const orderedSessions of sessionPermutations) {
+      cases += 1;
+      const tag = `running=[${running.map((task) => task.id).join(",")}] sessions=[${orderedSessions.map((entry) => entry.id).join(",")}]`;
+      const direct = computeRunningVirtualBuffers({ runningCount: 3, running, sessions: orderedSessions }, { now });
+      const directBits = { memMB: bitsOf(direct.memMB), cpuCores: bitsOf(direct.cpuCores) };
+      const evaluated = evaluateElasticSchedule({
+        now, taskWeight: "heavy",
+        hosts: [{
+          serverId, online: true, reachable: true, status: "ok", runningCount: 3, running, sessions: orderedSessions,
+          telemetry: signal(serverId, { sampledAt: now, cpuAvg60s: 0.1, cpuShortRatio: 0.1, availMemMB: 32_768 }),
+        }],
+      }).hosts[0];
+      const currentBits = Object.fromEntries(fields.map((field) => [field, bitsOf(evaluated[field])]));
+      if (referenceBits === null) {
+        referenceBits = currentBits;
+        referenceDirect = directBits;
+      } else {
+        assert.deepEqual(directBits, referenceDirect, `computeRunningVirtualBuffers raw f64 bits drifted: ${tag}`);
+        for (const field of fields) {
+          assert.equal(currentBits[field], referenceBits[field], `${field} IEEE-754 bits changed (${currentBits[field]} !== ${referenceBits[field]}): ${tag}`);
+        }
+      }
+    }
+  }
+  assert.equal(cases, 36, "all 6 running permutations x all 6 sessions permutations evaluated");
 });

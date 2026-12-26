@@ -541,8 +541,7 @@ export function computeRunningVirtualBuffers(
     ctx.memoryEntries ?? host.memoryEntries ?? undefined;
   const fullMemory = ctx.observationMemory ?? host.observationMemory ?? null;
 
-  let memMB = 0;
-  let cpuCores = 0;
+  const contributions: Array<{ id: string; weight: TaskWeight; servedMs: number; memMB: number; cpuCores: number }> = [];
   for (let index = 0; index < runningCount; index += 1) {
     const rawTask = index < tasks.length ? tasks[index] : undefined;
     const taskId =
@@ -577,37 +576,58 @@ export function computeRunningVirtualBuffers(
       weight = "heavy";
     }
 
-    const status = descriptor && typeof descriptor.status === "string" ? descriptor.status.trim().toLowerCase() : "";
-    if (status.length > 0 && status !== "running" && status !== "initializing" && status !== "idle") {
-      // Unknown/non-active status cannot prove steady state: keep the conservative startup buffer.
-      memMB += TASK_MEMORY_BUFFER_MB[weight];
-      cpuCores += TASK_CPU_CORES_BUFFER[weight];
-      continue;
-    }
-
     const sessionId =
       taskId ??
       (matchedSession && typeof matchedSession.id === "string" && matchedSession.id.length > 0 ? matchedSession.id : null);
-    let entry: ObservedSessionMemoryEntry | undefined;
-    if (sessionId !== null) {
-      if (memoryEntries !== undefined) {
-        entry = memoryEntries[sessionId];
-      } else if (fullMemory) {
-        entry = fullMemory.hosts?.[serverId]?.[sessionId] ?? fullMemory.hosts?.["__single_host__"]?.[sessionId];
-      }
-    }
-    let remainingMs: number;
-    if (entry) {
-      const fromMemory = remainingEntryWarmupMs(entry, now, hasMonotonic, monotonicNow);
-      remainingMs = fromMemory !== null ? fromMemory : remainingTimestampWarmupMs(descriptor, now, entry);
+    const status = descriptor && typeof descriptor.status === "string" ? descriptor.status.trim().toLowerCase() : "";
+    let progressWeight = 1;
+    let servedMs = 0;
+    if (status.length > 0 && status !== "running" && status !== "initializing" && status !== "idle") {
+      // Unknown/non-active status cannot prove steady state: keep the conservative startup buffer.
+      progressWeight = 1;
+      servedMs = 0;
     } else {
-      remainingMs = remainingTimestampWarmupMs(descriptor, now, undefined);
+      let entry: ObservedSessionMemoryEntry | undefined;
+      if (sessionId !== null) {
+        if (memoryEntries !== undefined) {
+          entry = memoryEntries[sessionId];
+        } else if (fullMemory) {
+          entry = fullMemory.hosts?.[serverId]?.[sessionId] ?? fullMemory.hosts?.["__single_host__"]?.[sessionId];
+        }
+      }
+      let remainingMs: number;
+      if (entry) {
+        const fromMemory = remainingEntryWarmupMs(entry, now, hasMonotonic, monotonicNow);
+        remainingMs = fromMemory !== null ? fromMemory : remainingTimestampWarmupMs(descriptor, now, entry);
+      } else {
+        remainingMs = remainingTimestampWarmupMs(descriptor, now, undefined);
+      }
+      progressWeight = clamp01(remainingMs / HOST_WARMUP_MS);
+      servedMs = HOST_WARMUP_MS - remainingMs;
     }
-    const progressWeight = clamp01(remainingMs / HOST_WARMUP_MS);
     if (progressWeight > 0) {
-      memMB += TASK_MEMORY_BUFFER_MB[weight] * progressWeight;
-      cpuCores += TASK_CPU_CORES_BUFFER[weight] * progressWeight;
+      contributions.push({
+        id: sessionId ?? "",
+        weight,
+        servedMs,
+        memMB: TASK_MEMORY_BUFFER_MB[weight] * progressWeight,
+        cpuCores: TASK_CPU_CORES_BUFFER[weight] * progressWeight,
+      });
     }
+  }
+  // R178 r5 REV178-01-BIT: IEEE-754 addition is not associative, so normalize accumulation order
+  // by the canonical key (id, weight, servedMs) before the single sequential sum. The returned
+  // bit pattern is then invariant under every permutation of host.running / host.sessions.
+  contributions.sort((left, right) =>
+    compareOrdinalText(left.id, right.id) ||
+    compareOrdinalText(left.weight, right.weight) ||
+    left.servedMs - right.servedMs,
+  );
+  let memMB = 0;
+  let cpuCores = 0;
+  for (const contribution of contributions) {
+    memMB += contribution.memMB;
+    cpuCores += contribution.cpuCores;
   }
   return { memMB, cpuCores };
 }
@@ -785,15 +805,33 @@ function isActivePacingStatus(status: string): boolean {
   return status === "running" || status === "initializing" || status === "idle";
 }
 
+function compareOrdinalText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 /**
- * R178 r4 REV178-01 — deterministic chronological candidate order for 1-to-1 reconciliation.
+ * R178 r5 REV178-01-R4 — raw target timestamp tie-break. Positive clock skew can clamp two
+ * genuinely ordered sessions onto the same effectiveCreatedAt; the original parsed target time
+ * still preserves their within-host landing order. Invalid timestamps sort after valid ones.
+ */
+function compareRawCreatedAt(left: number | null | undefined, right: number | null | undefined): number {
+  const leftValid = typeof left === "number" && Number.isFinite(left);
+  const rightValid = typeof right === "number" && Number.isFinite(right);
+  if (leftValid && rightValid) return left === right ? 0 : (left as number) - (right as number);
+  if (leftValid !== rightValid) return leftValid ? -1 : 1;
+  return 0;
+}
+
+/**
+ * R178 r4/r5 REV178-01/R4 — deterministic chronological candidate order for 1-to-1 reconciliation.
  * `agents.list` commonly returns newest-updated first, so scanning the raw array let an earlier
  * reservation steal the newest session and even leave a later reservation unretired. We reuse
  * orderedObservedSessions for effective-clock clamping and then impose the pure chronological
- * order (effective createdAt ascending, id ascending tie-break), ignoring observation-memory
- * eventEpoch which reflects first-seen scan order rather than physical landing order. Sessions
- * omitted by that feedback helper (temporal-less legacy mocks) are appended in deterministic
- * effective-time/id order so old knownSessionIds behavior stays intact.
+ * order: effective createdAt ascending (clock-safe aging boundary), then raw target createdAt
+ * ascending for equal clamped instants (positive skew preserves real landing order), then id
+ * ascending. Observation-memory eventEpoch reflects first-seen scan order and is ignored.
+ * Sessions omitted by that feedback helper (temporal-less legacy mocks) are appended in
+ * deterministic effective-time/raw-time/id order so old knownSessionIds behavior stays intact.
  */
 function orderedSessionsForReservationMatching(
   sessions: readonly ObservedSessionSummary[],
@@ -801,20 +839,28 @@ function orderedSessionsForReservationMatching(
   memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null,
 ): ObservedSessionSummary[] {
   const chrono = orderedObservedSessions(sessions, now, memoryEntries ?? undefined);
-  chrono.sort((left, right) => left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  chrono.sort((left, right) =>
+    left.createdAt - right.createdAt ||
+    compareRawCreatedAt(left.clock.rawCreatedAt, right.clock.rawCreatedAt) ||
+    compareOrdinalText(left.id, right.id),
+  );
   const ordered: ObservedSessionSummary[] = chrono.map((entry) => entry.session);
   const seen = new Set<string>();
   for (const entry of chrono) seen.add(entry.id);
-  const fallback: Array<{ session: ObservedSessionSummary; id: string; key: number }> = [];
+  const fallback: Array<{ session: ObservedSessionSummary; id: string; key: number; rawCreatedAt: number | null }> = [];
   for (const session of sessions) {
     if (!session || typeof session !== "object") continue;
     const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
     if (id === null || seen.has(id)) continue;
     seen.add(id);
     const clock = resolveObservedSessionClock(session, now, memoryEntries?.[id]?.firstObservedAt ?? null);
-    fallback.push({ session, id, key: clock.effectiveCreatedAt ?? Number.POSITIVE_INFINITY });
+    fallback.push({ session, id, key: clock.effectiveCreatedAt ?? Number.POSITIVE_INFINITY, rawCreatedAt: clock.rawCreatedAt });
   }
-  fallback.sort((left, right) => left.key - right.key || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  fallback.sort((left, right) =>
+    (left.key === right.key ? 0 : left.key < right.key ? -1 : 1) ||
+    compareRawCreatedAt(left.rawCreatedAt, right.rawCreatedAt) ||
+    compareOrdinalText(left.id, right.id),
+  );
   for (const entry of fallback) ordered.push(entry.session);
   return ordered;
 }
@@ -1772,12 +1818,30 @@ function evaluateHost(
   // R178 Part 3 — the ONE virtual ledger. Unretired active reservations and the current pending
   // task stay at full weight w=1.0; observed active sessions decay linearly from 1→0 over warmup.
   const activeReservations = getActiveHostReservations(context.reservations, host, now, context.monotonicNow, context.memoryEntries);
+  // R178 r5 REV178-01-BIT: deterministic canonical accumulation order for pending reservations too.
+  const pendingContributions = activeReservations
+    .map((reservation) => {
+      const weight = normalizeTaskWeight(reservation.taskWeight);
+      return {
+        id: reservation.id ?? "",
+        weight,
+        claimedAt: reservation.claimedAt,
+        expiresAt: reservation.expiresAt,
+        memMB: TASK_MEMORY_BUFFER_MB[weight],
+        cpuCores: TASK_CPU_CORES_BUFFER[weight],
+      };
+    })
+    .sort((left, right) =>
+      compareOrdinalText(left.id, right.id) ||
+      compareOrdinalText(left.weight, right.weight) ||
+      left.claimedAt - right.claimedAt ||
+      left.expiresAt - right.expiresAt,
+    );
   let pendingReservationBufferMB = 0;
   let pendingReservationCores = 0;
-  for (const reservation of activeReservations) {
-    const reservationWeight = normalizeTaskWeight(reservation.taskWeight);
-    pendingReservationBufferMB += TASK_MEMORY_BUFFER_MB[reservationWeight];
-    pendingReservationCores += TASK_CPU_CORES_BUFFER[reservationWeight];
+  for (const contribution of pendingContributions) {
+    pendingReservationBufferMB += contribution.memMB;
+    pendingReservationCores += contribution.cpuCores;
   }
   const pendingTaskBufferMB = TASK_MEMORY_BUFFER_MB[context.taskWeight];
   const pendingTaskCores = TASK_CPU_CORES_BUFFER[context.taskWeight];
