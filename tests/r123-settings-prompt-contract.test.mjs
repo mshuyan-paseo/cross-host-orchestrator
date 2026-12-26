@@ -93,11 +93,10 @@ test("R123 prompt: list_host_load guidance stays concise within the existing cha
   assert.ok(unmounted.length <= rendered.length);
 });
 
-test("R123/R124 version red lines: package.json, package-lock.json, paseo-plugin.json and OVERVIEW.md stay aligned on the current package version", () => {
+test("R123/R124 version red lines: package.json, package-lock.json and paseo-plugin.json follow the release version", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
   const manifest = JSON.parse(readFileSync(join(root, "paseo-plugin.json"), "utf8"));
-  const overview = readFileSync(join(root, "OVERVIEW.md"), "utf8");
   const version = String(pkg.version);
   assert.match(version, /^\d+\.\d+\.\d+$/, "package.json version is a release semver");
   assert.equal(lock.version, version, "package-lock.json version follows package.json");
@@ -106,8 +105,9 @@ test("R123/R124 version red lines: package.json, package-lock.json, paseo-plugin
     manifest.description.startsWith(`v${version} · `),
     `paseo-plugin.json description must start with v${version} · , got: ${manifest.description.slice(0, 24)}`,
   );
-  // OVERVIEW.md is present-tense documentation: it must mention the current release line and
-  // keep the version statement aligned with package.json (never pin a stale literal here).
-  assert.ok(overview.includes(`v${version}`), `OVERVIEW.md must mention current version v${version}`);
-  assert.ok(overview.includes(`版本保持 \`${version}\``), `OVERVIEW.md must state 版本保持 \`${version}\``);
+  // r3 S-01: scripts/release.mjs mechanically bumps exactly these three version files and promotes
+  // the strict Unreleased heading in the history file; it intentionally never rewrites OVERVIEW.md.
+  // Do NOT pin OVERVIEW.md's present-tense prose to package.json.version here, or a mechanical
+  // release bump (for example 0.9.1 -> 0.10.0) would fail before the release commit is created.
+  // check-docs.mjs remains the authority for present-tense SDK pins and version-history coverage.
 });

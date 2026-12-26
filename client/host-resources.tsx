@@ -10,11 +10,13 @@ import { useHostResources } from "./use-host-resources.ts";
 /**
  * R144 scheme A — multi-host CPU / memory monitor UI (React Native cross-platform).
  *
- * r2 layout/state fixes:
- *  - PC sidebar widths 240–360px measure their own card width via onLayout and switch to a compact
- *    two-line host row (name + status line, then wrapping CPU/memory metric groups) and a two-line
- *    collapsed summary so no host name or peak metric is ever clipped. Mobile 390px keeps its
- *    verified single-line compact rows.
+ * r2 state fixes + r3 layout fixes:
+ *  - PC sidebar widths 240–320px measure their own card width via onLayout and stay STRICTLY
+ *    single-line: compact header wording (full Chinese semantics in accessibilityLabel/tooltip),
+ *    compact host rows <=30px (micro C/M labels at 240–280px, compact used values at 320px) and a
+ *    strictly single-row collapsed bar <=44px with micro/wide compact peak wording. Full Chinese
+ *    peak/metrics always remain in accessibilityLabel/tooltip and the detail popover. Mobile 390px
+ *    keeps its verified single-line full rows and bottom sheet.
  *  - CPU metrics are nullable: when cpuReady is false (or a value is null), rows/accessibility
  *    labels/details say 采样中… and never fabricate 0% / 0.0核; collapsed peaks are independent so
  *    a valid memory peak still shows while CPU is sampling.
@@ -139,17 +141,32 @@ function peakSummaryText(peakCpuPercent: number | null, peakMemPercent: number |
   return "等待首次采样";
 }
 
+/**
+ * r3 Y-01: visible compact peak for the strict single-line PC collapsed bar. The full Chinese
+ * wording always stays in peakSummaryText() for accessibilityLabel/tooltip and the detail view.
+ */
+function peakSummaryCompact(peakCpuPercent: number | null, peakMemPercent: number | null, micro: boolean): string {
+  if (peakCpuPercent !== null && peakMemPercent !== null) {
+    return micro ? `C ${peakCpuPercent}% M ${peakMemPercent}%` : `峰值 ${peakCpuPercent}%/${peakMemPercent}%`;
+  }
+  if (peakCpuPercent !== null) return micro ? `C ${peakCpuPercent}%` : `峰值 CPU ${peakCpuPercent}%`;
+  if (peakMemPercent !== null) return micro ? `M ${peakMemPercent}%` : `内存峰值 ${peakMemPercent}%`;
+  return micro ? "—" : "等待首次采样";
+}
+
 function HostRow({
   view,
   theme,
   fonts,
-  narrow,
+  pcCompact,
+  pcUltra,
   onPress,
 }: {
   view: HostResourcesView;
   theme: PluginTheme;
   fonts: FontScale;
-  narrow: boolean;
+  pcCompact: boolean;
+  pcUltra: boolean;
   onPress: () => void;
 }) {
   const ready = view.status === "ready" && Boolean(view.snapshot);
@@ -167,56 +184,65 @@ function HostRow({
     ? severityColor(theme, cpuReady && cpuPercent !== null ? Math.max(cpuPercent, memPercent) : memPercent)
     : theme.colors.foregroundMuted;
 
-  if (narrow) {
+  // r3 Y-01: strict single-line PC rows at every measured width (240–320px sidebar).
+  // Micro widths show compact C/M percentages only; 320px adds compact used/total values. The full
+  // Chinese metrics remain in accessibilityLabel and the detail popover.
+  if (pcCompact) {
+    const metricFont = Math.max(10, fonts.sm - 1);
+    const barWidth = pcUltra ? 12 : 14;
+    const showUsed = !pcUltra;
     return (
       <Pressable
         testID={`host-resources-row-${view.serverId}`}
         accessibilityRole="button"
         accessibilityLabel={label}
         onPress={onPress}
-        style={{ paddingVertical: 2, minHeight: 22 }}
+        style={{ flexDirection: "row", alignItems: "center", minHeight: 22, paddingVertical: 1 }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", width: "100%" }}>
-          <View style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, marginRight: 4, backgroundColor: dotColor }} />
-          <Text
-            testID={`host-resources-row-name-${view.serverId}`}
-            style={{
-              flexGrow: 1,
-              flexShrink: 1,
-              minWidth: 0,
-              fontSize: fonts.sm,
-              fontWeight: "500",
-              color: ready ? theme.colors.foreground : theme.colors.foregroundMuted,
-            }}
-          >
-            {view.label}
-          </Text>
-          {snapshot ? null : (
-            <Text style={[{ fontSize: fonts.sm, color: stateInfo.color, flexShrink: 0, marginLeft: 4 }, NUMERIC]}>{stateInfo.label}</Text>
-          )}
-        </View>
+        <View style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, marginRight: 3, backgroundColor: dotColor }} />
+        <Text
+          testID={`host-resources-row-name-${view.serverId}`}
+          numberOfLines={1}
+          style={{
+            flexGrow: 1,
+            flexShrink: 1,
+            minWidth: 0,
+            marginRight: 3,
+            fontSize: metricFont,
+            fontWeight: "500",
+            color: ready ? theme.colors.foreground : theme.colors.foregroundMuted,
+          }}
+        >
+          {view.label}
+        </Text>
         {snapshot ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginLeft: 10, marginTop: 2 }}>
+          <>
             {cpuReady && cpuPercent !== null ? (
-              <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0, marginRight: 8, marginBottom: 1 }}>
-                <View style={{ width: 20, height: 4, borderRadius: 2, overflow: "hidden", backgroundColor: theme.colors.border, marginRight: 3, flexShrink: 0 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0, marginRight: 5 }}>
+                <View style={{ width: barWidth, height: 4, borderRadius: 2, overflow: "hidden", backgroundColor: theme.colors.border, marginRight: 2, flexShrink: 0 }}>
                   <View testID="host-resources-row-cpu-fill" style={{ height: 4, width: `${cpuPercent}%`, borderRadius: 2, backgroundColor: severityColor(theme, cpuPercent) }} />
                 </View>
-                <Text style={[{ flexShrink: 0, fontSize: fonts.sm, color: theme.colors.foreground, marginRight: 3 }, NUMERIC]}>{`${cpuPercent}%`}</Text>
-                <Text style={[{ flexShrink: 0, fontSize: fonts.sm, color: theme.colors.foregroundMuted }, NUMERIC]}>{rowCpuUsed(snapshot)}</Text>
+                <Text style={[{ flexShrink: 0, fontSize: metricFont, color: theme.colors.foreground }, NUMERIC]}>{`C${cpuPercent}%`}</Text>
+                {showUsed ? (
+                  <Text style={[{ flexShrink: 0, fontSize: metricFont, color: theme.colors.foregroundMuted, marginLeft: 2 }, NUMERIC]}>{rowCpuUsed(snapshot)}</Text>
+                ) : null}
               </View>
             ) : (
-              <Text style={{ flexShrink: 0, fontSize: fonts.sm, color: theme.colors.foregroundMuted, marginRight: 8, marginBottom: 1 }}>{`CPU ${GPU_SAMPLING_TEXT}`}</Text>
+              <Text style={{ flexShrink: 0, fontSize: metricFont, color: theme.colors.foregroundMuted, marginRight: 5 }}>{`C ${GPU_SAMPLING_TEXT}`}</Text>
             )}
-            <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0, marginBottom: 1 }}>
-              <View style={{ width: 20, height: 4, borderRadius: 2, overflow: "hidden", backgroundColor: theme.colors.border, marginRight: 3, flexShrink: 0 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
+              <View style={{ width: barWidth, height: 4, borderRadius: 2, overflow: "hidden", backgroundColor: theme.colors.border, marginRight: 2, flexShrink: 0 }}>
                 <View testID="host-resources-row-mem-fill" style={{ height: 4, width: `${memPercent}%`, borderRadius: 2, backgroundColor: severityColor(theme, memPercent) }} />
               </View>
-              <Text style={[{ flexShrink: 0, fontSize: fonts.sm, color: theme.colors.foreground, marginRight: 3 }, NUMERIC]}>{`${memPercent}%`}</Text>
-              <Text style={[{ flexShrink: 0, fontSize: fonts.sm, color: theme.colors.foregroundMuted }, NUMERIC]}>{rowMemUsed(snapshot)}</Text>
+              <Text style={[{ flexShrink: 0, fontSize: metricFont, color: theme.colors.foreground }, NUMERIC]}>{`M${memPercent}%`}</Text>
+              {showUsed ? (
+                <Text style={[{ flexShrink: 0, fontSize: metricFont, color: theme.colors.foregroundMuted, marginLeft: 2 }, NUMERIC]}>{rowMemUsed(snapshot)}</Text>
+              ) : null}
             </View>
-          </View>
-        ) : null}
+          </>
+        ) : (
+          <Text numberOfLines={1} style={[{ flexShrink: 0, fontSize: metricFont, color: stateInfo.color }, NUMERIC]}>{stateInfo.label}</Text>
+        )}
       </Pressable>
     );
   }
@@ -287,15 +313,23 @@ export function HostResourcesSidebarItem({ theme, layout, openPopover }: PluginS
       setMeasuredWidth((previous) => (previous !== null && Math.abs(previous - width) < 0.5 ? previous : width));
     }
   }, []);
-  // Before the first layout callback, desktop uses the narrow-safe two-line layout and mobile keeps
-  // the verified single-line layout; once measured, any PC card below 340px uses the adaptive form.
-  const narrow = measuredWidth !== null ? measuredWidth < NARROW_CARD_WIDTH : !compact;
+  // r3: before the first layout callback, desktop assumes the default 320px card (outer 304px) and
+  // mobile assumes its verified 390px form; once measured, every PC card below 340px uses the
+  // strict single-line compact layout (micro <=264px measured: sidebar 240/260/280; 320px measured 304).
+  const effectiveWidth = measuredWidth !== null ? measuredWidth : compact ? 374 : 304;
+  const pcCompact = effectiveWidth < NARROW_CARD_WIDTH;
+  const pcUltra = pcCompact && effectiveWidth <= 264;
   const openDetail = () => { openPopover(HostResourcesDetailPopover); };
   const badgeText = `${resources.onlineCount} 在线`;
   const peakText = peakSummaryText(resources.peakCpuPercent, resources.peakMemPercent);
+  const peakDisplay = pcCompact ? peakSummaryCompact(resources.peakCpuPercent, resources.peakMemPercent, pcUltra) : peakText;
+  const compactFont = Math.max(10, fonts.sm - 1);
+  const headerFullLabel = `多机资源，${resources.onlineCount} 台在线，每${resources.intervalSec}秒自动刷新，查看跨主机实时资源详情`;
 
   if (resources.collapsed) {
-    if (narrow) {
+    if (pcCompact) {
+      // Strict single visual row at every PC width 240–320px: short title, compact online badge,
+      // compact peak text (full Chinese peak lives in accessibilityLabel), interval and chevron.
       return (
         <Pressable
           testID="host-resources-collapsed"
@@ -305,28 +339,27 @@ export function HostResourcesSidebarItem({ theme, layout, openPopover }: PluginS
           onPress={() => { resources.setCollapsed(false); }}
           onLayout={onLayout as any}
           style={{
-            alignItems: "stretch",
+            flexDirection: "row",
+            alignItems: "center",
             minHeight: 36,
-            paddingHorizontal: 10,
-            paddingVertical: 7,
+            paddingHorizontal: 7,
+            paddingVertical: 6,
             borderRadius: 10,
             borderWidth: 1,
             borderColor: theme.colors.border,
             backgroundColor: theme.colors.surface2,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", width: "100%" }}>
-            <Text numberOfLines={1} style={{ flexShrink: 0, fontSize: fonts.base, fontWeight: "600", color: theme.colors.foreground, marginRight: 6 }}>多机资源</Text>
-            <View style={{ borderRadius: 999, paddingHorizontal: 6, paddingVertical: 1, backgroundColor: theme.colors.surface1, flexShrink: 0 }}>
-              <Text style={[{ fontSize: fonts.sm, fontWeight: "600", color: theme.colors.accent }, NUMERIC]}>{badgeText}</Text>
-            </View>
-            <View style={{ flexGrow: 1, minWidth: 4 }} />
-            <Text numberOfLines={1} style={[{ flexShrink: 0, fontSize: fonts.sm, color: theme.colors.foregroundMuted, marginRight: 5 }, NUMERIC]}>{`${resources.intervalSec}s`}</Text>
-            <Text style={{ flexShrink: 0, fontSize: fonts.sm, color: theme.colors.foregroundMuted }}>▾</Text>
+          <Text testID="host-resources-collapsed-title" numberOfLines={1} style={[{ flexShrink: 0, fontSize: compactFont, fontWeight: "600", color: theme.colors.foreground, marginRight: 3 }, NUMERIC]}>主机资源</Text>
+          <View style={{ borderRadius: 999, paddingHorizontal: 3, paddingVertical: 1, backgroundColor: theme.colors.surface1, marginRight: 3, flexShrink: 0 }}>
+            <Text numberOfLines={1} style={[{ fontSize: compactFont, fontWeight: "600", color: theme.colors.accent }, NUMERIC]}>{badgeText}</Text>
           </View>
-          <Text testID="host-resources-collapsed-peak" style={[{ marginTop: 3, fontSize: fonts.sm, color: theme.colors.foregroundMuted, flexShrink: 0 }, NUMERIC]}>
-            {peakText}
+          <Text testID="host-resources-collapsed-peak" numberOfLines={1} style={[{ flexShrink: 0, fontSize: compactFont, color: theme.colors.foregroundMuted, marginRight: 3 }, NUMERIC]}>
+            {peakDisplay}
           </Text>
+          <View style={{ flexGrow: 1, minWidth: 2 }} />
+          <Text numberOfLines={1} style={[{ flexShrink: 0, fontSize: compactFont, color: theme.colors.foregroundMuted, marginRight: 3 }, NUMERIC]}>{`${resources.intervalSec}s`}</Text>
+          <Text numberOfLines={1} style={{ flexShrink: 0, fontSize: compactFont, color: theme.colors.foregroundMuted }}>▾</Text>
         </Pressable>
       );
     }
@@ -350,7 +383,7 @@ export function HostResourcesSidebarItem({ theme, layout, openPopover }: PluginS
           backgroundColor: theme.colors.surface2,
         }}
       >
-        <Text numberOfLines={1} style={{ flexShrink: 0, fontSize: fonts.base, fontWeight: "600", color: theme.colors.foreground, marginRight: 6 }}>多机资源</Text>
+        <Text testID="host-resources-collapsed-title" numberOfLines={1} style={{ flexShrink: 0, fontSize: fonts.base, fontWeight: "600", color: theme.colors.foreground, marginRight: 6 }}>多机资源</Text>
         <View style={{ borderRadius: 999, paddingHorizontal: 6, paddingVertical: 1, backgroundColor: theme.colors.surface1, marginRight: 6, flexShrink: 0 }}>
           <Text style={[{ fontSize: fonts.sm, fontWeight: "600", color: theme.colors.accent }, NUMERIC]}>{badgeText}</Text>
         </View>
@@ -372,24 +405,29 @@ export function HostResourcesSidebarItem({ theme, layout, openPopover }: PluginS
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface2,
-        paddingHorizontal: narrow ? 8 : compact ? 8 : 9,
+        paddingHorizontal: pcCompact ? 7 : compact ? 8 : 9,
         paddingVertical: 7,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", marginBottom: narrow ? 4 : 5 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", marginBottom: pcCompact ? 4 : 5 }}>
         <Pressable
           testID="host-resources-title"
           accessibilityRole="button"
-          accessibilityLabel="查看跨主机实时资源详情"
+          accessibilityLabel={pcCompact ? headerFullLabel : "查看跨主机实时资源详情"}
           onPress={openDetail}
           style={{ flexDirection: "row", alignItems: "center", flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: 32 }}
         >
-          <Text numberOfLines={1} style={{ flexShrink: 0, fontSize: fonts.base, fontWeight: "600", color: theme.colors.foreground, marginRight: 6 }}>多机资源</Text>
-          <View style={{ borderRadius: 999, paddingHorizontal: 6, paddingVertical: 1, backgroundColor: theme.colors.surface1, marginRight: 6, flexShrink: 0 }}>
-            <Text style={[{ fontSize: fonts.sm, fontWeight: "600", color: theme.colors.accent }, NUMERIC]}>{badgeText}</Text>
+          <Text testID="host-resources-header-title" numberOfLines={1} style={[{ flexShrink: 0, fontSize: pcCompact ? compactFont : fonts.base, fontWeight: "600", color: theme.colors.foreground, marginRight: pcCompact ? 3 : 6 }, NUMERIC]}>{pcCompact ? "主机资源" : "多机资源"}</Text>
+          <View style={{ borderRadius: 999, paddingHorizontal: pcCompact ? 3 : 6, paddingVertical: 1, backgroundColor: theme.colors.surface1, marginRight: pcCompact ? 3 : 6, flexShrink: 0 }}>
+            <Text testID="host-resources-header-badge" numberOfLines={1} style={[{ fontSize: pcCompact ? compactFont : fonts.sm, fontWeight: "600", color: theme.colors.accent }, NUMERIC]}>{badgeText}</Text>
           </View>
-          <Text numberOfLines={1} style={[{ flexShrink: 1, minWidth: 0, fontSize: fonts.sm, color: theme.colors.foregroundMuted }, NUMERIC]}>
-            {`每${resources.intervalSec}s刷新`}
+          <Text
+            testID="host-resources-header-refresh"
+            accessibilityLabel={`每${resources.intervalSec}秒自动刷新`}
+            numberOfLines={1}
+            style={[{ flexShrink: 0, fontSize: pcCompact ? compactFont : fonts.sm, color: theme.colors.foregroundMuted }, NUMERIC]}
+          >
+            {pcCompact ? (pcUltra ? `${resources.intervalSec}s` : `每${resources.intervalSec}s`) : `每${resources.intervalSec}s刷新`}
           </Text>
         </Pressable>
         <Pressable
@@ -397,9 +435,9 @@ export function HostResourcesSidebarItem({ theme, layout, openPopover }: PluginS
           accessibilityRole="button"
           accessibilityLabel="详情"
           onPress={openDetail}
-          style={{ minWidth: 34, minHeight: 32, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+          style={{ minWidth: pcCompact ? 30 : 34, minHeight: 32, paddingHorizontal: pcCompact ? 2 : 4, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
         >
-          <Text style={{ fontSize: fonts.sm, fontWeight: "600", color: theme.colors.accent }}>详情</Text>
+          <Text numberOfLines={1} style={{ fontSize: pcCompact ? compactFont : fonts.sm, fontWeight: "600", color: theme.colors.accent }}>详情</Text>
         </Pressable>
         <Pressable
           testID="host-resources-collapse"
@@ -407,13 +445,13 @@ export function HostResourcesSidebarItem({ theme, layout, openPopover }: PluginS
           accessibilityLabel="收起多机资源"
           accessibilityState={{ expanded: true }}
           onPress={() => { resources.setCollapsed(true); }}
-          style={{ minWidth: 30, minHeight: 32, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+          style={{ minWidth: pcCompact ? 26 : 30, minHeight: 32, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
         >
-          <Text style={{ fontSize: fonts.base, color: theme.colors.foregroundMuted }}>▴</Text>
+          <Text numberOfLines={1} style={{ fontSize: pcCompact ? compactFont : fonts.base, color: theme.colors.foregroundMuted }}>▴</Text>
         </Pressable>
       </View>
       {resources.hosts.map((view) => (
-        <HostRow key={view.serverId} view={view} theme={theme} fonts={fonts} narrow={narrow} onPress={openDetail} />
+        <HostRow key={view.serverId} view={view} theme={theme} fonts={fonts} pcCompact={pcCompact} pcUltra={pcUltra} onPress={openDetail} />
       ))}
     </View>
   );

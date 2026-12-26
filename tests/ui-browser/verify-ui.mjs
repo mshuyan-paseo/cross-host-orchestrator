@@ -530,9 +530,16 @@ test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand
   assert.ok(shell.overflowX <= 1, `desktop has no horizontal overflow: ${shell.overflowX}`);
 
   const expandedText = await card.textContent();
-  for (const needle of ['多机资源', '3 在线', '每10s刷新', '详情', '▴', '公司-笔记本', '公司-pc', '家里-pc', '公司-pc-cage', '32%', '2.6/8核', '53%', '17.0/32G', '离线']) {
+  for (const needle of ['主机资源', '3 在线', '每10s', '详情', '▴', '公司-笔记本', '公司-pc', '家里-pc', '公司-pc-cage', '32%', '2.6/8核', '53%', '17.0/32G', '离线']) {
     assert.ok(expandedText.includes(needle), `desktop expanded overview must show ${needle}`);
   }
+  // r3 X-01: the compact visible header keeps the full Chinese wording in accessibility labels.
+  const headerA11y = await fx(() => ({
+    title: document.querySelector('[data-testid="host-resources-title"]')?.getAttribute('aria-label'),
+    refresh: document.querySelector('[data-testid="host-resources-header-refresh"]')?.getAttribute('aria-label'),
+  }));
+  assert.ok(headerA11y.title.includes('多机资源，3 台在线，每10秒自动刷新'), `desktop title tooltip/a11y keeps full semantics: ${headerA11y.title}`);
+  assert.equal(headerA11y.refresh, '每10秒自动刷新');
   const rowIds = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
   const allRows = await fx((ids) => ids.map((id) => {
     const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
@@ -544,8 +551,8 @@ test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand
   assert.equal(allRows.filter(Boolean).length, 4, 'all four hosts render one compact row each');
   for (const row of allRows) {
     assert.ok(row.left >= row.cardLeft - 1 && row.right <= row.cardRight + 1, `row ${row.id} stays inside card width`);
-    // r2 M-01: PC sidebar rows adapt to a compact two-line layout below 340px card width (name line + metrics line).
-    assert.ok(row.height > 0 && row.height <= 44, `row ${row.id} stays compact in its adaptive PC two-line form (${row.height}px)`);
+    // r3 Y-01: strict single-line restored — the default 320px PC row must stay <= 30px.
+    assert.ok(row.height > 0 && row.height <= 30, `row ${row.id} must stay strict single-line <= 30px (${row.height}px)`);
   }
   assert.equal(await fx(() => document.querySelector('[data-testid="host-resources-row-srv-cage"]')?.textContent.includes('离线')), true);
   // r2 M-04 threshold colors: semantic green <65%, yellow/amber 65–84%, red >=85% (from theme.colors).
@@ -563,21 +570,32 @@ test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand
   await collapsed.waitFor({ state: 'visible' });
   assert.equal(await page.getByTestId('host-resources-card').count(), 0);
   const collapsedText = await collapsed.textContent();
-  for (const needle of ['多机资源', '3 在线', '峰值 CPU 72% · 内存 88%', '10s', '▾']) {
+  for (const needle of ['主机资源', '3 在线', '峰值 72%/88%', '10s', '▾']) {
     assert.ok(collapsedText.includes(needle), `collapsed line must show ${needle}`);
   }
   const collapsedMetrics = await fx(() => {
     const el = document.querySelector('[data-testid="host-resources-collapsed"]');
     const r = el.getBoundingClientRect();
-    return { height: r.height, width: r.width, right: r.right, overflowX: document.documentElement.scrollWidth - window.innerWidth };
+    const peak = el.querySelector('[data-testid="host-resources-collapsed-peak"]');
+    const title = el.querySelector('[data-testid="host-resources-collapsed-title"]') || [...el.querySelectorAll('span')].find((span) => /多机资源|主机资源/.test(span.textContent || ''));
+    const tr = title.getBoundingClientRect();
+    const pr = peak.getBoundingClientRect();
+    return {
+      height: r.height, width: r.width, right: r.right, overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      titleText: title.textContent, peakText: peak.textContent, ariaLabel: el.getAttribute('aria-label'),
+      titleRect: { top: tr.top, bottom: tr.bottom }, peakRect: { top: pr.top, bottom: pr.bottom },
+      sameVisualRow: tr.top < pr.bottom && pr.top < tr.bottom && Math.abs((tr.top + tr.bottom) / 2 - (pr.top + pr.bottom) / 2) <= 2.5,
+    };
   });
-  assert.ok(collapsedMetrics.height > 0 && collapsedMetrics.height <= 64, `collapsed state is a bounded compact summary: ${collapsedMetrics.height}`);
+  assert.ok(collapsedMetrics.height > 0 && collapsedMetrics.height <= 44, `collapsed state must stay strict single-line <= 44px: ${collapsedMetrics.height}`);
+  assert.equal(collapsedMetrics.sameVisualRow, true, `collapsed title (${JSON.stringify(collapsedMetrics.titleRect)}) and summary (${JSON.stringify(collapsedMetrics.peakRect)}) must share one visual row`);
+  assert.ok(String(collapsedMetrics.ariaLabel).includes('多机资源，3 在线，峰值 CPU 72% · 内存 88%，每10秒刷新，点击展开'), `collapsed tooltip/a11y keeps full Chinese wording: ${collapsedMetrics.ariaLabel}`);
   assert.ok(collapsedMetrics.height < expandedHeight);
   assert.ok(collapsedMetrics.overflowX <= 1);
   // Click one-line bar expands again.
   await collapsed.click();
   await page.getByTestId('host-resources-card').waitFor({ state: 'visible' });
-  assert.ok((await page.getByTestId('host-resources-card').textContent()).includes('每10s刷新'));
+  assert.ok((await page.getByTestId('host-resources-card').textContent()).includes('每10s'));
 
   // Click "详情" opens the desktop popover detail overlay.
   await page.getByTestId('host-resources-detail').click();
@@ -616,7 +634,8 @@ test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand
   // Switch refresh interval to 5s: shared state updates subtitle and the sidebar summary behind it.
   await page.getByTestId('host-resources-interval-5').click();
   await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-popover"]')?.textContent.includes('每 5s 自动刷新'));
-  assert.ok((await page.getByTestId('host-resources-detail').locator('..').locator('..').textContent()).includes('每5s刷新') || (await page.getByTestId('host-resources-card').textContent()).includes('每5s刷新'));
+  // PC 320px compact header shows 每5s (normal 300+ width) while mobile keeps the full 每5s刷新 wording.
+  assert.ok((await page.getByTestId('host-resources-card').textContent()).includes('每5s'));
   const stored = await fx(() => { try { return window.localStorage.getItem('paseo.cross-host-orchestrator.host-resources.v1'); } catch { return null; } });
   assert.ok(stored && stored.includes('"intervalSec":5'), `refresh interval preference is stored locally: ${stored}`);
 
@@ -935,6 +954,7 @@ test('R144-r2 M-01/M-04: real Edge geometry at PC sidebar 240/260/280/320px — 
         peakScrollOverflow: peak.scrollWidth - peak.clientWidth,
         peakWidth: peakRect.width, peakHeight: peakRect.height,
         peakLeft: peakRect.left, peakRight: peakRect.right,
+        ariaLabel: bar.getAttribute('aria-label'),
         peakWhiteSpace: getComputedStyle(peak).whiteSpace,
         peakTextOverflow: getComputedStyle(peak).textOverflow,
         spans,
@@ -944,7 +964,10 @@ test('R144-r2 M-01/M-04: real Edge geometry at PC sidebar 240/260/280/320px — 
     assert.ok(collapsedGeometry.docOverflow <= 0, `width ${sidebarWidth}: collapsed page overflow ${collapsedGeometry.docOverflow}`);
     assert.ok(collapsedGeometry.barScrollOverflow <= 0, `width ${sidebarWidth}: collapsed bar overflow ${collapsedGeometry.barScrollOverflow}px`);
     assert.ok(collapsedGeometry.barWidth <= sidebarWidth, `width ${sidebarWidth}: collapsed bar fits sidebar`);
-    assert.ok(collapsedGeometry.peakText.includes('峰值 CPU 100% · 内存 100%'), `width ${sidebarWidth}: peak summary text intact: ${collapsedGeometry.peakText}`);
+    assert.ok(collapsedGeometry.barHeight > 0 && collapsedGeometry.barHeight <= 44, `width ${sidebarWidth}: collapsed bar must stay strict single-line <=44px (${collapsedGeometry.barHeight}px)`);
+    const expectedVisiblePeak = sidebarWidth <= 280 ? 'C 100% M 100%' : '峰值 100%/100%';
+    assert.equal(collapsedGeometry.peakText, expectedVisiblePeak, `width ${sidebarWidth}: compact single-line peak summary is intact: ${collapsedGeometry.peakText}`);
+    assert.ok(String(collapsedGeometry.ariaLabel).includes('峰值 CPU 100% · 内存 100%') && String(collapsedGeometry.ariaLabel).includes('每10秒刷新'), `width ${sidebarWidth}: full Chinese peak/refresh wording preserved in accessibilityLabel/tooltip: ${collapsedGeometry.ariaLabel}`);
     assert.ok(collapsedGeometry.peakScrollOverflow <= 0, `width ${sidebarWidth}: collapsed peak summary clipped by ${collapsedGeometry.peakScrollOverflow}px (scrollWidth > clientWidth)`);
     assert.ok(collapsedGeometry.peakWidth > 0 && collapsedGeometry.peakHeight > 0, `width ${sidebarWidth}: peak summary visible box`);
     assert.ok(collapsedGeometry.peakLeft >= collapsedGeometry.barLeft - 1 && collapsedGeometry.peakRight <= collapsedGeometry.barRight + 1, `width ${sidebarWidth}: peak summary stays inside collapsed bar`);
@@ -1001,4 +1024,183 @@ test('R144-r2 M-03 real browser: cpuReady:false shows 采样中… / memory-only
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
   await fx(() => window.fixture.r144Unmount());
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * R144 r3 X-01 + Y-01: scan EVERY visible text node inside the real card / collapsed bar (header,
+ * rows, hints) at PC 240/260/280/320px and mobile 390px, and enforce strict single-line geometry.
+ * ---------------------------------------------------------------------------------------------- */
+const collectR3TextGeometry = (selector, scope) => fx(({ selector, scope }) => {
+  const container = document.querySelector(selector);
+  if (!container) return { missing: true, scope, selector, nodes: [] };
+  const cr = container.getBoundingClientRect();
+  const nodes = [];
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let raw;
+  while ((raw = walker.nextNode())) {
+    const text = String(raw.nodeValue ?? '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const el = raw.parentElement;
+    if (!el) continue;
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+    const fontSize = Number.parseFloat(cs.fontSize) || 12;
+    const parsedLineHeight = Number.parseFloat(cs.lineHeight);
+    const lineHeight = Number.isFinite(parsedLineHeight) ? parsedLineHeight : fontSize * 1.3;
+    nodes.push({
+      text,
+      testid: el.getAttribute('data-testid'),
+      scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+      scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
+      rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+      fontSize, lineHeight,
+      display: cs.display, webkitLineClamp: cs.webkitLineClamp,
+    });
+  }
+  return {
+    scope, selector,
+    container: {
+      left: cr.left, right: cr.right, top: cr.top, bottom: cr.bottom, width: cr.width, height: cr.height,
+      scrollWidth: container.scrollWidth, clientWidth: container.clientWidth,
+      scrollOverflow: container.scrollWidth - container.clientWidth,
+    },
+    nodes,
+  };
+}, { selector, scope });
+
+function r3TextViolations(geometry) {
+  const violations = [];
+  if (geometry.missing) return [`${geometry.scope}: missing container ${geometry.selector}`];
+  if (!(geometry.container.scrollOverflow <= 0)) {
+    violations.push(`${geometry.scope}: container horizontal overflow ${geometry.container.scrollOverflow}px (${geometry.container.scrollWidth} > ${geometry.container.clientWidth})`);
+  }
+  if (geometry.nodes.length === 0) violations.push(`${geometry.scope}: no visible text nodes collected`);
+  for (const node of geometry.nodes) {
+    if (node.scrollWidth > node.clientWidth) {
+      violations.push(`${geometry.scope}: text "${node.text}" clipped horizontally (scrollWidth ${node.scrollWidth} > clientWidth ${node.clientWidth})`);
+    }
+    if (node.scrollHeight > node.lineHeight * 1.4 + 0.5) {
+      violations.push(`${geometry.scope}: text "${node.text}" wrapped/clamped vertically (scrollHeight ${node.scrollHeight} > lineHeight*1.4 ${(node.lineHeight * 1.4).toFixed(1)}, lineHeight ${node.lineHeight.toFixed(1)}, clamp ${node.webkitLineClamp || 'none'})`);
+    }
+    if (node.rect.left < geometry.container.left - 1 || node.rect.right > geometry.container.right + 1) {
+      violations.push(`${geometry.scope}: text "${node.text}" escapes container horizontally (${node.rect.left.toFixed(1)}..${node.rect.right.toFixed(1)} outside ${geometry.container.left.toFixed(1)}..${geometry.container.right.toFixed(1)})`);
+    }
+    if (node.rect.top < geometry.container.top - 1 || node.rect.bottom > geometry.container.bottom + 1) {
+      violations.push(`${geometry.scope}: text "${node.text}" escapes container vertically (${node.rect.top.toFixed(1)}..${node.rect.bottom.toFixed(1)} outside ${geometry.container.top.toFixed(1)}..${geometry.container.bottom.toFixed(1)})`);
+    }
+  }
+  return violations;
+}
+
+test('R144-r3 X-01/Y-01: real Edge full visible-text scan + strict single-line heights and same visual row at PC 240/260/280/320px and mobile 390px', async () => {
+  const violations = [];
+  const cases = [
+    ...[240, 260, 280, 320].map((width) => ({
+      name: `PC ${width}px`, width, mobile: false, compact: false,
+      hosts: R144_R2_STRESS_HOSTS, snapshots: R144_R2_STRESS_SNAPSHOTS,
+      expectedFullPeak: '峰值 CPU 100% · 内存 100%', rowIds: ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'],
+    })),
+    {
+      name: 'mobile 390px', width: 390, mobile: true, compact: true,
+      hosts: R144_HOSTS_MOBILE, snapshots: R144_SNAPSHOTS,
+      expectedFullPeak: '峰值 CPU 72% · 内存 88%', rowIds: ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'],
+    },
+  ];
+  for (const item of cases) {
+    await page.setViewportSize(item.mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 });
+    await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+      mobile: item.mobile, compact: item.compact, themeName: 'light', hosts: item.hosts, snapshots: item.snapshots,
+      ...(item.mobile ? {} : { sidebarWidth: item.width }),
+    });
+    const card = page.getByTestId('host-resources-card');
+    await card.waitFor({ state: 'visible' });
+
+    const expandedGeometry = await collectR3TextGeometry('[data-testid="host-resources-card"]', `${item.name} expanded card`);
+    violations.push(...r3TextViolations(expandedGeometry));
+    const expanded = await fx(({ rowIds }) => {
+      const cardEl = document.querySelector('[data-testid="host-resources-card"]');
+      const cr = cardEl.getBoundingClientRect();
+      const header = [...cardEl.querySelectorAll('[data-testid="host-resources-title"] span, [data-testid="host-resources-detail"] span, [data-testid="host-resources-collapse"] span')].map((el) => {
+        const r = el.getBoundingClientRect();
+        return { text: el.textContent, testid: el.getAttribute('data-testid'), width: r.width, height: r.height };
+      });
+      return {
+        card: { top: cr.top, bottom: cr.bottom, width: cr.width, height: cr.height },
+        header,
+        rows: rowIds.map((id) => {
+          const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
+          if (!row) return { id, missing: true };
+          const rr = row.getBoundingClientRect();
+          const spans = [...row.querySelectorAll('span')].map((span) => {
+            const sr = span.getBoundingClientRect();
+            return { text: span.textContent, left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom, height: sr.height };
+          });
+          return {
+            id, missing: false, left: rr.left, right: rr.right, top: rr.top, bottom: rr.bottom, width: rr.width, height: rr.height,
+            text: row.textContent, aria: row.getAttribute('aria-label'), spans,
+          };
+        }),
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    }, { rowIds: item.rowIds });
+    if (!(expanded.card.width > 0 && expanded.card.height > 0)) violations.push(`${item.name}: expanded card has invalid box ${JSON.stringify(expanded.card)}`);
+    if (expanded.docOverflow > 0) violations.push(`${item.name}: expanded page horizontal overflow ${expanded.docOverflow}px`);
+    if (expanded.header.length < 3) violations.push(`${item.name}: header text nodes missing (${expanded.header.length})`);
+    for (const row of expanded.rows) {
+      if (row.missing) { violations.push(`${item.name}: row ${row.id} missing`); continue; }
+      if (!(row.height > 0 && row.height <= 30)) violations.push(`${item.name}: expanded row ${row.id} height ${row.height}px violates strict single-line <=30px`);
+      if (row.left < expanded.card.left - 1 || row.right > expanded.card.right + 1) violations.push(`${item.name}: row ${row.id} escapes card horizontally`);
+      for (const span of row.spans) {
+        if (span.left < row.left - 1 || span.right > row.right + 1) violations.push(`${item.name}: row ${row.id} span "${span.text}" escapes row horizontally`);
+        if (span.top < row.top - 1 || span.bottom > row.bottom + 1) violations.push(`${item.name}: row ${row.id} span "${span.text}" escapes row vertically (row ${row.top.toFixed(1)}..${row.bottom.toFixed(1)}, span ${span.top.toFixed(1)}..${span.bottom.toFixed(1)})`);
+      }
+    }
+
+    // Collapse: strict single visual row (title + peak summary same top/bottom band), height <= 44.
+    await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
+    const collapsedLocator = page.getByTestId('host-resources-collapsed');
+    await collapsedLocator.waitFor({ state: 'visible' });
+    const collapsedGeometry = await collectR3TextGeometry('[data-testid="host-resources-collapsed"]', `${item.name} collapsed bar`);
+    violations.push(...r3TextViolations(collapsedGeometry));
+    const collapsed = await fx(() => {
+      const bar = document.querySelector('[data-testid="host-resources-collapsed"]');
+      const br = bar.getBoundingClientRect();
+      const peak = bar.querySelector('[data-testid="host-resources-collapsed-peak"]');
+      const title = bar.querySelector('[data-testid="host-resources-collapsed-title"]') || [...bar.querySelectorAll('span')].find((span) => /多机资源|主机资源/.test(span.textContent || ''));
+      if (!peak || !title) return { missing: true, height: br.height };
+      const pr = peak.getBoundingClientRect();
+      const tr = title.getBoundingClientRect();
+      const titleMid = (tr.top + tr.bottom) / 2;
+      const peakMid = (pr.top + pr.bottom) / 2;
+      return {
+        missing: false, height: br.height, width: br.width, left: br.left, right: br.right,
+        aria: bar.getAttribute('aria-label'), peakText: peak.textContent, titleText: title.textContent,
+        titleRect: { top: tr.top, bottom: tr.bottom, left: tr.left, right: tr.right, height: tr.height },
+        peakRect: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right, height: pr.height },
+        centerDelta: Math.abs(titleMid - peakMid),
+        verticalOverlap: Math.min(tr.bottom, pr.bottom) - Math.max(tr.top, pr.top),
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    if (collapsed.missing) {
+      violations.push(`${item.name}: collapsed title/peak node missing`);
+    } else {
+      if (!(collapsed.height > 0 && collapsed.height <= 44)) violations.push(`${item.name}: collapsed bar height ${collapsed.height}px violates strict single-line <=44px`);
+      if (!(collapsed.verticalOverlap > 0 && collapsed.centerDelta <= 2.5)) {
+        violations.push(`${item.name}: collapsed title "${collapsed.titleText}" and peak "${collapsed.peakText}" vertical centers differ too much (overlap ${collapsed.verticalOverlap.toFixed(1)}, centerDelta ${collapsed.centerDelta.toFixed(1)}, title ${JSON.stringify(collapsed.titleRect)}, peak ${JSON.stringify(collapsed.peakRect)})`);
+      }
+      if (!String(collapsed.aria || '').includes(item.expectedFullPeak)) {
+        violations.push(`${item.name}: collapsed tooltip/accessibilityLabel lost full Chinese peak semantics (expected "${item.expectedFullPeak}", got "${collapsed.aria}")`);
+      }
+      if (!String(collapsed.aria || '').includes('每10秒刷新')) {
+        violations.push(`${item.name}: collapsed tooltip/accessibilityLabel lost full refresh semantics (got "${collapsed.aria}")`);
+      }
+      if (collapsed.docOverflow > 0) violations.push(`${item.name}: collapsed page horizontal overflow ${collapsed.docOverflow}px`);
+    }
+    await fx(() => window.fixture.r144Unmount());
+  }
+  assert.deepEqual(violations, [], `R144 r3 X-01/Y-01 real-browser violations:\n${violations.join('\n')}`);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
 });

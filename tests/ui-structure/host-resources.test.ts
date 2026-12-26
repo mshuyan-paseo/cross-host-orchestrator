@@ -125,11 +125,14 @@ test("R144 sidebar item: expanded multi-host overview shows all four hosts, thre
   const cards = nodesByTestID(renderer, "host-resources-card");
   assert.equal(cards.length, 2, "both host bundle instances render the shared monitor");
   const body = textOf(renderer.toJSON());
-  assert.match(body, /多机资源/);
+  // r3 PC compact visual labels; full Chinese semantics remain in accessibilityLabel/tooltip/detail.
+  assert.match(body, /主机资源/);
   assert.match(body, /3 在线/);
-  assert.match(body, /每10s刷新/);
+  assert.match(body, /每10s/);
   assert.match(body, /详情/);
   assert.match(body, /▴/);
+  assert.ok(String(nodesByTestID(renderer, "host-resources-title")[0].props.accessibilityLabel).includes("多机资源，3 台在线，每10秒自动刷新"));
+  assert.equal(nodesByTestID(renderer, "host-resources-header-refresh")[0].props.accessibilityLabel, "每10秒自动刷新");
   assert.equal(nodesByTestID(renderer, "host-resources-row-srv-a").length, 2);
   assert.equal(nodesByTestID(renderer, "host-resources-row-srv-d").length, 2);
   for (const needle of ["公司-笔记本", "公司-pc", "家里-pc", "公司-pc-cage", "32%", "2.6/8核", "53%", "17.0/32G", "离线"]) {
@@ -155,11 +158,13 @@ test("R144 sidebar item: expanded multi-host overview shows all four hosts, thre
   assert.equal(nodesByTestID(renderer, "host-resources-card").length, 0);
   assert.equal(nodesByTestID(renderer, "host-resources-collapsed").length, 2);
   const collapsed = textOf(renderer.toJSON());
-  assert.match(collapsed, /多机资源/);
+  assert.match(collapsed, /主机资源/);
   assert.match(collapsed, /3 在线/);
-  assert.match(collapsed, /峰值 CPU 72% · 内存 88%/);
+  assert.match(collapsed, /峰值 72%\/88%/);
   assert.match(collapsed, /10s/);
   assert.match(collapsed, /▾/);
+  // Full Chinese peak wording is never lost: it stays in the collapsed accessible name/tooltip.
+  assert.ok(String(nodesByTestID(renderer, "host-resources-collapsed")[0].props.accessibilityLabel).includes("多机资源，3 在线，峰值 CPU 72% · 内存 88%，每10秒刷新，点击展开"));
 
   // Clicking the one-line collapsed row expands it again.
   await act(async () => { nodesByTestID(renderer, "host-resources-collapsed")[0].props.onPress(); });

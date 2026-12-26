@@ -137,7 +137,8 @@ test("R144-r2 M-03 UI: cpuReady:false renders 采样中… / — everywhere (row
   // Mixed hosts: CPU peak comes from the CPU-ready host, memory peak from the sampling host.
   await act(async () => { nodesByTestID(renderer, "host-resources-collapse")[0].props.onPress(); });
   const collapsedText = textOf(renderer.toJSON());
-  assert.ok(collapsedText.includes("峰值 CPU 72% · 内存 88%"), `independent peaks must both appear: ${collapsedText}`);
+  assert.ok(collapsedText.includes("峰值 72%/88%"), `independent peaks must both appear in the compact single-line summary: ${collapsedText}`);
+  assert.ok(String(nodesByTestID(renderer, "host-resources-collapsed")[0].props.accessibilityLabel).includes("峰值 CPU 72% · 内存 88%"), "full Chinese peak wording stays in accessibilityLabel");
   await act(async () => { nodesByTestID(renderer, "host-resources-collapsed")[0].props.onPress(); });
 
   // Detail popover uses 采样中… for CPU and never shows 0% / 0.0 核.
