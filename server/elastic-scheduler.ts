@@ -786,19 +786,55 @@ function isActivePacingStatus(status: string): boolean {
 }
 
 /**
- * R178 Part 3 — strict 1-to-1 matching core: the earliest claimed reservation gets the first
- * eligible observed session id that is not already consumed by another reservation. One session
- * can therefore retire at most one reservation; the remaining reservations stay fully charged.
+ * R178 r4 REV178-01 — deterministic chronological candidate order for 1-to-1 reconciliation.
+ * `agents.list` commonly returns newest-updated first, so scanning the raw array let an earlier
+ * reservation steal the newest session and even leave a later reservation unretired. We reuse
+ * orderedObservedSessions for effective-clock clamping and then impose the pure chronological
+ * order (effective createdAt ascending, id ascending tie-break), ignoring observation-memory
+ * eventEpoch which reflects first-seen scan order rather than physical landing order. Sessions
+ * omitted by that feedback helper (temporal-less legacy mocks) are appended in deterministic
+ * effective-time/id order so old knownSessionIds behavior stays intact.
+ */
+function orderedSessionsForReservationMatching(
+  sessions: readonly ObservedSessionSummary[],
+  now: number,
+  memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null,
+): ObservedSessionSummary[] {
+  const chrono = orderedObservedSessions(sessions, now, memoryEntries ?? undefined);
+  chrono.sort((left, right) => left.createdAt - right.createdAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  const ordered: ObservedSessionSummary[] = chrono.map((entry) => entry.session);
+  const seen = new Set<string>();
+  for (const entry of chrono) seen.add(entry.id);
+  const fallback: Array<{ session: ObservedSessionSummary; id: string; key: number }> = [];
+  for (const session of sessions) {
+    if (!session || typeof session !== "object") continue;
+    const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
+    if (id === null || seen.has(id)) continue;
+    seen.add(id);
+    const clock = resolveObservedSessionClock(session, now, memoryEntries?.[id]?.firstObservedAt ?? null);
+    fallback.push({ session, id, key: clock.effectiveCreatedAt ?? Number.POSITIVE_INFINITY });
+  }
+  fallback.sort((left, right) => left.key - right.key || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  for (const entry of fallback) ordered.push(entry.session);
+  return ordered;
+}
+
+/**
+ * R178 Part 3/r4 — strict 1-to-1 matching core: the earliest claimed reservation gets the first
+ * eligible observed session id in deterministic chronological order that is not already consumed
+ * by another reservation. One session can therefore retire at most one reservation; the remaining
+ * reservations stay fully charged. Result is invariant under any permutation of host.sessions.
  */
 function matchedUnconsumedSessionId(
   reservation: HostDispatchReservation,
   sessions: readonly ObservedSessionSummary[],
   now: number,
   consumed: ReadonlySet<string>,
+  memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null,
 ): string | null {
   const known = Array.isArray(reservation.knownSessionIds) ? new Set(reservation.knownSessionIds) : null;
   const skew = OBSERVED_DISPATCH_CLOCK_SKEW_MS;
-  for (const session of sessions) {
+  for (const session of orderedSessionsForReservationMatching(sessions, now, memoryEntries)) {
     if (!session || typeof session !== "object") continue;
     const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
     if (id === null) continue;
@@ -1019,7 +1055,7 @@ export function advanceObservationMemory(
     if (reservation.id !== undefined && Object.values(entries).some((existingEntry) => existingEntry?.reservationId === reservation.id)) {
       continue; // this reservation already retired against its one observed session
     }
-    const id = matchedUnconsumedSessionId(reservation, host.sessions, now, consumed);
+    const id = matchedUnconsumedSessionId(reservation, host.sessions, now, consumed, entries);
     if (id === null) continue;
     const entry = entries[id];
     if (!entry) continue;
@@ -1580,7 +1616,7 @@ export function getActiveHostReservations(
   const sessions = Array.isArray(host.sessions) ? host.sessions : [];
   for (const { reservation } of candidates) {
     if (reservation.id !== undefined && assignedOwners.has(reservation.id)) continue; // already retired 1-to-1
-    const matchedId = matchedUnconsumedSessionId(reservation, sessions, now, consumed);
+    const matchedId = matchedUnconsumedSessionId(reservation, sessions, now, consumed, memoryEntries ?? null);
     if (matchedId !== null) {
       consumed.add(matchedId);
       continue;
@@ -1770,6 +1806,13 @@ function evaluateHost(
     if (signal && memoryFallback && signal.state === "full") return notAdmitted(evaluation, "full", `饱和中(CPU ${degradedCpuLabel}%)`);
     const prefix = memoryFallback ? "内存回退降级" : status === "stale" ? "指标过时降级" : "未装采集降级";
     if (runningCount !== 0) return notAdmitted(evaluation, "degraded", `${prefix}(${runningCount}在跑暂缓)`);
+    // R178 r4 Z1: the half-open single-probe guard also applies to the legacy non-authoritative
+    // degraded path. Without this, a degraded host whose probe is already in flight (or whose
+    // local probe reservation is still unretired) could fall through the pacing check when no
+    // residual pacing remains and admit a second probe route.
+    if (feedback.phase === "half_open" && (feedback.probeInFlight || activeReservations.some((reservation) => reservation.probe === true))) {
+      return notAdmitted(evaluation, "half_open", "半开试探中(等待反馈)", 1);
+    }
     if (pacingRemainingMs > 0) return notAdmitted(evaluation, "warming", warmupCooldownReason(pacingRemainingMs));
     evaluation.elasticState = "degraded";
     evaluation.admitted = true;

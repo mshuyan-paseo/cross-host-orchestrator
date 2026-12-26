@@ -508,3 +508,186 @@ test("R178-P3 12 deriveOrchestratorHostStatus and list_host_load agree: freshly 
     h.dispose();
   }
 });
+
+test("R178-P3 13 REV178-01 pure reconciliation is chronological: forward, reverse and arbitrary session order always retire r-old against older S1 and r-mid against newer S2", () => {
+  const serverId = "srv-r4-order-pure";
+  const now = T0 + 6_000;
+  // S1 landed first (older createdAt), S2 landed second. The API commonly returns newest-first [S2, S1].
+  const s1 = session("S1", "running", T0 + 1_000, { weight: "heavy" });
+  const s2 = session("S2", "running", T0 + 2_000, { weight: "light" });
+  const rOld = reservation("r-old", serverId, "heavy", T0, { knownSessionIds: [] });
+  // r-mid was claimed after S1 was already known and before S2 appeared.
+  const rMid = reservation("r-mid", serverId, "normal", T0 + 1_500, { knownSessionIds: ["S1"] });
+  for (const sessions of [[s1, s2], [s2, s1]]) {
+    const host = { serverId, sessions };
+    const active = getActiveHostReservations([rOld, rMid], host, now);
+    assert.deepEqual(active.map((entry) => entry.id), [], `both reservations must retire 1-to-1 for session order ${sessions.map((s) => s.id).join(",")}`);
+    const memory = advanceObservationMemory(createHostObservationMemory(), [host], now, [rOld, rMid], undefined);
+    const entries = memory.hosts[serverId];
+    assert.equal(entries.S1.reservationId, "r-old", `older S1 belongs to earliest r-old under order ${sessions.map((s) => s.id).join(",")}`);
+    assert.equal(entries.S2.reservationId, "r-mid", `newer S2 belongs to later r-mid under order ${sessions.map((s) => s.id).join(",")}`);
+    assert.equal(entries.S1.firstObservedAt, T0);
+    assert.equal(entries.S2.firstObservedAt, T0 + 1_500);
+  }
+});
+
+test("R178-P3 14 REV178-01 virtual ledger and score are bit-identical under every sessions/reservations permutation", () => {
+  const serverId = "srv-r4-order-eval";
+  const now = T0 + 6_000;
+  const s1 = session("S1", "running", T0 + 1_000, { weight: "heavy" });
+  const s2 = session("S2", "running", T0 + 2_000, { weight: "light" });
+  const rOld = reservation("r-old", serverId, "heavy", T0, { knownSessionIds: [] });
+  const rMid = reservation("r-mid", serverId, "normal", T0 + 1_500, { knownSessionIds: ["S1"] });
+  const evalOrder = (sessions, reservations) => evaluateElasticSchedule({
+    now,
+    taskWeight: "heavy",
+    reservations,
+    observationMemory: createHostObservationMemory(),
+    hosts: [{
+      serverId, online: true, reachable: true, status: "ok", runningCount: 2,
+      running: [{ id: "S1", weight: "heavy" }, { id: "S2", weight: "light" }],
+      sessions,
+      telemetry: signal(serverId, { sampledAt: now, cpuAvg60s: 0.1, cpuShortRatio: 0.1, availMemMB: 32_768 }),
+    }],
+  }).hosts[0];
+  const forward = evalOrder([s1, s2], [rOld, rMid]);
+  // Correct chronology at now=T0+6000: r-old(heavy, claimed T0) anchors S1 at 6s served → w=0.70;
+  // r-mid at T0+1500 anchors S2 at 4.5s served → w=0.775. pending reservations are both retired.
+  close(forward.pendingBufferMB, 0, 1e-12, "both reservations retired");
+  close(forward.runningBufferMB, 1024 * 0.7 + 256 * 0.775, 1e-9, "weighted observed heavy(S1)+light(S2)");
+  close(forward.virtualMemMB, 1024 * 0.7 + 256 * 0.775 + 1024, 1e-9, "observed + pending heavy task");
+  close(forward.virtualCores, 1 * 0.7 + 0.25 * 0.775 + 1, 1e-12, "weighted observed cores + pending task");
+  assert.equal(forward.elasticState, "open");
+  assert.equal(forward.admitted, true);
+  const snapshotOf = (ev) => ({
+    pendingBufferMB: ev.pendingBufferMB,
+    runningBufferMB: ev.runningBufferMB,
+    pendingTaskBufferMB: ev.pendingTaskBufferMB,
+    runningCoresExposed: ev.virtualCores - 1,
+    virtualMemMB: ev.virtualMemMB,
+    virtualCores: ev.virtualCores,
+    projectedMemAvailMB: ev.projectedMemAvailMB,
+    projectedCpu60s: ev.projectedCpu60s,
+    projectedCpuPeak: ev.projectedCpuPeak,
+    netFreeCores: ev.netFreeCores,
+    netFreeMemGB: ev.netFreeMemGB,
+    score: ev.score,
+    admitted: ev.admitted,
+    elasticState: ev.elasticState,
+    reason: ev.reason,
+  });
+  const expected = snapshotOf(forward);
+  for (const [sessions, reservations, label] of [
+    [[s2, s1], [rOld, rMid], "reverse sessions"],
+    [[s2, s1], [rMid, rOld], "reverse sessions + reverse reservations"],
+    [[s1, s2], [rMid, rOld], "reverse reservations"],
+  ]) {
+    assert.deepEqual(snapshotOf(evalOrder(sessions, reservations)), expected, `permutation changed ledger: ${label}`);
+  }
+});
+
+test("R178-P3 15 REV178-01 real HostLoadService heavy-then-light claims with newest-first API return: exact 448MB / 0.4375 observed charge, +384MB / +0.375 avoided", async () => {
+  const run = async (order) => {
+    const h = harness({ serverId: "srv-r4-order-service" });
+    try {
+      await h.snapshot();
+      const cOld = h.service.tryClaimDispatch(h.serverId, "heavy");
+      assert.equal(cOld.granted, true, cOld.reason);
+      // The second light claim happens 10s later, still before either child appears.
+      h.clock.now = T0 + 10_000;
+      const cLight = h.service.tryClaimDispatch(h.serverId, "light");
+      assert.equal(cLight.granted, true, cLight.reason);
+      h.clock.now = T0 + 15_000;
+      const heavyS1 = runningAgent("child-heavy-S1", T0 + 11_000, "heavy");
+      const lightS2 = runningAgent("child-light-S2", T0 + 12_000, "light");
+      // Production agents.list typically returns updatedAt/newest first: S2 before older S1.
+      h.setAgents(order === "reverse" ? [lightS2, heavyS1] : [heavyS1, lightS2]);
+      const snap = await h.snapshot("heavy");
+      const entry = snap.hosts[0];
+      const memory = h.service.getObservationMemory().hosts[h.serverId];
+      return {
+        claims: [cOld.claim.id, cLight.claim.id],
+        active: h.service.getActiveReservations().map((entry) => entry.id),
+        s1Owner: memory["child-heavy-S1"].reservationId,
+        s2Owner: memory["child-light-S2"].reservationId,
+        snapshot: {
+          pendingBufferMB: entry.pendingBufferMB,
+          runningBufferMB: entry.runningBufferMB,
+          pendingTaskBufferMB: entry.pendingTaskBufferMB,
+          virtualMemMB: entry.virtualMemMB,
+          virtualCores: entry.virtualCores,
+          projectedMemAvailMB: entry.projectedMemAvailMB,
+          projectedCpu60s: entry.projectedCpu60s,
+          projectedCpuPeak: entry.projectedCpuPeak,
+          netFreeCores: entry.netFreeCores,
+          netFreeMemGB: entry.netFreeMemGB,
+          score: entry.elasticScore,
+          elasticState: entry.elasticState,
+          admitted: entry.admitted,
+          reason: entry.reason,
+        },
+      };
+    } finally {
+      h.dispose();
+    }
+  };
+  const forward = await run("forward");
+  const reverse = await run("reverse");
+  for (const [label, result] of [["forward oldest-first", forward], ["reverse newest-first", reverse]]) {
+    assert.deepEqual(result.active, [], `${label}: both claims must be retired 1-to-1`);
+    assert.equal(result.s1Owner, result.claims[0], `${label}: older heavy S1 must be owned by first heavy claim`);
+    assert.equal(result.s2Owner, result.claims[1], `${label}: newer light S2 must be owned by later light claim`);
+    const s = result.snapshot;
+    // r-old claimed T0 served now-T0=15s → w=0.25 on heavy S1: 1024×0.25=256MB, 1×0.25=0.25 core.
+    // r-light claimed T0+10s served5s → w=0.75 on light S2: 256×0.75=192MB, 0.25×0.75=0.1875 core.
+    close(s.pendingBufferMB, 0, 1e-12, `${label}: pending reservations`);
+    close(s.runningBufferMB, 448, 1e-9, `${label}: observed running memory 256+192, not 768+64=832`);
+    close(s.virtualMemMB, 448 + 1024, 1e-9, `${label}: observed + pending heavy task`);
+    close(s.virtualCores, 0.4375 + 1, 1e-12, `${label}: observed cores 0.25+0.1875 + pending heavy 1, not 0.8125+1`);
+    close(s.projectedCpu60s, 0.2 + 1.4375 / 8, 1e-12, `${label}: projected CPU uses exact ledger`);
+    assert.equal(s.elasticState, "open");
+    assert.equal(s.admitted, true);
+    assert.equal(s.score, 32.525, "same projected score under either API return order");
+  }
+  assert.deepEqual(reverse.claims, forward.claims);
+  // Independent services with the same deterministic clock produce the same timestamped claim IDs.
+  assert.deepEqual(reverse.snapshot, forward.snapshot, "newest-first API order must be bit-identical to oldest-first");
+  // Explicitly quantify the avoided regression from the reversed order.
+  const wrongRunningMB = 1024 * 0.75 + 256 * 0.25;
+  const wrongCores = 1 * 0.75 + 0.25 * 0.25;
+  close(wrongRunningMB - reverse.snapshot.runningBufferMB, 384, 1e-9, "avoided +384MB double-wrong-weight charge");
+  close(wrongCores - (reverse.snapshot.virtualCores - 1), 0.375, 1e-12, "avoided +0.375 core wrong-weight charge");
+});
+
+test("R178-P3 16 Z1 legacy non-authoritative degraded branch never admits a second route while half_open probe is in flight or an unretired probe reservation exists", () => {
+  const now = T0 + 45_000;
+  const failed = session("bad", "error", T0, { lastError: "429 rate limited" });
+  // Cold-start observation memory: the brand-new running probe is first seen after backoff expiry,
+  // is still inside its 5s stability window (probeInFlight=true), while its historical createdAt
+  // already carries full pacing progress so the old degraded guard alone would fall through.
+  const probeRunning = session("probe-running", "running", T0 + 10_000, { weight: "heavy", updatedAtMs: now });
+  const degradedHost = (sessions) => ({
+    serverId: "srv-r4-z1-degraded", online: true, reachable: true, status: "ok",
+    runningCount: 0, running: [], telemetry: null, sessions,
+  });
+  const observedProbe = evaluateElasticSchedule({
+    now, taskWeight: "heavy", hosts: [degradedHost([failed, probeRunning])], observationMemory: createHostObservationMemory(),
+  }).hosts[0];
+  assert.equal(observedProbe.elasticState, "half_open", "in-flight observed probe must report half_open");
+  assert.equal(observedProbe.admitted, false, "degraded branch must not admit a second route past probeInFlight");
+  assert.match(observedProbe.reason, /^半开试探中/);
+
+  const probeRes = reservation("probe-degraded", "srv-r4-z1-degraded", "heavy", now, { probe: true, knownSessionIds: ["bad"] });
+  const reservedProbe = evaluateElasticSchedule({
+    now, taskWeight: "heavy", hosts: [degradedHost([failed])], reservations: [probeRes],
+  }).hosts[0];
+  assert.equal(reservedProbe.elasticState, "half_open", "unretired local probe reservation must hold the single half_open slot");
+  assert.equal(reservedProbe.admitted, false);
+  assert.match(reservedProbe.reason, /^半开试探中/);
+
+  // Control: a non-half_open legacy degraded host with zero observed runs still admits one degraded task.
+  const control = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [degradedHost([])] }).hosts[0];
+  assert.equal(control.elasticState, "degraded");
+  assert.equal(control.admitted, true);
+  assert.equal(control.reason, "未装采集降级(0在跑可接1路)");
+});
