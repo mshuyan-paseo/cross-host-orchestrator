@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.12.1（2026-12-27）
 
 ### 派单 242-CHO-r168 / R168：PC 端 CPU/内存底栏统一双风格 + 2×2 桌面调度详情面板 + 根治热重载 `refreshOrchestratorView is not a function`（基线 `a2d79bee73dc73664351d6c76d2a390d27d8a1e7` = `v0.12.0^{commit}`，分支 `feat/r168-pc-resource-bar-and-hot-reload-fix`，版本保持 `0.12.0`，不发版）
 - **热重载自愈（`client/host-resources-store.ts`）**：`HostResourcesController` 增加不可伪造 `apiVersion=2`、`getSnapshot`；`getSharedHostResourcesRuntime` 校验 `apiVersion>=2` 及 `refreshOrchestratorView/controlScheduler/refresh/getSnapshot/subscribe` 全部函数；旧版残缺单例先安全迁移合法 `intervalSec`/折叠偏好，再 try/catch `dispose`，原地写回完整新实例；`useHostResources`/桌面弹层不再对旧实例调用缺失方法。
