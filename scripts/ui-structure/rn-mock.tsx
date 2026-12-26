@@ -25,10 +25,28 @@ export function Modal(props: any) {
   return createElement("Modal", props, props?.children);
 }
 
+const appStateListeners = new Set<(state: string) => void>();
 export const AppState = {
   currentState: "active" as string | null,
-  addEventListener(_type: string, _handler: (...args: any[]) => void) {
-    return { remove() {} };
+  addEventListener(type: string, handler: (...args: any[]) => void) {
+    if (type === "change") appStateListeners.add(handler);
+    return {
+      remove() {
+        appStateListeners.delete(handler);
+      },
+    };
+  },
+  /** Test-only driver for AppState "change" events (R144 visibility tests). */
+  __setState(next: string | null) {
+    AppState.currentState = next;
+    for (const listener of [...appStateListeners]) listener(next ?? "active");
+  },
+  __reset() {
+    AppState.currentState = "active";
+    appStateListeners.clear();
+  },
+  __listenerCount() {
+    return appStateListeners.size;
   },
 };
 

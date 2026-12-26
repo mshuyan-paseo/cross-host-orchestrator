@@ -1,0 +1,750 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import os from "node:os";
+import { join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import type { HostResourcesSnapshot, HostResourceCapacityState } from "../shared/host-resources.ts";
+
+/**
+ * R144 — pure in-memory server resource collector.
+ *
+ * This module is deliberately independent from the R123/R124 60s telemetry publisher:
+ *  - no settings gate: every host that has the plugin installed serves a snapshot;
+ *  - no disk write, no workspace metadata write, no transport/queue;
+ *  - only a bounded, sanitized metrics document leaves the host (see shared/host-resources.ts).
+ *
+ * CPU uses a short delta window over cumulative logical-core ticks with a debounce cache.
+ * Linux memory uses /proc/meminfo MemAvailable plus cgroup v2/v1 finite quotas below host totals.
+ * Windows memory uses a persistent hidden non-interactive PowerShell worker calling
+ * GlobalMemoryStatusEx once and answering newline requests with total/available physical
+ * memory (plus available page file for diagnostics), falling back silently to os.totalmem/freemem.
+ */
+
+export const HOST_RESOURCES_LINUX_PATHS = Object.freeze({
+  procMeminfo: "/proc/meminfo",
+  cgroupV2MemoryMax: "/sys/fs/cgroup/memory.max",
+  cgroupV2MemoryCurrent: "/sys/fs/cgroup/memory.current",
+  cgroupV2CpuMax: "/sys/fs/cgroup/cpu.max",
+  cgroupV1MemoryLimit: "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+  cgroupV1MemoryUsage: "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+  cgroupV1CpuQuota: "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+  cgroupV1CpuPeriod: "/sys/fs/cgroup/cpu/cpu.cfs_period_us",
+  cgroupV1CpuQuotaAlt: "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us",
+  cgroupV1CpuPeriodAlt: "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us",
+});
+
+export const DEFAULT_HOST_RESOURCES_CPU_DEBOUNCE_MS = 1_000;
+export const DEFAULT_WINDOWS_HOST_MEMORY_STARTUP_TIMEOUT_MS = 8_000;
+export const DEFAULT_WINDOWS_HOST_MEMORY_QUERY_TIMEOUT_MS = 1_000;
+
+const CGROUP_FINITE_LIMIT_CEILING_BYTES = 2 ** 60;
+
+export interface HostResourceSchedulingHint {
+  paused?: boolean;
+  role?: string | null;
+  controller?: boolean;
+}
+
+export interface HostResourcesPaseoLike {
+  hosts?: {
+    list?: () => Promise<{ self?: { serverId?: string } } | undefined | null>;
+  };
+}
+
+export interface HostResourcesServiceOptions {
+  serverId?: string;
+  hostname?: string;
+  platform?: NodeJS.Platform | string;
+  cpuCount?: number;
+  cpuTimes?: () => readonly CpuTimesLike[];
+  now?: () => number;
+  minCpuSampleIntervalMs?: number;
+  readFileText?: (path: string) => Promise<string> | string;
+  procMeminfoPath?: string;
+  runWindowsQuery?: () => Promise<string> | string;
+  totalmemBytes?: () => number;
+  freememBytes?: () => number;
+  getScheduling?: () => HostResourceSchedulingHint | null | undefined;
+  resolveServerId?: (paseo?: HostResourcesPaseoLike | null) => Promise<string | undefined> | string | undefined;
+}
+
+export interface HostResourcesService {
+  getSnapshot(paseo?: HostResourcesPaseoLike | null): Promise<HostResourcesSnapshot>;
+  dispose(): void;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* Small numeric helpers                                                                         */
+/* --------------------------------------------------------------------------------------------- */
+
+function roundTo(value: number, digits: number): number {
+  const factor = 10 ** digits;
+  return Math.round((value + Number.EPSILON) * factor) / factor;
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
+}
+
+function finiteNonNegative(value: unknown): number | null {
+  const number = typeof value === "string" && value.trim() === "" ? Number.NaN : Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
+function safeHostTotalMB(options: HostResourcesServiceOptions, bytesValue: number | null): number {
+  if (bytesValue !== null && bytesValue > 0) return Math.max(0, Math.round(bytesValue / (1024 * 1024)));
+  let bytes = 0;
+  try {
+    bytes = options.totalmemBytes ? options.totalmemBytes() : os.totalmem();
+  } catch {
+    bytes = 0;
+  }
+  return Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : 0;
+}
+
+function safeHostFreeMB(options: HostResourcesServiceOptions, bytesValue: number | null): number {
+  if (bytesValue !== null && bytesValue > 0) return Math.max(0, Math.round(bytesValue / (1024 * 1024)));
+  let bytes = 0;
+  try {
+    bytes = options.freememBytes ? options.freememBytes() : os.freemem();
+  } catch {
+    bytes = 0;
+  }
+  return Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : 0;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* CPU delta                                                                                     */
+/* --------------------------------------------------------------------------------------------- */
+
+export interface CpuTimesLike {
+  readonly times?: {
+    readonly user?: number;
+    readonly nice?: number;
+    readonly sys?: number;
+    readonly idle?: number;
+    readonly irq?: number;
+  };
+}
+
+export interface CpuCounters {
+  busy: number;
+  idle: number;
+  total: number;
+}
+
+function normalizeCpuTimes(cpus: readonly CpuTimesLike[]): CpuCounters {
+  let busy = 0;
+  let idle = 0;
+  for (const cpu of Array.isArray(cpus) ? cpus : []) {
+    const times = cpu?.times;
+    if (!times) continue;
+    const idleTicks = Number.isFinite(times.idle) ? Number(times.idle) : 0;
+    const busyTicks = [times.user, times.nice, times.sys, times.irq].reduce<number>(
+      (sum, value) => sum + (Number.isFinite(value) ? Number(value) : 0),
+      0,
+    );
+    busy += Math.max(0, busyTicks);
+    idle += Math.max(0, idleTicks);
+  }
+  return { busy, idle, total: busy + idle };
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* Linux /proc/meminfo + cgroup                                                                  */
+/* --------------------------------------------------------------------------------------------- */
+
+/** Parse `MemTotal:` and `MemAvailable:` (kB). Returns null when either line is missing/invalid. */
+export function parseLinuxMeminfo(content: string): { totalKB: number; availKB: number } | null {
+  if (typeof content !== "string") return null;
+  const total = /^\s*MemTotal:\s*(\d+)\s*kB\s*$/m.exec(content);
+  const avail = /^\s*MemAvailable:\s*(\d+)\s*kB\s*$/m.exec(content);
+  if (!total || !avail) return null;
+  const totalKB = Number(total[1]);
+  const availKB = Number(avail[1]);
+  if (!Number.isFinite(totalKB) || totalKB <= 0 || !Number.isFinite(availKB) || availKB < 0) return null;
+  return { totalKB, availKB: Math.min(availKB, totalKB) };
+}
+
+export function parseLinuxMeminfoMB(content: string): { totalMemMB: number; availMemMB: number } | null {
+  const parsed = parseLinuxMeminfo(content);
+  if (!parsed) return null;
+  const totalMemMB = Math.round(parsed.totalKB / 1024);
+  const availMemMB = Math.min(totalMemMB, Math.round(parsed.availKB / 1024));
+  return { totalMemMB, availMemMB };
+}
+
+/** Parse a cgroup byte limit; "max", negative numbers, 0 and huge v1 sentinels mean unlimited. */
+export function parseCgroupFiniteBytes(text: string | null | undefined): number | null {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed === "max") return null;
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value <= 0 || value >= CGROUP_FINITE_LIMIT_CEILING_BYTES) return null;
+  return value;
+}
+
+export interface EffectiveCpuInfo {
+  cores: number;
+  capped: boolean;
+}
+
+/** Parse cgroup v2 `cpu.max` ("max 100000" or "$QUOTA $PERIOD"). */
+export function parseCgroupV2CpuMax(text: string | null | undefined, hostCores: number): EffectiveCpuInfo | null {
+  if (typeof text !== "string") return null;
+  const parts = text.trim().split(/\s+/);
+  if (parts.length < 1 || parts[0] === "max") return null;
+  const quota = finiteNonNegative(parts[0]);
+  const period = parts.length > 1 ? finiteNonNegative(parts[1]) : 100_000;
+  if (quota === null || quota <= 0 || period === null || period <= 0) return null;
+  return effectiveCoresFromQuota(quota / period, hostCores);
+}
+
+export function parseCgroupV1CpuQuota(
+  quotaText: string | null | undefined,
+  periodText: string | null | undefined,
+  hostCores: number,
+): EffectiveCpuInfo | null {
+  const quota = finiteNonNegative(quotaText ?? "");
+  const period = finiteNonNegative(periodText ?? "100000");
+  if (quota === null || quota <= 0 || period === null || period <= 0) return null;
+  return effectiveCoresFromQuota(quota / period, hostCores);
+}
+
+function effectiveCoresFromQuota(rawQuotaCores: number, hostCores: number): EffectiveCpuInfo {
+  const host = Math.max(0.1, hostCores);
+  if (!(rawQuotaCores > 0) || !(rawQuotaCores < host)) return { cores: roundTo(host, 1), capped: false };
+  const effective = Math.max(0.1, roundTo(Math.min(host, rawQuotaCores), 1));
+  return { cores: effective, capped: true };
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* Windows GlobalMemoryStatusEx worker                                                           */
+/* --------------------------------------------------------------------------------------------- */
+
+export const WINDOWS_HOST_MEMORY_WORKER_SCRIPT = [
+  "$ErrorActionPreference='Stop'",
+  "Add-Type -TypeDefinition @\"",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public static class ChoResourceMemoryStatus {",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  private class MEMORYSTATUSEX {",
+  "    public uint dwLength; public uint dwMemoryLoad;",
+  "    public ulong ullTotalPhys; public ulong ullAvailPhys;",
+  "    public ulong ullTotalPageFile; public ulong ullAvailPageFile;",
+  "    public ulong ullTotalVirtual; public ulong ullAvailVirtual; public ulong ullAvailExtendedVirtual;",
+  "    public MEMORYSTATUSEX() { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)); }",
+  "  }",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)]",
+  "  private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);",
+  "  public static string Read() {",
+  "    MEMORYSTATUSEX m = new MEMORYSTATUSEX();",
+  "    if (!GlobalMemoryStatusEx(m)) { return \"0 0 0\"; }",
+  "    return string.Format(\"{0} {1} {2}\", (ulong)(m.ullTotalPhys / 1024UL), (ulong)(m.ullAvailPhys / 1024UL), (ulong)(m.ullAvailPageFile / 1024UL));",
+  "  }",
+  "}",
+  "\"@",
+  "[Console]::Out.WriteLine('READY')",
+  "[Console]::Out.Flush()",
+  "while ($true) {",
+  "  $line = [Console]::In.ReadLine()",
+  "  if ($null -eq $line -or $line -eq 'exit') { break }",
+  "  try { [Console]::Out.WriteLine([ChoResourceMemoryStatus]::Read()); [Console]::Out.Flush() } catch { [Console]::Out.WriteLine('ERR'); [Console]::Out.Flush() }",
+  "}",
+].join("\n");
+
+/** Parse the worker's "totalPhysKB availPhysKB [availPageFileKB]" line. */
+export function parseWindowsMemoryStatusOutput(stdout: string): { totalKB: number; availKB: number } | null {
+  if (typeof stdout !== "string") return null;
+  const numbers = stdout
+    .trim()
+    .split(/\s+/)
+    .map((token) => Number(token))
+    .filter((value) => Number.isFinite(value) && value >= 0);
+  if (numbers.length < 2) return null;
+  const totalKB = numbers[0] as number;
+  const availKB = numbers[1] as number;
+  if (!(totalKB > 0) || !(availKB >= 0)) return null;
+  return { totalKB, availKB };
+}
+
+interface WindowsResourceWorker {
+  query(timeoutMs: number): Promise<string>;
+  dispose(): void;
+}
+
+function windowsPowerShellExecutable(): string {
+  const systemRoot = process.env.SystemRoot ?? process.env.windir ?? "";
+  return systemRoot ? join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
+}
+
+function createWindowsResourceWorker(options: { startupTimeoutMs?: number; executable?: string } = {}): WindowsResourceWorker {
+  let child: ChildProcessByStdio<Writable, Readable, null> | null = null;
+  let ready = false;
+  let stdoutBuffer = "";
+  let disposed = false;
+  let chain: Promise<unknown> = Promise.resolve();
+  let pending: { resolve: (value: string) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null;
+  const readyWaiters: Array<{ resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
+
+  const rejectWaiters = (error: Error) => {
+    for (const waiter of readyWaiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+  };
+  const dropChild = (error: Error) => {
+    const proc = child;
+    child = null;
+    ready = false;
+    stdoutBuffer = "";
+    rejectWaiters(error);
+    if (pending) {
+      const current = pending;
+      pending = null;
+      clearTimeout(current.timer);
+      current.reject(error);
+    }
+    if (proc) {
+      try { proc.stdin.end("exit\n"); } catch { /* closing race */ }
+      try { proc.kill(); } catch { /* kill race */ }
+    }
+  };
+  const handleLine = (line: string) => {
+    const trimmed = line.trim();
+    if (trimmed === "READY") {
+      ready = true;
+      for (const waiter of readyWaiters.splice(0)) {
+        clearTimeout(waiter.timer);
+        waiter.resolve();
+      }
+      return;
+    }
+    if (!pending) return;
+    const current = pending;
+    pending = null;
+    clearTimeout(current.timer);
+    if (trimmed.length === 0 || trimmed === "ERR" || trimmed === "0 0 0") current.reject(new Error("windows resource memory query failed"));
+    else current.resolve(trimmed);
+  };
+  const ensureChild = (): Promise<void> => {
+    if (disposed) return Promise.reject(new Error("windows resource memory worker disposed"));
+    if (child && ready) return Promise.resolve();
+    if (!child) {
+      const encoded = Buffer.from(WINDOWS_HOST_MEMORY_WORKER_SCRIPT, "utf16le").toString("base64");
+      try {
+        const proc = spawn(options.executable ?? windowsPowerShellExecutable(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded], {
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "ignore"],
+          shell: false,
+        });
+        child = proc;
+        stdoutBuffer = "";
+        proc.stdout.setEncoding("utf8");
+        proc.stdout.on("data", (chunk: string) => {
+          if (child !== proc) return;
+          stdoutBuffer += chunk;
+          for (;;) {
+            const index = stdoutBuffer.indexOf("\n");
+            if (index < 0) break;
+            const line = stdoutBuffer.slice(0, index).replace(/\r$/, "");
+            stdoutBuffer = stdoutBuffer.slice(index + 1);
+            handleLine(line);
+          }
+        });
+        proc.on("error", () => { if (child === proc) dropChild(new Error("windows resource memory worker error")); });
+        proc.on("exit", () => { if (child === proc) dropChild(new Error("windows resource memory worker exited")); });
+        proc.stdin.on("error", () => {});
+        proc.unref();
+      } catch {
+        child = null;
+        return Promise.reject(new Error("windows resource memory worker spawn failed"));
+      }
+    }
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const index = readyWaiters.findIndex((waiter) => waiter.timer === timer);
+        if (index >= 0) readyWaiters.splice(index, 1);
+        reject(new Error("windows resource memory worker startup timed out"));
+        // Keep the hidden helper warming in the background: the caller falls back silently
+        // to os.totalmem/freemem for this sample, and the next poll reuses the ready worker.
+      }, Math.max(100, options.startupTimeoutMs ?? DEFAULT_WINDOWS_HOST_MEMORY_STARTUP_TIMEOUT_MS));
+      timer.unref?.();
+      readyWaiters.push({ resolve, reject, timer });
+    });
+  };
+  const doQuery = async (timeoutMs: number): Promise<string> => {
+    await ensureChild();
+    const proc = child;
+    if (!proc) throw new Error("windows resource memory worker unavailable");
+    return await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (pending && pending.timer === timer) {
+          pending = null;
+          reject(new Error("windows resource memory query timed out"));
+          if (child) dropChild(new Error("windows resource memory query timed out"));
+        }
+      }, Math.max(100, timeoutMs));
+      timer.unref?.();
+      pending = {
+        resolve: (value) => { clearTimeout(timer); resolve(value); },
+        reject: (error) => { clearTimeout(timer); reject(error); },
+        timer,
+      };
+      try {
+        proc.stdin.write("read\n");
+      } catch {
+        const current = pending;
+        pending = null;
+        clearTimeout(timer);
+        current?.reject(new Error("windows resource memory worker write failed"));
+      }
+    });
+  };
+  return {
+    query(timeoutMs: number) {
+      const run = chain.then(() => doQuery(timeoutMs), () => doQuery(timeoutMs));
+      chain = run.then(() => undefined, () => undefined);
+      return run;
+    },
+    dispose() {
+      disposed = true;
+      if (child) dropChild(new Error("windows resource memory worker disposed"));
+    },
+  };
+}
+
+let defaultWindowsResourceWorker: WindowsResourceWorker | null = null;
+
+/** Query the lazily-started, persistent non-interactive Windows native memory worker. */
+export function runWindowsHostMemoryQuery(options: { timeoutMs?: number } = {}): Promise<string> {
+  if (!defaultWindowsResourceWorker) defaultWindowsResourceWorker = createWindowsResourceWorker();
+  return defaultWindowsResourceWorker.query(Math.max(100, options.timeoutMs ?? DEFAULT_WINDOWS_HOST_MEMORY_QUERY_TIMEOUT_MS));
+}
+
+/** Kill the default Windows worker (plugin dispose / deterministic tests). */
+export function disposeWindowsHostResourcesWorker(): void {
+  if (defaultWindowsResourceWorker) {
+    defaultWindowsResourceWorker.dispose();
+    defaultWindowsResourceWorker = null;
+  }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* Memory sampling                                                                               */
+/* --------------------------------------------------------------------------------------------- */
+
+interface MemorySample {
+  totalMemMB: number;
+  availMemMB: number;
+  usedMemMB: number;
+  containerCapped: boolean;
+}
+
+async function readTextSafe(
+  options: HostResourcesServiceOptions,
+  path: string,
+): Promise<string | null> {
+  try {
+    const text = options.readFileText ? await options.readFileText(path) : await readFile(path, "utf8");
+    return typeof text === "string" ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+async function sampleLinuxMemory(options: HostResourcesServiceOptions): Promise<MemorySample> {
+  const meminfoText = await readTextSafe(options, options.procMeminfoPath ?? HOST_RESOURCES_LINUX_PATHS.procMeminfo);
+  const parsed = meminfoText ? parseLinuxMeminfo(meminfoText) : null;
+  let totalMB: number;
+  let hostTotalBytes: number;
+  if (parsed) {
+    hostTotalBytes = parsed.totalKB * 1024;
+    totalMB = Math.round(parsed.totalKB / 1024);
+    let availMB = Math.min(totalMB, Math.round(parsed.availKB / 1024));
+    const hostSample: MemorySample = {
+      totalMemMB: totalMB,
+      availMemMB: availMB,
+      usedMemMB: Math.max(0, totalMB - availMB),
+      containerCapped: false,
+    };
+    // cgroup v2: memory.max + memory.current
+    const v2Max = parseCgroupFiniteBytes(await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV2MemoryMax));
+    if (v2Max !== null && v2Max < hostTotalBytes) {
+      const currentRaw = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV2MemoryCurrent);
+      const current = currentRaw !== null ? parseCgroupFiniteBytes(currentRaw) ?? (currentRaw.trim() === "0" ? 0 : null) : null;
+      if (current !== null) return cappedMemorySample(v2Max, current);
+    }
+    // cgroup v1: memory.limit_in_bytes + memory.usage_in_bytes
+    const v1Limit = parseCgroupFiniteBytes(await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV1MemoryLimit));
+    if (v1Limit !== null && v1Limit < hostTotalBytes) {
+      const usageRaw = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV1MemoryUsage);
+      const usage = usageRaw !== null ? parseCgroupFiniteBytes(usageRaw) ?? (usageRaw.trim() === "0" ? 0 : null) : null;
+      if (usage !== null) return cappedMemorySample(v1Limit, usage);
+    }
+    return hostSample;
+  }
+  // /proc/meminfo unavailable: degrade silently to OS physical memory.
+  totalMB = safeHostTotalMB(options, null);
+  const availMB = Math.min(totalMB, safeHostFreeMB(options, null));
+  return {
+    totalMemMB: totalMB,
+    availMemMB: availMB,
+    usedMemMB: Math.max(0, totalMB - availMB),
+    containerCapped: false,
+  };
+}
+
+function cappedMemorySample(limitBytes: number, currentBytes: number): MemorySample {
+  const totalMemMB = Math.max(0, Math.round(limitBytes / (1024 * 1024)));
+  const usedMemMB = Math.min(totalMemMB, Math.max(0, Math.round(currentBytes / (1024 * 1024))));
+  return {
+    totalMemMB,
+    availMemMB: Math.max(0, totalMemMB - usedMemMB),
+    usedMemMB,
+    containerCapped: true,
+  };
+}
+
+async function sampleWindowsMemory(options: HostResourcesServiceOptions): Promise<MemorySample> {
+  try {
+    let stdout: string;
+    if (options.runWindowsQuery) {
+      stdout = await options.runWindowsQuery();
+    } else {
+      // First RPC must stay well inside the client's bounded 4s per-host timeout: race the
+      // persistent worker with a short cold-start budget; it keeps warming and later polls
+      // receive native GlobalMemoryStatusEx values.
+      const query = runWindowsHostMemoryQuery();
+      stdout = await new Promise<string>((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error("windows resource memory cold-start budget"));
+        }, 800);
+        timer.unref?.();
+        query.then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
+          },
+        );
+      });
+    }
+    const parsed = parseWindowsMemoryStatusOutput(stdout);
+    if (parsed) {
+      const totalMemMB = Math.max(0, Math.round(parsed.totalKB / 1024));
+      const availMemMB = Math.min(totalMemMB, Math.max(0, Math.round(parsed.availKB / 1024)));
+      return { totalMemMB, availMemMB, usedMemMB: Math.max(0, totalMemMB - availMemMB), containerCapped: false };
+    }
+  } catch {
+    // Native error details (possibly paths/stderr) are intentionally discarded.
+  }
+  return fallbackMemorySample(options);
+}
+
+function fallbackMemorySample(options: HostResourcesServiceOptions): MemorySample {
+  const totalMemMB = safeHostTotalMB(options, null);
+  const availMemMB = Math.min(totalMemMB, safeHostFreeMB(options, null));
+  return { totalMemMB, availMemMB, usedMemMB: Math.max(0, totalMemMB - availMemMB), containerCapped: false };
+}
+
+async function sampleMemory(options: HostResourcesServiceOptions, platform: string): Promise<MemorySample> {
+  if (platform === "linux") return await sampleLinuxMemory(options);
+  if (platform === "win32") return await sampleWindowsMemory(options);
+  return fallbackMemorySample(options);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* CPU quota                                                                                     */
+/* --------------------------------------------------------------------------------------------- */
+
+async function sampleCpuQuota(options: HostResourcesServiceOptions, platform: string, hostCores: number): Promise<EffectiveCpuInfo> {
+  if (platform !== "linux") return { cores: roundTo(hostCores, 1), capped: false };
+  const v2Text = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV2CpuMax);
+  const v2 = parseCgroupV2CpuMax(v2Text, hostCores);
+  if (v2) return v2;
+  let quotaText = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV1CpuQuota);
+  let periodText = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV1CpuPeriod);
+  if (quotaText === null) {
+    quotaText = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV1CpuQuotaAlt);
+    if (periodText === null) periodText = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV1CpuPeriodAlt);
+  }
+  const v1 = parseCgroupV1CpuQuota(quotaText, periodText, hostCores);
+  if (v1) return v1;
+  return { cores: roundTo(hostCores, 1), capped: false };
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* Scheduling label                                                                              */
+/* --------------------------------------------------------------------------------------------- */
+
+export interface DeriveCapacityStateInput {
+  scheduling: HostResourceSchedulingHint | null | undefined;
+  cpuReady: boolean;
+  cpuUsageRatio: number;
+  availMemMB: number;
+}
+
+/**
+ * Read-only projection of the local role profile onto the current short-window metrics.
+ * It never mutates publisher state and never waits for a 60s average.
+ */
+export function deriveCapacityState(input: DeriveCapacityStateInput): HostResourceCapacityState {
+  const scheduling = input.scheduling;
+  if (scheduling === null || scheduling === undefined) return "unknown";
+  if (scheduling.paused === true) return "paused";
+  if (scheduling.controller === true) return "controller";
+  if (!input.cpuReady) return "unknown";
+  const role = scheduling.role === "worker" ? "worker" : "interactive";
+  const admit = role === "worker" ? 0.65 : 0.45;
+  const stop = role === "worker" ? 0.8 : 0.6;
+  const reserveMB = role === "worker" ? 4096 : 6144;
+  const cpu = Number.isFinite(input.cpuUsageRatio) ? clamp01(input.cpuUsageRatio) : 1;
+  const avail = Number.isFinite(input.availMemMB) ? input.availMemMB : 0;
+  if (cpu >= stop || avail <= reserveMB) return "full";
+  if (cpu >= admit) return "cruise";
+  return "open";
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* Service                                                                                       */
+/* --------------------------------------------------------------------------------------------- */
+
+export function createHostResourcesService(options: HostResourcesServiceOptions = {}): HostResourcesService {
+  const now = options.now ?? (() => Date.now());
+  const platform = String(options.platform ?? process.platform);
+  const hostname = (options.hostname?.trim() || String(os.hostname() || "unknown-host")).slice(0, 255);
+  const debounceMs = Math.max(0, options.minCpuSampleIntervalMs ?? DEFAULT_HOST_RESOURCES_CPU_DEBOUNCE_MS);
+  const cpuSampler = options.cpuTimes ?? (() => os.cpus());
+  let cachedServerId: string | undefined = options.serverId?.trim() || undefined;
+  let disposed = false;
+
+  let hostCores = 1;
+  try {
+    const raw = options.cpuCount ?? (cpuSampler()?.length ?? 1);
+    hostCores = Number.isFinite(raw) && raw > 0 ? raw : 1;
+  } catch {
+    hostCores = 1;
+  }
+
+  let previousCpu: CpuCounters | null = null;
+  try {
+    previousCpu = normalizeCpuTimes(cpuSampler());
+    if (!(previousCpu.total > 0)) previousCpu = null;
+  } catch {
+    previousCpu = null;
+  }
+  let cachedRatio: number | null = null;
+  let lastCpuComputedAt = Number.NEGATIVE_INFINITY;
+
+  const resolveServerId = async (paseo?: HostResourcesPaseoLike | null): Promise<string> => {
+    if (cachedServerId) return cachedServerId;
+    try {
+      let resolved: string | undefined;
+      if (options.resolveServerId) resolved = await options.resolveServerId(paseo);
+      else if (paseo && typeof paseo.hosts?.list === "function") {
+        const directory = await paseo.hosts.list();
+        resolved = directory?.self?.serverId;
+      }
+      if (typeof resolved === "string" && resolved.trim().length > 0) {
+        cachedServerId = resolved.trim();
+        return cachedServerId;
+      }
+    } catch {
+      // identity lookup is best-effort; the next RPC retries
+    }
+    return hostname || "local-host";
+  };
+
+  const nextCpuRatio = (sampledAt: number, effectiveCores: number, cpuCapped: boolean): number | null => {
+    let counters: CpuCounters | null = null;
+    try {
+      counters = normalizeCpuTimes(cpuSampler());
+    } catch {
+      counters = null;
+    }
+    if (counters && previousCpu && counters.total > 0) {
+      const totalDelta = counters.total - previousCpu.total;
+      const idleDelta = counters.idle - previousCpu.idle;
+      if (totalDelta > 0 && idleDelta >= 0) {
+        const withinDebounce = cachedRatio !== null && sampledAt - lastCpuComputedAt < debounceMs;
+        if (!withinDebounce) {
+          const hostBusyRatio = clamp01(1 - idleDelta / totalDelta);
+          const scaled = cpuCapped ? (hostBusyRatio * hostCores) / Math.max(0.1, effectiveCores) : hostBusyRatio;
+          cachedRatio = clamp01(scaled);
+          previousCpu = counters;
+          lastCpuComputedAt = sampledAt;
+        }
+      }
+    } else if (counters && counters.total > 0 && previousCpu === null) {
+      previousCpu = counters;
+    }
+    return cachedRatio;
+  };
+
+  return {
+    async getSnapshot(paseo?: HostResourcesPaseoLike | null): Promise<HostResourcesSnapshot> {
+      const sampledAt = now();
+      const [memory, quota] = await Promise.all([
+        sampleMemory(options, platform),
+        sampleCpuQuota(options, platform, hostCores),
+      ]);
+      const effectiveCores = Math.max(0.1, Math.min(hostCores, quota.cores));
+      const cpuCores = roundTo(effectiveCores, 1);
+      const ratio = nextCpuRatio(sampledAt, effectiveCores, quota.capped);
+      const cpuReady = ratio !== null;
+      const cpuUsageRatio = cpuReady ? (ratio as number) : 0;
+      const cpuUsedCores = cpuReady ? Math.min(cpuCores, Math.max(0, roundTo(cpuCores * cpuUsageRatio, 1))) : 0;
+      const cpuPercent = Math.min(100, Math.max(0, Math.round(cpuUsageRatio * 100)));
+      const totalMemMB = Math.max(0, memory.totalMemMB);
+      const usedMemMB = Math.min(totalMemMB, Math.max(0, memory.usedMemMB));
+      const availMemMB = Math.min(totalMemMB, Math.max(0, totalMemMB - usedMemMB));
+      const memUsageRatio = totalMemMB > 0 ? clamp01(usedMemMB / totalMemMB) : 0;
+      const memPercent = Math.min(100, Math.max(0, Math.round(memUsageRatio * 100)));
+      const scheduling = options.getScheduling ? options.getScheduling() : {};
+      const capacityState = deriveCapacityState({ scheduling, cpuReady, cpuUsageRatio, availMemMB });
+      const serverId = await resolveServerId(paseo);
+      const snapshot: HostResourcesSnapshot = {
+        serverId: serverId.slice(0, 200),
+        hostname,
+        platform: platform.slice(0, 32),
+        cpuCores,
+        cpuUsageRatio,
+        cpuUsedCores,
+        cpuPercent,
+        cpuReady,
+        totalMemMB,
+        availMemMB,
+        usedMemMB,
+        memUsageRatio,
+        memPercent,
+        containerCapped: Boolean(memory.containerCapped || quota.capped),
+        capacityState,
+        sampledAt: Number.isFinite(sampledAt) && sampledAt >= 0 ? sampledAt : Date.now(),
+      };
+      return snapshot;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (platform === "win32" && !options.runWindowsQuery) disposeWindowsHostResourcesWorker();
+    },
+  };
+}
+
+export type { HostResourcesSnapshot };

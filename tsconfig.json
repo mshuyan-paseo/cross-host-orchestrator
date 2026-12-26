@@ -11,5 +11,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["index.client.tsx", "index.server.ts", "client/**/*.tsx", "server/**/*.ts", "shared/**/*.ts", "tests/**/*.ts"]
+  "include": ["index.client.tsx", "index.server.ts", "client/**/*.tsx", "client/**/*.ts", "client/**/*.d.ts", "server/**/*.ts", "shared/**/*.ts", "tests/**/*.ts"]
 }

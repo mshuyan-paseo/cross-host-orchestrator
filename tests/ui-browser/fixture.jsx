@@ -1,24 +1,223 @@
 /**
- * verify:ui fixture entry (dispatch 82-B1): mounts the REAL
- * CrossHostOrchestratorSettings inside the faithful 0.22.1 PageLayout shell.
+ * verify:ui fixture entry (dispatch 82-B1 + R144): mounts the REAL
+ * CrossHostOrchestratorSettings inside the faithful PageLayout shell, and the REAL
+ * index.client contribution (through contribute(client) per host) inside a faithful
+ * desktop-sidebar / mobile-header host shell for the R144 multi-host resource monitor.
  * Bundled by verify-ui.mjs with react-native / @getpaseo/plugin* aliased to
- * ./browser-host.jsx (imported through the SAME aliased module the plugin uses,
- * so fixture and plugin share one host-double instance).
+ * ./browser-host.jsx (imported through the SAME aliased module the plugin uses).
  */
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { PageLayout, ThemeContext, CompactContext, lightTheme, darkTheme, controls } from 'browser-test-host';
+import { PageLayout, ThemeContext, CompactContext, lightTheme, darkTheme, controls, Platform, hostDirectoryStore } from 'browser-test-host';
 import { CrossHostOrchestratorSettings } from '../../client/settings.tsx';
+import contribute from '../../index.client.tsx';
 
 const host = { id: 'srv_local', label: '本机主控' };
 let root = null;
+let r144Cleanups = [];
 controls.lightTheme = lightTheme;
 controls.darkTheme = darkTheme;
+
+const R144_RUNTIME_KEY = Symbol.for('paseo.plugin.cross-host-orchestrator.host-resources-runtime.v1');
+const R144_POOL_KEY = Symbol.for('paseo.plugin.cross-host-orchestrator.host-resources-pool.v1');
+const R144_STORAGE_KEY = 'paseo.cross-host-orchestrator.host-resources.v1';
+
+function R144Popover({ content: Content, theme, hostInfo, layout, close, mobile }) {
+  if (!Content) return null;
+  return (
+    <>
+      <div
+        data-testid="r144-popover-backdrop"
+        onClick={close}
+        style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.35)', zIndex: 20 }}
+      />
+      {mobile ? (
+        <div
+          data-testid="r144-sheet"
+          style={{
+            position: 'fixed', left: 0, right: 0, bottom: 0, height: '80vh', zIndex: 21,
+            display: 'flex', flexDirection: 'column', background: theme.colors.surface0,
+            borderTopLeftRadius: 16, borderTopRightRadius: 16, overflow: 'hidden',
+            boxShadow: '0 -8px 24px rgba(0,0,0,0.22)',
+          }}
+        >
+          <div data-r144-sheet-handle style={{ height: 18, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <div style={{ width: 36, height: 4, borderRadius: 2, background: theme.colors.border }} />
+          </div>
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+            <Content theme={theme} host={hostInfo} layout={{ compact: true, platform: 'ios' }} close={close} openScreen={() => {}} />
+          </div>
+        </div>
+      ) : (
+        <div
+          data-testid="r144-popover"
+          style={{
+            position: 'fixed', left: 332, bottom: 110, zIndex: 21, width: 430,
+            maxHeight: 'calc(100vh - 140px)', display: 'flex', flexDirection: 'column',
+            background: theme.colors.surface0, borderRadius: 12,
+            border: `1px solid ${theme.colors.border}`, overflow: 'hidden',
+            boxShadow: '0 12px 32px rgba(0,0,0,0.24)',
+          }}
+        >
+          <Content theme={theme} host={hostInfo} layout={layout} close={close} openScreen={() => {}} />
+        </div>
+      )}
+    </>
+  );
+}
+
+function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef }) {
+  const [popoverContent, setPopoverContent] = React.useState(null);
+  const layout = mobile
+    ? { compact: true, platform: 'ios' }
+    : { compact: Boolean(compact), platform: 'web' };
+  const hostInfo = { id: selectedHost.serverId, label: selectedHost.label };
+  const openPopover = React.useCallback((Content) => { setPopoverContent(() => Content); }, []);
+  const close = React.useCallback(() => { setPopoverContent(null); }, []);
+  const item = Item
+    ? React.createElement(Item, { theme, host: hostInfo, layout, currentScreen: null, openScreen: () => {}, openPopover })
+    : null;
+  return (
+    <ThemeContext.Provider value={theme}>
+      <CompactContext.Provider value={compact}>
+        <div
+          data-r144-shell
+          data-platform={mobile ? 'mobile' : 'desktop'}
+          style={{ height: '100vh', width: '100vw', overflow: 'hidden', display: 'flex', background: theme.colors.surface0 }}
+        >
+          {mobile ? (
+            <div data-r144-sidebar style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface1 }}>
+              <div data-r144-quota style={{ height: 44, flexShrink: 0, padding: '0 14px', display: 'flex', alignItems: 'center', color: theme.colors.foregroundMuted, fontSize: 12 }}>Antigravity 额度</div>
+              <div data-r144-section="header" style={{ padding: '6px 8px', flexShrink: 0 }}>{item}</div>
+              <div data-r144-search style={{ height: 40, flexShrink: 0, margin: '4px 12px 8px', borderRadius: 8, background: theme.colors.surface2, display: 'flex', alignItems: 'center', padding: '0 12px', color: theme.colors.foregroundMuted, fontSize: 13 }}>搜索工作区…</div>
+              <div data-r144-list style={{ flex: 1, minHeight: 0 }} />
+            </div>
+          ) : (
+            <div style={{ display: 'flex', height: '100%', width: '100%' }}>
+              <div data-r144-sidebar style={{ width: 320, height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface1, borderRight: `1px solid ${theme.colors.border}` }}>
+                <div data-r144-list style={{ flex: 1, minHeight: 0, padding: 14, color: theme.colors.foregroundMuted, fontSize: 12 }}>工作区列表</div>
+                <div data-r144-quota style={{ height: 44, flexShrink: 0, padding: '0 14px', display: 'flex', alignItems: 'center', color: theme.colors.foregroundMuted, fontSize: 12, borderTop: `1px solid ${theme.colors.border}` }}>Antigravity 额度</div>
+                <div data-r144-section="footer" style={{ padding: '8px 8px 10px', flexShrink: 0 }}>{item}</div>
+              </div>
+              <div data-r144-main style={{ flex: 1, background: theme.colors.surface0 }} />
+            </div>
+          )}
+          <R144Popover content={popoverContent} theme={theme} hostInfo={hostInfo} layout={layout} close={close} mobile={mobile} />
+        </div>
+      </CompactContext.Provider>
+    </ThemeContext.Provider>
+  );
+}
+
+controls.r144 = {
+  header: new Map(),
+  footer: new Map(),
+  registrations: [],
+  invocations: [],
+  snapshots: new Map(),
+  failures: new Set(),
+  delays: new Map(),
+  cleanups: [],
+  setSnapshot(serverId, snapshot) {
+    controls.r144.snapshots.set(serverId, snapshot);
+  },
+  setHosts(next) {
+    hostDirectoryStore.set(next);
+  },
+};
+
+/**
+ * Mounts the real contribute(client) once per configured host, then renders the sidebar
+ * contribution selected for `selectedServerId` inside a desktop sidebar footer or a mobile
+ * header (below the Antigravity quota bar, above the search box).
+ */
+controls.mountHostResources = async (options = {}) => {
+  controls.unmount();
+  const {
+    mobile = false, compact = mobile, theme = lightTheme, hosts = [], snapshots = {},
+    selectedServerId = hosts[0]?.serverId, delays = {}, failures = [],
+  } = options;
+  try { globalThis[R144_RUNTIME_KEY]?.dispose?.(); } catch { /* best effort */ }
+  delete globalThis[R144_RUNTIME_KEY];
+  delete globalThis[R144_POOL_KEY];
+  try { window.localStorage.removeItem(R144_STORAGE_KEY); } catch { /* best effort */ }
+  Platform.OS = mobile ? 'ios' : 'web';
+  hostDirectoryStore.set(hosts);
+  const r144 = controls.r144;
+  r144.header = new Map();
+  r144.footer = new Map();
+  r144.registrations = [];
+  r144.invocations = [];
+  r144.snapshots = new Map(Object.entries(snapshots));
+  r144.failures = new Set(failures);
+  r144.delays = new Map(Object.entries(delays));
+  r144.cleanups = [];
+  r144Cleanups = r144.cleanups;
+  for (const hostEntry of hosts) {
+    const serverId = hostEntry.serverId;
+    const client = {
+      rpc: async (contract) => {
+        r144.invocations.push({ serverId, name: contract?.name ?? '' });
+        if (r144.failures.has(serverId)) throw new Error(`simulated failure for ${serverId}`);
+        const delayMs = r144.delays.get(serverId) ?? 0;
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        else await Promise.resolve();
+        const snapshot = r144.snapshots.get(serverId);
+        if (!snapshot) throw new Error(`unknown plugin rpc on ${serverId}: host-resources not installed`);
+        return JSON.parse(JSON.stringify(snapshot));
+      },
+      paseo: {
+        hosts: {
+          list: async () => ({
+            self: { serverId, label: hostEntry.label },
+            hosts: hosts.map((item) => ({ serverId: item.serverId, label: item.label, status: item.status })),
+          }),
+        },
+      },
+      addSettingsScreen: (contribution) => {
+        r144.registrations.push({ kind: 'settings', serverId, id: contribution.id });
+        return () => {};
+      },
+      addSidebarHeaderItem: (contribution) => {
+        r144.registrations.push({ kind: 'header', serverId, id: contribution.id, title: contribution.title });
+        r144.header.set(serverId, contribution);
+        return () => { if (r144.header.get(serverId) === contribution) r144.header.delete(serverId); };
+      },
+      addSidebarFooterItem: (contribution) => {
+        r144.registrations.push({ kind: 'footer', serverId, id: contribution.id, title: contribution.title });
+        r144.footer.set(serverId, contribution);
+        return () => { if (r144.footer.get(serverId) === contribution) r144.footer.delete(serverId); };
+      },
+    };
+    const cleanup = contribute(client);
+    if (typeof cleanup === 'function') r144.cleanups.push(cleanup);
+  }
+  // Let each host's bounded self-serverId lookup (client.paseo.hosts.list()) settle before
+  // the first foreground poll, exactly like an already-connected host in Paseo.
+  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  const selectedHost = hosts.find((item) => item.serverId === selectedServerId) ?? hosts[0] ?? { serverId: '', label: '' };
+  const contribution = mobile ? r144.header.get(selectedHost.serverId) : r144.footer.get(selectedHost.serverId);
+  const Item = contribution?.Component ?? null;
+  const container = document.createElement('div');
+  container.style.height = '100%';
+  document.getElementById('root').replaceChildren(container);
+  root = createRoot(container);
+  root.render(
+    <R144Shell theme={theme} compact={compact} mobile={mobile} selectedHost={selectedHost} Item={Item} controlsRef={r144} />,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+controls.r144SetSnapshot = (serverId, snapshot) => { controls.r144.setSnapshot(serverId, snapshot); };
+controls.r144SetHosts = (hosts) => { controls.r144.setHosts(hosts); };
+controls.r144Unmount = () => { controls.unmount(); };
 
 controls.mount = ({ compact = false, theme = lightTheme } = {}) => {
   // Unmount the previous root FIRST so its effects never leak into the next
   // scenario.
   controls.unmount();
+  Platform.OS = 'web';
+  hostDirectoryStore.set([]);
   // A FRESH container per mount: React 19 warns when createRoot() sees a node
   // that was already passed to createRoot() before, even after unmount().
   const container = document.createElement('div');
@@ -39,5 +238,9 @@ controls.mount = ({ compact = false, theme = lightTheme } = {}) => {
 };
 controls.unmount = () => {
   if (root) { root.unmount(); root = null; }
+  for (const cleanup of r144Cleanups.splice(0)) {
+    try { cleanup(); } catch { /* best effort */ }
+  }
+  try { globalThis[R144_RUNTIME_KEY]?.dispose?.(); } catch { /* best effort */ }
 };
 controls.remount = (options) => { controls.unmount(); controls.mount(options); };

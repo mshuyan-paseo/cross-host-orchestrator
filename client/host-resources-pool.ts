@@ -1,0 +1,194 @@
+import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
+
+/**
+ * R144: shared pool of read-only `getHostResources` RPC executors across host plugin instances.
+ *
+ * Paseo 0.22.4 evaluates the plugin client bundle once per connected host installation and calls
+ * `contribute(client)` for each; every `client.rpc` is bound to that installation's daemon.
+ * The pool hangs off `Symbol.for(...)` on globalThis so every copy of this module in the shared
+ * client runtime sees the same registry. Pure TypeScript — no DOM, React Native or Paseo imports.
+ */
+export const HOST_RESOURCES_POOL_KEY: symbol = Symbol.for(
+  "paseo.plugin.cross-host-orchestrator.host-resources-pool.v1",
+);
+
+export const DEFAULT_HOST_RESOURCES_TIMEOUT_MS = 4_000;
+
+export type HostResourcesInvoke = () => Promise<HostResourcesSnapshot>;
+
+export interface HostResourcesPoolSnapshot {
+  readonly id: symbol;
+  readonly serverId: string | null;
+  readonly invoke: HostResourcesInvoke;
+}
+
+export interface HostResourcesPoolRegistration {
+  setServerId(serverId: string): void;
+  unregister(): void;
+}
+
+interface MutablePoolEntry {
+  serverId: string | null;
+  invoke: HostResourcesInvoke;
+}
+
+type PoolMap = Map<symbol, MutablePoolEntry>;
+type RootObject = Record<PropertyKey, unknown>;
+
+function ensurePool(root: RootObject = globalThis as unknown as RootObject): PoolMap {
+  const existing = root[HOST_RESOURCES_POOL_KEY] as PoolMap | undefined;
+  if (existing) return existing;
+  const pool: PoolMap = new Map();
+  root[HOST_RESOURCES_POOL_KEY] = pool;
+  return pool;
+}
+
+/** Registers this host installation's read-only RPC executor. */
+export function registerHostResourcesExecutor(
+  invoke: HostResourcesInvoke,
+  root: RootObject = globalThis as unknown as RootObject,
+): HostResourcesPoolRegistration {
+  const pool = ensurePool(root);
+  const id = Symbol("host-resources-rpc-executor");
+  const entry: MutablePoolEntry = { serverId: null, invoke };
+  pool.set(id, entry);
+  return {
+    setServerId(serverId: string): void {
+      const trimmed = typeof serverId === "string" ? serverId.trim() : "";
+      if (!trimmed || pool.get(id) !== entry) return;
+      entry.serverId = trimmed;
+    },
+    unregister(): void {
+      pool.delete(id);
+    },
+  };
+}
+
+/** Binds an existing executor id to a serverId (used by the bounded identity resolver). */
+export function bindHostResourcesExecutorServerId(
+  id: symbol,
+  serverId: string,
+  root: RootObject = globalThis as unknown as RootObject,
+): boolean {
+  const pool = ensurePool(root);
+  const entry = pool.get(id);
+  const trimmed = typeof serverId === "string" ? serverId.trim() : "";
+  if (!entry || !trimmed) return false;
+  entry.serverId = trimmed;
+  return true;
+}
+
+/** Immutable snapshots in registration order. */
+export function getHostResourcesPoolEntries(
+  root: RootObject = globalThis as unknown as RootObject,
+): readonly HostResourcesPoolSnapshot[] {
+  const pool = root[HOST_RESOURCES_POOL_KEY] as PoolMap | undefined;
+  if (!pool) return [];
+  const snapshots: HostResourcesPoolSnapshot[] = [];
+  for (const [id, entry] of pool) {
+    snapshots.push(Object.freeze({ id, serverId: entry.serverId, invoke: entry.invoke }));
+  }
+  return snapshots;
+}
+
+export class HostResourcesTimeoutError extends Error {
+  readonly code = "timeout";
+  constructor(timeoutMs: number) {
+    super(`host resource request timed out after ${timeoutMs}ms`);
+    this.name = "HostResourcesTimeoutError";
+  }
+}
+
+/** Bounded per-host wait. A late rejection/resolution after the deadline is safely ignored. */
+export function withHostResourcesTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  const boundedMs = Math.max(1, Number.isFinite(timeoutMs) ? timeoutMs : DEFAULT_HOST_RESOURCES_TIMEOUT_MS);
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new HostResourcesTimeoutError(boundedMs));
+    }, boundedMs);
+    try { (timer as unknown as { unref?: () => void }).unref?.(); } catch { /* browser timer */ }
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+export interface HostResourcesHostSummary {
+  readonly serverId: string;
+  readonly label: string;
+  readonly status: string;
+}
+
+export type HostResourcesHostStatus = "pending" | "ready" | "offline" | "unavailable" | "timeout" | "error";
+
+export interface HostResourcesHostResult {
+  serverId: string;
+  label: string;
+  status: HostResourcesHostStatus;
+  snapshot?: HostResourcesSnapshot;
+  errorKind?: "timeout" | "error" | "invalid";
+}
+
+export interface PollHostResourcesOptions {
+  hosts: readonly HostResourcesHostSummary[];
+  entries?: readonly HostResourcesPoolSnapshot[];
+  root?: RootObject;
+  timeoutMs?: number;
+  onHostUpdate?: (result: HostResourcesHostResult) => void;
+}
+
+/**
+ * Requests every online host that has a registered executor concurrently. Each host has its own
+ * bounded timeout and failure classification; results update independently via `onHostUpdate`
+ * (fast hosts are never blocked by slow/errored/offline/not-installed hosts).
+ */
+export async function pollHostResources(options: PollHostResourcesOptions): Promise<HostResourcesHostResult[]> {
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS);
+  const entries = options.entries ?? getHostResourcesPoolEntries(options.root);
+  const byServer = new Map<string, HostResourcesPoolSnapshot>();
+  for (const entry of entries) {
+    if (entry.serverId && !byServer.has(entry.serverId)) byServer.set(entry.serverId, entry);
+  }
+  return await Promise.all(
+    options.hosts.map(async (host): Promise<HostResourcesHostResult> => {
+      const base = { serverId: host.serverId, label: host.label || host.serverId };
+      let result: HostResourcesHostResult;
+      if (host.status !== "online") {
+        result = { ...base, status: "offline" };
+      } else {
+        const entry = byServer.get(host.serverId);
+        if (!entry) {
+          result = { ...base, status: "unavailable" };
+        } else {
+          try {
+            const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invoke()), timeoutMs);
+            const parsed = hostResourcesSnapshotSchema.safeParse(raw);
+            result = parsed.success
+              ? { ...base, status: "ready", snapshot: parsed.data }
+              : { ...base, status: "error", errorKind: "invalid" };
+          } catch (error) {
+            result = error instanceof HostResourcesTimeoutError
+              ? { ...base, status: "timeout", errorKind: "timeout" }
+              : { ...base, status: "error", errorKind: "error" };
+          }
+        }
+      }
+      try { options.onHostUpdate?.(result); } catch { /* listeners must not break isolation */ }
+      return result;
+    }),
+  );
+}

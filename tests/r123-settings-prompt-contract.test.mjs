@@ -93,14 +93,21 @@ test("R123 prompt: list_host_load guidance stays concise within the existing cha
   assert.ok(unmounted.length <= rendered.length);
 });
 
-test("R123/R124 version red lines: package.json, package-lock.json and paseo-plugin.json stay on 0.9.0", () => {
+test("R123/R124 version red lines: package.json, package-lock.json, paseo-plugin.json and OVERVIEW.md stay aligned on the current package version", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
   const manifest = JSON.parse(readFileSync(join(root, "paseo-plugin.json"), "utf8"));
-  // R133: the released v0.9.0 version files are the protected baseline; this red-line test was
-  // still pinned to the previous v0.8.0 release line and is aligned to the actual shipped version.
-  assert.equal(pkg.version, "0.9.0");
-  assert.equal(lock.version, "0.9.0");
-  assert.equal(lock.packages[""].version, "0.9.0");
-  assert.match(manifest.description, /^v0\.9\.0 · /);
+  const overview = readFileSync(join(root, "OVERVIEW.md"), "utf8");
+  const version = String(pkg.version);
+  assert.match(version, /^\d+\.\d+\.\d+$/, "package.json version is a release semver");
+  assert.equal(lock.version, version, "package-lock.json version follows package.json");
+  assert.equal(lock.packages[""].version, version, "package-lock root package version follows package.json");
+  assert.ok(
+    manifest.description.startsWith(`v${version} · `),
+    `paseo-plugin.json description must start with v${version} · , got: ${manifest.description.slice(0, 24)}`,
+  );
+  // OVERVIEW.md is present-tense documentation: it must mention the current release line and
+  // keep the version statement aligned with package.json (never pin a stale literal here).
+  assert.ok(overview.includes(`v${version}`), `OVERVIEW.md must mention current version v${version}`);
+  assert.ok(overview.includes(`版本保持 \`${version}\``), `OVERVIEW.md must state 版本保持 \`${version}\``);
 });

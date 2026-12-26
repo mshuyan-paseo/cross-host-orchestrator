@@ -89,6 +89,7 @@ export function toCss(style) {
   const out = {};
   for (const [key, value] of Object.entries(src)) {
     if (value == null || DROP_PROPS.has(key)) continue;
+    if (key === 'fontVariant' && Array.isArray(value)) { out.fontVariantNumeric = value.join(' '); continue; }
     if (EXPAND[key]) { for (const k of EXPAND[key]) out[k] = value; continue; }
     if (key === 'lineHeight' && typeof value === 'number') { out.lineHeight = `${value}px`; continue; }
     if (key === 'fontWeight' && typeof value === 'number') { out.fontWeight = String(value); continue; }
@@ -133,6 +134,7 @@ export function Pressable({ children, style, onPress, disabled, accessibilityLab
       aria-disabled={isDisabled || undefined}
       aria-checked={accessibilityRole === 'checkbox' || accessibilityRole === 'radio' || accessibilityRole === 'switch' ? Boolean(state.checked) : undefined}
       aria-selected={accessibilityRole === 'tab' ? Boolean(state.selected) : undefined}
+      aria-pressed={accessibilityRole === 'button' && typeof state.selected === 'boolean' ? state.selected : undefined}
       aria-expanded={state.expanded}
       onClick={isDisabled ? undefined : onPress}
       style={{ ...VIEW_BASE, cursor: isDisabled ? 'default' : 'pointer', ...toCss(style) }} {...domExtras(rest)}>{children}</div>
@@ -147,6 +149,37 @@ export function ScrollView({ children, style, contentContainerStyle, testID, ...
   );
 }
 export const Platform = { OS: 'web', Version: 'test' };
+
+const r144AppStateListeners = new Set();
+export const AppState = {
+  currentState: 'active',
+  addEventListener(type, handler) {
+    if (type === 'change') r144AppStateListeners.add(handler);
+    return { remove() { r144AppStateListeners.delete(handler); } };
+  },
+  __setState(next) {
+    AppState.currentState = next;
+    for (const listener of [...r144AppStateListeners]) listener(next);
+  },
+};
+
+// R144: live configured-host directory double for useHosts().
+let r144HostSummaries = [];
+const r144HostPollListeners = new Set();
+export const hostDirectoryStore = {
+  set(next) {
+    r144HostSummaries = Array.isArray(next) ? next.map((host) => ({ ...host })) : [];
+    for (const listener of [...r144HostPollListeners]) listener();
+  },
+  get() { return r144HostSummaries; },
+  subscribe(listener) { r144HostPollListeners.add(listener); return () => r144HostPollListeners.delete(listener); },
+};
+export function useHosts() {
+  return useSyncExternalStore(hostDirectoryStore.subscribe, hostDirectoryStore.get, hostDirectoryStore.get);
+}
+export function getPaseoClient(serverId) {
+  throw new Error(`No browser test PaseoApi client registered for ${serverId}`);
+}
 
 export const defineRpc = (contract) => contract;
 export const defineSettings = (definition) => definition;

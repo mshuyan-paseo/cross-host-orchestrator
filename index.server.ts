@@ -15,6 +15,8 @@ import { createHostTelemetryPublisher } from "./server/host-telemetry.ts";
 import { createWorkspaceMetadataTelemetryTransport } from "./server/telemetry-transport.ts";
 import { registerHostTelemetryLifecycle } from "./server/telemetry-lifecycle.ts";
 import type { PaseoApiLike } from "./server/target-host-client.ts";
+import { createHostResourcesService } from "./server/host-resources.ts";
+import { getHostResourcesRpc } from "./shared/host-resources.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -57,6 +59,23 @@ export default function contribute(server: PluginServerContext) {
       state.status === "ready" ? state.values.telemetryWorkspaceDir || state.values.controllerFallbackProjectDir || undefined : undefined,
   });
   hostTelemetryPublisher.start();
+
+  // R144: read-only, zero-config, pure in-memory host resource snapshot. Registered
+  // unconditionally (independent of settings.enabled / 60s telemetry publishing); never
+  // writes disk or workspace metadata.
+  const hostResourcesService = createHostResourcesService({
+    getScheduling: () =>
+      state.status === "ready"
+        ? {
+            paused: state.values.paused === true,
+            role: state.values.hostRole ?? "interactive",
+            controller: (state.values.controllerLabel ?? "").trim().length > 0,
+          }
+        : null,
+  });
+  if (typeof server.handle === "function") {
+    server.handle(getHostResourcesRpc, async (_input, context) => await hostResourcesService.getSnapshot(context?.paseo as PaseoApiLike | null));
+  }
 
   // Dispatch 106-B: native cross-host soft archive through the public SDK; no settings needed.
   const archiveRemoteAgentTool = createArchiveRemoteAgentTool();
@@ -169,6 +188,7 @@ export default function contribute(server: PluginServerContext) {
     removeHook();
     removeTelemetryLifecycle();
     hostTelemetryPublisher.dispose();
+    hostResourcesService.dispose();
     notificationDelivery.dispose();
     hostLoadReminder.dispose();
     hostLoadService.dispose();

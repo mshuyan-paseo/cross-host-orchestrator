@@ -420,3 +420,378 @@ for (const scenario of R124_SCENARIOS) {
     assert.deepEqual(consoleErrors, []);
   });
 }
+
+/* ------------------------------------------------------------------------------------------------
+ * R144: scheme A — multi-host CPU / memory real-time monitor.
+ * Real index.client contribute() per host, real client/host-resources.tsx + hook + RPC pool,
+ * real headless Chromium layout/metrics/clicks at desktop 1280×800 and mobile 390×844.
+ * ---------------------------------------------------------------------------------------------- */
+const R144_HOSTS_DESKTOP = [
+  { serverId: 'srv-laptop', label: '公司-笔记本', status: 'online' },
+  { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
+  { serverId: 'srv-home', label: '家里-pc', status: 'online' },
+  { serverId: 'srv-cage', label: '公司-pc-cage', status: 'offline' },
+];
+const R144_HOSTS_MOBILE = [
+  { serverId: 'srv-laptop', label: '公司-笔记本', status: 'online' },
+  { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
+  { serverId: 'srv-home', label: '家里-pc', status: 'online' },
+  { serverId: 'srv-cage', label: '公司-pc-cage', status: 'online' },
+];
+
+function r144Snapshot(serverId, overrides = {}) {
+  return {
+    serverId,
+    hostname: `${serverId}-host`,
+    platform: 'win32',
+    cpuCores: 8,
+    cpuUsageRatio: 0.32,
+    cpuUsedCores: 2.6,
+    cpuPercent: 32,
+    cpuReady: true,
+    totalMemMB: 32768,
+    availMemMB: 15401,
+    usedMemMB: 17367,
+    memUsageRatio: 17367 / 32768,
+    memPercent: 53,
+    containerCapped: false,
+    capacityState: 'open',
+    sampledAt: 1_800_000_000_000,
+    ...overrides,
+  };
+}
+
+const R144_SNAPSHOTS = {
+  'srv-laptop': r144Snapshot('srv-laptop'),
+  'srv-pc': r144Snapshot('srv-pc', {
+    cpuCores: 16, cpuUsageRatio: 0.72, cpuUsedCores: 11.5, cpuPercent: 72,
+    totalMemMB: 65536, availMemMB: 23593, usedMemMB: 41943, memUsageRatio: 41943 / 65536, memPercent: 64,
+    capacityState: 'cruise',
+  }),
+  'srv-home': r144Snapshot('srv-home', {
+    cpuUsageRatio: 0.41, cpuUsedCores: 3.3, cpuPercent: 41,
+    totalMemMB: 16384, availMemMB: 1966, usedMemMB: 14418, memUsageRatio: 14418 / 16384, memPercent: 88,
+    capacityState: 'full',
+  }),
+  'srv-cage': r144Snapshot('srv-cage', {
+    cpuUsageRatio: 0.25, cpuUsedCores: 2.0, cpuPercent: 25,
+    totalMemMB: 32768, availMemMB: 19661, usedMemMB: 13107, memUsageRatio: 0.4, memPercent: 40,
+    capacityState: 'open',
+  }),
+};
+
+test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand, popover detail, interval switch, manual refresh and threshold colors', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await fx(async (options) => {
+    await window.fixture.mountHostResources(options);
+  }, { mobile: false, compact: false, themeName: 'light', hosts: R144_HOSTS_DESKTOP, snapshots: R144_SNAPSHOTS });
+
+  const registrations = await fx(() => window.fixture.r144.registrations.map((entry) => ({ ...entry })));
+  const sidebarRegs = registrations.filter((entry) => entry.kind === 'header' || entry.kind === 'footer');
+  assert.equal(sidebarRegs.length, R144_HOSTS_DESKTOP.length, 'every host installation contributes exactly one sidebar item');
+  assert.ok(sidebarRegs.every((entry) => entry.kind === 'footer'), 'desktop/web must mount via addSidebarFooterItem only');
+  assert.ok(sidebarRegs.every((entry) => entry.id === 'host-resources' && entry.title === '多机资源'));
+  assert.ok(registrations.some((entry) => entry.kind === 'settings'), 'existing settings screen stays registered');
+
+  const card = page.getByTestId('host-resources-card');
+  await card.waitFor({ state: 'visible' });
+  const shell = await fx(() => {
+    const q = (selector) => document.querySelector(selector);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const rowIds = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
+    return {
+      headerSection: Boolean(q('[data-r144-section="header"]')),
+      footerSection: Boolean(q('[data-r144-section="footer"]')),
+      sidebar: rect(q('[data-r144-sidebar]')),
+      quota: rect(q('[data-r144-quota]')),
+      footer: rect(q('[data-r144-section="footer"]')),
+      card: rect(q('[data-testid="host-resources-card"]')),
+      rows: Object.fromEntries(rowIds.map((id) => {
+        const row = q(`[data-testid="host-resources-row-${id}"]`);
+        const cpuFill = row?.querySelector('[data-testid="host-resources-row-cpu-fill"]');
+        const memFill = row?.querySelector('[data-testid="host-resources-row-mem-fill"]');
+        const numericSpans = row ? [...row.querySelectorAll('span')].filter((span) => /\d/.test(span.textContent ?? '')) : [];
+        return [id, {
+          rect: row ? rect(row) : null,
+          cpuColor: cpuFill ? getComputedStyle(cpuFill).backgroundColor : null,
+          memColor: memFill ? getComputedStyle(memFill).backgroundColor : null,
+          numericTabular: numericSpans.length > 0 && numericSpans.every((span) => getComputedStyle(span).fontVariantNumeric === 'tabular-nums'),
+        }];
+      })),
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    };
+  });
+  assert.equal(shell.headerSection, false, 'desktop shell has no header item slot for this plugin');
+  assert.equal(shell.footerSection, true);
+  assert.ok(shell.sidebar.width > 0 && shell.sidebar.height === 800);
+  assert.ok(shell.card.left >= shell.sidebar.left && shell.card.right <= shell.sidebar.right + 1, 'card fits inside desktop sidebar');
+  assert.ok(shell.footer.top >= shell.quota.bottom - 1, 'footer item sits below/next to the Antigravity quota bar at the sidebar bottom');
+  assert.ok(shell.footer.bottom <= 800 && shell.footer.bottom >= 780, 'footer item is anchored at the bottom of the sidebar');
+  assert.ok(shell.overflowX <= 1, `desktop has no horizontal overflow: ${shell.overflowX}`);
+
+  const expandedText = await card.textContent();
+  for (const needle of ['多机资源', '3 在线', '每10s刷新', '详情', '▴', '公司-笔记本', '公司-pc', '家里-pc', '公司-pc-cage', '32%', '2.6/8核', '53%', '17.0/32G', '离线']) {
+    assert.ok(expandedText.includes(needle), `desktop expanded overview must show ${needle}`);
+  }
+  const rowIds = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
+  const allRows = await fx((ids) => ids.map((id) => {
+    const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
+    if (!row) return null;
+    const r = row.getBoundingClientRect();
+    const c = row.closest('[data-testid="host-resources-card"]').getBoundingClientRect();
+    return { id, left: r.left, right: r.right, height: r.height, cardLeft: c.left, cardRight: c.right, text: row.textContent };
+  }), rowIds);
+  assert.equal(allRows.filter(Boolean).length, 4, 'all four hosts render one compact row each');
+  for (const row of allRows) {
+    assert.ok(row.left >= row.cardLeft - 1 && row.right <= row.cardRight + 1, `row ${row.id} stays inside card width`);
+    assert.ok(row.height > 0 && row.height <= 30, `row ${row.id} remains a compact single line (${row.height}px)`);
+  }
+  assert.equal(await fx(() => document.querySelector('[data-testid="host-resources-row-srv-cage"]')?.textContent.includes('离线')), true);
+  // Threshold colors: normal soft grey, >=70 amber, >=85 warning red (from theme.colors).
+  assert.equal(shell.rows['srv-laptop'].cpuColor, 'rgb(113, 113, 122)', 'normal CPU bar uses soft grey theme color');
+  assert.equal(shell.rows['srv-pc'].cpuColor, 'rgb(212, 164, 74)', '72% CPU bar uses warm amber warning color');
+  assert.equal(shell.rows['srv-laptop'].memColor, 'rgb(113, 113, 122)');
+  assert.equal(shell.rows['srv-pc'].memColor, 'rgb(113, 113, 122)');
+  assert.equal(shell.rows['srv-home'].memColor, 'rgb(176, 65, 56)', '88% memory bar uses warning red');
+  assert.equal(shell.rows['srv-laptop'].numericTabular, true, 'numeric text uses tabular-nums');
+
+  // Click collapse: one-line minimal state with peak CPU/memory across online hosts.
+  const expandedHeight = shell.card.height;
+  await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
+  const collapsed = page.getByTestId('host-resources-collapsed');
+  await collapsed.waitFor({ state: 'visible' });
+  assert.equal(await page.getByTestId('host-resources-card').count(), 0);
+  const collapsedText = await collapsed.textContent();
+  for (const needle of ['多机资源', '3 在线', '峰值 CPU 72% · 内存 88%', '10s', '▾']) {
+    assert.ok(collapsedText.includes(needle), `collapsed line must show ${needle}`);
+  }
+  const collapsedMetrics = await fx(() => {
+    const el = document.querySelector('[data-testid="host-resources-collapsed"]');
+    const r = el.getBoundingClientRect();
+    return { height: r.height, width: r.width, right: r.right, overflowX: document.documentElement.scrollWidth - window.innerWidth };
+  });
+  assert.ok(collapsedMetrics.height > 0 && collapsedMetrics.height <= 44, `collapsed state is a single compact row: ${collapsedMetrics.height}`);
+  assert.ok(collapsedMetrics.height < expandedHeight);
+  assert.ok(collapsedMetrics.overflowX <= 1);
+  // Click one-line bar expands again.
+  await collapsed.click();
+  await page.getByTestId('host-resources-card').waitFor({ state: 'visible' });
+  assert.ok((await page.getByTestId('host-resources-card').textContent()).includes('每10s刷新'));
+
+  // Click "详情" opens the desktop popover detail overlay.
+  await page.getByTestId('host-resources-detail').click();
+  const popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  const detailText = await popover.textContent();
+  for (const needle of ['跨主机实时资源', '每 10s 自动刷新 · 刚刚更新 · 纯内存只读采集', '5s', '10s', '15s', '30s', '立即刷新', '可承接', '巡航中', '饱和', '离线']) {
+    assert.ok(detailText.includes(needle), `detail popover must show ${needle}`);
+  }
+  assert.equal(await popover.locator('[data-testid^="host-resources-detail-host-"]').count(), 4);
+  assert.ok(detailText.includes('32% · 已用 2.6 核 / 共 8 核'));
+  assert.ok(detailText.includes('53% · 已用 17.0 GB / 共 32.0 GB'));
+  assert.ok(detailText.includes('72% · 已用 11.5 核 / 共 16 核'));
+  assert.ok(detailText.includes('88% · 已用 14.1 GB / 共 16.0 GB'));
+  const popMetrics = await fx(() => {
+    const pop = document.querySelector('[data-testid="r144-popover"]');
+    const root = document.querySelector('[data-testid="host-resources-popover"]');
+    const r = pop.getBoundingClientRect();
+    const cards = [...root.querySelectorAll('[data-testid^="host-resources-detail-host-"]')];
+    return {
+      left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height,
+      overflowXInside: root.scrollWidth - root.clientWidth,
+      cardsInside: cards.every((card) => { const cr = card.getBoundingClientRect(); return cr.left >= r.left - 1 && cr.right <= r.right + 1; }),
+      detailCpuColors: Object.fromEntries(cards.map((card) => [card.getAttribute('data-testid'), getComputedStyle(card.querySelector('[data-testid="host-resources-detail-bar-cpu"]') ?? card).backgroundColor])),
+      detailMemColors: Object.fromEntries(cards.map((card) => [card.getAttribute('data-testid'), getComputedStyle(card.querySelector('[data-testid="host-resources-detail-bar-mem"]') ?? card).backgroundColor])),
+    };
+  });
+  assert.ok(popMetrics.width >= 360 && popMetrics.width <= 460, `desktop popover width is bounded: ${popMetrics.width}`);
+  assert.ok(popMetrics.height > 0 && popMetrics.height < 800);
+  assert.ok(popMetrics.left >= shell.sidebar.right, 'desktop popover is anchored beside the sidebar');
+  assert.ok(popMetrics.overflowXInside <= 1, 'detail popover content has no horizontal overflow');
+  assert.equal(popMetrics.cardsInside, true);
+  assert.equal(popMetrics.detailCpuColors['host-resources-detail-host-srv-pc'], 'rgb(212, 164, 74)');
+  assert.equal(popMetrics.detailMemColors['host-resources-detail-host-srv-home'], 'rgb(176, 65, 56)');
+
+  // Switch refresh interval to 5s: shared state updates subtitle and the sidebar summary behind it.
+  await page.getByTestId('host-resources-interval-5').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-popover"]')?.textContent.includes('每 5s 自动刷新'));
+  assert.ok((await page.getByTestId('host-resources-detail').locator('..').locator('..').textContent()).includes('每5s刷新') || (await page.getByTestId('host-resources-card').textContent()).includes('每5s刷新'));
+  const stored = await fx(() => { try { return window.localStorage.getItem('paseo.cross-host-orchestrator.host-resources.v1'); } catch { return null; } });
+  assert.ok(stored && stored.includes('"intervalSec":5'), `refresh interval preference is stored locally: ${stored}`);
+
+  // Manual refresh performs a real fresh RPC and renders updated values.
+  const beforeManual = await fx(() => window.fixture.r144.invocations.length);
+  const updatedLaptop = r144Snapshot('srv-laptop', { cpuUsageRatio: 0.35, cpuUsedCores: 2.8, cpuPercent: 35 });
+  await fx(({ serverId, snapshot }) => window.fixture.r144SetSnapshot(serverId, snapshot), { serverId: 'srv-laptop', snapshot: updatedLaptop });
+  await page.getByTestId('host-resources-refresh').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-detail-host-srv-laptop"]')?.textContent.includes('35% · 已用 2.8 核 / 共 8 核'));
+  const afterManual = await fx(() => window.fixture.r144.invocations.length);
+  assert.ok(afterManual > beforeManual, 'manual refresh invokes the host RPC executors again');
+  assert.ok((await page.getByTestId('host-resources-card').textContent()).includes('35%'));
+  assert.equal(await page.getByTestId('host-resources-interval-5').getAttribute('aria-pressed'), 'true');
+
+  // Clicking the backdrop closes the popover.
+  await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
+  await popover.waitFor({ state: 'hidden' });
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test('R144 mobile 390×844: header placement, four hosts fully legible without overflow, collapse, 80% bottom sheet scroll and interaction', async () => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fx(async (options) => {
+    await window.fixture.mountHostResources(options);
+  }, { mobile: true, compact: true, themeName: 'light', hosts: R144_HOSTS_MOBILE, snapshots: R144_SNAPSHOTS });
+
+  const registrations = await fx(() => window.fixture.r144.registrations.map((entry) => ({ ...entry })));
+  const sidebarRegs = registrations.filter((entry) => entry.kind === 'header' || entry.kind === 'footer');
+  assert.equal(sidebarRegs.length, R144_HOSTS_MOBILE.length, 'every host installation contributes on mobile too');
+  assert.ok(sidebarRegs.every((entry) => entry.kind === 'header'), 'iOS/Android must mount via addSidebarHeaderItem only');
+  assert.ok(sidebarRegs.every((entry) => entry.id === 'host-resources' && entry.title === '多机资源'));
+
+  const card = page.getByTestId('host-resources-card');
+  await card.waitFor({ state: 'visible' });
+  const mobileLayout = await fx(() => {
+    const q = (selector) => document.querySelector(selector);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const cardEl = q('[data-testid="host-resources-card"]');
+    const rowIds = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
+    const rows = Object.fromEntries(rowIds.map((id) => {
+      const row = q(`[data-testid="host-resources-row-${id}"]`);
+      const spans = row ? [...row.querySelectorAll('span')] : [];
+      const r = row.getBoundingClientRect();
+      return [id, {
+        rect: rect(row),
+        text: row.textContent,
+        scrollOverflow: row.scrollWidth - row.clientWidth,
+        spansInside: spans.every((span) => { const sr = span.getBoundingClientRect(); return sr.left >= r.left - 1 && sr.right <= r.right + 1 && sr.width > 0 && sr.height > 0; }),
+      }];
+    }));
+    return {
+      headerSection: Boolean(q('[data-r144-section="header"]')),
+      footerSection: Boolean(q('[data-r144-section="footer"]')),
+      quota: rect(q('[data-r144-quota]')),
+      header: rect(q('[data-r144-section="header"]')),
+      search: rect(q('[data-r144-search]')),
+      card: rect(cardEl),
+      cardScrollOverflow: cardEl.scrollWidth - cardEl.clientWidth,
+      rows,
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    };
+  });
+  assert.equal(mobileLayout.headerSection, true);
+  assert.equal(mobileLayout.footerSection, false, 'mobile shell has no footer item slot for this plugin');
+  assert.ok(mobileLayout.header.top >= mobileLayout.quota.bottom - 1, 'mobile header item sits below the Antigravity quota bar');
+  assert.ok(mobileLayout.header.bottom <= mobileLayout.search.top + 1, 'mobile header item sits above the search box');
+  assert.ok(mobileLayout.card.left >= 0 && mobileLayout.card.right <= 391);
+  assert.ok(mobileLayout.card.width <= 390 && mobileLayout.cardScrollOverflow <= 1, `mobile card has no horizontal overflow: ${mobileLayout.cardScrollOverflow}`);
+  assert.ok(mobileLayout.overflowX <= 1, `mobile page has no horizontal overflow: ${mobileLayout.overflowX}`);
+  const mobileText = await card.textContent();
+  const expectedRows = {
+    'srv-laptop': ['公司-笔记本', '32%', '2.6/8核', '53%', '17.0/32G'],
+    'srv-pc': ['公司-pc', '72%', '11.5/16核', '64%', '41.0/64G'],
+    'srv-home': ['家里-pc', '41%', '3.3/8核', '88%', '14.1/16G'],
+    'srv-cage': ['公司-pc-cage', '25%', '2.0/8核', '40%', '12.8/32G'],
+  };
+  for (const [id, needles] of Object.entries(expectedRows)) {
+    const row = mobileLayout.rows[id];
+    assert.ok(row, `mobile row ${id} exists`);
+    assert.ok(row.rect.height > 0 && row.rect.height <= 30, `mobile row ${id} stays single-line compact: ${row.rect.height}`);
+    assert.ok(row.scrollOverflow <= 1, `mobile row ${id} has zero horizontal overflow`);
+    assert.ok(row.spansInside, `row ${id} text spans stay inside the row bounds`);
+    for (const needle of needles) assert.ok(row.text.includes(needle), `mobile row ${id} must clearly show ${needle}: ${row.text}`);
+  }
+  for (const needle of ['多机资源', '4 在线', '每10s刷新', '详情', '▴']) assert.ok(mobileText.includes(needle), `mobile header overview must show ${needle}`);
+
+  // Collapse to a single compact line at 390px.
+  await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
+  const collapsed = page.getByTestId('host-resources-collapsed');
+  await collapsed.waitFor({ state: 'visible' });
+  assert.equal(await page.getByTestId('host-resources-card').count(), 0);
+  const collapsedText = await collapsed.textContent();
+  for (const needle of ['多机资源', '4 在线', '峰值 CPU 72% · 内存 88%', '10s', '▾']) assert.ok(collapsedText.includes(needle), `mobile collapsed line must show ${needle}`);
+  const collapsedMetrics = await fx(() => {
+    const el = document.querySelector('[data-testid="host-resources-collapsed"]');
+    const r = el.getBoundingClientRect();
+    return { height: r.height, left: r.left, right: r.right, scrollOverflow: el.scrollWidth - el.clientWidth, overflowX: document.documentElement.scrollWidth - window.innerWidth };
+  });
+  assert.ok(collapsedMetrics.height > 0 && collapsedMetrics.height <= 44);
+  assert.ok(collapsedMetrics.left >= 0 && collapsedMetrics.right <= 390);
+  assert.ok(collapsedMetrics.scrollOverflow <= 1 && collapsedMetrics.overflowX <= 1);
+
+  // Tap the collapsed line to expand again, then open detail as an 80%-height bottom sheet.
+  await collapsed.click();
+  await page.getByTestId('host-resources-card').waitFor({ state: 'visible' });
+  await page.getByTestId('host-resources-detail').click();
+  const sheet = page.getByTestId('r144-sheet');
+  await sheet.waitFor({ state: 'visible' });
+  const popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  const sheetMetrics = await fx(() => {
+    const sheetEl = document.querySelector('[data-testid="r144-sheet"]');
+    const root = document.querySelector('[data-testid="host-resources-popover"]');
+    const sr = sheetEl.getBoundingClientRect();
+    const rr = root.getBoundingClientRect();
+    const scrollViews = root.querySelectorAll('[data-scrollview="true"]');
+    const sv = scrollViews[0];
+    return {
+      sheet: { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom, width: sr.width, height: sr.height },
+      root: { left: rr.left, right: rr.right, top: rr.top, bottom: rr.bottom, width: rr.width, height: rr.height },
+      scrollCount: scrollViews.length,
+      nestedScrollCount: sv ? sv.querySelectorAll('[data-scrollview="true"]').length : -1,
+      scrollHeight: sv?.scrollHeight ?? 0,
+      clientHeight: sv?.clientHeight ?? 0,
+      scrollOverflowX: sv ? sv.scrollWidth - sv.clientWidth : 999,
+      rootOverflowX: root.scrollWidth - root.clientWidth,
+      cards: [...root.querySelectorAll('[data-testid^="host-resources-detail-host-"]')].map((card) => {
+        const r = card.getBoundingClientRect();
+        return { id: card.getAttribute('data-testid'), left: r.left, right: r.right, height: r.height, text: card.textContent };
+      }),
+    };
+  });
+  const expectedSheetHeight = 844 * 0.8;
+  assert.ok(Math.abs(sheetMetrics.sheet.height - expectedSheetHeight) <= 2, `bottom sheet is 80% viewport height (${sheetMetrics.sheet.height}px)`);
+  assert.ok(Math.abs(sheetMetrics.sheet.bottom - 844) <= 1, 'bottom sheet is anchored to viewport bottom');
+  assert.ok(sheetMetrics.sheet.left === 0 && Math.abs(sheetMetrics.sheet.width - 390) <= 1, 'bottom sheet spans the 390px viewport');
+  assert.ok(sheetMetrics.root.left >= sheetMetrics.sheet.left - 1 && sheetMetrics.root.right <= sheetMetrics.sheet.right + 1, 'popover root stays inside the sheet');
+  assert.ok(sheetMetrics.rootOverflowX <= 1 && sheetMetrics.scrollOverflowX <= 1, 'sheet content has no horizontal overflow');
+  assert.equal(sheetMetrics.scrollCount, 1, 'detail sheet has exactly one host ScrollView');
+  assert.equal(sheetMetrics.nestedScrollCount, 0, 'detail sheet has zero nested ScrollView');
+  assert.ok(sheetMetrics.scrollHeight > sheetMetrics.clientHeight, `detail content must really overflow and be scrollable: ${sheetMetrics.scrollHeight} > ${sheetMetrics.clientHeight}`);
+  assert.equal(sheetMetrics.cards.length, 4);
+  for (const cardInfo of sheetMetrics.cards) {
+    assert.ok(cardInfo.left >= sheetMetrics.sheet.left - 1 && cardInfo.right <= sheetMetrics.sheet.right + 1, `detail card ${cardInfo.id} fits mobile width`);
+  }
+  const sheetText = await popover.textContent();
+  for (const needle of ['跨主机实时资源', '每 10s 自动刷新 · 刚刚更新 · 纯内存只读采集', '可承接', '巡航中', '饱和']) assert.ok(sheetText.includes(needle), `mobile detail must show ${needle}`);
+  assert.ok(sheetText.includes('32% · 已用 2.6 核 / 共 8 核'));
+  assert.ok(sheetText.includes('53% · 已用 17.0 GB / 共 32.0 GB'));
+  assert.ok(sheetText.includes('25% · 已用 2.0 核 / 共 8 核'));
+  assert.ok(sheetText.includes('40% · 已用 12.8 GB / 共 32.0 GB'));
+
+  // Real wheel scroll inside the sheet body; the header remains fixed and visible.
+  const svLocator = page.locator('[data-testid="r144-sheet"] [data-scrollview="true"]');
+  await svLocator.hover();
+  await page.mouse.wheel(0, 420);
+  await page.waitForFunction(() => (document.querySelector('[data-testid="r144-sheet"] [data-scrollview="true"]')?.scrollTop ?? 0) > 0);
+  const scrollTop = await svLocator.evaluate((el) => el.scrollTop);
+  assert.ok(scrollTop > 0, 'real wheel scrolling moves the detail list');
+  assert.ok(await popover.getByText('跨主机实时资源').isVisible(), 'header stays visible while the list scrolls');
+
+  // Interval switch and manual refresh from the fixed mobile header.
+  await page.getByTestId('host-resources-interval-15').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-popover"]')?.textContent.includes('每 15s 自动刷新'));
+  const beforeManual = await fx(() => window.fixture.r144.invocations.length);
+  await fx(({ serverId, snapshot }) => window.fixture.r144SetSnapshot(serverId, snapshot), {
+    serverId: 'srv-cage',
+    snapshot: r144Snapshot('srv-cage', { cpuUsageRatio: 0.27, cpuUsedCores: 2.2, cpuPercent: 27, totalMemMB: 32768, availMemMB: 19661, usedMemMB: 13107, memUsageRatio: 0.4, memPercent: 40 }),
+  });
+  await page.getByTestId('host-resources-refresh').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-detail-host-srv-cage"]')?.textContent.includes('27% · 已用 2.2 核 / 共 8 核'));
+  const afterManual = await fx(() => window.fixture.r144.invocations.length);
+  assert.ok(afterManual > beforeManual, 'manual refresh from mobile drawer invokes host RPC again');
+  assert.ok((await card.textContent()).includes('每15s刷新'), 'shared interval preference updates mobile overview behind drawer');
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
