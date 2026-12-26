@@ -422,24 +422,27 @@ for (const scenario of R124_SCENARIOS) {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * R144: scheme A — multi-host CPU / memory real-time monitor.
+ * R148: integrated resource bar — same-background frameless Style A in the PC sidebar footer.
  * Real index.client contribute() per host, real client/host-resources.tsx + hook + RPC pool,
- * real headless Chromium layout/metrics/clicks at desktop 1280×800 and mobile 390×844.
+ * real headless Edge layout/metrics/clicks at desktop 1280×800 and mobile 390×844.
+ * Mobile no longer registers addSidebarHeaderItem (R149 renders the integrated bar in the host
+ * sidebar view); the read-only executor pool + getHostResources RPC stay alive on every platform.
  * ---------------------------------------------------------------------------------------------- */
-const R144_HOSTS_DESKTOP = [
+const R148_DESKTOP_HOSTS = [
   { serverId: 'srv-laptop', label: '公司-笔记本', status: 'online' },
   { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
   { serverId: 'srv-home', label: '家里-pc', status: 'online' },
   { serverId: 'srv-cage', label: '公司-pc-cage', status: 'offline' },
 ];
-const R144_HOSTS_MOBILE = [
+const R148_MOBILE_HOSTS = [
   { serverId: 'srv-laptop', label: '公司-笔记本', status: 'online' },
   { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
   { serverId: 'srv-home', label: '家里-pc', status: 'online' },
   { serverId: 'srv-cage', label: '公司-pc-cage', status: 'online' },
 ];
+const R148_WIDE_USED_MIN_WIDTH = 302;
 
-function r144Snapshot(serverId, overrides = {}) {
+function r148Snapshot(serverId, overrides = {}) {
   return {
     serverId,
     hostname: `${serverId}-host`,
@@ -461,584 +464,26 @@ function r144Snapshot(serverId, overrides = {}) {
   };
 }
 
-const R144_SNAPSHOTS = {
-  'srv-laptop': r144Snapshot('srv-laptop'),
-  'srv-pc': r144Snapshot('srv-pc', {
+const R148_SNAPSHOTS = {
+  'srv-laptop': r148Snapshot('srv-laptop'),
+  'srv-pc': r148Snapshot('srv-pc', {
     cpuCores: 16, cpuUsageRatio: 0.72, cpuUsedCores: 11.5, cpuPercent: 72,
     totalMemMB: 65536, availMemMB: 23593, usedMemMB: 41943, memUsageRatio: 41943 / 65536, memPercent: 64,
     capacityState: 'cruise',
   }),
-  'srv-home': r144Snapshot('srv-home', {
+  'srv-home': r148Snapshot('srv-home', {
     cpuUsageRatio: 0.41, cpuUsedCores: 3.3, cpuPercent: 41,
     totalMemMB: 16384, availMemMB: 1966, usedMemMB: 14418, memUsageRatio: 14418 / 16384, memPercent: 88,
     capacityState: 'full',
   }),
-  'srv-cage': r144Snapshot('srv-cage', {
+  'srv-cage': r148Snapshot('srv-cage', {
     cpuUsageRatio: 0.25, cpuUsedCores: 2.0, cpuPercent: 25,
     totalMemMB: 32768, availMemMB: 19661, usedMemMB: 13107, memUsageRatio: 0.4, memPercent: 40,
     capacityState: 'open',
   }),
 };
 
-test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand, popover detail, interval switch, manual refresh and threshold colors', async () => {
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await fx(async (options) => {
-    await window.fixture.mountHostResources(options);
-  }, { mobile: false, compact: false, themeName: 'light', hosts: R144_HOSTS_DESKTOP, snapshots: R144_SNAPSHOTS });
-
-  const registrations = await fx(() => window.fixture.r144.registrations.map((entry) => ({ ...entry })));
-  const sidebarRegs = registrations.filter((entry) => entry.kind === 'header' || entry.kind === 'footer');
-  assert.equal(sidebarRegs.length, R144_HOSTS_DESKTOP.length, 'every host installation contributes exactly one sidebar item');
-  assert.ok(sidebarRegs.every((entry) => entry.kind === 'footer'), 'desktop/web must mount via addSidebarFooterItem only');
-  assert.ok(sidebarRegs.every((entry) => entry.id === 'host-resources' && entry.title === '多机资源'));
-  assert.ok(registrations.some((entry) => entry.kind === 'settings'), 'existing settings screen stays registered');
-
-  const card = page.getByTestId('host-resources-card');
-  await card.waitFor({ state: 'visible' });
-  const shell = await fx(() => {
-    const q = (selector) => document.querySelector(selector);
-    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
-    const rowIds = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
-    return {
-      headerSection: Boolean(q('[data-r144-section="header"]')),
-      footerSection: Boolean(q('[data-r144-section="footer"]')),
-      sidebar: rect(q('[data-r144-sidebar]')),
-      quota: rect(q('[data-r144-quota]')),
-      footer: rect(q('[data-r144-section="footer"]')),
-      card: rect(q('[data-testid="host-resources-card"]')),
-      rows: Object.fromEntries(rowIds.map((id) => {
-        const row = q(`[data-testid="host-resources-row-${id}"]`);
-        const cpuFill = row?.querySelector('[data-testid="host-resources-row-cpu-fill"]');
-        const memFill = row?.querySelector('[data-testid="host-resources-row-mem-fill"]');
-        const numericSpans = row ? [...row.querySelectorAll('span')].filter((span) => /\d/.test(span.textContent ?? '')) : [];
-        return [id, {
-          rect: row ? rect(row) : null,
-          cpuColor: cpuFill ? getComputedStyle(cpuFill).backgroundColor : null,
-          memColor: memFill ? getComputedStyle(memFill).backgroundColor : null,
-          numericTabular: numericSpans.length > 0 && numericSpans.every((span) => getComputedStyle(span).fontVariantNumeric === 'tabular-nums'),
-        }];
-      })),
-      overflowX: document.documentElement.scrollWidth - window.innerWidth,
-    };
-  });
-  assert.equal(shell.headerSection, false, 'desktop shell has no header item slot for this plugin');
-  assert.equal(shell.footerSection, true);
-  assert.ok(shell.sidebar.width > 0 && shell.sidebar.height === 800);
-  assert.ok(shell.card.left >= shell.sidebar.left && shell.card.right <= shell.sidebar.right + 1, 'card fits inside desktop sidebar');
-  assert.ok(shell.footer.top >= shell.quota.bottom - 1, 'footer item sits below/next to the Antigravity quota bar at the sidebar bottom');
-  assert.ok(shell.footer.bottom <= 800 && shell.footer.bottom >= 780, 'footer item is anchored at the bottom of the sidebar');
-  assert.ok(shell.overflowX <= 1, `desktop has no horizontal overflow: ${shell.overflowX}`);
-
-  const expandedText = await card.textContent();
-  // r4 X-04: default 320px card (measured 304px < 316px) shows compact percentages only; exact
-  // used/total values stay in each row's accessibilityLabel and the detail popover (asserted below).
-  for (const needle of ['主机资源', '3 在线', '每10s', '详情', '▴', '公司-笔记本', '公司-pc', '家里-pc', '公司-pc-cage', 'C32%', 'M53%', '离线']) {
-    assert.ok(expandedText.includes(needle), `desktop expanded overview must show ${needle}`);
-  }
-  const expandedRowsA11y = await fx(() => Object.fromEntries(
-    [...document.querySelectorAll('[data-testid^="host-resources-row-srv-"]')].map((row) => [row.getAttribute('data-testid'), row.getAttribute('aria-label')]),
-  ));
-  assert.ok(String(expandedRowsA11y['host-resources-row-srv-laptop']).includes('CPU 32%，2.6/8核，内存 53%，17.0/32G'), `desktop row a11y keeps exact used/total values: ${expandedRowsA11y['host-resources-row-srv-laptop']}`);
-  assert.ok(String(expandedRowsA11y['host-resources-row-srv-pc']).includes('CPU 72%，11.5/16核，内存 64%，41.0/64G'));
-  // r3 X-01: the compact visible header keeps the full Chinese wording in accessibility labels.
-  const headerA11y = await fx(() => ({
-    title: document.querySelector('[data-testid="host-resources-title"]')?.getAttribute('aria-label'),
-    refresh: document.querySelector('[data-testid="host-resources-header-refresh"]')?.getAttribute('aria-label'),
-  }));
-  assert.ok(headerA11y.title.includes('多机资源，3 台在线，每10秒自动刷新'), `desktop title tooltip/a11y keeps full semantics: ${headerA11y.title}`);
-  assert.equal(headerA11y.refresh, '每10秒自动刷新');
-  const rowIds = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
-  const allRows = await fx((ids) => ids.map((id) => {
-    const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
-    if (!row) return null;
-    const r = row.getBoundingClientRect();
-    const c = row.closest('[data-testid="host-resources-card"]').getBoundingClientRect();
-    return { id, left: r.left, right: r.right, height: r.height, cardLeft: c.left, cardRight: c.right, text: row.textContent };
-  }), rowIds);
-  assert.equal(allRows.filter(Boolean).length, 4, 'all four hosts render one compact row each');
-  for (const row of allRows) {
-    assert.ok(row.left >= row.cardLeft - 1 && row.right <= row.cardRight + 1, `row ${row.id} stays inside card width`);
-    // r3 Y-01: strict single-line restored — the default 320px PC row must stay <= 30px.
-    assert.ok(row.height > 0 && row.height <= 30, `row ${row.id} must stay strict single-line <= 30px (${row.height}px)`);
-  }
-  assert.equal(await fx(() => document.querySelector('[data-testid="host-resources-row-srv-cage"]')?.textContent.includes('离线')), true);
-  // r2 M-04 threshold colors: semantic green <65%, yellow/amber 65–84%, red >=85% (from theme.colors).
-  assert.equal(shell.rows['srv-laptop'].cpuColor, 'rgb(32, 116, 74)', 'normal CPU bar uses semantic green theme color');
-  assert.equal(shell.rows['srv-pc'].cpuColor, 'rgb(212, 164, 74)', '72% CPU bar uses yellow/amber warning color');
-  assert.equal(shell.rows['srv-laptop'].memColor, 'rgb(32, 116, 74)');
-  assert.equal(shell.rows['srv-pc'].memColor, 'rgb(32, 116, 74)');
-  assert.equal(shell.rows['srv-home'].memColor, 'rgb(176, 65, 56)', '88% memory bar uses high-load red');
-  assert.equal(shell.rows['srv-laptop'].numericTabular, true, 'numeric text uses tabular-nums');
-
-  // Click collapse: compact minimized state with peak CPU/memory across online hosts (two-line at PC 320px).
-  const expandedHeight = shell.card.height;
-  await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
-  const collapsed = page.getByTestId('host-resources-collapsed');
-  await collapsed.waitFor({ state: 'visible' });
-  assert.equal(await page.getByTestId('host-resources-card').count(), 0);
-  const collapsedText = await collapsed.textContent();
-  for (const needle of ['主机资源', '3 在线', '峰值 72%/88%', '10s', '▾']) {
-    assert.ok(collapsedText.includes(needle), `collapsed line must show ${needle}`);
-  }
-  const collapsedMetrics = await fx(() => {
-    const el = document.querySelector('[data-testid="host-resources-collapsed"]');
-    const r = el.getBoundingClientRect();
-    const peak = el.querySelector('[data-testid="host-resources-collapsed-peak"]');
-    const title = el.querySelector('[data-testid="host-resources-collapsed-title"]') || [...el.querySelectorAll('span')].find((span) => /多机资源|主机资源/.test(span.textContent || ''));
-    const tr = title.getBoundingClientRect();
-    const pr = peak.getBoundingClientRect();
-    return {
-      height: r.height, width: r.width, right: r.right, overflowX: document.documentElement.scrollWidth - window.innerWidth,
-      titleText: title.textContent, peakText: peak.textContent, ariaLabel: el.getAttribute('aria-label'),
-      titleRect: { top: tr.top, bottom: tr.bottom }, peakRect: { top: pr.top, bottom: pr.bottom },
-      sameVisualRow: tr.top < pr.bottom && pr.top < tr.bottom && Math.abs((tr.top + tr.bottom) / 2 - (pr.top + pr.bottom) / 2) <= 2.5,
-    };
-  });
-  assert.ok(collapsedMetrics.height > 0 && collapsedMetrics.height <= 44, `collapsed state must stay strict single-line <= 44px: ${collapsedMetrics.height}`);
-  assert.equal(collapsedMetrics.sameVisualRow, true, `collapsed title (${JSON.stringify(collapsedMetrics.titleRect)}) and summary (${JSON.stringify(collapsedMetrics.peakRect)}) must share one visual row`);
-  assert.ok(String(collapsedMetrics.ariaLabel).includes('多机资源，3 在线，峰值 CPU 72% · 内存 88%，每10秒刷新，点击展开'), `collapsed tooltip/a11y keeps full Chinese wording: ${collapsedMetrics.ariaLabel}`);
-  assert.ok(collapsedMetrics.height < expandedHeight);
-  assert.ok(collapsedMetrics.overflowX <= 1);
-  // Click one-line bar expands again.
-  await collapsed.click();
-  await page.getByTestId('host-resources-card').waitFor({ state: 'visible' });
-  assert.ok((await page.getByTestId('host-resources-card').textContent()).includes('每10s'));
-
-  // Click "详情" opens the desktop popover detail overlay.
-  await page.getByTestId('host-resources-detail').click();
-  const popover = page.getByTestId('host-resources-popover');
-  await popover.waitFor({ state: 'visible' });
-  const detailText = await popover.textContent();
-  for (const needle of ['跨主机实时资源', '每 10s 自动刷新 · 刚刚更新 · 纯内存只读采集', '5s', '10s', '15s', '30s', '立即刷新', '可承接', '巡航中', '饱和', '离线']) {
-    assert.ok(detailText.includes(needle), `detail popover must show ${needle}`);
-  }
-  assert.equal(await popover.locator('[data-testid^="host-resources-detail-host-"]').count(), 4);
-  assert.ok(detailText.includes('32% · 已用 2.6 核 / 共 8 核'));
-  assert.ok(detailText.includes('53% · 已用 17.0 GB / 共 32.0 GB'));
-  assert.ok(detailText.includes('72% · 已用 11.5 核 / 共 16 核'));
-  assert.ok(detailText.includes('88% · 已用 14.1 GB / 共 16.0 GB'));
-  const popMetrics = await fx(() => {
-    const pop = document.querySelector('[data-testid="r144-popover"]');
-    const root = document.querySelector('[data-testid="host-resources-popover"]');
-    const r = pop.getBoundingClientRect();
-    const cards = [...root.querySelectorAll('[data-testid^="host-resources-detail-host-"]')];
-    return {
-      left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height,
-      overflowXInside: root.scrollWidth - root.clientWidth,
-      cardsInside: cards.every((card) => { const cr = card.getBoundingClientRect(); return cr.left >= r.left - 1 && cr.right <= r.right + 1; }),
-      detailCpuColors: Object.fromEntries(cards.map((card) => [card.getAttribute('data-testid'), getComputedStyle(card.querySelector('[data-testid="host-resources-detail-bar-cpu"]') ?? card).backgroundColor])),
-      detailMemColors: Object.fromEntries(cards.map((card) => [card.getAttribute('data-testid'), getComputedStyle(card.querySelector('[data-testid="host-resources-detail-bar-mem"]') ?? card).backgroundColor])),
-    };
-  });
-  assert.ok(popMetrics.width >= 360 && popMetrics.width <= 460, `desktop popover width is bounded: ${popMetrics.width}`);
-  assert.ok(popMetrics.height > 0 && popMetrics.height < 800);
-  assert.ok(popMetrics.left >= shell.sidebar.right, 'desktop popover is anchored beside the sidebar');
-  assert.ok(popMetrics.overflowXInside <= 1, 'detail popover content has no horizontal overflow');
-  assert.equal(popMetrics.cardsInside, true);
-  assert.equal(popMetrics.detailCpuColors['host-resources-detail-host-srv-pc'], 'rgb(212, 164, 74)');
-  assert.equal(popMetrics.detailMemColors['host-resources-detail-host-srv-home'], 'rgb(176, 65, 56)');
-
-  // Switch refresh interval to 5s: shared state updates subtitle and the sidebar summary behind it.
-  await page.getByTestId('host-resources-interval-5').click();
-  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-popover"]')?.textContent.includes('每 5s 自动刷新'));
-  // PC 320px compact header shows 每5s (normal 300+ width) while mobile keeps the full 每5s刷新 wording.
-  assert.ok((await page.getByTestId('host-resources-card').textContent()).includes('每5s'));
-  const stored = await fx(() => { try { return window.localStorage.getItem('paseo.cross-host-orchestrator.host-resources.v1'); } catch { return null; } });
-  assert.ok(stored && stored.includes('"intervalSec":5'), `refresh interval preference is stored locally: ${stored}`);
-
-  // Manual refresh performs a real fresh RPC and renders updated values.
-  const beforeManual = await fx(() => window.fixture.r144.invocations.length);
-  const updatedLaptop = r144Snapshot('srv-laptop', { cpuUsageRatio: 0.35, cpuUsedCores: 2.8, cpuPercent: 35 });
-  await fx(({ serverId, snapshot }) => window.fixture.r144SetSnapshot(serverId, snapshot), { serverId: 'srv-laptop', snapshot: updatedLaptop });
-  await page.getByTestId('host-resources-refresh').click();
-  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-detail-host-srv-laptop"]')?.textContent.includes('35% · 已用 2.8 核 / 共 8 核'));
-  const afterManual = await fx(() => window.fixture.r144.invocations.length);
-  assert.ok(afterManual > beforeManual, 'manual refresh invokes the host RPC executors again');
-  assert.ok((await page.getByTestId('host-resources-card').textContent()).includes('35%'));
-  assert.equal(await page.getByTestId('host-resources-interval-5').getAttribute('aria-pressed'), 'true');
-
-  // Clicking the backdrop closes the popover.
-  await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
-  await popover.waitFor({ state: 'hidden' });
-  assert.deepEqual(pageErrors, []);
-  assert.deepEqual(consoleErrors, []);
-});
-
-test('R144 mobile 390×844: header placement, four hosts fully legible without overflow, collapse, 80% bottom sheet scroll and interaction', async () => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await fx(async (options) => {
-    await window.fixture.mountHostResources(options);
-  }, { mobile: true, compact: true, themeName: 'light', hosts: R144_HOSTS_MOBILE, snapshots: R144_SNAPSHOTS });
-
-  const registrations = await fx(() => window.fixture.r144.registrations.map((entry) => ({ ...entry })));
-  const sidebarRegs = registrations.filter((entry) => entry.kind === 'header' || entry.kind === 'footer');
-  assert.equal(sidebarRegs.length, R144_HOSTS_MOBILE.length, 'every host installation contributes on mobile too');
-  assert.ok(sidebarRegs.every((entry) => entry.kind === 'header'), 'iOS/Android must mount via addSidebarHeaderItem only');
-  assert.ok(sidebarRegs.every((entry) => entry.id === 'host-resources' && entry.title === '多机资源'));
-
-  const card = page.getByTestId('host-resources-card');
-  await card.waitFor({ state: 'visible' });
-  const mobileLayout = await fx(() => {
-    const q = (selector) => document.querySelector(selector);
-    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
-    const cardEl = q('[data-testid="host-resources-card"]');
-    const rowIds = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
-    const rows = Object.fromEntries(rowIds.map((id) => {
-      const row = q(`[data-testid="host-resources-row-${id}"]`);
-      const spans = row ? [...row.querySelectorAll('span')] : [];
-      const r = row.getBoundingClientRect();
-      return [id, {
-        rect: rect(row),
-        text: row.textContent,
-        scrollOverflow: row.scrollWidth - row.clientWidth,
-        spansInside: spans.every((span) => { const sr = span.getBoundingClientRect(); return sr.left >= r.left - 1 && sr.right <= r.right + 1 && sr.width > 0 && sr.height > 0; }),
-      }];
-    }));
-    return {
-      headerSection: Boolean(q('[data-r144-section="header"]')),
-      footerSection: Boolean(q('[data-r144-section="footer"]')),
-      quota: rect(q('[data-r144-quota]')),
-      header: rect(q('[data-r144-section="header"]')),
-      search: rect(q('[data-r144-search]')),
-      card: rect(cardEl),
-      cardScrollOverflow: cardEl.scrollWidth - cardEl.clientWidth,
-      rows,
-      overflowX: document.documentElement.scrollWidth - window.innerWidth,
-    };
-  });
-  assert.equal(mobileLayout.headerSection, true);
-  assert.equal(mobileLayout.footerSection, false, 'mobile shell has no footer item slot for this plugin');
-  assert.ok(mobileLayout.header.top >= mobileLayout.quota.bottom - 1, 'mobile header item sits below the Antigravity quota bar');
-  assert.ok(mobileLayout.header.bottom <= mobileLayout.search.top + 1, 'mobile header item sits above the search box');
-  assert.ok(mobileLayout.card.left >= 0 && mobileLayout.card.right <= 391);
-  assert.ok(mobileLayout.card.width <= 390 && mobileLayout.cardScrollOverflow <= 1, `mobile card has no horizontal overflow: ${mobileLayout.cardScrollOverflow}`);
-  assert.ok(mobileLayout.overflowX <= 1, `mobile page has no horizontal overflow: ${mobileLayout.overflowX}`);
-  const mobileText = await card.textContent();
-  const expectedRows = {
-    'srv-laptop': ['公司-笔记本', '32%', '2.6/8核', '53%', '17.0/32G'],
-    'srv-pc': ['公司-pc', '72%', '11.5/16核', '64%', '41.0/64G'],
-    'srv-home': ['家里-pc', '41%', '3.3/8核', '88%', '14.1/16G'],
-    'srv-cage': ['公司-pc-cage', '25%', '2.0/8核', '40%', '12.8/32G'],
-  };
-  for (const [id, needles] of Object.entries(expectedRows)) {
-    const row = mobileLayout.rows[id];
-    assert.ok(row, `mobile row ${id} exists`);
-    assert.ok(row.rect.height > 0 && row.rect.height <= 30, `mobile row ${id} stays single-line compact: ${row.rect.height}`);
-    assert.ok(row.scrollOverflow <= 1, `mobile row ${id} has zero horizontal overflow`);
-    assert.ok(row.spansInside, `row ${id} text spans stay inside the row bounds`);
-    for (const needle of needles) assert.ok(row.text.includes(needle), `mobile row ${id} must clearly show ${needle}: ${row.text}`);
-  }
-  for (const needle of ['多机资源', '4 在线', '每10s刷新', '详情', '▴']) assert.ok(mobileText.includes(needle), `mobile header overview must show ${needle}`);
-
-  // Collapse to a single compact line at 390px.
-  await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
-  const collapsed = page.getByTestId('host-resources-collapsed');
-  await collapsed.waitFor({ state: 'visible' });
-  assert.equal(await page.getByTestId('host-resources-card').count(), 0);
-  const collapsedText = await collapsed.textContent();
-  for (const needle of ['多机资源', '4 在线', '峰值 CPU 72% · 内存 88%', '10s', '▾']) assert.ok(collapsedText.includes(needle), `mobile collapsed line must show ${needle}`);
-  const collapsedMetrics = await fx(() => {
-    const el = document.querySelector('[data-testid="host-resources-collapsed"]');
-    const r = el.getBoundingClientRect();
-    return { height: r.height, left: r.left, right: r.right, scrollOverflow: el.scrollWidth - el.clientWidth, overflowX: document.documentElement.scrollWidth - window.innerWidth };
-  });
-  assert.ok(collapsedMetrics.height > 0 && collapsedMetrics.height <= 44);
-  assert.ok(collapsedMetrics.left >= 0 && collapsedMetrics.right <= 390);
-  assert.ok(collapsedMetrics.scrollOverflow <= 1 && collapsedMetrics.overflowX <= 1);
-
-  // Tap the collapsed line to expand again, then open detail as an 80%-height bottom sheet.
-  await collapsed.click();
-  await page.getByTestId('host-resources-card').waitFor({ state: 'visible' });
-  await page.getByTestId('host-resources-detail').click();
-  const sheet = page.getByTestId('r144-sheet');
-  await sheet.waitFor({ state: 'visible' });
-  const popover = page.getByTestId('host-resources-popover');
-  await popover.waitFor({ state: 'visible' });
-  const sheetMetrics = await fx(() => {
-    const sheetEl = document.querySelector('[data-testid="r144-sheet"]');
-    const root = document.querySelector('[data-testid="host-resources-popover"]');
-    const sr = sheetEl.getBoundingClientRect();
-    const rr = root.getBoundingClientRect();
-    const scrollViews = root.querySelectorAll('[data-scrollview="true"]');
-    const sv = scrollViews[0];
-    return {
-      sheet: { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom, width: sr.width, height: sr.height },
-      root: { left: rr.left, right: rr.right, top: rr.top, bottom: rr.bottom, width: rr.width, height: rr.height },
-      scrollCount: scrollViews.length,
-      nestedScrollCount: sv ? sv.querySelectorAll('[data-scrollview="true"]').length : -1,
-      scrollHeight: sv?.scrollHeight ?? 0,
-      clientHeight: sv?.clientHeight ?? 0,
-      scrollOverflowX: sv ? sv.scrollWidth - sv.clientWidth : 999,
-      rootOverflowX: root.scrollWidth - root.clientWidth,
-      cards: [...root.querySelectorAll('[data-testid^="host-resources-detail-host-"]')].map((card) => {
-        const r = card.getBoundingClientRect();
-        return { id: card.getAttribute('data-testid'), left: r.left, right: r.right, height: r.height, text: card.textContent };
-      }),
-    };
-  });
-  const expectedSheetHeight = 844 * 0.8;
-  assert.ok(Math.abs(sheetMetrics.sheet.height - expectedSheetHeight) <= 2, `bottom sheet is 80% viewport height (${sheetMetrics.sheet.height}px)`);
-  assert.ok(Math.abs(sheetMetrics.sheet.bottom - 844) <= 1, 'bottom sheet is anchored to viewport bottom');
-  assert.ok(sheetMetrics.sheet.left === 0 && Math.abs(sheetMetrics.sheet.width - 390) <= 1, 'bottom sheet spans the 390px viewport');
-  assert.ok(sheetMetrics.root.left >= sheetMetrics.sheet.left - 1 && sheetMetrics.root.right <= sheetMetrics.sheet.right + 1, 'popover root stays inside the sheet');
-  assert.ok(sheetMetrics.rootOverflowX <= 1 && sheetMetrics.scrollOverflowX <= 1, 'sheet content has no horizontal overflow');
-  assert.equal(sheetMetrics.scrollCount, 1, 'detail sheet has exactly one host ScrollView');
-  assert.equal(sheetMetrics.nestedScrollCount, 0, 'detail sheet has zero nested ScrollView');
-  assert.ok(sheetMetrics.scrollHeight > sheetMetrics.clientHeight, `detail content must really overflow and be scrollable: ${sheetMetrics.scrollHeight} > ${sheetMetrics.clientHeight}`);
-  assert.equal(sheetMetrics.cards.length, 4);
-  for (const cardInfo of sheetMetrics.cards) {
-    assert.ok(cardInfo.left >= sheetMetrics.sheet.left - 1 && cardInfo.right <= sheetMetrics.sheet.right + 1, `detail card ${cardInfo.id} fits mobile width`);
-  }
-  const sheetText = await popover.textContent();
-  for (const needle of ['跨主机实时资源', '每 10s 自动刷新 · 刚刚更新 · 纯内存只读采集', '可承接', '巡航中', '饱和']) assert.ok(sheetText.includes(needle), `mobile detail must show ${needle}`);
-  assert.ok(sheetText.includes('32% · 已用 2.6 核 / 共 8 核'));
-  assert.ok(sheetText.includes('53% · 已用 17.0 GB / 共 32.0 GB'));
-  assert.ok(sheetText.includes('25% · 已用 2.0 核 / 共 8 核'));
-  assert.ok(sheetText.includes('40% · 已用 12.8 GB / 共 32.0 GB'));
-
-  // Real wheel scroll inside the sheet body; the header remains fixed and visible.
-  const svLocator = page.locator('[data-testid="r144-sheet"] [data-scrollview="true"]');
-  await svLocator.hover();
-  await page.mouse.wheel(0, 420);
-  await page.waitForFunction(() => (document.querySelector('[data-testid="r144-sheet"] [data-scrollview="true"]')?.scrollTop ?? 0) > 0);
-  const scrollTop = await svLocator.evaluate((el) => el.scrollTop);
-  assert.ok(scrollTop > 0, 'real wheel scrolling moves the detail list');
-  assert.ok(await popover.getByText('跨主机实时资源').isVisible(), 'header stays visible while the list scrolls');
-
-  // Interval switch and manual refresh from the fixed mobile header.
-  await page.getByTestId('host-resources-interval-15').click();
-  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-popover"]')?.textContent.includes('每 15s 自动刷新'));
-  const beforeManual = await fx(() => window.fixture.r144.invocations.length);
-  await fx(({ serverId, snapshot }) => window.fixture.r144SetSnapshot(serverId, snapshot), {
-    serverId: 'srv-cage',
-    snapshot: r144Snapshot('srv-cage', { cpuUsageRatio: 0.27, cpuUsedCores: 2.2, cpuPercent: 27, totalMemMB: 32768, availMemMB: 19661, usedMemMB: 13107, memUsageRatio: 0.4, memPercent: 40 }),
-  });
-  await page.getByTestId('host-resources-refresh').click();
-  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-detail-host-srv-cage"]')?.textContent.includes('27% · 已用 2.2 核 / 共 8 核'));
-  const afterManual = await fx(() => window.fixture.r144.invocations.length);
-  assert.ok(afterManual > beforeManual, 'manual refresh from mobile drawer invokes host RPC again');
-  assert.ok((await card.textContent()).includes('每15s刷新'), 'shared interval preference updates mobile overview behind drawer');
-  assert.deepEqual(pageErrors, []);
-  assert.deepEqual(consoleErrors, []);
-  await fx(() => window.fixture.r144Unmount());
-});
-
-/* ------------------------------------------------------------------------------------------------
- * R144 r2 review fixes: real layout geometry at PC sidebar 240/260/280/320px (M-01), green/yellow/red
- * threshold color (M-04), and honest CPU sampling placeholders + memory-only peak (M-03).
- * ---------------------------------------------------------------------------------------------- */
-const R144_R2_STRESS_HOSTS = [
-  { serverId: 'srv-laptop', label: '公司-笔记本', status: 'online' },
-  { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
-  { serverId: 'srv-home', label: '家里-pc', status: 'online' },
-  { serverId: 'srv-cage', label: '公司-pc-cage', status: 'online' },
-];
-const R144_R2_STRESS_SNAPSHOTS = {
-  'srv-laptop': r144Snapshot('srv-laptop', {
-    cpuUsageRatio: 0.88, cpuUsedCores: 7.0, cpuPercent: 88,
-    memPercent: 53, memUsageRatio: 17367 / 32768,
-  }),
-  'srv-pc': r144Snapshot('srv-pc', {
-    cpuCores: 16, cpuUsageRatio: 0.72, cpuUsedCores: 11.5, cpuPercent: 72,
-    totalMemMB: 65536, availMemMB: 23593, usedMemMB: 41943, memUsageRatio: 41943 / 65536, memPercent: 64,
-    capacityState: 'cruise',
-  }),
-  'srv-home': r144Snapshot('srv-home', {
-    cpuUsageRatio: 0.41, cpuUsedCores: 3.3, cpuPercent: 41,
-    totalMemMB: 16384, availMemMB: 1966, usedMemMB: 14418, memUsageRatio: 14418 / 16384, memPercent: 88,
-    capacityState: 'full',
-  }),
-  'srv-cage': r144Snapshot('srv-cage', {
-    cpuUsageRatio: 1, cpuUsedCores: 8.0, cpuPercent: 100,
-    totalMemMB: 16384, availMemMB: 0, usedMemMB: 16384, memUsageRatio: 1, memPercent: 100,
-  }),
-};
-
-test('R144-r2 M-01/M-04: real Edge geometry at PC sidebar 240/260/280/320px — card/rows/key children zero horizontal overflow, collapsed peak never clipped, green/yellow/red colors', async () => {
-  await page.setViewportSize({ width: 1280, height: 800 });
-  for (const sidebarWidth of [240, 260, 280, 320]) {
-    await fx(async (options) => {
-      await window.fixture.mountHostResources(options);
-    }, { mobile: false, compact: false, themeName: 'light', hosts: R144_R2_STRESS_HOSTS, snapshots: R144_R2_STRESS_SNAPSHOTS, sidebarWidth });
-    const card = page.getByTestId('host-resources-card');
-    await card.waitFor({ state: 'visible' });
-    const geometry = await fx(({ width, hostIds }) => {
-      const cardEl = document.querySelector('[data-testid="host-resources-card"]');
-      const sidebar = document.querySelector('[data-r144-sidebar]');
-      const cardRect = cardEl.getBoundingClientRect();
-      const sidebarRect = sidebar.getBoundingClientRect();
-      const rows = hostIds.map((id) => {
-        const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
-        const name = document.querySelector(`[data-testid="host-resources-row-name-${id}"]`);
-        const rowRect = row.getBoundingClientRect();
-        const nameRect = name.getBoundingClientRect();
-        return {
-          id,
-          rowScrollOverflow: row.scrollWidth - row.clientWidth,
-          rowRight: rowRect.right,
-          rowHeight: rowRect.height,
-          nameText: name.textContent,
-          nameScrollOverflow: name.scrollWidth - name.clientWidth,
-          nameLeft: nameRect.left,
-          nameRight: nameRect.right,
-          childSpans: [...row.querySelectorAll('span')].map((span) => {
-            const rect = span.getBoundingClientRect();
-            return {
-              text: span.textContent,
-              left: rect.left, right: rect.right, width: rect.width, height: rect.height,
-              scrollOverflow: span.scrollWidth - span.clientWidth,
-            };
-          }),
-          childViews: [...row.querySelectorAll('div')].map((view) => {
-            const rect = view.getBoundingClientRect();
-            return {
-              testid: view.getAttribute('data-testid'),
-              left: rect.left, right: rect.right, width: rect.width, height: rect.height,
-              scrollOverflow: view.scrollWidth - view.clientWidth,
-            };
-          }),
-        };
-      });
-      const colors = Object.fromEntries(hostIds.map((id) => {
-        const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
-        return [id, {
-          cpu: getComputedStyle(row.querySelector('[data-testid="host-resources-row-cpu-fill"]')).backgroundColor,
-          mem: getComputedStyle(row.querySelector('[data-testid="host-resources-row-mem-fill"]')).backgroundColor,
-        }];
-      }));
-      return {
-        sidebarWidth: sidebarRect.width,
-        cardLeft: cardRect.left, cardRight: cardRect.right, cardWidth: cardRect.width,
-        cardClientWidth: cardEl.clientWidth, cardScrollWidth: cardEl.scrollWidth,
-        cardScrollOverflow: cardEl.scrollWidth - cardEl.clientWidth,
-        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
-        rows, colors,
-      };
-    }, { width: sidebarWidth, hostIds: R144_R2_STRESS_HOSTS.map((h) => h.serverId) });
-    assert.ok(Math.abs(geometry.sidebarWidth - sidebarWidth) <= 1, `sidebar width ${sidebarWidth} applied: ${geometry.sidebarWidth}`);
-    assert.ok(geometry.docOverflow <= 0, `width ${sidebarWidth}: page has no horizontal overflow (${geometry.docOverflow})`);
-    assert.ok(geometry.cardScrollOverflow <= 0, `width ${sidebarWidth}: card container overflow ${geometry.cardScrollOverflow}px (${geometry.cardScrollWidth} > ${geometry.cardClientWidth})`);
-    assert.ok(geometry.cardLeft >= 0 && geometry.cardRight <= sidebarWidth + 1, `width ${sidebarWidth}: card stays inside sidebar`);
-    for (const row of geometry.rows) {
-      assert.equal(row.nameText, R144_R2_STRESS_HOSTS.find((h) => h.serverId === row.id).label, `width ${sidebarWidth}: host name complete, never truncated`);
-      assert.ok(row.rowScrollOverflow <= 0, `width ${sidebarWidth}: row ${row.id} overflow ${row.rowScrollOverflow}px`);
-      assert.ok(row.nameScrollOverflow <= 0, `width ${sidebarWidth}: host name ${row.id} clipped by ${row.nameScrollOverflow}px`);
-      assert.ok(row.nameLeft >= geometry.cardLeft - 1 && row.nameRight <= geometry.cardRight + 1, `width ${sidebarWidth}: name ${row.id} stays inside card`);
-      for (const child of row.childSpans) {
-        assert.ok(child.left >= geometry.cardLeft - 1 && child.right <= geometry.cardRight + 1, `width ${sidebarWidth}: inline child "${child.text}" escapes card (${child.left}-${child.right} vs ${geometry.cardLeft}-${geometry.cardRight})`);
-        assert.ok(child.width > 0 && child.height > 0, `width ${sidebarWidth}: inline child "${child.text}" has non-zero box`);
-        assert.ok(child.scrollOverflow <= 0, `width ${sidebarWidth}: inline child "${child.text}" clipped by ${child.scrollOverflow}px`);
-      }
-      for (const view of row.childViews) {
-        assert.ok(view.left >= geometry.cardLeft - 1 && view.right <= geometry.cardRight + 1, `width ${sidebarWidth}: metric group ${view.testid} escapes card`);
-        assert.ok(view.scrollOverflow <= 0, `width ${sidebarWidth}: metric group ${view.testid} clipped by ${view.scrollOverflow}px`);
-      }
-    }
-    // Semantic three-tier colors from theme.colors: green normal (<65), yellow warning (65-84), red danger (>=85).
-    assert.equal(geometry.colors['srv-home'].cpu, 'rgb(32, 116, 74)', `width ${sidebarWidth}: 41% CPU must be semantic green`);
-    assert.equal(geometry.colors['srv-home'].mem, 'rgb(176, 65, 56)', `width ${sidebarWidth}: 88% memory must be red`);
-    assert.equal(geometry.colors['srv-pc'].cpu, 'rgb(212, 164, 74)', `width ${sidebarWidth}: 72% CPU must be yellow/amber`);
-    assert.equal(geometry.colors['srv-cage'].cpu, 'rgb(176, 65, 56)', `width ${sidebarWidth}: 100% CPU must be red`);
-    assert.equal(geometry.colors['srv-laptop'].mem, 'rgb(32, 116, 74)', `width ${sidebarWidth}: 53% memory must be semantic green`);
-
-    // Collapse: the peak summary must fit completely (no clipping), including the longest 100%/100% values.
-    await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
-    const collapsed = page.getByTestId('host-resources-collapsed');
-    await collapsed.waitFor({ state: 'visible' });
-    const collapsedGeometry = await fx(() => {
-      const bar = document.querySelector('[data-testid="host-resources-collapsed"]');
-      const peak = document.querySelector('[data-testid="host-resources-collapsed-peak"]');
-      const barRect = bar.getBoundingClientRect();
-      const peakRect = peak.getBoundingClientRect();
-      const spans = [...bar.querySelectorAll('span')].map((span) => {
-        const rect = span.getBoundingClientRect();
-        return { text: span.textContent, left: rect.left, right: rect.right, width: rect.width, height: rect.height, scrollOverflow: span.scrollWidth - span.clientWidth };
-      });
-      return {
-        barLeft: barRect.left, barRight: barRect.right, barWidth: barRect.width, barHeight: barRect.height,
-        barScrollOverflow: bar.scrollWidth - bar.clientWidth,
-        peakText: peak.textContent,
-        peakScrollOverflow: peak.scrollWidth - peak.clientWidth,
-        peakWidth: peakRect.width, peakHeight: peakRect.height,
-        peakLeft: peakRect.left, peakRight: peakRect.right,
-        ariaLabel: bar.getAttribute('aria-label'),
-        peakWhiteSpace: getComputedStyle(peak).whiteSpace,
-        peakTextOverflow: getComputedStyle(peak).textOverflow,
-        spans,
-        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
-      };
-    });
-    assert.ok(collapsedGeometry.docOverflow <= 0, `width ${sidebarWidth}: collapsed page overflow ${collapsedGeometry.docOverflow}`);
-    assert.ok(collapsedGeometry.barScrollOverflow <= 0, `width ${sidebarWidth}: collapsed bar overflow ${collapsedGeometry.barScrollOverflow}px`);
-    assert.ok(collapsedGeometry.barWidth <= sidebarWidth, `width ${sidebarWidth}: collapsed bar fits sidebar`);
-    assert.ok(collapsedGeometry.barHeight > 0 && collapsedGeometry.barHeight <= 44, `width ${sidebarWidth}: collapsed bar must stay strict single-line <=44px (${collapsedGeometry.barHeight}px)`);
-    const expectedVisiblePeak = sidebarWidth <= 280 ? 'C 100% M 100%' : '峰值 100%/100%';
-    assert.equal(collapsedGeometry.peakText, expectedVisiblePeak, `width ${sidebarWidth}: compact single-line peak summary is intact: ${collapsedGeometry.peakText}`);
-    assert.ok(String(collapsedGeometry.ariaLabel).includes('峰值 CPU 100% · 内存 100%') && String(collapsedGeometry.ariaLabel).includes('每10秒刷新'), `width ${sidebarWidth}: full Chinese peak/refresh wording preserved in accessibilityLabel/tooltip: ${collapsedGeometry.ariaLabel}`);
-    assert.ok(collapsedGeometry.peakScrollOverflow <= 0, `width ${sidebarWidth}: collapsed peak summary clipped by ${collapsedGeometry.peakScrollOverflow}px (scrollWidth > clientWidth)`);
-    assert.ok(collapsedGeometry.peakWidth > 0 && collapsedGeometry.peakHeight > 0, `width ${sidebarWidth}: peak summary visible box`);
-    assert.ok(collapsedGeometry.peakLeft >= collapsedGeometry.barLeft - 1 && collapsedGeometry.peakRight <= collapsedGeometry.barRight + 1, `width ${sidebarWidth}: peak summary stays inside collapsed bar`);
-    for (const span of collapsedGeometry.spans) {
-      assert.ok(span.left >= collapsedGeometry.barLeft - 1 && span.right <= collapsedGeometry.barRight + 1, `width ${sidebarWidth}: collapsed child "${span.text}" escapes bar`);
-      assert.ok(span.scrollOverflow <= 0, `width ${sidebarWidth}: collapsed child "${span.text}" clipped by ${span.scrollOverflow}px`);
-    }
-  }
-  assert.deepEqual(pageErrors, []);
-  assert.deepEqual(consoleErrors, []);
-  await fx(() => window.fixture.r144Unmount());
-});
-
-test('R144-r2 M-03 real browser: cpuReady:false shows 采样中… / memory-only peak and never renders a fabricated 0% / 0.0核 in row, a11y label or detail', async () => {
-  await page.setViewportSize({ width: 1280, height: 800 });
-  const hosts = [{ serverId: 'srv-sampling', label: '采样中主机', status: 'online' }];
-  const snapshots = {
-    'srv-sampling': r144Snapshot('srv-sampling', {
-      cpuReady: false, cpuUsageRatio: null, cpuUsedCores: null, cpuPercent: null,
-      totalMemMB: 16384, availMemMB: 1966, usedMemMB: 14418, memUsageRatio: 14418 / 16384, memPercent: 88,
-      capacityState: 'unknown',
-    }),
-  };
-  await fx(async (options) => {
-    await window.fixture.mountHostResources(options);
-  }, { mobile: false, compact: false, themeName: 'light', hosts, snapshots, sidebarWidth: 320 });
-  const card = page.getByTestId('host-resources-card');
-  await card.waitFor({ state: 'visible' });
-  const rowText = await page.getByTestId('host-resources-row-srv-sampling').textContent();
-  assert.ok(rowText.includes('采样中…'), `row must show 采样中…: ${rowText}`);
-  assert.ok(rowText.includes('M88%') && rowText.includes('采样中…'), `valid compact memory percentage remains visible while CPU is sampling: ${rowText}`);
-  assert.equal(/0%|0\.0\//.test(rowText), false, `row must not contain fake 0% / 0.0 used cores: ${rowText}`);
-  const ariaLabel = await page.getByTestId('host-resources-row-srv-sampling').getAttribute('aria-label');
-  assert.ok(ariaLabel.includes('采样中…'), `aria-label announces sampling: ${ariaLabel}`);
-  assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(ariaLabel), false, `aria-label must not announce fake 0% / 0.0核: ${ariaLabel}`);
-  assert.ok(ariaLabel.includes('内存 88%，14.1/16G'), `aria-label keeps full exact memory metrics while compact row shows percentage only: ${ariaLabel}`);
-
-  await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
-  const collapsed = page.getByTestId('host-resources-collapsed');
-  await collapsed.waitFor({ state: 'visible' });
-  const collapsedText = await collapsed.textContent();
-  assert.ok(collapsedText.includes('内存峰值 88%'), `collapsed summary falls back to valid memory peak: ${collapsedText}`);
-  assert.equal(/CPU/.test(collapsedText), false, `no fake CPU peak: ${collapsedText}`);
-  await collapsed.click();
-  await card.waitFor({ state: 'visible' });
-
-  await page.getByTestId('host-resources-detail').click();
-  const popover = page.getByTestId('host-resources-popover');
-  await popover.waitFor({ state: 'visible' });
-  const detailText = await popover.textContent();
-  assert.ok(detailText.includes('采样中…'), `detail shows 采样中…: ${detailText}`);
-  assert.ok(detailText.includes('88% · 已用 14.1 GB / 共 16.0 GB'));
-  assert.equal(detailText.includes('0% ·'), false, `detail must not show fake 0%: ${detailText}`);
-  assert.equal(detailText.includes('已用 0.0 核'), false, `detail must not show fake 0.0 core usage: ${detailText}`);
-  assert.deepEqual(pageErrors, []);
-  assert.deepEqual(consoleErrors, []);
-  await fx(() => window.fixture.r144Unmount());
-});
-
-/* ------------------------------------------------------------------------------------------------
- * R144 r3 X-01 + Y-01: scan EVERY visible text node inside the real card / collapsed bar (header,
- * rows, hints) at PC 240/260/280/320px and mobile 390px, and enforce strict single-line geometry.
- * ---------------------------------------------------------------------------------------------- */
-const collectR3TextGeometry = (selector, scope) => fx(({ selector, scope }) => {
+const r148CollectTextGeometry = (selector, scope) => fx(({ selector, scope }) => {
   const container = document.querySelector(selector);
   if (!container) return { missing: true, scope, selector, nodes: [] };
   const cr = container.getBoundingClientRect();
@@ -1077,7 +522,7 @@ const collectR3TextGeometry = (selector, scope) => fx(({ selector, scope }) => {
   };
 }, { selector, scope });
 
-function r3TextViolations(geometry) {
+function r148TextViolations(geometry) {
   const violations = [];
   if (geometry.missing) return [`${geometry.scope}: missing container ${geometry.selector}`];
   if (!(geometry.container.scrollOverflow <= 0)) {
@@ -1101,257 +546,627 @@ function r3TextViolations(geometry) {
   return violations;
 }
 
-test('R144-r3 X-01/Y-01: real Edge full visible-text scan + strict single-line heights and same visual row at PC 240/260/280/320px and mobile 390px', async () => {
-  const violations = [];
-  const cases = [
-    ...[240, 260, 280, 320].map((width) => ({
-      name: `PC ${width}px`, width, mobile: false, compact: false,
-      hosts: R144_R2_STRESS_HOSTS, snapshots: R144_R2_STRESS_SNAPSHOTS,
-      expectedFullPeak: '峰值 CPU 100% · 内存 100%', rowIds: ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'],
-    })),
-    {
-      name: 'mobile 390px', width: 390, mobile: true, compact: true,
-      hosts: R144_HOSTS_MOBILE, snapshots: R144_SNAPSHOTS,
-      expectedFullPeak: '峰值 CPU 72% · 内存 88%', rowIds: ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'],
-    },
-  ];
-  for (const item of cases) {
-    await page.setViewportSize(item.mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 });
-    await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
-      mobile: item.mobile, compact: item.compact, themeName: 'light', hosts: item.hosts, snapshots: item.snapshots,
-      ...(item.mobile ? {} : { sidebarWidth: item.width }),
-    });
-    const card = page.getByTestId('host-resources-card');
-    await card.waitFor({ state: 'visible' });
+test('R148 desktop 1280×800: frameless transparent Style A footer blends with quota/sidebar, defaults collapsed with four ultra-short host chips, whole row toggles, and clicking anywhere in expanded rows opens the detail popover', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+    mobile: false, compact: false, themeName: 'light', hosts: R148_DESKTOP_HOSTS, snapshots: R148_SNAPSHOTS,
+  });
+  const registrations = await fx(() => window.fixture.r144.registrations.map((entry) => ({ ...entry })));
+  const sidebarRegs = registrations.filter((entry) => entry.kind === 'header' || entry.kind === 'footer');
+  assert.equal(sidebarRegs.length, R148_DESKTOP_HOSTS.length, 'every host installation contributes exactly one sidebar item');
+  assert.ok(sidebarRegs.every((entry) => entry.kind === 'footer'), 'desktop/web mounts via addSidebarFooterItem only');
+  assert.ok(sidebarRegs.every((entry) => entry.id === 'host-resources' && entry.title === '多机资源'));
+  assert.equal(registrations.some((entry) => entry.kind === 'header'), false, 'desktop never registers a header item');
+  assert.ok(registrations.some((entry) => entry.kind === 'settings'), 'existing settings screen stays registered');
 
-    const expandedGeometry = await collectR3TextGeometry('[data-testid="host-resources-card"]', `${item.name} expanded card`);
-    violations.push(...r3TextViolations(expandedGeometry));
-    const expanded = await fx(({ rowIds }) => {
-      const cardEl = document.querySelector('[data-testid="host-resources-card"]');
-      const cr = cardEl.getBoundingClientRect();
-      const header = [...cardEl.querySelectorAll('[data-testid="host-resources-title"] span, [data-testid="host-resources-detail"] span, [data-testid="host-resources-collapse"] span')].map((el) => {
-        const r = el.getBoundingClientRect();
-        return { text: el.textContent, testid: el.getAttribute('data-testid'), width: r.width, height: r.height };
-      });
-      return {
-        card: { top: cr.top, bottom: cr.bottom, width: cr.width, height: cr.height },
-        header,
-        rows: rowIds.map((id) => {
-          const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
-          if (!row) return { id, missing: true };
-          const rr = row.getBoundingClientRect();
-          const spans = [...row.querySelectorAll('span')].map((span) => {
-            const sr = span.getBoundingClientRect();
-            return { text: span.textContent, left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom, height: sr.height };
-          });
-          return {
-            id, missing: false, left: rr.left, right: rr.right, top: rr.top, bottom: rr.bottom, width: rr.width, height: rr.height,
-            text: row.textContent, aria: row.getAttribute('aria-label'), spans,
-          };
-        }),
-        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
-      };
-    }, { rowIds: item.rowIds });
-    if (!(expanded.card.width > 0 && expanded.card.height > 0)) violations.push(`${item.name}: expanded card has invalid box ${JSON.stringify(expanded.card)}`);
-    if (expanded.docOverflow > 0) violations.push(`${item.name}: expanded page horizontal overflow ${expanded.docOverflow}px`);
-    if (expanded.header.length < 3) violations.push(`${item.name}: header text nodes missing (${expanded.header.length})`);
-    for (const row of expanded.rows) {
-      if (row.missing) { violations.push(`${item.name}: row ${row.id} missing`); continue; }
-      if (!(row.height > 0 && row.height <= 30)) violations.push(`${item.name}: expanded row ${row.id} height ${row.height}px violates strict single-line <=30px`);
-      if (row.left < expanded.card.left - 1 || row.right > expanded.card.right + 1) violations.push(`${item.name}: row ${row.id} escapes card horizontally`);
-      for (const span of row.spans) {
-        if (span.left < row.left - 1 || span.right > row.right + 1) violations.push(`${item.name}: row ${row.id} span "${span.text}" escapes row horizontally`);
-        if (span.top < row.top - 1 || span.bottom > row.bottom + 1) violations.push(`${item.name}: row ${row.id} span "${span.text}" escapes row vertically (row ${row.top.toFixed(1)}..${row.bottom.toFixed(1)}, span ${span.top.toFixed(1)}..${span.bottom.toFixed(1)})`);
-      }
-    }
+  const bar = page.getByTestId('host-resources-bar');
+  await bar.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-bar"]')?.textContent.includes('32/53'));
+  // Default: collapsed one-line Style A summary, no expanded rows, no legacy details/collapse buttons.
+  assert.equal(await page.getByTestId('host-resources-summary').count(), 1);
+  assert.equal(await page.getByTestId('host-resources-detail-area').count(), 0, 'first run defaults collapsed');
+  assert.equal(await page.getByTestId('host-resources-row-srv-laptop').count(), 0);
+  assert.equal(await page.locator('[data-testid="host-resources-detail"], [data-testid="host-resources-collapse"], [data-testid="host-resources-collapsed"]').count(), 0, 'legacy 详情 button / chevron controls are removed');
 
-    // Collapse: strict single visual row (title + peak summary same top/bottom band), height <= 44.
-    await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
-    const collapsedLocator = page.getByTestId('host-resources-collapsed');
-    await collapsedLocator.waitFor({ state: 'visible' });
-    const collapsedGeometry = await collectR3TextGeometry('[data-testid="host-resources-collapsed"]', `${item.name} collapsed bar`);
-    violations.push(...r3TextViolations(collapsedGeometry));
-    const collapsed = await fx(() => {
-      const bar = document.querySelector('[data-testid="host-resources-collapsed"]');
-      const br = bar.getBoundingClientRect();
-      const peak = bar.querySelector('[data-testid="host-resources-collapsed-peak"]');
-      const title = bar.querySelector('[data-testid="host-resources-collapsed-title"]') || [...bar.querySelectorAll('span')].find((span) => /多机资源|主机资源/.test(span.textContent || ''));
-      if (!peak || !title) return { missing: true, height: br.height };
-      const pr = peak.getBoundingClientRect();
-      const tr = title.getBoundingClientRect();
-      const titleMid = (tr.top + tr.bottom) / 2;
-      const peakMid = (pr.top + pr.bottom) / 2;
-      return {
-        missing: false, height: br.height, width: br.width, left: br.left, right: br.right,
-        aria: bar.getAttribute('aria-label'), peakText: peak.textContent, titleText: title.textContent,
-        titleRect: { top: tr.top, bottom: tr.bottom, left: tr.left, right: tr.right, height: tr.height },
-        peakRect: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right, height: pr.height },
-        centerDelta: Math.abs(titleMid - peakMid),
-        verticalOverlap: Math.min(tr.bottom, pr.bottom) - Math.max(tr.top, pr.top),
-        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
-      };
-    });
-    if (collapsed.missing) {
-      violations.push(`${item.name}: collapsed title/peak node missing`);
-    } else {
-      if (!(collapsed.height > 0 && collapsed.height <= 44)) violations.push(`${item.name}: collapsed bar height ${collapsed.height}px violates strict single-line <=44px`);
-      if (!(collapsed.verticalOverlap > 0 && collapsed.centerDelta <= 2.5)) {
-        violations.push(`${item.name}: collapsed title "${collapsed.titleText}" and peak "${collapsed.peakText}" vertical centers differ too much (overlap ${collapsed.verticalOverlap.toFixed(1)}, centerDelta ${collapsed.centerDelta.toFixed(1)}, title ${JSON.stringify(collapsed.titleRect)}, peak ${JSON.stringify(collapsed.peakRect)})`);
+  const collapsed = await fx(() => {
+    const q = (selector) => document.querySelector(selector);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const effectiveBg = (el) => {
+      let node = el;
+      while (node) {
+        const bg = getComputedStyle(node).backgroundColor;
+        if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') return bg;
+        node = node.parentElement;
       }
-      if (!String(collapsed.aria || '').includes(item.expectedFullPeak)) {
-        violations.push(`${item.name}: collapsed tooltip/accessibilityLabel lost full Chinese peak semantics (expected "${item.expectedFullPeak}", got "${collapsed.aria}")`);
-      }
-      if (!String(collapsed.aria || '').includes('每10秒刷新')) {
-        violations.push(`${item.name}: collapsed tooltip/accessibilityLabel lost full refresh semantics (got "${collapsed.aria}")`);
-      }
-      if (collapsed.docOverflow > 0) violations.push(`${item.name}: collapsed page horizontal overflow ${collapsed.docOverflow}px`);
-    }
-    await fx(() => window.fixture.r144Unmount());
+      return 'transparent';
+    };
+    const bordersZero = (el) => ['borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth'].every((prop) => Number.parseFloat(getComputedStyle(el)[prop]) === 0);
+    const barEl = q('[data-testid="host-resources-bar"]');
+    const summary = q('[data-testid="host-resources-summary"]');
+    const quota = q('[data-r144-quota]');
+    const sidebar = q('[data-r144-sidebar]');
+    const ids = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
+    const chips = Object.fromEntries(ids.map((id) => {
+      const chip = q(`[data-testid="host-resources-summary-host-${id}"]`);
+      const r = chip.getBoundingClientRect();
+      const spanRect = (part) => rect(chip.querySelector(`[data-testid="host-resources-summary-${part}-${id}"]`));
+      return [id, {
+        text: chip.textContent.replace(/\s+/g, ' ').trim(),
+        overflow: chip.scrollWidth - chip.clientWidth,
+        rect: rect(chip),
+        nameRect: spanRect('name'), cpuRect: spanRect('cpu'), memRect: spanRect('mem'),
+        cpuText: chip.querySelector(`[data-testid="host-resources-summary-cpu-${id}"]`).textContent,
+        memText: chip.querySelector(`[data-testid="host-resources-summary-mem-${id}"]`).textContent,
+        cpuColor: getComputedStyle(chip.querySelector(`[data-testid="host-resources-summary-cpu-${id}"]`)).color,
+        memColor: getComputedStyle(chip.querySelector(`[data-testid="host-resources-summary-mem-${id}"]`)).color,
+        cpuTabular: getComputedStyle(chip.querySelector(`[data-testid="host-resources-summary-cpu-${id}"]`)).fontVariantNumeric,
+        memTabular: getComputedStyle(chip.querySelector(`[data-testid="host-resources-summary-mem-${id}"]`)).fontVariantNumeric,
+      }];
+    }));
+    return {
+      sidebar: rect(sidebar), quota: rect(quota), bar: rect(barEl), summary: rect(summary),
+      text: barEl.textContent.replace(/\s+/g, ' ').trim(),
+      ariaLabel: summary.getAttribute('aria-label'), ariaExpanded: summary.getAttribute('aria-expanded'),
+      barBg: getComputedStyle(barEl).backgroundColor,
+      summaryBg: getComputedStyle(summary).backgroundColor,
+      barEffectiveBg: effectiveBg(barEl), quotaEffectiveBg: effectiveBg(quota), sidebarEffectiveBg: effectiveBg(sidebar),
+      barBordersZero: bordersZero(barEl), summaryBordersZero: bordersZero(summary),
+      barRadius: getComputedStyle(barEl).borderRadius, barOverflow: barEl.scrollWidth - barEl.clientWidth,
+      docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      chips,
+    };
+  });
+  assert.equal(collapsed.text.includes('多机资源'), false, `visible Style A summary must not show 多机资源: ${collapsed.text}`);
+  assert.equal(collapsed.text.includes('主机资源'), false, `visible Style A summary must not show 主机资源: ${collapsed.text}`);
+  assert.equal(collapsed.text.includes('在线'), false, `visible Style A summary must not show the 在线 badge: ${collapsed.text}`);
+  assert.equal(collapsed.text.includes('详情'), false, `visible Style A summary must not show 详情: ${collapsed.text}`);
+  for (const arrow of ['▾', '▴', '▼', '▲', '▽', '△']) {
+    assert.equal(collapsed.text.includes(arrow), false, `visible Style A summary must not render arrow ${arrow}: ${collapsed.text}`);
   }
-  assert.deepEqual(violations, [], `R144 r3 X-01/Y-01 real-browser violations:\n${violations.join('\n')}`);
+  // Four-host one-line overview with alias short names + real CPU/memory percentages, offline as —.
+  assert.equal(collapsed.chips['srv-laptop'].text, '本 32/53');
+  assert.equal(collapsed.chips['srv-pc'].text, '公 72/64');
+  assert.equal(collapsed.chips['srv-home'].text, '家 41/88');
+  assert.equal(collapsed.chips['srv-cage'].text, '笼 —/—');
+  assert.equal(collapsed.chips['srv-cage'].cpuText, '—');
+  assert.equal(collapsed.chips['srv-cage'].memText, '—');
+  // Full Chinese semantics live in accessibilityLabel (and accessibilityState).
+  for (const needle of [
+    '多机资源', '3 台在线', '共 4 台主机', '每10秒刷新', '已收起', '点击展开',
+    '公司-笔记本 CPU 32%，2.6/8核，内存 53%，17.0/32G',
+    '公司-pc CPU 72%，11.5/16核，内存 64%，41.0/64G',
+    '家里-pc CPU 41%，3.3/8核，内存 88%，14.1/16G',
+    '公司-pc-cage 离线',
+  ]) {
+    assert.ok(String(collapsed.ariaLabel || '').includes(needle), `summary aria-label keeps full Chinese semantics (${needle}): ${collapsed.ariaLabel}`);
+  }
+  assert.equal(collapsed.ariaExpanded, 'false');
+  // Same-background frameless Style A: no independent gray card/capsule, no border, blends with quota bar/sidebar.
+  assert.equal(collapsed.barBg, 'rgba(0, 0, 0, 0)', `bar surface should be transparent: ${collapsed.barBg}`);
+  assert.equal(collapsed.summaryBg, 'rgba(0, 0, 0, 0)', `summary surface should be transparent: ${collapsed.summaryBg}`);
+  assert.equal(collapsed.barEffectiveBg, collapsed.quotaEffectiveBg, `bar effective background ${collapsed.barEffectiveBg} must equal the official quota bar ${collapsed.quotaEffectiveBg}`);
+  assert.equal(collapsed.barEffectiveBg, collapsed.sidebarEffectiveBg, `bar effective background must equal the sidebar background ${collapsed.sidebarEffectiveBg}`);
+  assert.equal(collapsed.barBordersZero, true, 'bar has zero borders');
+  assert.equal(collapsed.summaryBordersZero, true, 'summary has zero borders');
+  assert.equal(Number.parseFloat(collapsed.barRadius), 0, `bar has no card radius: ${collapsed.barRadius}`);
+  // Geometry: strict single line <=36px at default 320px, zero clipping/overflow.
+  assert.ok(collapsed.bar.width > 0 && collapsed.bar.width <= collapsed.sidebar.width, 'bar fits inside sidebar');
+  assert.ok(collapsed.bar.height > 0 && collapsed.bar.height <= 36, `collapsed bar must be strict single-line <=36px (${collapsed.bar.height}px)`);
+  assert.ok(collapsed.summary.height > 0 && collapsed.summary.height <= 36, `collapsed summary must be <=36px (${collapsed.summary.height}px)`);
+  assert.ok(collapsed.barOverflow <= 0, `collapsed bar has no horizontal overflow (${collapsed.barOverflow})`);
+  assert.ok(collapsed.docOverflow <= 0, `desktop page has no horizontal overflow (${collapsed.docOverflow})`);
+  for (const [id, chip] of Object.entries(collapsed.chips)) {
+    assert.ok(chip.overflow <= 0, `chip ${id} has no horizontal overflow (${chip.overflow})`);
+    assert.ok(chip.rect.left >= collapsed.bar.left - 1 && chip.rect.right <= collapsed.bar.right + 1, `chip ${id} stays inside the bar`);
+    const centers = [chip.nameRect, chip.cpuRect, chip.memRect].map((r) => (r.top + r.bottom) / 2);
+    assert.ok(Math.max(...centers) - Math.min(...centers) <= 2.5, `chip ${id} name/CPU/memory share one visual row (center delta ${(Math.max(...centers) - Math.min(...centers)).toFixed(2)})`);
+    assert.equal(chip.cpuTabular, 'tabular-nums', `chip ${id} CPU uses tabular figures`);
+    assert.equal(chip.memTabular, 'tabular-nums', `chip ${id} memory uses tabular figures`);
+  }
+  // Per-metric colors: normal follows theme foreground (#1a1a1e), >=65 amber (#d4a44a), >=85 soft red (#b04138).
+  assert.equal(collapsed.chips['srv-laptop'].cpuColor, 'rgb(26, 26, 30)', '32% CPU uses theme foreground');
+  assert.equal(collapsed.chips['srv-laptop'].memColor, 'rgb(26, 26, 30)', '53% memory uses theme foreground');
+  assert.equal(collapsed.chips['srv-pc'].cpuColor, 'rgb(212, 164, 74)', '72% CPU uses warm amber');
+  assert.equal(collapsed.chips['srv-pc'].memColor, 'rgb(26, 26, 30)', '64% memory stays normal foreground');
+  assert.equal(collapsed.chips['srv-home'].cpuColor, 'rgb(26, 26, 30)', '41% CPU stays normal foreground');
+  assert.equal(collapsed.chips['srv-home'].memColor, 'rgb(176, 65, 56)', '88% memory uses soft red');
+  assert.equal(collapsed.chips['srv-cage'].cpuColor, 'rgb(113, 113, 122)', 'offline placeholder is muted, never fake green 0%');
+  assert.equal(collapsed.chips['srv-cage'].memColor, 'rgb(113, 113, 122)');
+  const collapsedTextGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', 'R148 desktop collapsed bar');
+  assert.deepEqual(r148TextViolations(collapsedTextGeometry), []);
+
+  // Clicking the whole top summary row expands the four inline host rows.
+  await page.getByTestId('host-resources-summary').click();
+  const detailArea = page.getByTestId('host-resources-detail-area');
+  await detailArea.waitFor({ state: 'visible' });
+  assert.equal(await page.getByTestId('host-resources-row-srv-laptop').count(), 1);
+  const expanded = await fx(() => {
+    const q = (selector) => document.querySelector(selector);
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const effectiveBg = (el) => {
+      let node = el;
+      while (node) {
+        const bg = getComputedStyle(node).backgroundColor;
+        if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') return bg;
+        node = node.parentElement;
+      }
+      return 'transparent';
+    };
+    const bordersZero = (el) => ['borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth'].every((prop) => Number.parseFloat(getComputedStyle(el)[prop]) === 0);
+    const barEl = q('[data-testid="host-resources-bar"]');
+    const area = q('[data-testid="host-resources-detail-area"]');
+    const summary = q('[data-testid="host-resources-summary"]');
+    const quota = q('[data-r144-quota]');
+    const ids = ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage'];
+    const rows = Object.fromEntries(ids.map((id) => {
+      const row = q(`[data-testid="host-resources-row-${id}"]`);
+      const r = row.getBoundingClientRect();
+      const css = (part) => {
+        const el = row.querySelector(`[data-testid="host-resources-row-${part}-${id}"]`);
+        return el ? { text: el.textContent.trim(), color: getComputedStyle(el).color, tabular: getComputedStyle(el).fontVariantNumeric, rect: rect(el) } : null;
+      };
+      return [id, {
+        rect: rect(row), text: row.textContent.replace(/\s+/g, ' ').trim(), aria: row.getAttribute('aria-label'), overflow: row.scrollWidth - row.clientWidth,
+        bg: getComputedStyle(row).backgroundColor, bordersZero: bordersZero(row),
+        name: css('name'), cpu: css('cpu'), mem: css('mem'), cpuExact: css('cpu-exact'), memExact: css('mem-exact'),
+      }];
+    }));
+    return {
+      bar: rect(barEl), area: rect(area), summary: rect(summary),
+      areaBg: getComputedStyle(area).backgroundColor, areaEffectiveBg: effectiveBg(area), quotaEffectiveBg: effectiveBg(quota),
+      areaBordersZero: bordersZero(area), areaRadius: getComputedStyle(area).borderRadius, areaOverflow: area.scrollWidth - area.clientWidth,
+      barOverflow: barEl.scrollWidth - barEl.clientWidth, docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      summaryAria: summary.getAttribute('aria-label'), summaryExpanded: summary.getAttribute('aria-expanded'),
+      text: barEl.textContent.replace(/\s+/g, ' ').trim(), rows,
+    };
+  });
+  assert.equal(expanded.summaryExpanded, 'true');
+  assert.ok(String(expanded.summaryAria).includes('已展开') && String(expanded.summaryAria).includes('点击收起'), `expanded summary aria announces collapse action: ${expanded.summaryAria}`);
+  assert.equal(expanded.areaBg, 'rgba(0, 0, 0, 0)', `expanded detail area surface should be transparent: ${expanded.areaBg}`);
+  assert.equal(expanded.areaEffectiveBg, expanded.quotaEffectiveBg, 'expanded area blends with the official quota bar background');
+  assert.equal(expanded.areaBordersZero, true, 'expanded area has zero borders');
+  assert.equal(Number.parseFloat(expanded.areaRadius), 0, `expanded area has no card radius: ${expanded.areaRadius}`);
+  assert.ok(expanded.areaOverflow <= 0 && expanded.barOverflow <= 0 && expanded.docOverflow <= 0, 'expanded layout has zero horizontal overflow');
+  assert.equal(expanded.text.includes('多机资源'), false, `expanded bar visible text must not show 多机资源: ${expanded.text}`);
+  assert.equal(expanded.text.includes('在线'), false, `expanded bar visible text must not show 在线: ${expanded.text}`);
+  assert.equal(expanded.text.includes('详情'), false, `expanded bar visible text must not show 详情: ${expanded.text}`);
+  for (const arrow of ['▾', '▴', '▼', '▲', '▽', '△']) assert.equal(expanded.text.includes(arrow), false, `expanded bar must not render arrow ${arrow}`);
+  const expectedRows = {
+    'srv-laptop': { text: '公司-笔记本 CPU 32% 2.6/8核 内存 53% 17.0/32G', name: '公司-笔记本', cpu: 'CPU 32%', mem: '内存 53%', cpuExact: '2.6/8核', memExact: '17.0/32G', cpuColor: 'rgb(26, 26, 30)', memColor: 'rgb(26, 26, 30)' },
+    'srv-pc': { text: '公司-pc CPU 72% 11.5/16核 内存 64% 41.0/64G', name: '公司-pc', cpu: 'CPU 72%', mem: '内存 64%', cpuExact: '11.5/16核', memExact: '41.0/64G', cpuColor: 'rgb(212, 164, 74)', memColor: 'rgb(26, 26, 30)' },
+    'srv-home': { text: '家里-pc CPU 41% 3.3/8核 内存 88% 14.1/16G', name: '家里-pc', cpu: 'CPU 41%', mem: '内存 88%', cpuExact: '3.3/8核', memExact: '14.1/16G', cpuColor: 'rgb(26, 26, 30)', memColor: 'rgb(176, 65, 56)' },
+    'srv-cage': { text: '公司-pc-cage CPU — 内存 —', name: '公司-pc-cage', cpu: 'CPU —', mem: '内存 —', cpuExact: null, memExact: null, cpuColor: 'rgb(113, 113, 122)', memColor: 'rgb(113, 113, 122)' },
+  };
+  for (const [id, expected] of Object.entries(expectedRows)) {
+    const row = expanded.rows[id];
+    assert.equal(row.name.text, expected.name, `row ${id} shows the complete host name`);
+    assert.equal(row.text, expected.text, `row ${id} shows full name + percentages (+ exact values on the default wide sidebar): ${row.text}`);
+    assert.equal(row.cpu.text, expected.cpu);
+    assert.equal(row.mem.text, expected.mem);
+    assert.equal(row.cpu.color, expected.cpuColor, `row ${id} CPU color`);
+    assert.equal(row.mem.color, expected.memColor, `row ${id} memory color`);
+    assert.equal(row.cpu.tabular, 'tabular-nums');
+    assert.equal(row.mem.tabular, 'tabular-nums');
+    assert.equal(row.cpuExact?.text ?? null, expected.cpuExact, `row ${id} exact CPU used/total`);
+    assert.equal(row.memExact?.text ?? null, expected.memExact, `row ${id} exact memory used/total`);
+    assert.equal(row.bg, 'rgba(0, 0, 0, 0)', `row ${id} has no independent gray background`);
+    assert.equal(row.bordersZero, true, `row ${id} has no borders`);
+    assert.ok(row.overflow <= 0, `row ${id} has zero horizontal overflow (${row.overflow})`);
+    assert.ok(row.rect.height > 0 && row.rect.height <= 30, `row ${id} must stay strict single-line <=30px (${row.rect.height}px)`);
+    assert.ok(row.rect.left >= expanded.bar.left - 1 && row.rect.right <= expanded.bar.right + 1, `row ${id} stays inside the bar`);
+  }
+  for (const needle of ['公司-笔记本', 'CPU 32%', '2.6/8核', '内存 53%', '17.0/32G']) {
+    assert.ok(String(expanded.rows['srv-laptop'].aria || '').includes(needle), `row aria keeps full Chinese exact semantics (${needle}): ${expanded.rows['srv-laptop'].aria}`);
+  }
+  assert.ok(String(expanded.rows['srv-cage'].aria || '').includes('离线'), 'offline row aria announces 离线');
+  const expandedTextGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', 'R148 desktop expanded bar');
+  assert.deepEqual(r148TextViolations(expandedTextGeometry), []);
+
+  // Clicking ANY point in the expanded four-host area opens the detail popover — try multiple rows/positions.
+  const popover = page.getByTestId('host-resources-popover');
+  for (const targetId of ['srv-laptop', 'srv-pc', 'srv-home', 'srv-cage']) {
+    await page.getByTestId(`host-resources-row-${targetId}`).click();
+    await popover.waitFor({ state: 'visible' });
+    assert.ok((await popover.textContent()).includes('跨主机实时资源'), `clicking expanded row ${targetId} opens the detail popover`);
+    await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
+    await popover.waitFor({ state: 'hidden' });
+  }
+  // Also click the empty right-hand edge inside the expanded area (not on any text node).
+  const areaBox = await detailArea.boundingBox();
+  await detailArea.click({ position: { x: areaBox.width - 2, y: areaBox.height - 2 } });
+  await popover.waitFor({ state: 'visible' });
+  const detailText = await popover.textContent();
+  for (const needle of ['跨主机实时资源', '每 10s 自动刷新 · 刚刚更新 · 纯内存只读采集', '5s', '10s', '15s', '30s', '立即刷新', '可承接', '巡航中', '饱和', '离线']) {
+    assert.ok(detailText.includes(needle), `detail popover must show ${needle}`);
+  }
+  assert.equal(await popover.locator('[data-testid^="host-resources-detail-host-"]').count(), 4);
+  for (const needle of [
+    '32% · 已用 2.6 核 / 共 8 核', '53% · 已用 17.0 GB / 共 32.0 GB',
+    '72% · 已用 11.5 核 / 共 16 核', '64% · 已用 41.0 GB / 共 64.0 GB',
+    '41% · 已用 3.3 核 / 共 8 核', '88% · 已用 14.1 GB / 共 16.0 GB',
+  ]) {
+    assert.ok(detailText.includes(needle), `detail popover shows exact metrics (${needle}): ${detailText}`);
+  }
+  const popMetrics = await fx(() => {
+    const pop = document.querySelector('[data-testid="r144-popover"]');
+    const root = document.querySelector('[data-testid="host-resources-popover"]');
+    const r = pop.getBoundingClientRect();
+    const cards = [...root.querySelectorAll('[data-testid^="host-resources-detail-host-"]')];
+    return {
+      left: r.left, right: r.right, width: r.width, height: r.height,
+      overflowXInside: root.scrollWidth - root.clientWidth,
+      cardsInside: cards.every((card) => { const cr = card.getBoundingClientRect(); return cr.left >= r.left - 1 && cr.right <= r.right + 1; }),
+      detailCpuColors: Object.fromEntries(cards.map((card) => [card.getAttribute('data-testid'), getComputedStyle(card.querySelector('[data-testid="host-resources-detail-bar-cpu"]') ?? card).backgroundColor])),
+      detailMemColors: Object.fromEntries(cards.map((card) => [card.getAttribute('data-testid'), getComputedStyle(card.querySelector('[data-testid="host-resources-detail-bar-mem"]') ?? card).backgroundColor])),
+    };
+  });
+  assert.ok(popMetrics.width >= 360 && popMetrics.width <= 460, `desktop popover width is bounded: ${popMetrics.width}`);
+  assert.ok(popMetrics.height > 0 && popMetrics.height < 800);
+  assert.ok(popMetrics.left >= collapsed.sidebar.right, 'desktop popover is anchored beside the sidebar');
+  assert.ok(popMetrics.overflowXInside <= 1, 'detail popover content has no horizontal overflow');
+  assert.equal(popMetrics.cardsInside, true);
+  assert.equal(popMetrics.detailCpuColors['host-resources-detail-host-srv-pc'], 'rgb(212, 164, 74)');
+  assert.equal(popMetrics.detailMemColors['host-resources-detail-host-srv-home'], 'rgb(176, 65, 56)');
+
+  // Interval switch stays in the detail popover: shared state + persisted preference update.
+  await page.getByTestId('host-resources-interval-5').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-popover"]')?.textContent.includes('每 5s 自动刷新'));
+  assert.equal(await page.getByTestId('host-resources-interval-5').getAttribute('aria-pressed'), 'true');
+  const stored = await fx(() => { try { return window.localStorage.getItem('paseo.cross-host-orchestrator.host-resources.v1'); } catch { return null; } });
+  assert.ok(stored && stored.includes('"intervalSec":5'), `refresh interval preference is stored locally: ${stored}`);
+
+  // Manual refresh performs a fresh RPC and updates both popover detail and the bar behind it.
+  const beforeManual = await fx(() => window.fixture.r144.invocations.length);
+  const updatedLaptop = r148Snapshot('srv-laptop', { cpuUsageRatio: 0.35, cpuUsedCores: 2.8, cpuPercent: 35 });
+  await fx(({ serverId, snapshot }) => window.fixture.r144SetSnapshot(serverId, snapshot), { serverId: 'srv-laptop', snapshot: updatedLaptop });
+  await page.getByTestId('host-resources-refresh').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-detail-host-srv-laptop"]')?.textContent.includes('35% · 已用 2.8 核 / 共 8 核'));
+  const afterManual = await fx(() => window.fixture.r144.invocations.length);
+  assert.ok(afterManual > beforeManual, 'manual refresh invokes the host RPC executors again');
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-bar"]')?.textContent.includes('35/53'));
+  assert.ok((await page.getByTestId('host-resources-row-srv-laptop').textContent()).includes('CPU 35%'));
+
+  // Clicking the summary row while expanded collapses again (never opens the popover).
+  await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
+  await popover.waitFor({ state: 'hidden' });
+  await page.getByTestId('host-resources-summary').click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="host-resources-detail-area"]'));
+  assert.equal(await page.getByTestId('host-resources-summary').getAttribute('aria-expanded'), 'false');
+  assert.equal(await popover.count(), 0, 'clicking the top summary row only toggles; it never opens the detail popover');
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R148 persistence: first run defaults collapsed, clicking the row expands and remembers expanded across remount, clicking again remembers collapsed', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const mount = async (preserveStorage) => {
+    await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+      mobile: false, compact: false, themeName: 'light', hosts: R148_DESKTOP_HOSTS, snapshots: R148_SNAPSHOTS, preserveStorage,
+    });
+    await page.getByTestId('host-resources-bar').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-bar"]')?.textContent.includes('32/53'));
+  };
+  const storedPreferences = () => fx(() => {
+    try { return JSON.parse(window.localStorage.getItem('paseo.cross-host-orchestrator.host-resources.v1') || 'null'); } catch { return null; }
+  });
+  await mount(false);
+  assert.equal(await page.getByTestId('host-resources-detail-area').count(), 0, 'first run is collapsed');
+  assert.equal(await page.getByTestId('host-resources-summary').getAttribute('aria-expanded'), 'false');
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+  let stored = await storedPreferences();
+  assert.equal(stored?.collapsed, false, `expanding persists collapsed:false: ${JSON.stringify(stored)}`);
+  await fx(() => window.fixture.r144Unmount());
+  await mount(true);
+  assert.equal(await page.getByTestId('host-resources-detail-area').count(), 1, 'expanded state is remembered after remount');
+  assert.equal(await page.getByTestId('host-resources-row-srv-laptop').count(), 1);
+  assert.equal(await page.getByTestId('host-resources-summary').getAttribute('aria-expanded'), 'true');
+  await page.getByTestId('host-resources-summary').click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="host-resources-detail-area"]'));
+  stored = await storedPreferences();
+  assert.equal(stored?.collapsed, true, `collapsing persists collapsed:true: ${JSON.stringify(stored)}`);
+  await fx(() => window.fixture.r144Unmount());
+  await mount(true);
+  assert.equal(await page.getByTestId('host-resources-detail-area').count(), 0, 'collapsed state is remembered after remount');
+  assert.equal(await page.getByTestId('host-resources-summary').getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R148 mobile 390×844: addSidebarHeaderItem/addSidebarFooterItem are never registered on iOS/Android, no 插件 header row, while getHostResources executor stays registered and invocable', async () => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+    mobile: true, compact: true, themeName: 'light', hosts: R148_MOBILE_HOSTS, snapshots: R148_SNAPSHOTS,
+  });
+  await page.waitForTimeout(40);
+  const registrations = await fx(() => window.fixture.r144.registrations.map((entry) => ({ ...entry })));
+  const sidebarRegs = registrations.filter((entry) => entry.kind === 'header' || entry.kind === 'footer');
+  assert.equal(sidebarRegs.length, 0, `mobile must not register addSidebarHeaderItem or addSidebarFooterItem: ${JSON.stringify(sidebarRegs)}`);
+  assert.equal(registrations.some((entry) => entry.kind === 'header'), false, 'no header contribution on mobile');
+  assert.equal(registrations.some((entry) => entry.kind === 'footer'), false, 'no footer contribution on mobile');
+  assert.equal(registrations.filter((entry) => entry.kind === 'settings').length, R148_MOBILE_HOSTS.length, 'settings screen registration remains on mobile');
+  const dom = await fx(() => ({
+    hostNodes: document.querySelectorAll('[data-testid^="host-resources"]').length,
+    headerText: (document.querySelector('[data-r144-section="header"]')?.textContent ?? '').trim(),
+    headerChildren: document.querySelector('[data-r144-section="header"]')?.childElementCount ?? 0,
+    bodyText: document.body.textContent ?? '',
+    quotaText: (document.querySelector('[data-r144-quota]')?.textContent ?? '').trim(),
+    searchText: (document.querySelector('[data-r144-search]')?.textContent ?? '').trim(),
+  }));
+  assert.equal(dom.hostNodes, 0, 'mobile renders zero host-resources plugin nodes');
+  assert.equal(dom.headerText, '', 'mobile header slot below the quota bar stays empty (no 插件 ▾ row)');
+  assert.equal(dom.headerChildren, 0);
+  assert.equal(dom.bodyText.includes('插件'), false, 'no plugin grouping header row is rendered on mobile');
+  assert.equal(dom.bodyText.includes('多机资源'), false);
+  assert.equal(dom.bodyText.includes('主机资源'), false);
+  assert.equal(dom.quotaText, 'Antigravity 额度', 'official quota bar remains untouched at the top');
+  assert.equal(dom.searchText, '搜索工作区…', 'official search box follows immediately below the quota bar');
+  // Backend read-only capability remains registered and invocable on mobile (R149 will render it).
+  const entries = await fx(() => window.fixture.r144PoolEntries());
+  assert.equal(entries.length, R148_MOBILE_HOSTS.length, 'every mobile host installation still registers its getHostResources executor');
+  assert.ok(entries.every((entry) => entry.hasInvoke && R148_MOBILE_HOSTS.some((host) => host.serverId === entry.serverId)), `executors bind their serverId: ${JSON.stringify(entries)}`);
+  const snapshot = await fx(async () => await window.fixture.r144Invoke('srv-laptop'));
+  assert.equal(snapshot.serverId, 'srv-laptop');
+  assert.equal(snapshot.cpuPercent, 32, 'read-only getHostResources RPC remains functional on mobile');
+  assert.equal(snapshot.memPercent, 53);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R148 sampling placeholders: cpuReady:false shows —/88 in summary and CPU — in rows, never a fabricated 0%, while valid memory and honest detail remain', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const hosts = [{ serverId: 'srv-sampling', label: '采样中主机', status: 'online' }];
+  const snapshots = {
+    'srv-sampling': r148Snapshot('srv-sampling', {
+      cpuReady: false, cpuUsageRatio: null, cpuUsedCores: null, cpuPercent: null,
+      totalMemMB: 16384, availMemMB: 1966, usedMemMB: 14418, memUsageRatio: 14418 / 16384, memPercent: 88,
+      capacityState: 'unknown',
+    }),
+  };
+  await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+    mobile: false, compact: false, themeName: 'light', hosts, snapshots, sidebarWidth: 320,
+  });
+  const bar = page.getByTestId('host-resources-bar');
+  await bar.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-bar"]')?.textContent.includes('—/88'));
+  const summaryText = (await bar.textContent()).replace(/\s+/g, ' ').trim();
+  assert.ok(summaryText.includes('—/88'), `summary shows — for unready CPU and valid 88 memory: ${summaryText}`);
+  assert.equal(/0%|0\/|0\.0/.test(summaryText), false, `summary must not fabricate 0% / 0 / 0.0: ${summaryText}`);
+  const summaryAria = await page.getByTestId('host-resources-summary').getAttribute('aria-label');
+  assert.ok(String(summaryAria).includes('采样中主机 CPU 采样中…，内存 88%，14.1/16G'), `summary aria announces honest sampling + exact memory: ${summaryAria}`);
+  assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(String(summaryAria)), false, `summary aria must not announce fake 0%: ${summaryAria}`);
+
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+  const row = page.getByTestId('host-resources-row-srv-sampling');
+  const rowText = (await row.textContent()).replace(/\s+/g, ' ').trim();
+  assert.ok(rowText.includes('采样中主机 CPU — 内存 88% 14.1/16G'), `row shows full name, CPU —, valid memory percentage and exact memory: ${rowText}`);
+  assert.equal(/0%|0\/|0\.0/.test(rowText), false, `row must not contain fake 0% / 0.0 used values: ${rowText}`);
+  const ariaLabel = await row.getAttribute('aria-label');
+  assert.ok(String(ariaLabel).includes('采样中…'), `row aria-label announces sampling: ${ariaLabel}`);
+  assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(String(ariaLabel)), false, `row aria-label must not announce fake 0% / 0.0核: ${ariaLabel}`);
+  assert.ok(String(ariaLabel).includes('内存 88%，14.1/16G'), `row aria-label keeps exact memory metrics: ${ariaLabel}`);
+  const colors = await fx(() => ({
+    cpu: getComputedStyle(document.querySelector('[data-testid="host-resources-row-cpu-srv-sampling"]')).color,
+    mem: getComputedStyle(document.querySelector('[data-testid="host-resources-row-mem-srv-sampling"]')).color,
+  }));
+  assert.equal(colors.cpu, 'rgb(113, 113, 122)', 'unavailable CPU placeholder uses muted theme color');
+  assert.equal(colors.mem, 'rgb(176, 65, 56)', 'valid 88% memory still uses soft red');
+
+  await row.click();
+  const popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  const detailText = await popover.textContent();
+  assert.ok(detailText.includes('采样中…'), `detail shows 采样中…: ${detailText}`);
+  assert.ok(detailText.includes('88% · 已用 14.1 GB / 共 16.0 GB'));
+  assert.equal(detailText.includes('0% ·'), false, `detail must not show fake 0%: ${detailText}`);
+  assert.equal(detailText.includes('已用 0.0 核'), false, `detail must not show fake 0.0 core usage: ${detailText}`);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
 });
 
 /* ------------------------------------------------------------------------------------------------
- * R144 r4 X-04: continuous PC sidebar width sweep 240..360px (step <= 2px plus explicit 281, 290,
- * 300, 307, 315, 316) under a 100%/100% worst-case load with the longest host name and largest
- * legitimate used values (16.0/16核, 64.0/64G). Every visible text node must remain unclipped and
- * every expanded row / collapsed bar must stay strict single-line at EVERY width — no threshold gaps.
+ * R148 continuous real-Edge sweep 240..360px (every integer width, 121 widths) under 100%/100%
+ * worst-case load with the longest host name and largest legitimate used totals (16.0/16核,
+ * 64.0/64G). Collapsed summary: strict single line <=36px. Expanded rows: strict single line <=30px,
+ * full host names + CPU/memory percentages always visible, exact used/total values on wide widths,
+ * zero clipping and zero horizontal overflow at EVERY width.
  * ---------------------------------------------------------------------------------------------- */
-const R144_R4_EXTREME_CPU = { cpuUsageRatio: 1, cpuPercent: 100, cpuReady: true };
-const R144_R4_EXTREME_MEM = { memUsageRatio: 1, memPercent: 100, availMemMB: 0 };
-const R144_R4_EXTREME_HOSTS = [
+const R148_EXTREME_HOSTS = [
   { serverId: 'srv-laptop', label: '公司-笔记本', status: 'online' },
   { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
   { serverId: 'srv-home', label: '家里-pc', status: 'online' },
   { serverId: 'srv-cage', label: '公司-pc-cage', status: 'online' },
 ];
-const R144_R4_EXTREME_SNAPSHOTS = {
-  'srv-laptop': r144Snapshot('srv-laptop', {
-    ...R144_R4_EXTREME_CPU, ...R144_R4_EXTREME_MEM,
-    cpuCores: 8, cpuUsedCores: 8.0, totalMemMB: 32768, usedMemMB: 32768,
+const R148_EXTREME_SNAPSHOTS = {
+  'srv-laptop': r148Snapshot('srv-laptop', {
+    cpuUsageRatio: 1, cpuPercent: 100, cpuReady: true, cpuCores: 8, cpuUsedCores: 8.0,
+    memUsageRatio: 1, memPercent: 100, availMemMB: 0, totalMemMB: 32768, usedMemMB: 32768,
   }),
-  'srv-pc': r144Snapshot('srv-pc', {
-    ...R144_R4_EXTREME_CPU, ...R144_R4_EXTREME_MEM,
-    cpuCores: 16, cpuUsedCores: 16.0, totalMemMB: 65536, usedMemMB: 65536, capacityState: 'full',
+  'srv-pc': r148Snapshot('srv-pc', {
+    cpuUsageRatio: 1, cpuPercent: 100, cpuReady: true, cpuCores: 16, cpuUsedCores: 16.0,
+    memUsageRatio: 1, memPercent: 100, availMemMB: 0, totalMemMB: 65536, usedMemMB: 65536, capacityState: 'full',
   }),
-  'srv-home': r144Snapshot('srv-home', {
-    ...R144_R4_EXTREME_CPU, ...R144_R4_EXTREME_MEM,
-    cpuCores: 8, cpuUsedCores: 8.0, totalMemMB: 32768, usedMemMB: 32768,
+  'srv-home': r148Snapshot('srv-home', {
+    cpuUsageRatio: 1, cpuPercent: 100, cpuReady: true, cpuCores: 8, cpuUsedCores: 8.0,
+    memUsageRatio: 1, memPercent: 100, availMemMB: 0, totalMemMB: 32768, usedMemMB: 32768,
   }),
-  'srv-cage': r144Snapshot('srv-cage', {
-    ...R144_R4_EXTREME_CPU, ...R144_R4_EXTREME_MEM,
-    cpuCores: 16, cpuUsedCores: 16.0, totalMemMB: 65536, usedMemMB: 65536, capacityState: 'full',
+  'srv-cage': r148Snapshot('srv-cage', {
+    cpuUsageRatio: 1, cpuPercent: 100, cpuReady: true, cpuCores: 16, cpuUsedCores: 16.0,
+    memUsageRatio: 1, memPercent: 100, availMemMB: 0, totalMemMB: 65536, usedMemMB: 65536, capacityState: 'full',
   }),
 };
+const R148_EXTREME_EXPECTED = {
+  'srv-laptop': { label: '公司-笔记本', short: '本', exactCpu: '8.0/8核', exactMem: '32.0/32G' },
+  'srv-pc': { label: '公司-pc', short: '公', exactCpu: '16.0/16核', exactMem: '64.0/64G' },
+  'srv-home': { label: '家里-pc', short: '家', exactCpu: '8.0/8核', exactMem: '32.0/32G' },
+  'srv-cage': { label: '公司-pc-cage', short: '笼', exactCpu: '16.0/16核', exactMem: '64.0/64G' },
+};
 
-test('R144-r4 X-04: continuous real Edge sweep 240..360px (step<=2px + 281/290/300/307/315/316) under 100% extreme load — every visible text node unclipped and strict single-line at every width', async () => {
-  const sweepWidths = new Set();
-  for (let width = 240; width <= 360; width += 2) sweepWidths.add(width);
-  for (const width of [281, 290, 300, 307, 315, 316]) sweepWidths.add(width);
-  const widths = [...sweepWidths].sort((a, b) => a - b);
-  assert.ok(widths.length >= 60, 'sweep covers continuous widths');
-  for (let i = 1; i < widths.length; i += 1) assert.ok(widths[i] - widths[i - 1] <= 2, `sweep gap <=2px at ${widths[i - 1]}..${widths[i]}`);
+test('R148 continuous real Edge sweep 240..360px (every integer width, step 1px) under 100% extreme load — collapsed Style A <=36px and expanded rows <=30px, strict single line, zero clipping/overflow, full names + percentages everywhere, exact used/total on wide widths', async () => {
+  const widths = [];
+  for (let width = 240; width <= 360; width += 1) widths.push(width);
+  assert.equal(widths.length, 121, 'sweep covers every integer width 240..360');
+  for (let i = 1; i < widths.length; i += 1) assert.equal(widths[i] - widths[i - 1], 1, 'sweep is contiguous with no gaps');
 
   const violations = [];
   const metrics = [];
+  const hostIds = R148_EXTREME_HOSTS.map((host) => host.serverId);
   await page.setViewportSize({ width: 1280, height: 800 });
   for (const sidebarWidth of widths) {
     await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
       mobile: false, compact: false, themeName: 'light', sidebarWidth,
-      hosts: R144_R4_EXTREME_HOSTS, snapshots: R144_R4_EXTREME_SNAPSHOTS,
+      hosts: R148_EXTREME_HOSTS, snapshots: R148_EXTREME_SNAPSHOTS,
     });
-    const card = page.getByTestId('host-resources-card');
-    await card.waitFor({ state: 'visible' });
+    const summary = page.getByTestId('host-resources-summary');
+    await summary.waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-bar"]')?.textContent.includes('100/100'));
+    await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
 
-    const expandedGeometry = await collectR3TextGeometry('[data-testid="host-resources-card"]', `r4 PC ${sidebarWidth}px expanded card`);
-    violations.push(...r3TextViolations(expandedGeometry));
-    const expanded = await fx(({ rowIds }) => {
-      const cardEl = document.querySelector('[data-testid="host-resources-card"]');
-      const cr = cardEl.getBoundingClientRect();
-      const rows = rowIds.map((id) => {
-        const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
-        if (!row) return { id, missing: true };
-        const rr = row.getBoundingClientRect();
-        const name = row.querySelector(`[data-testid="host-resources-row-name-${id}"]`);
-        const nr = name.getBoundingClientRect();
+    const collapsedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `R148 PC ${sidebarWidth}px collapsed Style A bar`);
+    violations.push(...r148TextViolations(collapsedGeometry));
+    const collapsed = await fx(({ hostIds: ids }) => {
+      const q = (selector) => document.querySelector(selector);
+      const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+      const bar = q('[data-testid="host-resources-bar"]');
+      const summaryEl = q('[data-testid="host-resources-summary"]');
+      const sidebar = q('[data-r144-sidebar]');
+      const chips = ids.map((id) => {
+        const chip = q(`[data-testid="host-resources-summary-host-${id}"]`);
+        const name = chip.querySelector(`[data-testid="host-resources-summary-name-${id}"]`);
+        const cpu = chip.querySelector(`[data-testid="host-resources-summary-cpu-${id}"]`);
+        const mem = chip.querySelector(`[data-testid="host-resources-summary-mem-${id}"]`);
         return {
-          id, missing: false, top: rr.top, bottom: rr.bottom, left: rr.left, right: rr.right, width: rr.width, height: rr.height,
-          scrollOverflow: row.scrollWidth - row.clientWidth,
-          nameText: name.textContent, aria: row.getAttribute('aria-label'),
-          nameScrollOverflow: name.scrollWidth - name.clientWidth, nameClientWidth: name.clientWidth, nameScrollWidth: name.scrollWidth,
-          nameHeight: nr.height, rowText: row.textContent,
+          id, text: chip.textContent.replace(/\s+/g, ' ').trim(), rect: rect(chip), scrollOverflow: chip.scrollWidth - chip.clientWidth,
+          name: { text: name.textContent, rect: rect(name), overflow: name.scrollWidth - name.clientWidth },
+          cpu: { text: cpu.textContent, rect: rect(cpu), overflow: cpu.scrollWidth - cpu.clientWidth, color: getComputedStyle(cpu).color },
+          mem: { text: mem.textContent, rect: rect(mem), overflow: mem.scrollWidth - mem.clientWidth, color: getComputedStyle(mem).color },
         };
       });
       return {
-        cardLeft: cr.left, cardRight: cr.right, cardWidth: cr.width, cardScrollOverflow: cardEl.scrollWidth - cardEl.clientWidth,
+        sidebar: rect(sidebar), bar: rect(bar), barOverflow: bar.scrollWidth - bar.clientWidth,
+        summary: rect(summaryEl), summaryOverflow: summaryEl.scrollWidth - summaryEl.clientWidth,
+        aria: summaryEl.getAttribute('aria-label'), expanded: summaryEl.getAttribute('aria-expanded'),
+        text: bar.textContent.replace(/\s+/g, ' ').trim(),
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth, chips,
+      };
+    }, { hostIds });
+    if (!(collapsed.docOverflow <= 0)) violations.push(`R148 PC ${sidebarWidth}px: document horizontal overflow ${collapsed.docOverflow}px`);
+    if (!(collapsed.barOverflow <= 0)) violations.push(`R148 PC ${sidebarWidth}px: collapsed bar horizontal overflow ${collapsed.barOverflow}px`);
+    if (!(collapsed.summaryOverflow <= 0)) violations.push(`R148 PC ${sidebarWidth}px: summary row horizontal overflow ${collapsed.summaryOverflow}px`);
+    if (!(collapsed.bar.height > 0 && collapsed.bar.height <= 36)) violations.push(`R148 PC ${sidebarWidth}px: collapsed bar height ${collapsed.bar.height}px violates strict single-line <=36px`);
+    if (!(collapsed.summary.height > 0 && collapsed.summary.height <= 36)) violations.push(`R148 PC ${sidebarWidth}px: summary height ${collapsed.summary.height}px violates <=36px`);
+    if (!(collapsed.bar.width > 0 && collapsed.bar.width <= collapsed.sidebar.width + 1)) violations.push(`R148 PC ${sidebarWidth}px: bar width ${collapsed.bar.width}px exceeds sidebar ${collapsed.sidebar.width}px`);
+    if (collapsed.bar.left < collapsed.sidebar.left - 1 || collapsed.bar.right > collapsed.sidebar.right + 1) violations.push(`R148 PC ${sidebarWidth}px: bar escapes the sidebar horizontally`);
+    for (const chip of collapsed.chips) {
+      const expected = R148_EXTREME_EXPECTED[chip.id];
+      if (chip.text !== `${expected.short} 100/100`) violations.push(`R148 PC ${sidebarWidth}px: collapsed chip ${chip.id} text "${chip.text}" !== "${expected.short} 100/100"`);
+      if (!(chip.scrollOverflow <= 0)) violations.push(`R148 PC ${sidebarWidth}px: collapsed chip ${chip.id} horizontally clipped by ${chip.scrollOverflow}px`);
+      if (chip.rect.left < collapsed.bar.left - 1 || chip.rect.right > collapsed.bar.right + 1) violations.push(`R148 PC ${sidebarWidth}px: collapsed chip ${chip.id} escapes the bar (${chip.rect.left.toFixed(1)}..${chip.rect.right.toFixed(1)} vs ${collapsed.bar.left.toFixed(1)}..${collapsed.bar.right.toFixed(1)})`);
+      if (chip.name.overflow > 0 || chip.cpu.overflow > 0 || chip.mem.overflow > 0) violations.push(`R148 PC ${sidebarWidth}px: collapsed chip ${chip.id} span clipped (name ${chip.name.overflow}, cpu ${chip.cpu.overflow}, mem ${chip.mem.overflow})`);
+      const centers = [chip.name.rect, chip.cpu.rect, chip.mem.rect].map((r) => (r.top + r.bottom) / 2);
+      const delta = Math.max(...centers) - Math.min(...centers);
+      if (delta > 2.5) violations.push(`R148 PC ${sidebarWidth}px: collapsed chip ${chip.id} name/CPU/memory not on one visual row (center delta ${delta.toFixed(2)}px)`);
+      if (chip.cpu.color !== 'rgb(176, 65, 56)' || chip.mem.color !== 'rgb(176, 65, 56)') violations.push(`R148 PC ${sidebarWidth}px: 100% values must use soft red (${chip.cpu.color}/${chip.mem.color})`);
+    }
+    for (const needle of ['多机资源', '4 台在线', '每10秒刷新', '已收起', '点击展开']) {
+      if (!String(collapsed.aria || '').includes(needle)) violations.push(`R148 PC ${sidebarWidth}px: collapsed aria missing "${needle}" (${collapsed.aria})`);
+    }
+    for (const id of hostIds) {
+      const expected = R148_EXTREME_EXPECTED[id];
+      for (const needle of [`${expected.label} CPU 100%`, expected.exactCpu, `内存 100%`, expected.exactMem]) {
+        if (!String(collapsed.aria || '').includes(needle)) violations.push(`R148 PC ${sidebarWidth}px: collapsed aria missing "${needle}" for ${id} (${collapsed.aria})`);
+      }
+    }
+    for (const forbidden of ['多机资源', '主机资源', '在线', '详情', '▾', '▴', '▼', '▲']) {
+      if (collapsed.text.includes(forbidden)) violations.push(`R148 PC ${sidebarWidth}px: collapsed visible text contains forbidden legacy glyph/wording "${forbidden}" (${collapsed.text})`);
+    }
+    if (collapsed.expanded !== 'false') violations.push(`R148 PC ${sidebarWidth}px: collapsed aria-expanded "${collapsed.expanded}" !== "false"`);
+
+    // Expand via the whole top row.
+    await summary.click();
+    await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+    await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const expandedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `R148 PC ${sidebarWidth}px expanded bar`);
+    violations.push(...r148TextViolations(expandedGeometry));
+    const expanded = await fx(({ hostIds: ids }) => {
+      const q = (selector) => document.querySelector(selector);
+      const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+      const bar = q('[data-testid="host-resources-bar"]');
+      const area = q('[data-testid="host-resources-detail-area"]');
+      const rows = ids.map((id) => {
+        const row = q(`[data-testid="host-resources-row-${id}"]`);
+        if (!row) return { id, missing: true };
+        const name = q(`[data-testid="host-resources-row-name-${id}"]`);
+        const cpu = q(`[data-testid="host-resources-row-cpu-${id}"]`);
+        const mem = q(`[data-testid="host-resources-row-mem-${id}"]`);
+        const cpuExact = q(`[data-testid="host-resources-row-cpu-exact-${id}"]`);
+        const memExact = q(`[data-testid="host-resources-row-mem-exact-${id}"]`);
+        const inspect = (el) => el ? { text: el.textContent.trim(), rect: rect(el), overflow: el.scrollWidth - el.clientWidth, top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom } : null;
+        return {
+          id, missing: false, rect: rect(row), overflow: row.scrollWidth - row.clientWidth,
+          text: row.textContent.replace(/\s+/g, ' ').trim(), aria: row.getAttribute('aria-label'),
+          name: { text: name.textContent, rect: rect(name), overflow: name.scrollWidth - name.clientWidth },
+          cpu: inspect(cpu), mem: inspect(mem), cpuExact: inspect(cpuExact), memExact: inspect(memExact),
+        };
+      });
+      return {
+        bar: rect(bar), barOverflow: bar.scrollWidth - bar.clientWidth, area: rect(area), areaOverflow: area.scrollWidth - area.clientWidth,
+        summaryExpanded: q('[data-testid="host-resources-summary"]').getAttribute('aria-expanded'),
         docOverflow: document.documentElement.scrollWidth - window.innerWidth, rows,
       };
-    }, { rowIds: R144_R4_EXTREME_HOSTS.map((host) => host.serverId) });
-    if (!(expanded.docOverflow <= 0)) violations.push(`r4 PC ${sidebarWidth}px: document horizontal overflow ${expanded.docOverflow}px`);
-    if (!(expanded.cardScrollOverflow <= 0)) violations.push(`r4 PC ${sidebarWidth}px: card horizontal overflow ${expanded.cardScrollOverflow}px`);
+    }, { hostIds });
+    if (!(expanded.docOverflow <= 0)) violations.push(`R148 PC ${sidebarWidth}px: expanded document horizontal overflow ${expanded.docOverflow}px`);
+    if (!(expanded.barOverflow <= 0)) violations.push(`R148 PC ${sidebarWidth}px: expanded bar horizontal overflow ${expanded.barOverflow}px`);
+    if (!(expanded.areaOverflow <= 0)) violations.push(`R148 PC ${sidebarWidth}px: expanded detail area horizontal overflow ${expanded.areaOverflow}px`);
+    if (expanded.summaryExpanded !== 'true') violations.push(`R148 PC ${sidebarWidth}px: expanded aria-expanded "${expanded.summaryExpanded}" !== "true"`);
+    const wide = expanded.bar.width >= R148_WIDE_USED_MIN_WIDTH;
     for (const row of expanded.rows) {
-      const expected = R144_R4_EXTREME_HOSTS.find((host) => host.serverId === row.id).label;
-      if (row.missing) { violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} missing`); continue; }
-      if (row.nameText !== expected) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} host name changed "${row.nameText}" !== "${expected}"`);
-      if (row.nameScrollWidth > row.nameClientWidth) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} name "${row.nameText}" line-clamped/truncated (scrollWidth ${row.nameScrollWidth} > clientWidth ${row.nameClientWidth})`);
-      if (!(row.height > 0 && row.height <= 30)) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} height ${row.height}px violates strict single-line <=30px`);
-      if (row.scrollOverflow > 0) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} horizontal overflow ${row.scrollOverflow}px`);
-      if (row.left < expanded.cardLeft - 1 || row.right > expanded.cardRight + 1) violations.push(`r4 PC ${sidebarWidth}px: row ${row.id} escapes card horizontally`);
-    }
-    // Full Chinese/accurate semantics for the longest-name extreme host remain in accessibilityLabel.
-    const cageRow = expanded.rows.find((row) => row.id === 'srv-cage');
-    if (cageRow && !cageRow.missing) {
-      for (const needle of ['CPU 100%', '16.0/16核', '内存 100%', '64.0/64G']) {
-        if (!String(cageRow.aria || '').includes(needle)) violations.push(`r4 PC ${sidebarWidth}px: srv-cage aria-label missing "${needle}" (${cageRow.aria})`);
+      if (row.missing) { violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} missing`); continue; }
+      const expected = R148_EXTREME_EXPECTED[row.id];
+      if (row.name.text !== expected.label) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} host name "${row.name.text}" !== "${expected.label}"`);
+      if (row.name.overflow > 0) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} host name truncated/line-clamped by ${row.name.overflow}px`);
+      if (!(row.rect.width > 0 && row.rect.height > 0 && row.rect.height <= 30)) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} height ${row.rect.height}px violates strict single-line <=30px`);
+      if (!(row.overflow <= 0)) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} horizontal overflow ${row.overflow}px`);
+      if (row.rect.left < expanded.bar.left - 1 || row.rect.right > expanded.bar.right + 1) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} escapes bar horizontally (${row.rect.left.toFixed(1)}..${row.rect.right.toFixed(1)} vs ${expanded.bar.left.toFixed(1)}..${expanded.bar.right.toFixed(1)})`);
+      if (row.name.rect.left < row.rect.left - 1 || row.name.rect.right > row.rect.right + 1) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} name rect escapes row`);
+      if (!row.text.includes(expected.label)) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} visible text lost full host name (${row.text})`);
+      if (!row.text.includes('CPU 100%') || !row.text.includes('内存 100%')) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} must show CPU/memory percentages (${row.text})`);
+      const centers = [row.name.rect, row.cpu.rect, row.mem.rect].map((r) => (r.top + r.bottom) / 2);
+      const delta = Math.max(...centers) - Math.min(...centers);
+      if (delta > 2.5) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} name/CPU/memory not one visual row (center delta ${delta.toFixed(2)}px)`);
+      for (const needle of [`${expected.label} CPU 100%`, expected.exactCpu, '内存 100%', expected.exactMem]) {
+        if (!String(row.aria || '').includes(needle)) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} aria-label missing "${needle}" (${row.aria})`);
       }
-      const showsCageUsed = cageRow.rowText.includes('16.0/16核') || cageRow.rowText.includes('64.0/64G');
-      if (expanded.cardWidth < 316) {
-        if (showsCageUsed) violations.push(`r4 PC ${sidebarWidth}px: measured card ${expanded.cardWidth}px < 316px must stay in micro C/M form, but used values are visible (${cageRow.rowText})`);
-        if (!cageRow.rowText.includes('C100%') || !cageRow.rowText.includes('M100%')) violations.push(`r4 PC ${sidebarWidth}px: micro row must still show compact CPU/memory percentages (${cageRow.rowText})`);
-      } else if (!showsCageUsed) {
-        violations.push(`r4 PC ${sidebarWidth}px: measured card ${expanded.cardWidth}px >= 316px should show compact used values with headroom (${cageRow.rowText})`);
+      if (wide) {
+        if (!row.cpuExact || row.cpuExact.text !== expected.exactCpu) violations.push(`R148 PC ${sidebarWidth}px: wide bar ${expanded.bar.width}px row ${row.id} must show exact CPU used/total ${expected.exactCpu} (got ${row.cpuExact?.text ?? 'missing'})`);
+        if (!row.memExact || row.memExact.text !== expected.exactMem) violations.push(`R148 PC ${sidebarWidth}px: wide bar ${expanded.bar.width}px row ${row.id} must show exact memory used/total ${expected.exactMem} (got ${row.memExact?.text ?? 'missing'})`);
+        for (const [part, exact] of [['CPU', row.cpuExact], ['memory', row.memExact]]) {
+          if (!exact) continue;
+          if (exact.overflow > 0) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} exact ${part} value clipped by ${exact.overflow}px`);
+          if (exact.rect.left < row.rect.left - 1 || exact.rect.right > row.rect.right + 1) violations.push(`R148 PC ${sidebarWidth}px: row ${row.id} exact ${part} value escapes row`);
+        }
+      } else {
+        if (row.cpuExact || row.memExact) violations.push(`R148 PC ${sidebarWidth}px: narrow bar ${expanded.bar.width}px < ${R148_WIDE_USED_MIN_WIDTH}px must keep rows to percentages only, but exact used/total is visible (${row.text})`);
+        if (row.text.includes(expected.exactCpu) || row.text.includes(expected.exactMem)) violations.push(`R148 PC ${sidebarWidth}px: narrow bar ${expanded.bar.width}px shows exact values in text (${row.text})`);
       }
     }
-    const metricsEntry = { width: sidebarWidth, cardWidth: expanded.cardWidth, maxRowHeight: Math.max(...expanded.rows.map((row) => row.height)) };
-
-    await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
-    const collapsedLocator = page.getByTestId('host-resources-collapsed');
-    await collapsedLocator.waitFor({ state: 'visible' });
-    const collapsedGeometry = await collectR3TextGeometry('[data-testid="host-resources-collapsed"]', `r4 PC ${sidebarWidth}px collapsed bar`);
-    violations.push(...r3TextViolations(collapsedGeometry));
-    const collapsed = await fx(() => {
-      const bar = document.querySelector('[data-testid="host-resources-collapsed"]');
-      const br = bar.getBoundingClientRect();
-      const peak = bar.querySelector('[data-testid="host-resources-collapsed-peak"]');
-      const title = bar.querySelector('[data-testid="host-resources-collapsed-title"]') || [...bar.querySelectorAll('span')].find((span) => /多机资源|主机资源/.test(span.textContent || ''));
-      if (!peak || !title) return { missing: true, height: br.height };
-      const pr = peak.getBoundingClientRect();
-      const tr = title.getBoundingClientRect();
-      return {
-        missing: false, height: br.height, width: br.width, peakText: peak.textContent, titleText: title.textContent,
-        aria: bar.getAttribute('aria-label'),
-        overlap: Math.min(tr.bottom, pr.bottom) - Math.max(tr.top, pr.top),
-        centerDelta: Math.abs((tr.top + tr.bottom) / 2 - (pr.top + pr.bottom) / 2),
-        peakRect: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right, height: pr.height },
-        titleRect: { top: tr.top, bottom: tr.bottom, left: tr.left, right: tr.right, height: tr.height },
-      };
+    metrics.push({
+      sidebarWidth, barWidth: Number(expanded.bar.width.toFixed(2)), wide,
+      collapsedHeight: Number(collapsed.bar.height.toFixed(2)),
+      maxRowHeight: Math.max(...expanded.rows.map((row) => row.rect?.height ?? 0)),
     });
-    if (collapsed.missing) {
-      violations.push(`r4 PC ${sidebarWidth}px: collapsed title/peak missing`);
-    } else {
-      if (!(collapsed.height > 0 && collapsed.height <= 44)) violations.push(`r4 PC ${sidebarWidth}px: collapsed bar height ${collapsed.height}px violates strict single-line <=44px`);
-      if (!(collapsed.overlap > 0 && collapsed.centerDelta <= 2.5)) violations.push(`r4 PC ${sidebarWidth}px: collapsed title/peak not same visual row (overlap ${collapsed.overlap.toFixed(1)}, centerDelta ${collapsed.centerDelta.toFixed(1)}, title ${JSON.stringify(collapsed.titleRect)}, peak ${JSON.stringify(collapsed.peakRect)})`);
-      for (const needle of ['峰值 CPU 100% · 内存 100%', '每10秒刷新']) {
-        if (!String(collapsed.aria || '').includes(needle)) violations.push(`r4 PC ${sidebarWidth}px: collapsed aria-label missing "${needle}" (${collapsed.aria})`);
-      }
-    }
-    metricsEntry.collapsedHeight = collapsed.height;
-    metrics.push(metricsEntry);
     await fx(() => window.fixture.r144Unmount());
   }
-  assert.deepEqual(violations, [], `R144 r4 continuous sweep violations (${violations.length}) across ${widths.length} widths:\n${violations.slice(0, 60).join('\n')}${violations.length > 60 ? `\n... and ${violations.length - 60} more` : ''}`);
+  assert.deepEqual(violations, [], `R148 continuous sweep violations (${violations.length}) across ${widths.length} widths:\n${violations.slice(0, 80).join('\n')}${violations.length > 80 ? `\n... and ${violations.length - 80} more` : ''}`);
+  assert.equal(metrics.length, widths.length);
+  assert.ok(metrics.every((entry) => entry.collapsedHeight > 0 && entry.collapsedHeight <= 36), 'every width keeps the collapsed bar <=36px');
+  assert.ok(metrics.every((entry) => entry.maxRowHeight > 0 && entry.maxRowHeight <= 30), 'every width keeps expanded rows <=30px');
+  assert.ok(metrics.some((entry) => entry.wide) && metrics.some((entry) => !entry.wide), 'sweep covers both narrow percentage-only widths and wide widths with exact used/total values');
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
 });

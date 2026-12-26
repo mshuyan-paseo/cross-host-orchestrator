@@ -97,7 +97,7 @@ function nodesByTestID(renderer: any, testID: string) {
   return renderer.root.findAll((node: any) => typeof node.type === "string" && node.props?.testID === testID);
 }
 
-test("R144-r2 M-03 UI: cpuReady:false renders 采样中… / — everywhere (row, accessibility label, collapsed, detail), never 0% / 0.0核, and keeps the valid memory peak", async () => {
+test("R148 M-03 UI: cpuReady:false shows — placeholders in summary and rows (never fake 0%), keeps valid memory values and honest 采样中… detail", async () => {
   resetR144Globals();
   harness.hosts = [
     { serverId: "srv-sampling", label: "采样中主机", status: "online" },
@@ -120,27 +120,39 @@ test("R144-r2 M-03 UI: cpuReady:false renders 采样中… / — everywhere (row
   const renderer = await renderStructure(h(HostResourcesSidebarItem, props));
   await settle();
   assertCleanStructure(renderer.toJSON());
-  const body = textOf(renderer.toJSON());
-  assert.ok(body.includes("采样中"), `row must show a sampling placeholder: ${body}`);
-  assert.ok(body.includes("采样中…"), `row must use the 采样中… wording: ${body}`);
+  // R148: default collapsed one-line Style A summary; CPU sampling shows — while valid memory stays visible.
+  const summary = nodesByTestID(renderer, "host-resources-summary")[0];
+  const summaryText = textOf(summary.children).replace(/\s+/g, " ").trim();
+  assert.ok(summaryText.includes("—/88"), `sampling host chip must show —/88: ${summaryText}`);
+  assert.ok(summaryText.includes("72/40"), `ready host chip shows real values: ${summaryText}`);
+  assert.equal(/(^|[^\d])0%/.test(textOf(renderer.toJSON())), false, `must never display 0% for an unready CPU: ${textOf(renderer.toJSON())}`);
+  assert.equal(textOf(renderer.toJSON()).includes("0/"), false, `must never display a fake 0 numerator: ${textOf(renderer.toJSON())}`);
+  const summaryLabel = String(summary.props.accessibilityLabel);
+  assert.ok(summaryLabel.includes("采样中主机 CPU 采样中…，内存 88%，14.1/16G"), `summary accessibility label keeps honest sampling wording and exact memory: ${summaryLabel}`);
+  assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(summaryLabel), false, `summary accessibility label must not announce fake 0% / 0.0核: ${summaryLabel}`);
+
+  // Whole summary row expands the inline details (no chevron button).
+  await act(async () => { summary.props.onPress(); });
+  const body = textOf(renderer.toJSON()).replace(/\s+/g, " ");
+  assert.ok(body.includes("采样中主机 CPU — 内存 88%"), `expanded row must show full name, CPU — and valid memory percentage: ${body}`);
+  assert.ok(body.includes("正常主机 CPU 72% 5.8/8核 内存 40% 12.8/32G"), `ready host row shows real percentages (+ exact values on the default wide bar): ${body}`);
   assert.equal(/(^|[^\d])0%/.test(body), false, `must never display 0% for an unready CPU: ${body}`);
   assert.equal(/(^|[^\d.])0\.0\//.test(body), false, `must never display 0.0 used cores for an unready CPU: ${body}`);
   assert.equal(/(^|[^\d.])0\.0核/.test(body), false, `must never display 0.0核 for an unready CPU: ${body}`);
-  assert.ok(body.includes("M88%") && !body.includes("14.1/16G"), "compact visible row keeps the valid memory percentage while exact used/total values stay in aria-label/detail below the 316px used-values threshold");
+  assert.ok(body.includes("14.1/16G"), `wide row shows exact memory used/total for the sampling host: ${body}`);
 
   const row = nodesByTestID(renderer, "host-resources-row-srv-sampling")[0];
   const label = String(row.props.accessibilityLabel);
-  assert.ok(label.includes("采样中"), `accessibility label must announce sampling: ${label}`);
-  assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(label), false, `accessibility label must not announce fake 0% / 0.0核: ${label}`);
-  assert.ok(label.includes("内存 88%"), "accessibility label keeps valid memory info");
-  assert.ok(label.includes("14.1/16G"), "accessibility label keeps exact memory used/total while CPU is sampling");
-
-  // Mixed hosts: CPU peak comes from the CPU-ready host, memory peak from the sampling host.
-  await act(async () => { nodesByTestID(renderer, "host-resources-collapse")[0].props.onPress(); });
-  const collapsedText = textOf(renderer.toJSON());
-  assert.ok(collapsedText.includes("峰值 72%/88%"), `independent peaks must both appear in the compact single-line summary: ${collapsedText}`);
-  assert.ok(String(nodesByTestID(renderer, "host-resources-collapsed")[0].props.accessibilityLabel).includes("峰值 CPU 72% · 内存 88%"), "full Chinese peak wording stays in accessibilityLabel");
-  await act(async () => { nodesByTestID(renderer, "host-resources-collapsed")[0].props.onPress(); });
+  assert.ok(label.includes("采样中"), `row accessibility label must announce sampling: ${label}`);
+  assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(label), false, `row accessibility label must not announce fake 0% / 0.0核: ${label}`);
+  assert.ok(label.includes("内存 88%"), "row accessibility label keeps valid memory info");
+  assert.ok(label.includes("14.1/16G"), "row accessibility label keeps exact memory used/total while CPU is sampling");
+  const rowCpu = nodesByTestID(renderer, "host-resources-row-cpu-srv-sampling")[0];
+  const rowMem = nodesByTestID(renderer, "host-resources-row-mem-srv-sampling")[0];
+  assert.equal(textOf(rowCpu.children).trim(), "CPU —");
+  assert.equal(textOf(rowMem.children).trim(), "内存 88%");
+  assert.equal(flattenStyle(rowCpu.props.style).color, theme.colors.foregroundMuted, "unavailable CPU placeholder uses muted color, not red/green");
+  assert.equal(flattenStyle(rowMem.props.style).color, theme.colors.statusDanger, "valid 88% memory still uses soft red");
 
   // Detail popover uses 采样中… for CPU and never shows 0% / 0.0 核.
   const detailRenderer = await renderStructure(h(HostResourcesDetailPopover, { theme, host, layout, close: () => {}, openScreen: () => {} } as any));
@@ -154,7 +166,7 @@ test("R144-r2 M-03 UI: cpuReady:false renders 采样中… / — everywhere (row
   await unmountStructure(detailRenderer);
   await unmountStructure(renderer);
 
-  // Only CPU-sampling hosts: CPU peak is unknown/null, but the memory peak remains displayed.
+  // Only CPU-sampling hosts: summary still shows — for CPU and the valid memory ratio; no CPU 0%.
   resetR144Globals();
   harness.hosts = [{ serverId: "srv-sampling", label: "采样中主机", status: "online" }];
   registerHostResourcesExecutor(async () => snapshot("srv-sampling", {
@@ -168,16 +180,17 @@ test("R144-r2 M-03 UI: cpuReady:false renders 采样中… / — everywhere (row
   }), globalThis as any).setServerId("srv-sampling");
   const onlySampling = await renderStructure(h(HostResourcesSidebarItem, props));
   await settle();
-  await act(async () => { nodesByTestID(onlySampling, "host-resources-collapse")[0].props.onPress(); });
-  const onlyCollapsed = textOf(onlySampling.toJSON());
-  assert.ok(onlyCollapsed.includes("内存峰值 88%"), `collapsed summary must fall back to the valid memory peak: ${onlyCollapsed}`);
-  assert.equal(/CPU/.test(onlyCollapsed), false, `no CPU peak when every host's CPU is unready: ${onlyCollapsed}`);
-  const collapsedNode = nodesByTestID(onlySampling, "host-resources-collapsed")[0];
-  assert.ok(String(collapsedNode.props.accessibilityLabel).includes("内存峰值 88%"));
+  const onlySummaryText = textOf(onlySampling.toJSON()).replace(/\s+/g, " ").trim();
+  assert.ok(onlySummaryText.includes("—/88"), `collapsed summary must show —/88: ${onlySummaryText}`);
+  assert.equal(/(^|[^\d])0%/.test(onlySummaryText), false, `no fabricated 0% CPU when CPU is unready: ${onlySummaryText}`);
+  const onlyCollapsedNode = nodesByTestID(onlySampling, "host-resources-summary")[0];
+  const onlyLabel = String(onlyCollapsedNode.props.accessibilityLabel);
+  assert.ok(onlyLabel.includes("CPU 采样中…") && onlyLabel.includes("内存 88%"), `summary aria keeps honest sampling semantics: ${onlyLabel}`);
+  assert.equal(/CPU\s*0%/.test(onlyLabel), false);
   await unmountStructure(onlySampling);
 });
 
-test("R144-r2 M-04: progress bars use semantic green (<65%) / warning yellow (65–84%) / danger red (>=85%) from theme.colors", async () => {
+test("R148 M-04: CPU/memory percentages use theme foreground normally (<65%), warning amber (65–84%) and soft red (>=85%) from theme.colors", async () => {
   resetR144Globals();
   const values = [0, 32, 64, 65, 72, 84, 85, 88, 100];
   harness.hosts = values.map((pct) => ({ serverId: `srv-${pct}`, label: `host-${pct}`, status: "online" }));
@@ -194,14 +207,31 @@ test("R144-r2 M-04: progress bars use semantic green (<65%) / warning yellow (65
   }
   const renderer = await renderStructure(h(HostResourcesSidebarItem, props));
   await settle();
+  const expectedColor = (pct: number) => pct >= 85 ? theme.colors.statusDanger : pct >= 65 ? theme.colors.statusWarning : theme.colors.foreground;
+  // Collapsed Style A summary: per-metric color tiers, normal follows foreground (never green).
   for (const pct of values) {
-    const expected = pct >= 85 ? theme.colors.statusDanger : pct >= 65 ? theme.colors.statusWarning : theme.colors.statusSuccess;
+    for (const metric of ["cpu", "mem"]) {
+      const node = nodesByTestID(renderer, `host-resources-summary-${metric}-srv-${pct}`)[0];
+      assert.ok(node, `summary ${metric} span for ${pct}% exists`);
+      assert.equal(textOf(node.children).trim(), String(pct), `${metric} ${pct}% keeps its real value (including genuine 0%)`);
+      assert.equal(flattenStyle(node.props.style).color, expectedColor(pct), `summary ${metric} ${pct}% color must be ${expectedColor(pct)}`);
+    }
+  }
+  // Whole summary row expands: inline rows use the same semantic tiers.
+  await act(async () => { nodesByTestID(renderer, "host-resources-summary")[0].props.onPress(); });
+  for (const pct of values) {
     const row = nodesByTestID(renderer, `host-resources-row-srv-${pct}`)[0];
-    const cpuFill = row.findAll((n: any) => n.props?.testID === "host-resources-row-cpu-fill")[0];
-    const memFill = row.findAll((n: any) => n.props?.testID === "host-resources-row-mem-fill")[0];
-    assert.equal(flattenStyle(cpuFill.props.style).backgroundColor, expected, `CPU ${pct}% color must be ${expected}`);
-    assert.equal(flattenStyle(memFill.props.style).backgroundColor, expected, `memory ${pct}% color must be ${expected}`);
-    if (pct < 65) assert.equal(flattenStyle(cpuFill.props.style).backgroundColor, theme.colors.statusSuccess, "normal tier is semantic green, never muted grey");
+    assert.ok(row, `expanded row for ${pct}% exists`);
+    const cpu = nodesByTestID(renderer, `host-resources-row-cpu-srv-${pct}`)[0];
+    const mem = nodesByTestID(renderer, `host-resources-row-mem-srv-${pct}`)[0];
+    assert.equal(textOf(cpu.children).trim(), `CPU ${pct}%`);
+    assert.equal(textOf(mem.children).trim(), `内存 ${pct}%`);
+    assert.equal(flattenStyle(cpu.props.style).color, expectedColor(pct), `row CPU ${pct}% color must be ${expectedColor(pct)}`);
+    assert.equal(flattenStyle(mem.props.style).color, expectedColor(pct), `row memory ${pct}% color must be ${expectedColor(pct)}`);
+    if (pct < 65) {
+      assert.equal(flattenStyle(cpu.props.style).color, theme.colors.foreground, "normal tier follows theme foreground, never semantic green");
+      assert.notEqual(flattenStyle(cpu.props.style).color, theme.colors.statusSuccess);
+    }
   }
   await unmountStructure(renderer);
 });
@@ -286,11 +316,11 @@ test("R144-r2 suggest-2: with Platform.OS='ios' and poisoned window/localStorage
     await settle();
     assert.equal(calls, 1, "native foreground poll works without DOM");
     let body = textOf(renderer.toJSON());
-    assert.ok(body.includes("1:false:10:true"), `native hook initial state: ${body}`);
-    await act(async () => { getSharedHostResourcesRuntime().setCollapsed(true); getSharedHostResourcesRuntime().setIntervalSec(15); });
+    assert.ok(body.includes("1:true:10:true"), `native hook initial state defaults collapsed: ${body}`);
+    await act(async () => { getSharedHostResourcesRuntime().setCollapsed(false); getSharedHostResourcesRuntime().setIntervalSec(15); });
     await settle(2);
     body = textOf(renderer.toJSON());
-    assert.ok(body.includes("1:true:15:true"), `native hook shared preference updates: ${body}`);
+    assert.ok(body.includes("1:false:15:true"), `native hook shared preference updates: ${body}`);
     await act(async () => { await getSharedHostResourcesRuntime().refresh(); });
     await settle(2);
     assert.ok(calls >= 2);

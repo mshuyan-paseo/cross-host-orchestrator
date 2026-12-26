@@ -152,7 +152,7 @@ test("R144 controller: foreground-only fixed-interval polling, immediate refresh
   assert.equal(intervalMs, 10_000, "default interval is fixed 10s");
   let state = controller.getState();
   assert.equal(state.intervalSec, 10);
-  assert.equal(state.collapsed, false);
+  assert.equal(state.collapsed, true, "R148: first run defaults to the collapsed one-line bar");
   assert.equal(state.foreground, true);
   assert.equal(state.onlineCount, 1);
   assert.equal(state.peakCpuPercent, 32);
@@ -322,7 +322,7 @@ test("R144 preferences: collapsed/interval preference is sanitized, remembered a
   second.dispose();
 
   const corrupt = new HostResourcesController({ storage: { read: () => ({ collapsed: "yes", intervalSec: 999 }), write: () => {} }, setIntervalFn: () => 1, clearIntervalFn: () => {} });
-  assert.equal(corrupt.getState().collapsed, false);
+  assert.equal(corrupt.getState().collapsed, true, "R148: invalid/missing preference falls back to collapsed");
   assert.equal(corrupt.getState().intervalSec, 10);
   corrupt.dispose();
 
@@ -331,8 +331,8 @@ test("R144 preferences: collapsed/interval preference is sanitized, remembered a
   const sharedA = getSharedHostResourcesRuntime({ root, storage, setIntervalFn: () => 1, clearIntervalFn: () => {} });
   const sharedB = getSharedHostResourcesRuntime({ root, storage, setIntervalFn: () => 1, clearIntervalFn: () => {} });
   assert.strictEqual(sharedA, sharedB);
-  sharedA.setCollapsed(true);
-  assert.equal(sharedB.getState().collapsed, true);
+  sharedA.setCollapsed(false);
+  assert.equal(sharedB.getState().collapsed, false);
   sharedB.setIntervalSec(5);
   assert.equal(sharedA.getState().intervalSec, 5);
   resetSharedHostResourcesRuntime(root);

@@ -37,7 +37,9 @@ export interface HostResourcesPreferenceStorage {
 
 export function sanitizeHostResourcesPreferences(raw: unknown): HostResourcesPreferences {
   const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const collapsed = source.collapsed === true;
+  // R148: first run (or an invalid preference) defaults to the clean one-line collapsed Style A
+  // bar; an explicit boolean is always remembered as-is across reloads and host bundle instances.
+  const collapsed = typeof source.collapsed === "boolean" ? source.collapsed : true;
   const candidate = Number(source.intervalSec);
   const intervalSec = (HOST_RESOURCES_INTERVALS as readonly number[]).includes(candidate)
     ? (candidate as HostResourcesIntervalSec)

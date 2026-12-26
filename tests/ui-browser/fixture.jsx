@@ -2,7 +2,10 @@
  * verify:ui fixture entry (dispatch 82-B1 + R144): mounts the REAL
  * CrossHostOrchestratorSettings inside the faithful PageLayout shell, and the REAL
  * index.client contribution (through contribute(client) per host) inside a faithful
- * desktop-sidebar / mobile-header host shell for the R144 multi-host resource monitor.
+ * desktop-sidebar / mobile host shell for the R144/R148 multi-host resource monitor.
+ * R148: mobile no longer mounts the plugin header item (R149 renders the integrated bar in the
+ * host sidebar view); the mobile shell proves no header/footer contribution is registered while
+ * the read-only executor pool stays alive.
  * Bundled by verify-ui.mjs with react-native / @getpaseo/plugin* aliased to
  * ./browser-host.jsx (imported through the SAME aliased module the plugin uses).
  */
@@ -136,11 +139,14 @@ controls.mountHostResources = async (options = {}) => {
   const {
     mobile = false, compact = mobile, theme = lightTheme, hosts = [], snapshots = {},
     selectedServerId = hosts[0]?.serverId, delays = {}, failures = [], sidebarWidth = 320,
+    preserveStorage = false,
   } = options;
   try { globalThis[R144_RUNTIME_KEY]?.dispose?.(); } catch { /* best effort */ }
   delete globalThis[R144_RUNTIME_KEY];
   delete globalThis[R144_POOL_KEY];
-  try { window.localStorage.removeItem(R144_STORAGE_KEY); } catch { /* best effort */ }
+  if (!preserveStorage) {
+    try { window.localStorage.removeItem(R144_STORAGE_KEY); } catch { /* best effort */ }
+  }
   Platform.OS = mobile ? 'ios' : 'web';
   hostDirectoryStore.set(hosts);
   const r144 = controls.r144;
@@ -211,6 +217,21 @@ controls.mountHostResources = async (options = {}) => {
 controls.r144SetSnapshot = (serverId, snapshot) => { controls.r144.setSnapshot(serverId, snapshot); };
 controls.r144SetHosts = (hosts) => { controls.r144.setHosts(hosts); };
 controls.r144Unmount = () => { controls.unmount(); };
+controls.r144PoolEntries = () => {
+  const pool = globalThis[R144_POOL_KEY];
+  if (!(pool instanceof Map)) return [];
+  return [...pool.values()].map((entry) => ({
+    serverId: entry?.serverId ?? null,
+    hasInvoke: typeof entry?.invoke === 'function',
+  }));
+};
+controls.r144Invoke = async (serverId) => {
+  const pool = globalThis[R144_POOL_KEY];
+  if (!(pool instanceof Map)) throw new Error('host-resources pool is not registered');
+  const entry = [...pool.values()].find((candidate) => candidate?.serverId === serverId);
+  if (!entry || typeof entry.invoke !== 'function') throw new Error(`no executor bound for ${serverId}`);
+  return await entry.invoke();
+};
 
 controls.mount = ({ compact = false, theme = lightTheme } = {}) => {
   // Unmount the previous root FIRST so its effects never leak into the next

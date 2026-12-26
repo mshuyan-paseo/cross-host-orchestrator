@@ -69,8 +69,13 @@ export default function contribute(client: PluginClientContext) {
     title: "多机资源",
     Component: HostResourcesSidebarItem,
   };
+  // R148: mobile no longer registers addSidebarHeaderItem (the Paseo host wraps every header item
+  // in an unremovable collapsible "插件 ▾" group). R149 renders the mobile multi-host bar directly
+  // inside the host sidebar view, right below the official quota bar. Only the non-mobile PC
+  // sidebar footer item stays here; the read-only getHostResources executor pool and server RPC
+  // above remain registered and fully functional on every platform including iOS/Android.
   const removeSidebar = isMobile
-    ? client.addSidebarHeaderItem(sidebarContribution)
+    ? () => {}
     : client.addSidebarFooterItem(sidebarContribution);
   const removeSettings = client.addSettingsScreen({
     id: "cross-host-orchestrator",
