@@ -42,7 +42,7 @@
  * saving-disabled controls therefore behave exactly as on the real host.
  */
 import React, {
-  Children, createContext, forwardRef, isValidElement, useContext, useMemo, useState, useSyncExternalStore,
+  Children, createContext, forwardRef, isValidElement, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore,
 } from 'react';
 
 export const lightTheme = {
@@ -110,9 +110,49 @@ const VIEW_BASE = {
   display: 'flex', flexBasis: 'auto', flexDirection: 'column', flexShrink: 0,
   margin: 0, minHeight: 0, minWidth: 0, padding: 0, position: 'relative', zIndex: 0,
 };
+// R144 r2 M-01: faithful React Native Web onLayout (initial + ResizeObserver geometry callbacks)
+// so the real plugin component's measured-width adaptive layout runs in verify:ui.
+function useDomLayout(onLayout, forwardedRef) {
+  const nodeRef = useRef(null);
+  const layoutRef = useRef(onLayout);
+  layoutRef.current = onLayout;
+  useEffect(() => {
+    const node = nodeRef.current;
+    if (!node || typeof layoutRef.current !== 'function') return undefined;
+    let lastWidth = -1;
+    let lastHeight = -1;
+    const fire = () => {
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) return;
+      if (Math.abs(rect.width - lastWidth) < 0.1 && Math.abs(rect.height - lastHeight) < 0.1) return;
+      lastWidth = rect.width;
+      lastHeight = rect.height;
+      layoutRef.current?.({ nativeEvent: { layout: { x: rect.left, y: rect.top, width: rect.width, height: rect.height } } });
+    };
+    fire();
+    let observer = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(fire);
+      observer.observe(node);
+    } else {
+      window.addEventListener('resize', fire);
+    }
+    return () => {
+      if (observer) observer.disconnect();
+      else window.removeEventListener('resize', fire);
+    };
+  }, []);
+  return (node) => {
+    nodeRef.current = node;
+    if (typeof forwardedRef === 'function') forwardedRef(node);
+    else if (forwardedRef && typeof forwardedRef === 'object') forwardedRef.current = node;
+  };
+}
 export const View = forwardRef(function View({ children, style, testID, accessibilityLabel, accessibilityRole, accessibilityState, ...rest }, ref) {
+  const onLayout = rest.onLayout;
+  const assignRef = useDomLayout(onLayout, ref);
   return (
-    <div ref={ref} data-testid={testID} aria-label={accessibilityLabel} role={accessibilityRole}
+    <div ref={assignRef} data-testid={testID} aria-label={accessibilityLabel} role={accessibilityRole}
       aria-disabled={accessibilityState?.disabled || undefined}
       style={{ ...VIEW_BASE, ...toCss(style) }} {...domExtras(rest)}>{children}</div>
   );
@@ -129,8 +169,9 @@ export function Text({ children, style, numberOfLines, accessibilityRole, access
 export function Pressable({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID, hitSlop, ...rest }) {
   const state = accessibilityState ?? {};
   const isDisabled = Boolean(disabled || state.disabled);
+  const assignRef = useDomLayout(rest.onLayout, null);
   return (
-    <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} data-testid={testID}
+    <div ref={assignRef} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} data-testid={testID}
       aria-disabled={isDisabled || undefined}
       aria-checked={accessibilityRole === 'checkbox' || accessibilityRole === 'radio' || accessibilityRole === 'switch' ? Boolean(state.checked) : undefined}
       aria-selected={accessibilityRole === 'tab' ? Boolean(state.selected) : undefined}

@@ -66,7 +66,7 @@ function R144Popover({ content: Content, theme, hostInfo, layout, close, mobile 
   );
 }
 
-function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef }) {
+function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef, sidebarWidth = 320 }) {
   const [popoverContent, setPopoverContent] = React.useState(null);
   const layout = mobile
     ? { compact: true, platform: 'ios' }
@@ -94,7 +94,7 @@ function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef }) 
             </div>
           ) : (
             <div style={{ display: 'flex', height: '100%', width: '100%' }}>
-              <div data-r144-sidebar style={{ width: 320, height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface1, borderRight: `1px solid ${theme.colors.border}` }}>
+              <div data-r144-sidebar style={{ width: sidebarWidth, height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface1, borderRight: `1px solid ${theme.colors.border}` }}>
                 <div data-r144-list style={{ flex: 1, minHeight: 0, padding: 14, color: theme.colors.foregroundMuted, fontSize: 12 }}>工作区列表</div>
                 <div data-r144-quota style={{ height: 44, flexShrink: 0, padding: '0 14px', display: 'flex', alignItems: 'center', color: theme.colors.foregroundMuted, fontSize: 12, borderTop: `1px solid ${theme.colors.border}` }}>Antigravity 额度</div>
                 <div data-r144-section="footer" style={{ padding: '8px 8px 10px', flexShrink: 0 }}>{item}</div>
@@ -135,7 +135,7 @@ controls.mountHostResources = async (options = {}) => {
   controls.unmount();
   const {
     mobile = false, compact = mobile, theme = lightTheme, hosts = [], snapshots = {},
-    selectedServerId = hosts[0]?.serverId, delays = {}, failures = [],
+    selectedServerId = hosts[0]?.serverId, delays = {}, failures = [], sidebarWidth = 320,
   } = options;
   try { globalThis[R144_RUNTIME_KEY]?.dispose?.(); } catch { /* best effort */ }
   delete globalThis[R144_RUNTIME_KEY];
@@ -203,7 +203,7 @@ controls.mountHostResources = async (options = {}) => {
   document.getElementById('root').replaceChildren(container);
   root = createRoot(container);
   root.render(
-    <R144Shell theme={theme} compact={compact} mobile={mobile} selectedHost={selectedHost} Item={Item} controlsRef={r144} />,
+    <R144Shell theme={theme} compact={compact} mobile={mobile} selectedHost={selectedHost} Item={Item} controlsRef={r144} sidebarWidth={sidebarWidth} />,
   );
   await new Promise((resolve) => setTimeout(resolve, 0));
 };

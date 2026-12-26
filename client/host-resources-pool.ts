@@ -11,6 +11,9 @@ import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shar
 export const HOST_RESOURCES_POOL_KEY: symbol = Symbol.for(
   "paseo.plugin.cross-host-orchestrator.host-resources-pool.v1",
 );
+const HOST_RESOURCES_POOL_BINDING_LISTENERS_KEY: symbol = Symbol.for(
+  "paseo.plugin.cross-host-orchestrator.host-resources-pool.binding-listeners.v1",
+);
 
 export const DEFAULT_HOST_RESOURCES_TIMEOUT_MS = 4_000;
 
@@ -34,6 +37,7 @@ interface MutablePoolEntry {
 
 type PoolMap = Map<symbol, MutablePoolEntry>;
 type RootObject = Record<PropertyKey, unknown>;
+type ExecutorBindingListener = (serverId: string) => void;
 
 function ensurePool(root: RootObject = globalThis as unknown as RootObject): PoolMap {
   const existing = root[HOST_RESOURCES_POOL_KEY] as PoolMap | undefined;
@@ -41,6 +45,39 @@ function ensurePool(root: RootObject = globalThis as unknown as RootObject): Poo
   const pool: PoolMap = new Map();
   root[HOST_RESOURCES_POOL_KEY] = pool;
   return pool;
+}
+
+function poolBindingListeners(pool: PoolMap): Set<ExecutorBindingListener> {
+  const existing = (pool as unknown as Record<symbol, unknown>)[HOST_RESOURCES_POOL_BINDING_LISTENERS_KEY];
+  if (existing instanceof Set) return existing as Set<ExecutorBindingListener>;
+  const listeners = new Set<ExecutorBindingListener>();
+  Object.defineProperty(pool, HOST_RESOURCES_POOL_BINDING_LISTENERS_KEY, { value: listeners, enumerable: false, configurable: true });
+  return listeners;
+}
+
+function notifyExecutorBinding(root: RootObject, serverId: string): void {
+  const pool = root[HOST_RESOURCES_POOL_KEY] as PoolMap | undefined;
+  if (!pool) return;
+  const listeners = (pool as unknown as Record<symbol, unknown>)[HOST_RESOURCES_POOL_BINDING_LISTENERS_KEY];
+  if (!(listeners instanceof Set)) return;
+  for (const listener of [...listeners]) {
+    try { (listener as ExecutorBindingListener)(serverId); } catch { /* observers must not break binding */ }
+  }
+}
+
+/**
+ * R144 r2 M-06: notify the shared controller when an executor acquires its serverId (directory
+ * recovery), so an online host that was previously "未就绪" is sampled immediately instead of
+ * waiting for the next 5–30s interval. Returns an unsubscribe function.
+ */
+export function subscribeHostResourcesExecutorBinding(
+  listener: ExecutorBindingListener,
+  root: RootObject = globalThis as unknown as RootObject,
+): () => void {
+  const pool = ensurePool(root);
+  const listeners = poolBindingListeners(pool);
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 }
 
 /** Registers this host installation's read-only RPC executor. */
@@ -55,8 +92,9 @@ export function registerHostResourcesExecutor(
   return {
     setServerId(serverId: string): void {
       const trimmed = typeof serverId === "string" ? serverId.trim() : "";
-      if (!trimmed || pool.get(id) !== entry) return;
+      if (!trimmed || pool.get(id) !== entry || entry.serverId === trimmed) return;
       entry.serverId = trimmed;
+      notifyExecutorBinding(root, trimmed);
     },
     unregister(): void {
       pool.delete(id);
@@ -74,18 +112,21 @@ export function bindHostResourcesExecutorServerId(
   const entry = pool.get(id);
   const trimmed = typeof serverId === "string" ? serverId.trim() : "";
   if (!entry || !trimmed) return false;
-  entry.serverId = trimmed;
+  if (entry.serverId !== trimmed) {
+    entry.serverId = trimmed;
+    notifyExecutorBinding(root, trimmed);
+  }
   return true;
 }
 
-/** Immutable snapshots in registration order. */
+/** Immutable snapshots in LIFO (newest registration first) order for duplicate-serverId priority. */
 export function getHostResourcesPoolEntries(
   root: RootObject = globalThis as unknown as RootObject,
 ): readonly HostResourcesPoolSnapshot[] {
   const pool = root[HOST_RESOURCES_POOL_KEY] as PoolMap | undefined;
   if (!pool) return [];
   const snapshots: HostResourcesPoolSnapshot[] = [];
-  for (const [id, entry] of pool) {
+  for (const [id, entry] of [...pool.entries()].reverse()) {
     snapshots.push(Object.freeze({ id, serverId: entry.serverId, invoke: entry.invoke }));
   }
   return snapshots;

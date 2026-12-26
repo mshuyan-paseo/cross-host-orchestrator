@@ -544,18 +544,19 @@ test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand
   assert.equal(allRows.filter(Boolean).length, 4, 'all four hosts render one compact row each');
   for (const row of allRows) {
     assert.ok(row.left >= row.cardLeft - 1 && row.right <= row.cardRight + 1, `row ${row.id} stays inside card width`);
-    assert.ok(row.height > 0 && row.height <= 30, `row ${row.id} remains a compact single line (${row.height}px)`);
+    // r2 M-01: PC sidebar rows adapt to a compact two-line layout below 340px card width (name line + metrics line).
+    assert.ok(row.height > 0 && row.height <= 44, `row ${row.id} stays compact in its adaptive PC two-line form (${row.height}px)`);
   }
   assert.equal(await fx(() => document.querySelector('[data-testid="host-resources-row-srv-cage"]')?.textContent.includes('离线')), true);
-  // Threshold colors: normal soft grey, >=70 amber, >=85 warning red (from theme.colors).
-  assert.equal(shell.rows['srv-laptop'].cpuColor, 'rgb(113, 113, 122)', 'normal CPU bar uses soft grey theme color');
-  assert.equal(shell.rows['srv-pc'].cpuColor, 'rgb(212, 164, 74)', '72% CPU bar uses warm amber warning color');
-  assert.equal(shell.rows['srv-laptop'].memColor, 'rgb(113, 113, 122)');
-  assert.equal(shell.rows['srv-pc'].memColor, 'rgb(113, 113, 122)');
-  assert.equal(shell.rows['srv-home'].memColor, 'rgb(176, 65, 56)', '88% memory bar uses warning red');
+  // r2 M-04 threshold colors: semantic green <65%, yellow/amber 65–84%, red >=85% (from theme.colors).
+  assert.equal(shell.rows['srv-laptop'].cpuColor, 'rgb(32, 116, 74)', 'normal CPU bar uses semantic green theme color');
+  assert.equal(shell.rows['srv-pc'].cpuColor, 'rgb(212, 164, 74)', '72% CPU bar uses yellow/amber warning color');
+  assert.equal(shell.rows['srv-laptop'].memColor, 'rgb(32, 116, 74)');
+  assert.equal(shell.rows['srv-pc'].memColor, 'rgb(32, 116, 74)');
+  assert.equal(shell.rows['srv-home'].memColor, 'rgb(176, 65, 56)', '88% memory bar uses high-load red');
   assert.equal(shell.rows['srv-laptop'].numericTabular, true, 'numeric text uses tabular-nums');
 
-  // Click collapse: one-line minimal state with peak CPU/memory across online hosts.
+  // Click collapse: compact minimized state with peak CPU/memory across online hosts (two-line at PC 320px).
   const expandedHeight = shell.card.height;
   await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
   const collapsed = page.getByTestId('host-resources-collapsed');
@@ -570,7 +571,7 @@ test('R144 desktop 1280×800: footer placement, 4-host overview, collapse/expand
     const r = el.getBoundingClientRect();
     return { height: r.height, width: r.width, right: r.right, overflowX: document.documentElement.scrollWidth - window.innerWidth };
   });
-  assert.ok(collapsedMetrics.height > 0 && collapsedMetrics.height <= 44, `collapsed state is a single compact row: ${collapsedMetrics.height}`);
+  assert.ok(collapsedMetrics.height > 0 && collapsedMetrics.height <= 64, `collapsed state is a bounded compact summary: ${collapsedMetrics.height}`);
   assert.ok(collapsedMetrics.height < expandedHeight);
   assert.ok(collapsedMetrics.overflowX <= 1);
   // Click one-line bar expands again.
@@ -791,6 +792,212 @@ test('R144 mobile 390×844: header placement, four hosts fully legible without o
   const afterManual = await fx(() => window.fixture.r144.invocations.length);
   assert.ok(afterManual > beforeManual, 'manual refresh from mobile drawer invokes host RPC again');
   assert.ok((await card.textContent()).includes('每15s刷新'), 'shared interval preference updates mobile overview behind drawer');
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * R144 r2 review fixes: real layout geometry at PC sidebar 240/260/280/320px (M-01), green/yellow/red
+ * threshold color (M-04), and honest CPU sampling placeholders + memory-only peak (M-03).
+ * ---------------------------------------------------------------------------------------------- */
+const R144_R2_STRESS_HOSTS = [
+  { serverId: 'srv-laptop', label: '公司-笔记本', status: 'online' },
+  { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
+  { serverId: 'srv-home', label: '家里-pc', status: 'online' },
+  { serverId: 'srv-cage', label: '公司-pc-cage', status: 'online' },
+];
+const R144_R2_STRESS_SNAPSHOTS = {
+  'srv-laptop': r144Snapshot('srv-laptop', {
+    cpuUsageRatio: 0.88, cpuUsedCores: 7.0, cpuPercent: 88,
+    memPercent: 53, memUsageRatio: 17367 / 32768,
+  }),
+  'srv-pc': r144Snapshot('srv-pc', {
+    cpuCores: 16, cpuUsageRatio: 0.72, cpuUsedCores: 11.5, cpuPercent: 72,
+    totalMemMB: 65536, availMemMB: 23593, usedMemMB: 41943, memUsageRatio: 41943 / 65536, memPercent: 64,
+    capacityState: 'cruise',
+  }),
+  'srv-home': r144Snapshot('srv-home', {
+    cpuUsageRatio: 0.41, cpuUsedCores: 3.3, cpuPercent: 41,
+    totalMemMB: 16384, availMemMB: 1966, usedMemMB: 14418, memUsageRatio: 14418 / 16384, memPercent: 88,
+    capacityState: 'full',
+  }),
+  'srv-cage': r144Snapshot('srv-cage', {
+    cpuUsageRatio: 1, cpuUsedCores: 8.0, cpuPercent: 100,
+    totalMemMB: 16384, availMemMB: 0, usedMemMB: 16384, memUsageRatio: 1, memPercent: 100,
+  }),
+};
+
+test('R144-r2 M-01/M-04: real Edge geometry at PC sidebar 240/260/280/320px — card/rows/key children zero horizontal overflow, collapsed peak never clipped, green/yellow/red colors', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  for (const sidebarWidth of [240, 260, 280, 320]) {
+    await fx(async (options) => {
+      await window.fixture.mountHostResources(options);
+    }, { mobile: false, compact: false, themeName: 'light', hosts: R144_R2_STRESS_HOSTS, snapshots: R144_R2_STRESS_SNAPSHOTS, sidebarWidth });
+    const card = page.getByTestId('host-resources-card');
+    await card.waitFor({ state: 'visible' });
+    const geometry = await fx(({ width, hostIds }) => {
+      const cardEl = document.querySelector('[data-testid="host-resources-card"]');
+      const sidebar = document.querySelector('[data-r144-sidebar]');
+      const cardRect = cardEl.getBoundingClientRect();
+      const sidebarRect = sidebar.getBoundingClientRect();
+      const rows = hostIds.map((id) => {
+        const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
+        const name = document.querySelector(`[data-testid="host-resources-row-name-${id}"]`);
+        const rowRect = row.getBoundingClientRect();
+        const nameRect = name.getBoundingClientRect();
+        return {
+          id,
+          rowScrollOverflow: row.scrollWidth - row.clientWidth,
+          rowRight: rowRect.right,
+          rowHeight: rowRect.height,
+          nameText: name.textContent,
+          nameScrollOverflow: name.scrollWidth - name.clientWidth,
+          nameLeft: nameRect.left,
+          nameRight: nameRect.right,
+          childSpans: [...row.querySelectorAll('span')].map((span) => {
+            const rect = span.getBoundingClientRect();
+            return {
+              text: span.textContent,
+              left: rect.left, right: rect.right, width: rect.width, height: rect.height,
+              scrollOverflow: span.scrollWidth - span.clientWidth,
+            };
+          }),
+          childViews: [...row.querySelectorAll('div')].map((view) => {
+            const rect = view.getBoundingClientRect();
+            return {
+              testid: view.getAttribute('data-testid'),
+              left: rect.left, right: rect.right, width: rect.width, height: rect.height,
+              scrollOverflow: view.scrollWidth - view.clientWidth,
+            };
+          }),
+        };
+      });
+      const colors = Object.fromEntries(hostIds.map((id) => {
+        const row = document.querySelector(`[data-testid="host-resources-row-${id}"]`);
+        return [id, {
+          cpu: getComputedStyle(row.querySelector('[data-testid="host-resources-row-cpu-fill"]')).backgroundColor,
+          mem: getComputedStyle(row.querySelector('[data-testid="host-resources-row-mem-fill"]')).backgroundColor,
+        }];
+      }));
+      return {
+        sidebarWidth: sidebarRect.width,
+        cardLeft: cardRect.left, cardRight: cardRect.right, cardWidth: cardRect.width,
+        cardClientWidth: cardEl.clientWidth, cardScrollWidth: cardEl.scrollWidth,
+        cardScrollOverflow: cardEl.scrollWidth - cardEl.clientWidth,
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        rows, colors,
+      };
+    }, { width: sidebarWidth, hostIds: R144_R2_STRESS_HOSTS.map((h) => h.serverId) });
+    assert.ok(Math.abs(geometry.sidebarWidth - sidebarWidth) <= 1, `sidebar width ${sidebarWidth} applied: ${geometry.sidebarWidth}`);
+    assert.ok(geometry.docOverflow <= 0, `width ${sidebarWidth}: page has no horizontal overflow (${geometry.docOverflow})`);
+    assert.ok(geometry.cardScrollOverflow <= 0, `width ${sidebarWidth}: card container overflow ${geometry.cardScrollOverflow}px (${geometry.cardScrollWidth} > ${geometry.cardClientWidth})`);
+    assert.ok(geometry.cardLeft >= 0 && geometry.cardRight <= sidebarWidth + 1, `width ${sidebarWidth}: card stays inside sidebar`);
+    for (const row of geometry.rows) {
+      assert.equal(row.nameText, R144_R2_STRESS_HOSTS.find((h) => h.serverId === row.id).label, `width ${sidebarWidth}: host name complete, never truncated`);
+      assert.ok(row.rowScrollOverflow <= 0, `width ${sidebarWidth}: row ${row.id} overflow ${row.rowScrollOverflow}px`);
+      assert.ok(row.nameScrollOverflow <= 0, `width ${sidebarWidth}: host name ${row.id} clipped by ${row.nameScrollOverflow}px`);
+      assert.ok(row.nameLeft >= geometry.cardLeft - 1 && row.nameRight <= geometry.cardRight + 1, `width ${sidebarWidth}: name ${row.id} stays inside card`);
+      for (const child of row.childSpans) {
+        assert.ok(child.left >= geometry.cardLeft - 1 && child.right <= geometry.cardRight + 1, `width ${sidebarWidth}: inline child "${child.text}" escapes card (${child.left}-${child.right} vs ${geometry.cardLeft}-${geometry.cardRight})`);
+        assert.ok(child.width > 0 && child.height > 0, `width ${sidebarWidth}: inline child "${child.text}" has non-zero box`);
+        assert.ok(child.scrollOverflow <= 0, `width ${sidebarWidth}: inline child "${child.text}" clipped by ${child.scrollOverflow}px`);
+      }
+      for (const view of row.childViews) {
+        assert.ok(view.left >= geometry.cardLeft - 1 && view.right <= geometry.cardRight + 1, `width ${sidebarWidth}: metric group ${view.testid} escapes card`);
+        assert.ok(view.scrollOverflow <= 0, `width ${sidebarWidth}: metric group ${view.testid} clipped by ${view.scrollOverflow}px`);
+      }
+    }
+    // Semantic three-tier colors from theme.colors: green normal (<65), yellow warning (65-84), red danger (>=85).
+    assert.equal(geometry.colors['srv-home'].cpu, 'rgb(32, 116, 74)', `width ${sidebarWidth}: 41% CPU must be semantic green`);
+    assert.equal(geometry.colors['srv-home'].mem, 'rgb(176, 65, 56)', `width ${sidebarWidth}: 88% memory must be red`);
+    assert.equal(geometry.colors['srv-pc'].cpu, 'rgb(212, 164, 74)', `width ${sidebarWidth}: 72% CPU must be yellow/amber`);
+    assert.equal(geometry.colors['srv-cage'].cpu, 'rgb(176, 65, 56)', `width ${sidebarWidth}: 100% CPU must be red`);
+    assert.equal(geometry.colors['srv-laptop'].mem, 'rgb(32, 116, 74)', `width ${sidebarWidth}: 53% memory must be semantic green`);
+
+    // Collapse: the peak summary must fit completely (no clipping), including the longest 100%/100% values.
+    await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
+    const collapsed = page.getByTestId('host-resources-collapsed');
+    await collapsed.waitFor({ state: 'visible' });
+    const collapsedGeometry = await fx(() => {
+      const bar = document.querySelector('[data-testid="host-resources-collapsed"]');
+      const peak = document.querySelector('[data-testid="host-resources-collapsed-peak"]');
+      const barRect = bar.getBoundingClientRect();
+      const peakRect = peak.getBoundingClientRect();
+      const spans = [...bar.querySelectorAll('span')].map((span) => {
+        const rect = span.getBoundingClientRect();
+        return { text: span.textContent, left: rect.left, right: rect.right, width: rect.width, height: rect.height, scrollOverflow: span.scrollWidth - span.clientWidth };
+      });
+      return {
+        barLeft: barRect.left, barRight: barRect.right, barWidth: barRect.width, barHeight: barRect.height,
+        barScrollOverflow: bar.scrollWidth - bar.clientWidth,
+        peakText: peak.textContent,
+        peakScrollOverflow: peak.scrollWidth - peak.clientWidth,
+        peakWidth: peakRect.width, peakHeight: peakRect.height,
+        peakLeft: peakRect.left, peakRight: peakRect.right,
+        peakWhiteSpace: getComputedStyle(peak).whiteSpace,
+        peakTextOverflow: getComputedStyle(peak).textOverflow,
+        spans,
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    assert.ok(collapsedGeometry.docOverflow <= 0, `width ${sidebarWidth}: collapsed page overflow ${collapsedGeometry.docOverflow}`);
+    assert.ok(collapsedGeometry.barScrollOverflow <= 0, `width ${sidebarWidth}: collapsed bar overflow ${collapsedGeometry.barScrollOverflow}px`);
+    assert.ok(collapsedGeometry.barWidth <= sidebarWidth, `width ${sidebarWidth}: collapsed bar fits sidebar`);
+    assert.ok(collapsedGeometry.peakText.includes('峰值 CPU 100% · 内存 100%'), `width ${sidebarWidth}: peak summary text intact: ${collapsedGeometry.peakText}`);
+    assert.ok(collapsedGeometry.peakScrollOverflow <= 0, `width ${sidebarWidth}: collapsed peak summary clipped by ${collapsedGeometry.peakScrollOverflow}px (scrollWidth > clientWidth)`);
+    assert.ok(collapsedGeometry.peakWidth > 0 && collapsedGeometry.peakHeight > 0, `width ${sidebarWidth}: peak summary visible box`);
+    assert.ok(collapsedGeometry.peakLeft >= collapsedGeometry.barLeft - 1 && collapsedGeometry.peakRight <= collapsedGeometry.barRight + 1, `width ${sidebarWidth}: peak summary stays inside collapsed bar`);
+    for (const span of collapsedGeometry.spans) {
+      assert.ok(span.left >= collapsedGeometry.barLeft - 1 && span.right <= collapsedGeometry.barRight + 1, `width ${sidebarWidth}: collapsed child "${span.text}" escapes bar`);
+      assert.ok(span.scrollOverflow <= 0, `width ${sidebarWidth}: collapsed child "${span.text}" clipped by ${span.scrollOverflow}px`);
+    }
+  }
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R144-r2 M-03 real browser: cpuReady:false shows 采样中… / memory-only peak and never renders a fabricated 0% / 0.0核 in row, a11y label or detail', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const hosts = [{ serverId: 'srv-sampling', label: '采样中主机', status: 'online' }];
+  const snapshots = {
+    'srv-sampling': r144Snapshot('srv-sampling', {
+      cpuReady: false, cpuUsageRatio: null, cpuUsedCores: null, cpuPercent: null,
+      totalMemMB: 16384, availMemMB: 1966, usedMemMB: 14418, memUsageRatio: 14418 / 16384, memPercent: 88,
+      capacityState: 'unknown',
+    }),
+  };
+  await fx(async (options) => {
+    await window.fixture.mountHostResources(options);
+  }, { mobile: false, compact: false, themeName: 'light', hosts, snapshots, sidebarWidth: 320 });
+  const card = page.getByTestId('host-resources-card');
+  await card.waitFor({ state: 'visible' });
+  const rowText = await page.getByTestId('host-resources-row-srv-sampling').textContent();
+  assert.ok(rowText.includes('采样中…'), `row must show 采样中…: ${rowText}`);
+  assert.ok(rowText.includes('88%') && rowText.includes('14.1/16G'), `memory metrics remain visible: ${rowText}`);
+  assert.equal(/0%|0\.0\//.test(rowText), false, `row must not contain fake 0% / 0.0 used cores: ${rowText}`);
+  const ariaLabel = await page.getByTestId('host-resources-row-srv-sampling').getAttribute('aria-label');
+  assert.ok(ariaLabel.includes('采样中…'), `aria-label announces sampling: ${ariaLabel}`);
+  assert.equal(/CPU\s*0%|0\.0核|0\.0\/\d/.test(ariaLabel), false, `aria-label must not announce fake 0% / 0.0核: ${ariaLabel}`);
+
+  await fx(() => document.querySelector('[data-testid="host-resources-collapse"]').click());
+  const collapsed = page.getByTestId('host-resources-collapsed');
+  await collapsed.waitFor({ state: 'visible' });
+  const collapsedText = await collapsed.textContent();
+  assert.ok(collapsedText.includes('内存峰值 88%'), `collapsed summary falls back to valid memory peak: ${collapsedText}`);
+  assert.equal(/CPU/.test(collapsedText), false, `no fake CPU peak: ${collapsedText}`);
+  await collapsed.click();
+  await card.waitFor({ state: 'visible' });
+
+  await page.getByTestId('host-resources-detail').click();
+  const popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  const detailText = await popover.textContent();
+  assert.ok(detailText.includes('采样中…'), `detail shows 采样中…: ${detailText}`);
+  assert.ok(detailText.includes('88% · 已用 14.1 GB / 共 16.0 GB'));
+  assert.equal(detailText.includes('0% ·'), false, `detail must not show fake 0%: ${detailText}`);
+  assert.equal(detailText.includes('已用 0.0 核'), false, `detail must not show fake 0.0 core usage: ${detailText}`);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
   await fx(() => window.fixture.r144Unmount());

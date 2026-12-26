@@ -140,9 +140,10 @@ test("R144 CPU: first call without a previous delta is explicitly cpuReady:false
   // No cpuTimes change since the startup baseline: totalDelta === 0.
   const snapshot = await service.getSnapshot();
   assert.equal(snapshot.cpuReady, false);
-  assert.equal(snapshot.cpuUsageRatio, 0);
-  assert.equal(snapshot.cpuUsedCores, 0);
-  assert.equal(snapshot.cpuPercent, 0);
+  // r2 M-03: unavailable CPU metrics are null (never a fabricated ready 0% / 0.0 cores).
+  assert.equal(snapshot.cpuUsageRatio, null);
+  assert.equal(snapshot.cpuUsedCores, null);
+  assert.equal(snapshot.cpuPercent, null);
   assert.equal(snapshot.capacityState, "unknown");
   service.dispose();
 });

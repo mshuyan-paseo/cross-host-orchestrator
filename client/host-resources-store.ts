@@ -1,5 +1,6 @@
 import {
   pollHostResources,
+  subscribeHostResourcesExecutorBinding,
   type HostResourcesHostResult,
   type HostResourcesHostStatus,
   type HostResourcesHostSummary,
@@ -17,6 +18,8 @@ export type { HostResourcesHostStatus } from "./host-resources-pool.ts";
 export const HOST_RESOURCES_INTERVALS = [5, 10, 15, 30] as const;
 export type HostResourcesIntervalSec = (typeof HOST_RESOURCES_INTERVALS)[number];
 export const DEFAULT_HOST_RESOURCES_INTERVAL_SEC: HostResourcesIntervalSec = 10;
+export const DEFAULT_HOST_RESOURCES_DIRECTORY_DEBOUNCE_MS = 120;
+export const DEFAULT_HOST_RESOURCES_MAX_DIRECTORY_DEBOUNCE_MS = 500;
 
 export const HOST_RESOURCES_RUNTIME_KEY: symbol = Symbol.for(
   "paseo.plugin.cross-host-orchestrator.host-resources-runtime.v1",
@@ -70,6 +73,11 @@ export interface HostResourcesControllerOptions {
   timeoutMs?: number;
   setIntervalFn?: (handler: () => void, ms: number) => unknown;
   clearIntervalFn?: (handle: unknown) => void;
+  setTimeoutFn?: (handler: () => void, ms: number) => unknown;
+  clearTimeoutFn?: (handle: unknown) => void;
+  /** Debounce / max-wait for incremental sampling when a host newly comes online. */
+  directoryDebounceMs?: number;
+  maxDirectoryDebounceMs?: number;
   initialPreferences?: Partial<HostResourcesPreferences>;
 }
 
@@ -80,21 +88,32 @@ export class HostResourcesController {
   timeoutMs: number | undefined;
   setIntervalFn: (handler: () => void, ms: number) => unknown;
   clearIntervalFn: (handle: unknown) => void;
+  setTimeoutFn: (handler: () => void, ms: number) => unknown;
+  clearTimeoutFn: (handle: unknown) => void;
+  directoryDebounceMs: number;
+  maxDirectoryDebounceMs: number;
 
   collapsed: boolean;
   intervalSec: HostResourcesIntervalSec;
   hostsSummary: HostResourcesHostSummary[];
   hostOrder: string[];
   hostViews: Map<string, HostResourcesView>;
+  /** Per-host online epoch: bumps on online<->offline transitions so pre-offline responses are stale. */
+  hostEpochs: Map<string, number>;
   refreshing: boolean;
   lastUpdatedAt: number | null;
   foreground: boolean;
   consumers: Map<symbol, boolean>;
   timer: unknown;
+  followupTimer: unknown;
+  pendingIncremental: Set<string>;
+  pendingDebounceStartedAt: number | null;
+  followupAfterInFlight: boolean;
   inFlight: Promise<void> | null;
   generation: number;
   disposed: boolean;
   listeners: Set<() => void>;
+  unsubscribeExecutorBinding: () => void;
   state: HostResourcesState;
 
   constructor(options: HostResourcesControllerOptions = {}) {
@@ -104,6 +123,14 @@ export class HostResourcesController {
     this.timeoutMs = options.timeoutMs;
     this.setIntervalFn = options.setIntervalFn ?? ((handler, ms) => setInterval(handler, ms));
     this.clearIntervalFn = options.clearIntervalFn ?? ((handle) => clearInterval(handle as ReturnType<typeof setInterval>));
+    this.setTimeoutFn = options.setTimeoutFn ?? ((handler, ms) => setTimeout(handler, ms));
+    this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    const debounceRaw = Number(options.directoryDebounceMs ?? DEFAULT_HOST_RESOURCES_DIRECTORY_DEBOUNCE_MS);
+    const maxDebounceRaw = Number(options.maxDirectoryDebounceMs ?? DEFAULT_HOST_RESOURCES_MAX_DIRECTORY_DEBOUNCE_MS);
+    this.directoryDebounceMs = Number.isFinite(debounceRaw) && debounceRaw >= 0 ? debounceRaw : DEFAULT_HOST_RESOURCES_DIRECTORY_DEBOUNCE_MS;
+    this.maxDirectoryDebounceMs = Number.isFinite(maxDebounceRaw) && maxDebounceRaw >= 0
+      ? maxDebounceRaw
+      : Math.max(DEFAULT_HOST_RESOURCES_MAX_DIRECTORY_DEBOUNCE_MS, this.directoryDebounceMs);
     let stored: unknown = null;
     try { stored = this.storage?.read() ?? null; } catch { stored = null; }
     let preferences = sanitizeHostResourcesPreferences(stored ?? {});
@@ -115,15 +142,23 @@ export class HostResourcesController {
     this.hostsSummary = [];
     this.hostOrder = [];
     this.hostViews = new Map();
+    this.hostEpochs = new Map();
     this.refreshing = false;
     this.lastUpdatedAt = null;
     this.foreground = false;
     this.consumers = new Map();
     this.timer = null;
+    this.followupTimer = null;
+    this.pendingIncremental = new Set();
+    this.pendingDebounceStartedAt = null;
+    this.followupAfterInFlight = false;
     this.inFlight = null;
     this.generation = 0;
     this.disposed = false;
     this.listeners = new Set();
+    this.unsubscribeExecutorBinding = subscribeHostResourcesExecutorBinding((serverId) => {
+      this.handleExecutorBound(serverId);
+    }, this.root);
     this.state = this.computeState();
   }
 
@@ -146,8 +181,14 @@ export class HostResourcesController {
     for (const host of hosts) {
       if (host.status !== "ready" || !host.snapshot) continue;
       onlineCount += 1;
-      if (host.snapshot.cpuReady) peakCpuPercent = Math.max(peakCpuPercent ?? 0, host.snapshot.cpuPercent);
-      peakMemPercent = Math.max(peakMemPercent ?? 0, host.snapshot.memPercent);
+      // Peaks are independent: a host still sampling CPU can contribute a valid memory peak,
+      // and unready/null CPU values never fabricate or suppress the CPU peak.
+      if (host.snapshot.cpuReady && typeof host.snapshot.cpuPercent === "number") {
+        peakCpuPercent = Math.max(peakCpuPercent ?? 0, host.snapshot.cpuPercent);
+      }
+      if (typeof host.snapshot.memPercent === "number") {
+        peakMemPercent = Math.max(peakMemPercent ?? 0, host.snapshot.memPercent);
+      }
     }
     return {
       collapsed: this.collapsed,
@@ -244,6 +285,7 @@ export class HostResourcesController {
       void this.refresh();
     } else {
       this.clearTimer();
+      this.resetIncrementalTracking();
       this.generation += 1;
       this.inFlight = null;
       this.refreshing = false;
@@ -258,11 +300,79 @@ export class HostResourcesController {
     try { this.clearIntervalFn(handle); } catch { /* ignore */ }
   }
 
+  clearFollowupTimer(): void {
+    if (this.followupTimer === null) return;
+    const handle = this.followupTimer;
+    this.followupTimer = null;
+    try { this.clearTimeoutFn(handle); } catch { /* ignore */ }
+  }
+
+  resetIncrementalTracking(): void {
+    this.clearFollowupTimer();
+    this.pendingIncremental.clear();
+    this.pendingDebounceStartedAt = null;
+    this.followupAfterInFlight = false;
+  }
+
   startTimer(): void {
     if (!this.foreground || this.disposed || this.timer !== null) return;
     this.timer = this.setIntervalFn(() => {
       try { void this.refresh(); } catch { /* refresh never throws */ }
     }, this.intervalSec * 1000);
+  }
+
+  /**
+   * Bounded debounce for directory changes that add newly online hosts. Each burst coalesces
+   * into one incremental sample; a max-wait bound prevents perpetual starvation under a
+   * continuous stream of directory updates (anti-storm), without waiting for the 5–30s interval.
+   */
+  scheduleIncrementalFollowup(): void {
+    if (!this.foreground || this.disposed) return;
+    const nowMs = this.now();
+    if (this.pendingDebounceStartedAt === null) this.pendingDebounceStartedAt = nowMs;
+    this.clearFollowupTimer();
+    const elapsed = Math.max(0, nowMs - this.pendingDebounceStartedAt);
+    const remainingMaxWait = Math.max(0, this.maxDirectoryDebounceMs - elapsed);
+    const delayMs = Math.max(0, Math.min(this.directoryDebounceMs, remainingMaxWait));
+    this.followupTimer = this.setTimeoutFn(() => {
+      this.followupTimer = null;
+      this.pendingDebounceStartedAt = null;
+      this.fireIncrementalFollowup();
+    }, delayMs);
+  }
+
+  fireIncrementalFollowup(): void {
+    if (this.disposed || !this.foreground) return;
+    if (this.pendingIncremental.size === 0) return;
+    if (this.inFlight) {
+      // Single-flight: never overlap; run the incremental sample as soon as the current poll settles.
+      this.followupAfterInFlight = true;
+      return;
+    }
+    void this.refreshIncremental([...this.pendingIncremental]);
+  }
+
+  /**
+   * M-06 recovery: an executor acquired its serverId after the bounded resolver retried (or the
+   * directory observer woke it). If its host is online but was not ready yet, include it in the
+   * next bounded incremental sample immediately — no waiting for the 5–30s polling interval.
+   */
+  handleExecutorBound(serverId: string): void {
+    if (this.disposed || !this.foreground) return;
+    const summary = this.hostsSummary.find((host) => host.serverId === serverId && host.status === "online");
+    if (!summary) return;
+    const existing = this.hostViews.get(serverId);
+    if (existing && existing.status === "ready") return;
+    this.pendingIncremental.add(serverId);
+    this.scheduleIncrementalFollowup();
+  }
+
+  continueFollowup(generation: number): void {
+    if (this.disposed || generation !== this.generation) return;
+    if (!this.foreground || !this.followupAfterInFlight) return;
+    this.followupAfterInFlight = false;
+    if (this.pendingIncremental.size === 0) return;
+    void this.refreshIncremental([...this.pendingIncremental]);
   }
 
   setHosts(nextHosts: readonly HostResourcesHostSummary[]): void {
@@ -272,6 +382,14 @@ export class HostResourcesController {
       .map((host) => ({ serverId: host.serverId, label: host.label || host.serverId, status: host.status || "offline" }));
     const signature = (list: readonly HostResourcesHostSummary[]) => list.map((host) => `${host.serverId}\u0000${host.label}\u0000${host.status}`).join("\u0001");
     if (signature(normalized) === signature(this.hostsSummary)) return;
+    const previousById = new Map(this.hostsSummary.map((host) => [host.serverId, host]));
+    const nextEpochs = new Map(this.hostEpochs);
+    const newlyOnline: string[] = [];
+    for (const host of normalized) {
+      if (host.status !== "online") continue;
+      const previousHost = previousById.get(host.serverId);
+      if (!previousHost || previousHost.status !== "online") newlyOnline.push(host.serverId);
+    }
     const previous = this.hostViews;
     const nextViews = new Map<string, HostResourcesView>();
     const nextOrder: string[] = [];
@@ -290,16 +408,54 @@ export class HostResourcesController {
     this.hostsSummary = normalized;
     this.hostOrder = nextOrder;
     this.hostViews = nextViews;
+    for (const host of normalized) {
+      const previousHost = previousById.get(host.serverId);
+      const wasOnline = previousHost?.status === "online";
+      const isOnline = host.status === "online";
+      if (!previousHost || wasOnline !== isOnline) {
+        nextEpochs.set(host.serverId, (nextEpochs.get(host.serverId) ?? 0) + 1);
+      }
+    }
+    this.hostEpochs = nextEpochs;
     this.emit();
-    if (this.foreground) void this.refresh();
+    if (this.foreground) {
+      for (const id of [...this.pendingIncremental]) {
+        const stillOnline = normalized.some((host) => host.serverId === id && host.status === "online");
+        if (!stillOnline) this.pendingIncremental.delete(id);
+      }
+      if (newlyOnline.length > 0) {
+        for (const id of newlyOnline) this.pendingIncremental.add(id);
+        this.scheduleIncrementalFollowup();
+      } else if (this.pendingIncremental.size === 0 && this.followupTimer !== null) {
+        this.clearFollowupTimer();
+        this.pendingDebounceStartedAt = null;
+      }
+    }
   }
 
-  applyHostResult(result: HostResourcesHostResult): void {
-    if (!this.hostOrder.includes(result.serverId)) return;
+  applyHostResult(result: HostResourcesHostResult, expectedEpoch?: number): void {
+    const currentHost = this.hostsSummary.find((host) => host.serverId === result.serverId);
+    if (!currentHost || !this.hostOrder.includes(result.serverId)) return;
+    if (expectedEpoch !== undefined && (this.hostEpochs.get(result.serverId) ?? 0) !== expectedEpoch) {
+      // A request started before the host went offline/removed/re-online: never let it overwrite
+      // the newer directory generation (the incremental followup samples the new generation).
+      return;
+    }
+    // Re-check the live directory at write-back time: a late response from a host that has
+    // gone offline (or been removed) must never resurrect it as ready or count it online.
+    if (currentHost.status !== "online") {
+      const existing = this.hostViews.get(result.serverId);
+      if (!existing || existing.status !== "offline" || existing.label !== currentHost.label) {
+        this.hostViews.set(result.serverId, { serverId: result.serverId, label: currentHost.label, status: "offline" });
+        this.emit();
+      }
+      return;
+    }
+    const label = currentHost.label || result.label;
     if (result.status === "ready" && result.snapshot) {
       this.hostViews.set(result.serverId, {
         serverId: result.serverId,
-        label: result.label,
+        label,
         status: "ready",
         snapshot: result.snapshot,
       });
@@ -307,7 +463,7 @@ export class HostResourcesController {
     } else {
       this.hostViews.set(result.serverId, {
         serverId: result.serverId,
-        label: result.label,
+        label,
         status: result.status,
       });
     }
@@ -318,8 +474,11 @@ export class HostResourcesController {
     if (this.disposed) return Promise.resolve();
     if (this.inFlight) return this.inFlight;
     if (this.hostsSummary.length === 0) return Promise.resolve();
+    // A full poll covers every current online host, so it supersedes any queued incremental sample.
+    this.resetIncrementalTracking();
     const generation = this.generation;
     const hostsSnapshot = this.hostsSummary.slice();
+    const expectedEpochs = new Map(hostsSnapshot.map((host) => [host.serverId, this.hostEpochs.get(host.serverId) ?? 0]));
     this.refreshing = true;
     this.emit();
     let run: Promise<void>;
@@ -329,7 +488,7 @@ export class HostResourcesController {
       timeoutMs: this.timeoutMs,
       onHostUpdate: (result) => {
         if (this.disposed || generation !== this.generation) return;
-        this.applyHostResult(result);
+        this.applyHostResult(result, expectedEpochs.get(result.serverId));
       },
     }).then(
       () => {
@@ -343,7 +502,55 @@ export class HostResourcesController {
         this.emit();
       },
     ).finally(() => {
-      if (this.inFlight === run) this.inFlight = null;
+      if (this.inFlight === run) {
+        this.inFlight = null;
+        this.continueFollowup(generation);
+      }
+    });
+    this.inFlight = run;
+    return run;
+  }
+
+  /** Poll only the newly online host ids (incremental directory-driven sample). */
+  refreshIncremental(serverIds: readonly string[]): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.inFlight) {
+      this.followupAfterInFlight = true;
+      return this.inFlight;
+    }
+    const wanted = new Set(serverIds);
+    const targets = this.hostsSummary.filter((host) => wanted.has(host.serverId) && host.status === "online");
+    for (const id of wanted) this.pendingIncremental.delete(id);
+    if (targets.length === 0) return Promise.resolve();
+    const generation = this.generation;
+    const expectedEpochs = new Map(targets.map((host) => [host.serverId, this.hostEpochs.get(host.serverId) ?? 0]));
+    this.refreshing = true;
+    this.emit();
+    let run: Promise<void>;
+    run = pollHostResources({
+      hosts: targets,
+      root: this.root,
+      timeoutMs: this.timeoutMs,
+      onHostUpdate: (result) => {
+        if (this.disposed || generation !== this.generation) return;
+        this.applyHostResult(result, expectedEpochs.get(result.serverId));
+      },
+    }).then(
+      () => {
+        if (this.disposed || generation !== this.generation) return;
+        this.refreshing = false;
+        this.emit();
+      },
+      () => {
+        if (this.disposed || generation !== this.generation) return;
+        this.refreshing = false;
+        this.emit();
+      },
+    ).finally(() => {
+      if (this.inFlight === run) {
+        this.inFlight = null;
+        this.continueFollowup(generation);
+      }
     });
     this.inFlight = run;
     return run;
@@ -354,6 +561,8 @@ export class HostResourcesController {
     this.disposed = true;
     this.generation += 1;
     this.clearTimer();
+    this.resetIncrementalTracking();
+    try { this.unsubscribeExecutorBinding(); } catch { /* best effort */ }
     this.inFlight = null;
     this.refreshing = false;
     this.consumers.clear();

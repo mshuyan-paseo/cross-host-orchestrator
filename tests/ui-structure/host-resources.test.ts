@@ -135,11 +135,11 @@ test("R144 sidebar item: expanded multi-host overview shows all four hosts, thre
   for (const needle of ["公司-笔记本", "公司-pc", "家里-pc", "公司-pc-cage", "32%", "2.6/8核", "53%", "17.0/32G", "离线"]) {
     assert.ok(body.includes(needle), `expanded overview must include ${needle}`);
   }
-  // Threshold colors come from theme.colors: normal soft grey, amber >=70, red >=85.
+  // r2 M-04 threshold colors come from theme.colors: semantic green normal <65%, yellow 65–84%, red >=85%.
   const normalBar = nodesByTestID(renderer, "host-resources-row-srv-a")[0].findAll((n: any) => n.props?.testID === "host-resources-row-cpu-fill")[0];
   const warnBar = nodesByTestID(renderer, "host-resources-row-srv-b")[0].findAll((n: any) => n.props?.testID === "host-resources-row-cpu-fill")[0];
   const dangerBar = nodesByTestID(renderer, "host-resources-row-srv-c")[0].findAll((n: any) => n.props?.testID === "host-resources-row-mem-fill")[0];
-  assert.equal(flattenStyle(normalBar.props.style).backgroundColor, theme.colors.foregroundMuted);
+  assert.equal(flattenStyle(normalBar.props.style).backgroundColor, theme.colors.statusSuccess);
   assert.equal(flattenStyle(warnBar.props.style).backgroundColor, theme.colors.statusWarning);
   assert.equal(flattenStyle(dangerBar.props.style).backgroundColor, theme.colors.statusDanger);
   // All numeric spans use tabular figures.

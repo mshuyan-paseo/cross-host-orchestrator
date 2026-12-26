@@ -19,6 +19,50 @@ export default function contribute(client: PluginClientContext) {
   });
   serverIdResolver.start();
 
+  // R144 r2 M-06: host-directory changes wake the bounded retry immediately; if the directory
+  // snapshot already carries an authoritative self id, bind it right away. The observer is
+  // optional (older hosts/test doubles may only expose hosts.list), and is always released.
+  let releaseDirectoryObservation = () => {};
+  const hostsApi = (client as unknown as {
+    paseo?: {
+      hosts?: {
+        observe?: () => {
+          subscribe?: (observer: { snapshot: (directory: unknown) => void; update: () => void; error?: (error: unknown) => void }) => (() => void) | void;
+          ready?: Promise<unknown>;
+          release?: () => Promise<void> | void;
+        };
+      };
+    };
+  }).paseo?.hosts;
+  if (hostsApi && typeof hostsApi.observe === "function") {
+    try {
+      const observation = hostsApi.observe();
+      const onDirectory = (directory: unknown) => {
+        const selfId = (directory as { self?: { serverId?: unknown } } | null | undefined)?.self?.serverId;
+        if (typeof selfId === "string" && selfId.trim().length > 0) resourcesRegistration.setServerId(selfId);
+        serverIdResolver.refresh();
+      };
+      let unsubscribe: (() => void) | void;
+      if (observation && typeof observation.subscribe === "function") {
+        unsubscribe = observation.subscribe({
+          snapshot: (snapshot) => { onDirectory(snapshot); },
+          update: () => { serverIdResolver.refresh(); },
+          error: () => {},
+        });
+      }
+      Promise.resolve(observation?.ready).then((snapshot) => { if (snapshot) onDirectory(snapshot); }, () => {});
+      releaseDirectoryObservation = () => {
+        try { unsubscribe?.(); } catch { /* best effort */ }
+        try {
+          const released = observation?.release?.();
+          if (released && typeof (released as Promise<void>).catch === "function") (released as Promise<void>).catch(() => {});
+        } catch { /* best effort */ }
+      };
+    } catch {
+      // Directory observation is best-effort; the perpetual bounded retry loop still recovers.
+    }
+  }
+
   const isMobile = Platform.OS === "ios" || Platform.OS === "android";
   const sidebarContribution = {
     id: "host-resources",
@@ -35,6 +79,7 @@ export default function contribute(client: PluginClientContext) {
     Component: CrossHostOrchestratorSettings,
   });
   return () => {
+    releaseDirectoryObservation();
     removeSettings();
     removeSidebar();
     serverIdResolver.cancel();

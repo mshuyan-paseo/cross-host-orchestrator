@@ -46,14 +46,15 @@ test("R144 pool: globalThis Symbol.for key, per-host executor registration, serv
   first.setServerId("  srv-a  ");
   second.setServerId("srv-b");
   entries = pool.getHostResourcesPoolEntries(root);
-  assert.equal(entries[0].serverId, "srv-a");
-  assert.equal(entries[1].serverId, "srv-b");
-  const frozenView = entries[0];
+  // r2 M-05: LIFO snapshot order — the newest registration is first.
+  assert.equal(entries[0].serverId, "srv-b");
+  assert.equal(entries[1].serverId, "srv-a");
+  const frozenView = entries[1];
   first.setServerId("srv-renamed");
   assert.equal(frozenView.serverId, "srv-a", "returned pool snapshots are immutable views");
-  assert.equal(pool.getHostResourcesPoolEntries(root)[0].serverId, "srv-renamed");
+  assert.equal(pool.getHostResourcesPoolEntries(root)[1].serverId, "srv-renamed");
   first.setServerId("   ");
-  assert.equal(pool.getHostResourcesPoolEntries(root)[0].serverId, "srv-renamed", "blank ids are ignored");
+  assert.equal(pool.getHostResourcesPoolEntries(root)[1].serverId, "srv-renamed", "blank ids are ignored");
   first.unregister();
   first.setServerId("resurrect");
   entries = pool.getHostResourcesPoolEntries(root);

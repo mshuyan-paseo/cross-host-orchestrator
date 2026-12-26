@@ -23,9 +23,10 @@ export const hostResourcesSnapshotSchema = z
     platform: z.string().trim().min(1).max(32),
     /** Effective logical cores (container quota aware), rounded to one decimal. */
     cpuCores: z.number().finite().min(0.1).max(4096),
-    cpuUsageRatio: z.number().finite().min(0).max(1),
-    cpuUsedCores: z.number().finite().min(0).max(4096),
-    cpuPercent: z.number().int().min(0).max(100),
+    /** Nullable while cpuReady is false: unknown CPU metrics are represented honestly, never as 0%. */
+    cpuUsageRatio: z.number().finite().min(0).max(1).nullable(),
+    cpuUsedCores: z.number().finite().min(0).max(4096).nullable(),
+    cpuPercent: z.number().int().min(0).max(100).nullable(),
     /** False until a real short-window delta exists; never report a fabricated 0% as ready. */
     cpuReady: z.boolean(),
     totalMemMB: z.number().finite().min(0).max(1_000_000_000),

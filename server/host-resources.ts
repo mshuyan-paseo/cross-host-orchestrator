@@ -25,12 +25,15 @@ export const HOST_RESOURCES_LINUX_PATHS = Object.freeze({
   cgroupV2MemoryMax: "/sys/fs/cgroup/memory.max",
   cgroupV2MemoryCurrent: "/sys/fs/cgroup/memory.current",
   cgroupV2CpuMax: "/sys/fs/cgroup/cpu.max",
+  cgroupV2CpuStat: "/sys/fs/cgroup/cpu.stat",
   cgroupV1MemoryLimit: "/sys/fs/cgroup/memory/memory.limit_in_bytes",
   cgroupV1MemoryUsage: "/sys/fs/cgroup/memory/memory.usage_in_bytes",
   cgroupV1CpuQuota: "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
   cgroupV1CpuPeriod: "/sys/fs/cgroup/cpu/cpu.cfs_period_us",
   cgroupV1CpuQuotaAlt: "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us",
   cgroupV1CpuPeriodAlt: "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us",
+  cgroupV1CpuAcctUsage: "/sys/fs/cgroup/cpuacct/cpuacct.usage",
+  cgroupV1CpuAcctUsageAlt: "/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage",
 });
 
 export const DEFAULT_HOST_RESOURCES_CPU_DEBOUNCE_MS = 1_000;
@@ -220,6 +223,24 @@ function effectiveCoresFromQuota(rawQuotaCores: number, hostCores: number): Effe
   if (!(rawQuotaCores > 0) || !(rawQuotaCores < host)) return { cores: roundTo(host, 1), capped: false };
   const effective = Math.max(0.1, roundTo(Math.min(host, rawQuotaCores), 1));
   return { cores: effective, capped: true };
+}
+
+/** Parse cumulative container CPU time from cgroup v2 `cpu.stat` (`usage_usec <microseconds>`). */
+export function parseCgroupV2CpuStatUsageUsec(text: string | null | undefined): number | null {
+  if (typeof text !== "string") return null;
+  const match = /^\s*usage_usec\s+(\d+)\s*$/m.exec(text);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** Parse cumulative container CPU time from cgroup v1 `cpuacct.usage` (nanoseconds). */
+export function parseCgroupV1CpuAcctUsageNs(text: string | null | undefined): number | null {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -589,6 +610,41 @@ async function sampleCpuQuota(options: HostResourcesServiceOptions, platform: st
   return { cores: roundTo(hostCores, 1), capped: false };
 }
 
+type CgroupCpuSource = "v2-cpu.stat" | "v1-cpuacct.usage";
+
+interface CgroupCpuCounters {
+  source: CgroupCpuSource;
+  usageUnits: number;
+  unitsPerSecond: number;
+}
+
+interface CgroupCpuSample extends CgroupCpuCounters {
+  sampledAt: number;
+}
+
+/**
+ * Read real container CPU accounting when available. cgroup v2 `cpu.stat` `usage_usec` is in
+ * microseconds; cgroup v1 `cpuacct.usage` is in nanoseconds (common cpuacct and cpu,cpuacct mounts).
+ * A missing/malformed file returns null so the caller can gracefully fall back to host scaling.
+ */
+async function sampleCgroupCpuCounters(options: HostResourcesServiceOptions): Promise<CgroupCpuCounters | null> {
+  const v2Text = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV2CpuStat);
+  const v2Usage = parseCgroupV2CpuStatUsageUsec(v2Text);
+  if (v2Usage !== null) {
+    return { source: "v2-cpu.stat", usageUnits: v2Usage, unitsPerSecond: 1_000_000 };
+  }
+  let v1Text = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV1CpuAcctUsage);
+  let v1Usage = parseCgroupV1CpuAcctUsageNs(v1Text);
+  if (v1Usage === null) {
+    v1Text = await readTextSafe(options, HOST_RESOURCES_LINUX_PATHS.cgroupV1CpuAcctUsageAlt);
+    v1Usage = parseCgroupV1CpuAcctUsageNs(v1Text);
+  }
+  if (v1Usage !== null) {
+    return { source: "v1-cpuacct.usage", usageUnits: v1Usage, unitsPerSecond: 1_000_000_000 };
+  }
+  return null;
+}
+
 /* --------------------------------------------------------------------------------------------- */
 /* Scheduling label                                                                              */
 /* --------------------------------------------------------------------------------------------- */
@@ -651,6 +707,9 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
   }
   let cachedRatio: number | null = null;
   let lastCpuComputedAt = Number.NEGATIVE_INFINITY;
+  let previousCgroupCpu: CgroupCpuSample | null = null;
+  let cachedCgroupRatio: number | null = null;
+  let lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
 
   const resolveServerId = async (paseo?: HostResourcesPaseoLike | null): Promise<string> => {
     if (cachedServerId) return cachedServerId;
@@ -697,27 +756,64 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
     return cachedRatio;
   };
 
+  /**
+   * Real container CPU accounting: Δusage / (quotaCores * Δt). The first readable sample is only a
+   * baseline (null -> cpuReady:false); a later sample with zero Δusage is a genuine ready 0% (idle
+   * container). The same min-sample debounce applies to avoid high-frequency jitter.
+   */
+  const nextCgroupCpuRatio = (current: CgroupCpuCounters, sampledAt: number, quotaCores: number): number | null => {
+    if (!previousCgroupCpu || previousCgroupCpu.source !== current.source) {
+      previousCgroupCpu = { ...current, sampledAt };
+      cachedCgroupRatio = null;
+      lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
+      return null;
+    }
+    const elapsedMs = sampledAt - previousCgroupCpu.sampledAt;
+    if (!(elapsedMs > 0)) return cachedCgroupRatio;
+    const withinDebounce = sampledAt - lastCgroupComputedAt < debounceMs;
+    if (withinDebounce && lastCgroupComputedAt !== Number.NEGATIVE_INFINITY) return cachedCgroupRatio;
+    const usageDelta = current.usageUnits - previousCgroupCpu.usageUnits;
+    if (!(usageDelta >= 0)) {
+      // Counter reset/wrap: re-baseline and wait for the next real delta.
+      previousCgroupCpu = { ...current, sampledAt };
+      cachedCgroupRatio = null;
+      lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
+      return null;
+    }
+    const capacityCoreSeconds = Math.max(0.1, quotaCores) * (elapsedMs / 1000);
+    const usedCoreSeconds = usageDelta / current.unitsPerSecond;
+    cachedCgroupRatio = clamp01(capacityCoreSeconds > 0 ? usedCoreSeconds / capacityCoreSeconds : 0);
+    previousCgroupCpu = { ...current, sampledAt };
+    lastCgroupComputedAt = sampledAt;
+    return cachedCgroupRatio;
+  };
+
   return {
     async getSnapshot(paseo?: HostResourcesPaseoLike | null): Promise<HostResourcesSnapshot> {
       const sampledAt = now();
-      const [memory, quota] = await Promise.all([
+      const [memory, quota, cgroupCpu] = await Promise.all([
         sampleMemory(options, platform),
         sampleCpuQuota(options, platform, hostCores),
+        platform === "linux" ? sampleCgroupCpuCounters(options) : Promise.resolve(null),
       ]);
       const effectiveCores = Math.max(0.1, Math.min(hostCores, quota.cores));
       const cpuCores = roundTo(effectiveCores, 1);
-      const ratio = nextCpuRatio(sampledAt, effectiveCores, quota.capped);
+      // Prefer real container CPU accounting on Linux when readable; only fall back to host-tick
+      // scaling (possibly quota-scaled) when cgroup CPU statistics are unavailable/malformed.
+      const ratio = cgroupCpu
+        ? nextCgroupCpuRatio(cgroupCpu, sampledAt, effectiveCores)
+        : nextCpuRatio(sampledAt, effectiveCores, quota.capped);
       const cpuReady = ratio !== null;
-      const cpuUsageRatio = cpuReady ? (ratio as number) : 0;
-      const cpuUsedCores = cpuReady ? Math.min(cpuCores, Math.max(0, roundTo(cpuCores * cpuUsageRatio, 1))) : 0;
-      const cpuPercent = Math.min(100, Math.max(0, Math.round(cpuUsageRatio * 100)));
+      const cpuUsageRatio = cpuReady ? clamp01(ratio as number) : null;
+      const cpuUsedCores = cpuUsageRatio !== null ? Math.min(cpuCores, Math.max(0, roundTo(cpuCores * cpuUsageRatio, 1))) : null;
+      const cpuPercent = cpuUsageRatio !== null ? Math.min(100, Math.max(0, Math.round(cpuUsageRatio * 100))) : null;
       const totalMemMB = Math.max(0, memory.totalMemMB);
       const usedMemMB = Math.min(totalMemMB, Math.max(0, memory.usedMemMB));
       const availMemMB = Math.min(totalMemMB, Math.max(0, totalMemMB - usedMemMB));
       const memUsageRatio = totalMemMB > 0 ? clamp01(usedMemMB / totalMemMB) : 0;
       const memPercent = Math.min(100, Math.max(0, Math.round(memUsageRatio * 100)));
       const scheduling = options.getScheduling ? options.getScheduling() : {};
-      const capacityState = deriveCapacityState({ scheduling, cpuReady, cpuUsageRatio, availMemMB });
+      const capacityState = deriveCapacityState({ scheduling, cpuReady, cpuUsageRatio: cpuUsageRatio ?? 0, availMemMB });
       const serverId = await resolveServerId(paseo);
       const snapshot: HostResourcesSnapshot = {
         serverId: serverId.slice(0, 200),
