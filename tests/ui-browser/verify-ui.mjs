@@ -241,6 +241,7 @@ test('add and remove target host rows with real clicks keeps layout intact', asy
   assert.deepEqual(consoleErrors, []);
 });
 
+
 test('save button disabled state is assertable via aria-disabled while saving', async () => {
   await resetAndMount();
   const button = saveButton();
@@ -522,7 +523,7 @@ const r148CollectTextGeometry = (selector, scope) => fx(({ selector, scope }) =>
   };
 }, { selector, scope });
 
-function r148TextViolations(geometry) {
+function r148TextViolations(geometry, allowHorizontalOverflow = null) {
   const violations = [];
   if (geometry.missing) return [`${geometry.scope}: missing container ${geometry.selector}`];
   if (!(geometry.container.scrollOverflow <= 0)) {
@@ -531,10 +532,14 @@ function r148TextViolations(geometry) {
   if (geometry.nodes.length === 0) violations.push(`${geometry.scope}: no visible text nodes collected`);
   for (const node of geometry.nodes) {
     if (node.scrollWidth > node.clientWidth) {
-      violations.push(`${geometry.scope}: text "${node.text}" clipped horizontally (scrollWidth ${node.scrollWidth} > clientWidth ${node.clientWidth})`);
+      if (!(allowHorizontalOverflow && allowHorizontalOverflow(node))) {
+        violations.push(`${geometry.scope}: text "${node.text}" clipped horizontally (scrollWidth ${node.scrollWidth} > clientWidth ${node.clientWidth})`);
+      }
     }
     if (node.scrollHeight > node.lineHeight * 1.4 + 0.5) {
-      violations.push(`${geometry.scope}: text "${node.text}" wrapped/clamped vertically (scrollHeight ${node.scrollHeight} > lineHeight*1.4 ${(node.lineHeight * 1.4).toFixed(1)}, lineHeight ${node.lineHeight.toFixed(1)}, clamp ${node.webkitLineClamp || 'none'})`);
+      if (!(allowHorizontalOverflow && allowHorizontalOverflow(node))) {
+        violations.push(`${geometry.scope}: text "${node.text}" wrapped/clamped vertically (scrollHeight ${node.scrollHeight} > lineHeight*1.4 ${(node.lineHeight * 1.4).toFixed(1)}, lineHeight ${node.lineHeight.toFixed(1)}, clamp ${node.webkitLineClamp || 'none'})`);
+      }
     }
     if (node.rect.left < geometry.container.left - 1 || node.rect.right > geometry.container.right + 1) {
       violations.push(`${geometry.scope}: text "${node.text}" escapes container horizontally (${node.rect.left.toFixed(1)}..${node.rect.right.toFixed(1)} outside ${geometry.container.left.toFixed(1)}..${geometry.container.right.toFixed(1)})`);
@@ -1167,6 +1172,466 @@ test('R148 continuous real Edge sweep 240..360px (every integer width, step 1px)
   assert.ok(metrics.every((entry) => entry.collapsedHeight > 0 && entry.collapsedHeight <= 36), 'every width keeps the collapsed bar <=36px');
   assert.ok(metrics.every((entry) => entry.maxRowHeight > 0 && entry.maxRowHeight <= 30), 'every width keeps expanded rows <=30px');
   assert.ok(metrics.some((entry) => entry.wide) && metrics.some((entry) => !entry.wide), 'sweep covers both narrow percentage-only widths and wide widths with exact used/total values');
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * R148 r2 independent-review closure (X-01 / X-02 / X-03 / W-01 / S-03):
+ * four real-Edge matrices at EVERY integer sidebar width 240..360px (121 widths each). The summary
+ * budget must keep four common hosts fully visible, truncate 5/6/10 hosts to prefix + compact +K
+ * without overflow, measure two-char CJK short names with their true visual width, and long host
+ * names in expanded rows must ellipsize inside the row (never widen it) while the full original name
+ * stays readable in accessibilityLabel. W-01: cpuReady:true + cpuUsedCores:null must never render a
+ * fabricated 0.0/16核 exact column.
+ * ---------------------------------------------------------------------------------------------- */
+const R2_SWEEP_WIDTHS = Array.from({ length: 121 }, (_, index) => 240 + index);
+
+function r2ExtremeSnapshot(serverId, overrides = {}) {
+  return r148Snapshot(serverId, {
+    cpuCores: 8,
+    cpuUsageRatio: 1,
+    cpuUsedCores: 8.0,
+    cpuPercent: 100,
+    cpuReady: true,
+    totalMemMB: 32768,
+    availMemMB: 0,
+    usedMemMB: 32768,
+    memUsageRatio: 1,
+    memPercent: 100,
+    capacityState: 'full',
+    ...overrides,
+  });
+}
+
+async function r2MountAndWait(sidebarWidth, hosts, snapshots, readyNeedle) {
+  await fx(async (options) => { await window.fixture.mountHostResources(options); }, {
+    mobile: false, compact: false, themeName: 'light', sidebarWidth, hosts, snapshots,
+  });
+  await page.getByTestId('host-resources-summary').waitFor({ state: 'visible' });
+  await page.waitForFunction((needle) => document.querySelector('[data-testid="host-resources-bar"]')?.textContent.includes(needle), readyNeedle);
+  await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+}
+
+const r2ReadCollapsed = () => fx(() => {
+  const q = (selector) => document.querySelector(selector);
+  const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+  const bar = q('[data-testid="host-resources-bar"]');
+  const summary = q('[data-testid="host-resources-summary"]');
+  const sidebar = q('[data-r144-sidebar]');
+  const chips = [...summary.querySelectorAll('[data-testid^="host-resources-summary-host-"]')].map((el) => ({
+    testid: el.getAttribute('data-testid'),
+    text: (el.textContent ?? '').replace(/\s+/g, ' ').trim(),
+    rect: rect(el),
+    overflow: el.scrollWidth - el.clientWidth,
+  }));
+  const more = summary.querySelector('[data-testid="host-resources-summary-overflow"]');
+  return {
+    sidebar: rect(sidebar), bar: rect(bar), summary: rect(summary),
+    barOverflow: bar.scrollWidth - bar.clientWidth,
+    summaryOverflow: summary.scrollWidth - summary.clientWidth,
+    docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+    aria: summary.getAttribute('aria-label'), expanded: summary.getAttribute('aria-expanded'),
+    text: (bar.textContent ?? '').replace(/\s+/g, ' ').trim(),
+    chips,
+    more: more ? { text: (more.textContent ?? '').trim(), rect: rect(more), overflow: more.scrollWidth - more.clientWidth } : null,
+  };
+});
+
+const r2ReadExpanded = (hostIds) => fx(({ hostIds: ids }) => {
+  const q = (selector) => document.querySelector(selector);
+  const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+  const bar = q('[data-testid="host-resources-bar"]');
+  const area = q('[data-testid="host-resources-detail-area"]');
+  const sidebar = q('[data-r144-sidebar]');
+  const summary = q('[data-testid="host-resources-summary"]');
+  const rows = ids.map((id) => {
+    const row = q(`[data-testid="host-resources-row-${id}"]`);
+    if (!row) return { id, missing: true };
+    const name = q(`[data-testid="host-resources-row-name-${id}"]`);
+    const cs = getComputedStyle(name);
+    const measure = document.createElement('canvas').getContext('2d');
+    measure.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    const cpu = q(`[data-testid="host-resources-row-cpu-${id}"]`);
+    const mem = q(`[data-testid="host-resources-row-mem-${id}"]`);
+    const cpuExact = q(`[data-testid="host-resources-row-cpu-exact-${id}"]`);
+    const memExact = q(`[data-testid="host-resources-row-mem-exact-${id}"]`);
+    return {
+      id, missing: false, rect: rect(row), overflow: row.scrollWidth - row.clientWidth,
+      text: (row.textContent ?? '').replace(/\s+/g, ' ').trim(), aria: row.getAttribute('aria-label'),
+      name: {
+        text: name.textContent ?? '', rect: rect(name),
+        scrollWidth: name.scrollWidth, clientWidth: name.clientWidth,
+        scrollHeight: name.scrollHeight, clientHeight: name.clientHeight,
+        lineHeight: Number.parseFloat(cs.lineHeight) || Number.parseFloat(cs.fontSize) * 1.3,
+        clamp: cs.webkitLineClamp, overflow: cs.overflow, display: cs.display,
+        naturalWidth: measure.measureText(name.textContent ?? '').width,
+      },
+      cpuText: cpu ? (cpu.textContent ?? '').trim() : null,
+      memText: mem ? (mem.textContent ?? '').trim() : null,
+      cpuExact: cpuExact ? (cpuExact.textContent ?? '').trim() : null,
+      memExact: memExact ? (memExact.textContent ?? '').trim() : null,
+    };
+  });
+  return {
+    sidebar: rect(sidebar), bar: rect(bar), area: area ? rect(area) : null,
+    barOverflow: bar.scrollWidth - bar.clientWidth,
+    areaOverflow: area ? area.scrollWidth - area.clientWidth : null,
+    docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+    summaryExpanded: summary.getAttribute('aria-expanded'), rows,
+  };
+}, { hostIds });
+
+const R2_X01_FIVE_HOSTS = [
+  { serverId: 'srv-a', label: '公司-笔记本', status: 'online' },
+  { serverId: 'srv-b', label: '公司-pc', status: 'online' },
+  { serverId: 'srv-c', label: '家里-pc', status: 'online' },
+  { serverId: 'srv-d', label: '公司-pc-cage', status: 'online' },
+  { serverId: 'srv-e', label: '备用机', status: 'online' },
+];
+const R2_X01_FIVE_SNAPSHOTS = Object.fromEntries(R2_X01_FIVE_HOSTS.map((host) => [
+  host.serverId,
+  host.serverId === 'srv-b' || host.serverId === 'srv-d'
+    ? r2ExtremeSnapshot(host.serverId, { cpuCores: 16, cpuUsedCores: 16.0, totalMemMB: 65536, usedMemMB: 65536 })
+    : r2ExtremeSnapshot(host.serverId),
+]));
+
+const R2_X01_SIX_HOSTS = [
+  ...R2_X01_FIVE_HOSTS,
+  { serverId: 'srv-f', label: '测试机', status: 'online' },
+];
+const r2NormalSnapshot = (serverId) => r148Snapshot(serverId, {
+  cpuCores: 8,
+  cpuUsageRatio: 0.44,
+  cpuUsedCores: 3.5,
+  cpuPercent: 44,
+  cpuReady: true,
+  totalMemMB: 32768,
+  availMemMB: 10486,
+  usedMemMB: 22282,
+  memUsageRatio: 22282 / 32768,
+  memPercent: 68,
+  capacityState: 'open',
+});
+const R2_X01_SIX_SNAPSHOTS = Object.fromEntries(R2_X01_SIX_HOSTS.map((host) => [host.serverId, r2NormalSnapshot(host.serverId)]));
+
+const R2_X01_TEN_HOSTS = [
+  ...R2_X01_SIX_HOSTS,
+  { serverId: 'srv-g', label: '研发机', status: 'online' },
+  { serverId: 'srv-h', label: '运维机', status: 'online' },
+  { serverId: 'srv-i', label: '预发机', status: 'online' },
+  { serverId: 'srv-j', label: '构建机', status: 'online' },
+];
+const R2_X01_TEN_SNAPSHOTS = Object.fromEntries(R2_X01_TEN_HOSTS.map((host) => [host.serverId, r2ExtremeSnapshot(host.serverId)]));
+
+test('R148-r2 X-01: real Edge 240..360px every-width sweep for 5 extreme / 6 normal / 10 hosts — summary deterministically truncates to prefix + compact +K within <=36px, while expanded rows still show every host', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const violations = [];
+  const metrics = [];
+  const scenarios = [
+    {
+      name: 'X-01 5 hosts 100%/100%', hosts: R2_X01_FIVE_HOSTS, snapshots: R2_X01_FIVE_SNAPSHOTS,
+      shorts: ['本', '公', '家', '笼', '备'], ratio: '100/100', cpuPercent: 100, memPercent: 100, readyNeedle: '100/100',
+    },
+    {
+      name: 'X-01 6 hosts 44%/68%', hosts: R2_X01_SIX_HOSTS, snapshots: R2_X01_SIX_SNAPSHOTS,
+      shorts: ['本', '公', '家', '笼', '备', '测'], ratio: '44/68', cpuPercent: 44, memPercent: 68, readyNeedle: '44/68',
+    },
+    {
+      name: 'X-01 10 hosts 100%/100%', hosts: R2_X01_TEN_HOSTS, snapshots: R2_X01_TEN_SNAPSHOTS,
+      shorts: ['本', '公', '家', '笼', '备', '测', '研', '运', '预', '构'], ratio: '100/100', cpuPercent: 100, memPercent: 100, readyNeedle: '100/100',
+    },
+  ];
+  for (const scenario of scenarios) {
+    const hostIds = scenario.hosts.map((host) => host.serverId);
+    const total = scenario.hosts.length;
+    let minShown = total;
+    let maxShown = 0;
+    let overflowWidths = 0;
+    for (const sidebarWidth of R2_SWEEP_WIDTHS) {
+      await r2MountAndWait(sidebarWidth, scenario.hosts, scenario.snapshots, scenario.readyNeedle);
+      const collapsedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `${scenario.name} PC ${sidebarWidth}px collapsed`);
+      violations.push(...r148TextViolations(collapsedGeometry));
+      const c = await r2ReadCollapsed();
+      const prefix = `${scenario.name} PC ${sidebarWidth}px`;
+      if (!(c.docOverflow <= 0)) violations.push(`${prefix}: document horizontal overflow ${c.docOverflow}px`);
+      if (!(c.barOverflow <= 0)) violations.push(`${prefix}: collapsed bar horizontal overflow ${c.barOverflow}px`);
+      if (!(c.summaryOverflow <= 0)) violations.push(`${prefix}: collapsed summary horizontal overflow ${c.summaryOverflow}px`);
+      if (!(c.bar.height > 0 && c.bar.height <= 36)) violations.push(`${prefix}: collapsed bar height ${c.bar.height}px violates <=36px strict single line`);
+      if (!(c.summary.height > 0 && c.summary.height <= 36)) violations.push(`${prefix}: summary height ${c.summary.height}px violates <=36px strict single line`);
+      if (!(c.bar.width > 0 && c.bar.width <= c.sidebar.width + 1)) violations.push(`${prefix}: bar width ${c.bar.width}px exceeds sidebar ${c.sidebar.width}px`);
+      if (c.expanded !== 'false') violations.push(`${prefix}: aria-expanded "${c.expanded}" !== "false"`);
+      const shown = c.chips.length;
+      minShown = Math.min(minShown, shown);
+      maxShown = Math.max(maxShown, shown);
+      if (shown < 1 || shown > total) violations.push(`${prefix}: shown chip count ${shown} outside 1..${total}`);
+      if (shown < total) {
+        overflowWidths += 1;
+        if (!c.more) {
+          violations.push(`${prefix}: ${total - shown} hidden hosts require a compact +${total - shown} badge, but none rendered`);
+        } else {
+          const expectedMore = `+${total - shown}`;
+          if (c.more.text !== expectedMore) violations.push(`${prefix}: overflow badge text "${c.more.text}" !== "${expectedMore}"`);
+          if (c.more.overflow > 0) violations.push(`${prefix}: overflow badge horizontally clipped by ${c.more.overflow}px`);
+          if (c.more.rect.left < c.bar.left - 1 || c.more.rect.right > c.bar.right + 1) violations.push(`${prefix}: overflow badge escapes the bar`);
+          if (c.more.rect.top < c.bar.top - 1 || c.more.rect.bottom > c.bar.bottom + 1) violations.push(`${prefix}: overflow badge escapes vertically`);
+        }
+      } else if (c.more) {
+        violations.push(`${prefix}: all ${total} hosts fit, but an unexpected overflow badge "${c.more.text}" rendered`);
+      }
+      for (let index = 0; index < c.chips.length; index += 1) {
+        const chip = c.chips[index];
+        const expectedText = `${scenario.shorts[index]} ${scenario.ratio}`;
+        if (chip.text !== expectedText) violations.push(`${prefix}: chip ${index + 1} text "${chip.text}" !== "${expectedText}" (expect first N hosts in original order)`);
+        if (chip.overflow > 0) violations.push(`${prefix}: chip ${index + 1} "${chip.text}" horizontally clipped by ${chip.overflow}px`);
+        if (chip.rect.left < c.bar.left - 1 || chip.rect.right > c.bar.right + 1) violations.push(`${prefix}: chip ${index + 1} "${chip.text}" escapes the bar horizontally`);
+        if (chip.rect.top < c.bar.top - 1 || chip.rect.bottom > c.bar.bottom + 1) violations.push(`${prefix}: chip ${index + 1} "${chip.text}" escapes the bar vertically`);
+      }
+      for (const host of scenario.hosts) {
+        if (!String(c.aria || '').includes(host.label)) violations.push(`${prefix}: summary aria-label lost hidden/visible host semantics "${host.label}" (${c.aria})`);
+      }
+      if (!String(c.aria || '').includes('已收起')) violations.push(`${prefix}: summary aria-label missing collapsed state`);
+      // Expanded area must still list and render every host, including hidden summary hosts.
+      await page.getByTestId('host-resources-summary').click();
+      await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+      await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const expandedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `${scenario.name} PC ${sidebarWidth}px expanded`);
+      violations.push(...r148TextViolations(expandedGeometry));
+      const e = await r2ReadExpanded(hostIds);
+      if (e.summaryExpanded !== 'true') violations.push(`${prefix}: expanded aria-expanded "${e.summaryExpanded}" !== "true"`);
+      if (!(e.docOverflow <= 0)) violations.push(`${prefix}: expanded document horizontal overflow ${e.docOverflow}px`);
+      if (!(e.barOverflow <= 0)) violations.push(`${prefix}: expanded bar horizontal overflow ${e.barOverflow}px`);
+      if (!(e.areaOverflow <= 0)) violations.push(`${prefix}: expanded detail area horizontal overflow ${e.areaOverflow}px`);
+      for (const row of e.rows) {
+        const host = scenario.hosts.find((candidate) => candidate.serverId === row.id);
+        if (row.missing) { violations.push(`${prefix}: expanded row ${row.id} missing`); continue; }
+        if (row.name.text !== host.label) violations.push(`${prefix}: row ${row.id} name "${row.name.text}" !== "${host.label}"`);
+        if (row.name.scrollWidth > row.name.clientWidth) violations.push(`${prefix}: expanded standard host name ${row.id} unexpectedly truncated by ${row.name.scrollWidth - row.name.clientWidth}px`);
+        if (!(row.rect.height > 0 && row.rect.height <= 30)) violations.push(`${prefix}: expanded row ${row.id} height ${row.rect.height}px violates <=30px strict single line`);
+        if (!(row.overflow <= 0)) violations.push(`${prefix}: expanded row ${row.id} horizontal overflow ${row.overflow}px`);
+        if (row.rect.left < e.bar.left - 1 || row.rect.right > e.bar.right + 1) violations.push(`${prefix}: expanded row ${row.id} escapes bar`);
+        if (!row.text.includes(host.label)) violations.push(`${prefix}: expanded row ${row.id} text lost full host name (${row.text})`);
+        if (!row.text.includes(`CPU ${scenario.cpuPercent}%`) || !row.text.includes(`内存 ${scenario.memPercent}%`)) violations.push(`${prefix}: expanded row ${row.id} missing CPU/memory percentages (${row.text})`);
+        if (!String(row.aria || '').includes(host.label)) violations.push(`${prefix}: expanded row ${row.id} aria-label missing full host name "${host.label}"`);
+      }
+      if (e.rows.filter((row) => !row.missing).length !== total) violations.push(`${prefix}: expanded area rendered ${e.rows.filter((row) => !row.missing).length}/${total} hosts`);
+      await fx(() => window.fixture.r144Unmount());
+    }
+    metrics.push({ name: scenario.name, minShown, maxShown, overflowWidths, widths: R2_SWEEP_WIDTHS.length });
+    if (!(minShown >= 1)) violations.push(`${scenario.name}: summary never showed a chip`);
+    if (!(overflowWidths > 0)) violations.push(`${scenario.name}: expected narrow widths to exercise the +K overflow badge (overflow widths ${overflowWidths})`);
+  }
+  assert.deepEqual(violations, [], `R148-r2 X-01 violations (${violations.length}) across 3 scenarios × 121 widths:\n${violations.slice(0, 100).join('\n')}${violations.length > 100 ? `\n... and ${violations.length - 100} more` : ''}`);
+  assert.equal(metrics.length, 3);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+const R2_X02_LONG_HOSTS = [
+  { serverId: 'srv-long-cn1', label: '北京研发测试集群训练节点一号机', status: 'online' },
+  { serverId: 'srv-long-cn2', label: '上海的超级无敌长名称台式机电脑主机', status: 'online' },
+  { serverId: 'srv-long-en1', label: 'research-workstation-alpha-lab-001', status: 'online' },
+  { serverId: 'srv-long-en2', label: 'simulation-cluster-beta-node-002', status: 'online' },
+];
+const R2_X02_LONG_SNAPSHOTS = Object.fromEntries(R2_X02_LONG_HOSTS.map((host) => [
+  host.serverId,
+  r2ExtremeSnapshot(host.serverId, { cpuCores: 16, cpuUsedCores: 16.0, totalMemMB: 65536, usedMemMB: 65536 }),
+]));
+
+test('R148-r2 X-02: real Edge 240..360px every-width sweep for 4 unknown long Chinese/English host names — expanded rows ellipsize the name inside <=30px strict single line with zero overflow and full name in aria-label', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const violations = [];
+  const hostIds = R2_X02_LONG_HOSTS.map((host) => host.serverId);
+  const shorts = ['北', '上', 'R', 'S'];
+  let truncatedNameSamples = 0;
+  for (const sidebarWidth of R2_SWEEP_WIDTHS) {
+    await r2MountAndWait(sidebarWidth, R2_X02_LONG_HOSTS, R2_X02_LONG_SNAPSHOTS, '100/100');
+    const prefix = `X-02 long names PC ${sidebarWidth}px`;
+    const collapsedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `${prefix} collapsed`);
+    violations.push(...r148TextViolations(collapsedGeometry));
+    const c = await r2ReadCollapsed();
+    if (!(c.docOverflow <= 0)) violations.push(`${prefix}: document horizontal overflow ${c.docOverflow}px`);
+    if (!(c.barOverflow <= 0)) violations.push(`${prefix}: collapsed bar horizontal overflow ${c.barOverflow}px`);
+    if (!(c.bar.height > 0 && c.bar.height <= 36)) violations.push(`${prefix}: collapsed height ${c.bar.height}px violates <=36px`);
+    if (c.chips.length !== 4 || c.more) violations.push(`${prefix}: expected all 4 single-char chips and no overflow badge, got ${c.chips.length} chips / ${c.more?.text ?? 'no badge'}`);
+    for (let index = 0; index < c.chips.length; index += 1) {
+      if (c.chips[index].text !== `${shorts[index]} 100/100`) violations.push(`${prefix}: chip ${index + 1} text "${c.chips[index].text}" !== "${shorts[index]} 100/100"`);
+      if (c.chips[index].overflow > 0) violations.push(`${prefix}: chip ${index + 1} clipped by ${c.chips[index].overflow}px`);
+    }
+    await page.getByTestId('host-resources-summary').click();
+    await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+    await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const allowNameEllipsis = (node) => String(node.testid || '').startsWith('host-resources-row-name-');
+    const expandedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `${prefix} expanded`);
+    violations.push(...r148TextViolations(expandedGeometry, allowNameEllipsis));
+    const e = await r2ReadExpanded(hostIds);
+    if (!(e.docOverflow <= 0)) violations.push(`${prefix}: expanded document horizontal overflow ${e.docOverflow}px`);
+    if (!(e.barOverflow <= 0)) violations.push(`${prefix}: expanded bar horizontal overflow ${e.barOverflow}px`);
+    if (!(e.areaOverflow <= 0)) violations.push(`${prefix}: expanded area horizontal overflow ${e.areaOverflow}px`);
+    for (const row of e.rows) {
+      const host = R2_X02_LONG_HOSTS.find((candidate) => candidate.serverId === row.id);
+      if (row.missing) { violations.push(`${prefix}: row ${row.id} missing`); continue; }
+      if (row.name.text !== host.label) violations.push(`${prefix}: row ${row.id} name text "${row.name.text}" !== "${host.label}"`);
+      if (row.name.clamp !== '1') violations.push(`${prefix}: row ${row.id} name must be numberOfLines=1 / ellipsize tail (webkit-line-clamp="${row.name.clamp}")`);
+      if (row.name.overflow !== 'hidden') violations.push(`${prefix}: row ${row.id} name computed overflow "${row.name.overflow}" !== "hidden"`);
+      if (row.name.naturalWidth > row.name.clientWidth + 1) {
+        truncatedNameSamples += 1;
+      }
+      if (row.name.rect.left < row.rect.left - 1 || row.name.rect.right > row.rect.right + 1) violations.push(`${prefix}: row ${row.id} name rect escapes row bounds`);
+      if (!(row.rect.height > 0 && row.rect.height <= 30)) violations.push(`${prefix}: row ${row.id} height ${row.rect.height}px violates <=30px strict single line`);
+      if (!(row.overflow <= 0)) violations.push(`${prefix}: row ${row.id} horizontal overflow ${row.overflow}px`);
+      if (row.rect.left < e.bar.left - 1 || row.rect.right > e.bar.right + 1) violations.push(`${prefix}: row ${row.id} escapes bar horizontally`);
+      if (!row.text.includes(host.label)) violations.push(`${prefix}: row ${row.id} text lost full host name`);
+      if (!row.text.includes('CPU 100%') || !row.text.includes('内存 100%')) violations.push(`${prefix}: row ${row.id} missing percentages (${row.text})`);
+      for (const needle of [host.label, 'CPU 100%', '16.0/16核', '内存 100%', '64.0/64G']) {
+        if (!String(row.aria || '').includes(needle)) violations.push(`${prefix}: row ${row.id} aria-label missing "${needle}" (${row.aria})`);
+      }
+    }
+    if (e.rows.filter((row) => !row.missing).length !== 4) violations.push(`${prefix}: expected all 4 long-name rows`);
+    await fx(() => window.fixture.r144Unmount());
+  }
+  assert.ok(truncatedNameSamples > 0, 'at least some long-name rows must actively ellipsize instead of silently fitting');
+  assert.deepEqual(violations, [], `R148-r2 X-02 violations (${violations.length}) across 121 widths:\n${violations.slice(0, 100).join('\n')}${violations.length > 100 ? `\n... and ${violations.length - 100} more` : ''}`);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+const R2_X03_LABELS = [
+  '研发-测试集群-训练节点-零〔一〕号',
+  '研发-测试集群-训练节点-零〔二〕号',
+  '研发-测试集群-训练节点-零〔三〕号',
+  '研发-测试集群-训练节点-零〔四〕号',
+];
+const R2_X03_HOSTS = R2_X03_LABELS.map((label, index) => ({ serverId: `srv-x03-${index + 1}`, label, status: 'online' }));
+const R2_X03_SNAPSHOTS = Object.fromEntries(R2_X03_HOSTS.map((host) => [host.serverId, r2ExtremeSnapshot(host.serverId)]));
+
+test('R148-r2 X-03: real Edge 240..360px every-width sweep for alias-collision two-char short names 研/零/零三/零四 — budget measures true CJK widths, collapsed shows all four <=36px and expanded rows never overflow', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const violations = [];
+  const hostIds = R2_X03_HOSTS.map((host) => host.serverId);
+  const shorts = ['研', '零', '零三', '零四'];
+  for (const sidebarWidth of R2_SWEEP_WIDTHS) {
+    await r2MountAndWait(sidebarWidth, R2_X03_HOSTS, R2_X03_SNAPSHOTS, '100/100');
+    const prefix = `X-03 two-char short names PC ${sidebarWidth}px`;
+    const collapsedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `${prefix} collapsed`);
+    violations.push(...r148TextViolations(collapsedGeometry));
+    const c = await r2ReadCollapsed();
+    if (!(c.docOverflow <= 0)) violations.push(`${prefix}: document horizontal overflow ${c.docOverflow}px`);
+    if (!(c.barOverflow <= 0)) violations.push(`${prefix}: collapsed bar horizontal overflow ${c.barOverflow}px`);
+    if (!(c.summaryOverflow <= 0)) violations.push(`${prefix}: collapsed summary horizontal overflow ${c.summaryOverflow}px`);
+    if (!(c.bar.height > 0 && c.bar.height <= 36)) violations.push(`${prefix}: collapsed height ${c.bar.height}px violates <=36px`);
+    if (c.chips.length !== 4 || c.more) violations.push(`${prefix}: expected all four two-char chips fully shown (no +K fallback), got ${c.chips.length} chips / ${c.more?.text ?? 'no badge'} (${c.text})`);
+    for (let index = 0; index < c.chips.length; index += 1) {
+      const chip = c.chips[index];
+      if (chip.text !== `${shorts[index]} 100/100`) violations.push(`${prefix}: chip ${index + 1} text "${chip.text}" !== "${shorts[index]} 100/100"`);
+      if (chip.overflow > 0) violations.push(`${prefix}: chip ${index + 1} "${chip.text}" clipped by ${chip.overflow}px`);
+      if (chip.rect.left < c.bar.left - 1 || chip.rect.right > c.bar.right + 1) violations.push(`${prefix}: chip ${index + 1} "${chip.text}" escapes bar (${chip.rect.left.toFixed(1)}..${chip.rect.right.toFixed(1)} vs ${c.bar.left.toFixed(1)}..${c.bar.right.toFixed(1)})`);
+    }
+    await page.getByTestId('host-resources-summary').click();
+    await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+    await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const allowNameEllipsis = (node) => String(node.testid || '').startsWith('host-resources-row-name-');
+    const expandedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `${prefix} expanded`);
+    violations.push(...r148TextViolations(expandedGeometry, allowNameEllipsis));
+    const e = await r2ReadExpanded(hostIds);
+    if (!(e.docOverflow <= 0)) violations.push(`${prefix}: expanded document horizontal overflow ${e.docOverflow}px`);
+    if (!(e.barOverflow <= 0)) violations.push(`${prefix}: expanded bar horizontal overflow ${e.barOverflow}px`);
+    if (!(e.areaOverflow <= 0)) violations.push(`${prefix}: expanded area horizontal overflow ${e.areaOverflow}px`);
+    if (e.rows.filter((row) => !row.missing).length !== 4) violations.push(`${prefix}: expected all four expanded rows`);
+    for (const row of e.rows) {
+      const host = R2_X03_HOSTS.find((candidate) => candidate.serverId === row.id);
+      if (row.missing) { violations.push(`${prefix}: row ${row.id} missing`); continue; }
+      if (row.name.text !== host.label) violations.push(`${prefix}: row ${row.id} name text lost full label`);
+      if (row.name.clamp !== '1') violations.push(`${prefix}: row ${row.id} long label must clamp to one line with ellipsis (clamp="${row.name.clamp}")`);
+      if (row.name.rect.left < row.rect.left - 1 || row.name.rect.right > row.rect.right + 1) violations.push(`${prefix}: row ${row.id} name rect escapes row`);
+      if (!(row.rect.height > 0 && row.rect.height <= 30)) violations.push(`${prefix}: row ${row.id} height ${row.rect.height}px violates <=30px strict single line`);
+      if (!(row.overflow <= 0)) violations.push(`${prefix}: row ${row.id} horizontal overflow ${row.overflow}px`);
+      if (!row.text.includes(host.label)) violations.push(`${prefix}: row ${row.id} text lost full host label`);
+      if (!row.text.includes('CPU 100%') || !row.text.includes('内存 100%')) violations.push(`${prefix}: row ${row.id} missing percentages (${row.text})`);
+      for (const needle of [host.label, 'CPU 100%', '8.0/8核', '内存 100%', '32.0/32G']) {
+        if (!String(row.aria || '').includes(needle)) violations.push(`${prefix}: row ${row.id} aria-label missing "${needle}" (${row.aria})`);
+      }
+    }
+    await fx(() => window.fixture.r144Unmount());
+  }
+  assert.deepEqual(violations, [], `R148-r2 X-03 violations (${violations.length}) across 121 widths:\n${violations.slice(0, 100).join('\n')}${violations.length > 100 ? `\n... and ${violations.length - 100} more` : ''}`);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+});
+
+const R2_W01_HOSTS = [{ serverId: 'srv-w01', label: '公司-pc', status: 'online' }];
+const R2_W01_SNAPSHOTS = {
+  'srv-w01': r148Snapshot('srv-w01', {
+    cpuCores: 16,
+    cpuUsageRatio: 0.72,
+    cpuUsedCores: null,
+    cpuPercent: 72,
+    cpuReady: true,
+    totalMemMB: 65536,
+    availMemMB: 23593,
+    usedMemMB: 41943,
+    memUsageRatio: 41943 / 65536,
+    memPercent: 64,
+    capacityState: 'cruise',
+  }),
+};
+
+test('R148-r2 W-01: real Edge 240..360px every-width sweep with cpuReady:true and cpuUsedCores:null — wide expanded rows never fabricate 0.0/16核, degrade to CPU percentage while memory exact/percent stays honest and the popover keeps 采样中…', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const violations = [];
+  for (const sidebarWidth of R2_SWEEP_WIDTHS) {
+    await r2MountAndWait(sidebarWidth, R2_W01_HOSTS, R2_W01_SNAPSHOTS, '72/64');
+    const prefix = `W-01 PC ${sidebarWidth}px`;
+    const collapsedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `${prefix} collapsed`);
+    violations.push(...r148TextViolations(collapsedGeometry));
+    const c = await r2ReadCollapsed();
+    if (!(c.docOverflow <= 0)) violations.push(`${prefix}: document horizontal overflow ${c.docOverflow}px`);
+    if (!(c.barOverflow <= 0)) violations.push(`${prefix}: collapsed bar horizontal overflow ${c.barOverflow}px`);
+    if (!(c.bar.height > 0 && c.bar.height <= 36)) violations.push(`${prefix}: collapsed height ${c.bar.height}px violates <=36px`);
+    if (c.chips.length !== 1 || c.more) violations.push(`${prefix}: expected one chip and no badge, got ${c.chips.length}/${c.more?.text ?? 'none'}`);
+    if (c.chips[0]?.text !== '公 72/64') violations.push(`${prefix}: chip text "${c.chips[0]?.text}" !== "公 72/64"`);
+    if (!String(c.aria || '').includes('公司-pc CPU 72%，内存 64%，41.0/64G')) violations.push(`${prefix}: summary aria lost honest metrics (${c.aria})`);
+    if (String(c.aria || '').includes('0.0/')) violations.push(`${prefix}: summary aria contains fabricated 0.0/ (${c.aria})`);
+    await page.getByTestId('host-resources-summary').click();
+    await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+    await fx(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const expandedGeometry = await r148CollectTextGeometry('[data-testid="host-resources-bar"]', `${prefix} expanded`);
+    violations.push(...r148TextViolations(expandedGeometry));
+    const e = await r2ReadExpanded(['srv-w01']);
+    const row = e.rows[0];
+    if (!row || row.missing) { violations.push(`${prefix}: expanded row missing`); continue; }
+    if (!(e.docOverflow <= 0)) violations.push(`${prefix}: expanded document horizontal overflow ${e.docOverflow}px`);
+    if (!(e.barOverflow <= 0)) violations.push(`${prefix}: expanded bar horizontal overflow ${e.barOverflow}px`);
+    if (!(e.areaOverflow <= 0)) violations.push(`${prefix}: expanded area horizontal overflow ${e.areaOverflow}px`);
+    if (!(row.rect.height > 0 && row.rect.height <= 30)) violations.push(`${prefix}: row height ${row.rect.height}px violates <=30px`);
+    if (row.overflow > 0) violations.push(`${prefix}: row horizontal overflow ${row.overflow}px`);
+    if (row.cpuExact !== null) violations.push(`${prefix}: cpuUsedCores:null must not render a CPU exact column, got "${row.cpuExact}"`);
+    if (/0\.0\//.test(row.text)) violations.push(`${prefix}: row text fabricated 0.0/ exact value (${row.text})`);
+    if (/0\.0\//.test(String(row.aria || ''))) violations.push(`${prefix}: row aria fabricated 0.0/ exact value (${row.aria})`);
+    if (!row.text.includes('CPU 72%') || !row.text.includes('内存 64%')) violations.push(`${prefix}: row must keep honest percentages (${row.text})`);
+    if (!String(row.aria || '').includes('CPU 72%') || !String(row.aria || '').includes('内存 64%，41.0/64G')) violations.push(`${prefix}: row aria lost honest percentage/memory exact semantics (${row.aria})`);
+    const wide = e.bar.width >= 302;
+    if (wide) {
+      if (row.memExact !== '41.0/64G') violations.push(`${prefix}: wide row must still show valid memory exact 41.0/64G (got ${row.memExact})`);
+      if (row.text !== '公司-pc CPU 72% 内存 64% 41.0/64G') violations.push(`${prefix}: wide row text "${row.text}" !== "公司-pc CPU 72% 内存 64% 41.0/64G"`);
+    } else {
+      if (row.memExact !== null) violations.push(`${prefix}: narrow row should omit exact values, got ${row.memExact}`);
+      if (row.text !== '公司-pc CPU 72% 内存 64%') violations.push(`${prefix}: narrow row text "${row.text}" !== "公司-pc CPU 72% 内存 64%"`);
+    }
+    if (sidebarWidth === 320) {
+      await page.getByTestId('host-resources-row-srv-w01').click();
+      const popover = page.getByTestId('host-resources-popover');
+      await popover.waitFor({ state: 'visible' });
+      const detailCard = await page.getByTestId('host-resources-detail-host-srv-w01').textContent();
+      if (!detailCard.includes('采样中…')) violations.push(`${prefix}: popover must keep honest 采样中… for null cpuUsedCores (${detailCard})`);
+      if (!detailCard.includes('64% · 已用 41.0 GB / 共 64.0 GB')) violations.push(`${prefix}: popover lost valid memory exact value (${detailCard})`);
+      if (detailCard.includes('已用 0.0 核') || /0% ·/.test(detailCard)) violations.push(`${prefix}: popover fabricated 0% / 0.0核 (${detailCard})`);
+      await page.getByTestId('r144-popover-backdrop').click({ position: { x: 10, y: 10 } });
+      await popover.waitFor({ state: 'hidden' });
+    }
+    await fx(() => window.fixture.r144Unmount());
+  }
+  assert.deepEqual(violations, [], `R148-r2 W-01 violations (${violations.length}) across 121 widths:\n${violations.slice(0, 100).join('\n')}${violations.length > 100 ? `\n... and ${violations.length - 100} more` : ''}`);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
 });

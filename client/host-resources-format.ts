@@ -67,9 +67,10 @@ export function formatUsedG(usedMemMB: number): string {
 
 /** Exact wide-row CPU used/total, e.g. `2.6/8核` or `16.0/16核`. */
 export function formatCpuUsedTotal(snapshot: Pick<HostResourcesSnapshot, "cpuCores" | "cpuUsedCores">): string {
-  const used = typeof snapshot.cpuUsedCores === "number" && Number.isFinite(snapshot.cpuUsedCores)
-    ? Math.max(0, snapshot.cpuUsedCores)
-    : 0;
+  // R148-r2 W-01: cpuReady:true can still carry cpuUsedCores:null while the percentage is known.
+  // Never coerce that absence into a fabricated 0.0 exact value — degrade to an honest placeholder.
+  const used = snapshot.cpuUsedCores;
+  if (typeof used !== "number" || !Number.isFinite(used) || used < 0) return "—";
   return `${used.toFixed(1)}/${formatCoresTotal(snapshot.cpuCores)}核`;
 }
 
@@ -105,17 +106,18 @@ function shortNameCandidates(label: string): string[] {
     if (trimmedValue.length > 0 && !candidates.includes(trimmedValue)) candidates.push(trimmedValue);
   };
   const segments = trimmed.split(/[\s\-_./·|:：()（）\[\]{}]+/u).filter((segment) => segment.length > 0);
+  const meaningfulChars = (segment: string): string[] => [...segment].filter((ch) => /[\p{L}\p{N}]/u.test(ch));
   // Distinctive trailing tokens first: `公司-运维` -> 运, `host-32` -> 3/32.
   for (const segment of [...segments].reverse()) {
-    const chars = [...segment];
+    const chars = meaningfulChars(segment);
     push(chars[0] ?? "");
     if (chars.length > 1) push(chars.slice(0, 2).join(""));
   }
   for (const segment of segments) {
-    const chars = [...segment];
+    const chars = meaningfulChars(segment);
     if (chars.length > 1) push(chars.slice(0, 2).join(""));
   }
-  const compact = segments.join("");
+  const compact = segments.map((segment) => meaningfulChars(segment).join("")).join("");
   for (let length = 2; length <= Math.min(4, compact.length); length += 1) push([...compact].slice(0, length).join(""));
   push([...trimmed].slice(0, 6).join(""));
   return candidates;
@@ -166,4 +168,196 @@ export function shortHostNames(labels: readonly string[]): string[] {
     used.add(chosen);
   }
   return result;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* R148-r2 X-01/X-03: deterministic one-line summary capacity budget                            */
+/* --------------------------------------------------------------------------------------------- */
+
+export interface HostSummaryChipModel {
+  readonly shortName: string;
+  readonly cpuText: string;
+  readonly memText: string;
+}
+
+export interface HostSummaryLayout {
+  readonly fontSize: number;
+  readonly dotSize: number;
+  readonly shown: readonly HostSummaryChipModel[];
+  readonly shownCount: number;
+  readonly hiddenCount: number;
+  readonly overflowText: string | null;
+  readonly estimatedWidth: number;
+}
+
+/** Descending density steps; the planner picks the largest step that fits all hosts, or falls back to +K at the preferred step. */
+export const HOST_SUMMARY_FONT_STEPS: readonly number[] = Object.freeze([12, 11, 10.5, 10, 9.5, 9, 8.5]);
+export const HOST_SUMMARY_MIN_FONT_SIZE = 8.5;
+const HOST_SUMMARY_DEFAULT_WIDTH = 304;
+const WIDTH_EPSILON = 0.001;
+
+function summaryDotSizeForFont(fontSize: number): number {
+  return fontSize <= 9.5 ? 4 : 5;
+}
+
+function summaryDotMargin(dotSize: number): number {
+  return dotSize <= 4 ? 1.5 : 2;
+}
+
+function summaryMinGap(fontSize: number): number {
+  return fontSize >= 9.5 ? 2 : 1;
+}
+
+/**
+ * Conservative per-character width budget (measured against Edge system-ui at weight 500 with
+ * tabular numerals, plus headroom). CJK/fullwidth glyphs cost one full em; ASCII digits ~0.595em,
+ * Latin letters ~0.68em, slash ~0.44em, plus ~0.76em, space ~0.31em. A two-char CJK short name
+ * therefore costs a full extra em over a one-char alias (X-03).
+ */
+export function summaryCharWidthEm(ch: string): number {
+  if (ch === " ") return 0.31;
+  if (ch === "+") return 0.76;
+  if (ch === "/") return 0.44;
+  if (ch === "—" || ch === "…") return 1.0;
+  if (ch >= "0" && ch <= "9") return 0.595;
+  if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z")) return 0.68;
+  const codePoint = ch.codePointAt(0) ?? 0;
+  if (codePoint < 0x80) {
+    if (ch === "." || ch === "," || ch === ":" || ch === ";" || ch === "'" || ch === "`") return 0.35;
+    if (ch === "-" || ch === "_") return 0.45;
+    return 0.56;
+  }
+  return 1.0;
+}
+
+export function estimateSummaryTextWidth(text: string, fontSize: number): number {
+  let em = 0;
+  for (const ch of String(text ?? "")) em += summaryCharWidthEm(ch);
+  return em * fontSize;
+}
+
+export function estimateSummaryChipWidth(chip: HostSummaryChipModel, fontSize: number): number {
+  const dotSize = summaryDotSizeForFont(fontSize);
+  return dotSize + summaryDotMargin(dotSize)
+    + estimateSummaryTextWidth(`${chip.shortName} ${chip.cpuText}/${chip.memText}`, fontSize);
+}
+
+function estimateOverflowBadgeWidth(hiddenCount: number, fontSize: number): number {
+  // The compact `+K` badge is a single text span with marginLeft:1 in the component.
+  return estimateSummaryTextWidth(`+${hiddenCount}`, fontSize) + 1;
+}
+
+export function preferredSummaryFontSize(width: number): number {
+  if (!Number.isFinite(width) || width <= 0) return 11;
+  if (width < 260) return 9;
+  if (width < 300) return 10;
+  if (width < 332) return 11;
+  return 12;
+}
+
+interface LayoutChoice {
+  shownCount: number;
+  hiddenCount: number;
+  overflowText: string | null;
+  estimatedWidth: number;
+}
+
+function fitAllAtFont(
+  chips: readonly HostSummaryChipModel[],
+  width: number,
+  fontSize: number,
+): LayoutChoice | null {
+  const gap = summaryMinGap(fontSize);
+  let occupied = 0;
+  for (let index = 0; index < chips.length; index += 1) {
+    occupied += estimateSummaryChipWidth(chips[index], fontSize);
+    if (index > 0) occupied += gap;
+  }
+  if (occupied > width + WIDTH_EPSILON) return null;
+  return { shownCount: chips.length, hiddenCount: 0, overflowText: null, estimatedWidth: occupied };
+}
+
+function truncateAtFont(
+  chips: readonly HostSummaryChipModel[],
+  width: number,
+  fontSize: number,
+): LayoutChoice {
+  const gap = summaryMinGap(fontSize);
+  const total = chips.length;
+  if (total === 0) return { shownCount: 0, hiddenCount: 0, overflowText: null, estimatedWidth: 0 };
+  let prefixWidth = 0;
+  let best: LayoutChoice | null = null;
+  for (let count = 1; count <= total; count += 1) {
+    prefixWidth += estimateSummaryChipWidth(chips[count - 1], fontSize);
+    const hidden = total - count;
+    if (hidden === 0) {
+      const occupied = prefixWidth + gap * (count - 1);
+      if (occupied <= width + WIDTH_EPSILON) {
+        best = { shownCount: count, hiddenCount: 0, overflowText: null, estimatedWidth: occupied };
+      }
+      continue;
+    }
+    const badgeWidth = estimateOverflowBadgeWidth(hidden, fontSize);
+    const itemCount = count + 1;
+    const occupied = prefixWidth + badgeWidth + gap * (itemCount - 1);
+    if (occupied <= width + WIDTH_EPSILON) {
+      best = { shownCount: count, hiddenCount: hidden, overflowText: `+${hidden}`, estimatedWidth: occupied };
+    }
+  }
+  if (best) return best;
+  // Practically unreachable with compact short names, but guarantee at least the first host +K
+  // rather than an empty summary if an extreme font/width combination cannot fit anything.
+  const hidden = total - 1;
+  const occupied = estimateSummaryChipWidth(chips[0], fontSize) + estimateOverflowBadgeWidth(hidden, fontSize) + gap;
+  return { shownCount: 1, hiddenCount: hidden, overflowText: `+${hidden}`, estimatedWidth: occupied };
+}
+
+/**
+ * Deterministic summary layout planner (X-01/X-03).
+ *
+ * 1. Start from the preferred density for the measured bar width and try every compact font step
+ *    down to 8.5px: the first step where ALL chips fit shows every host (so four common hosts,
+ *    and even four two-char CJK aliases, stay fully visible at 240..360px).
+ * 2. If no step can fit all hosts (5/6/10 hosts), keep the preferred density for readability and
+ *    choose the largest original-order prefix N whose estimated chip widths plus a compact `+K`
+ *    badge, margin and minimum gaps fit the measured width. Hidden hosts remain fully rendered in
+ *    the expanded area and fully described in the summary accessibilityLabel.
+ */
+export function planHostSummaryLayout(
+  chips: readonly HostSummaryChipModel[],
+  measuredWidth: number,
+): HostSummaryLayout {
+  const safeWidth = typeof measuredWidth === "number" && Number.isFinite(measuredWidth) && measuredWidth > 0
+    ? measuredWidth
+    : HOST_SUMMARY_DEFAULT_WIDTH;
+  const preferred = preferredSummaryFontSize(safeWidth);
+  if (!Array.isArray(chips) || chips.length === 0) {
+    return { fontSize: preferred, dotSize: summaryDotSizeForFont(preferred), shown: [], shownCount: 0, hiddenCount: 0, overflowText: null, estimatedWidth: 0 };
+  }
+  for (const fontSize of HOST_SUMMARY_FONT_STEPS) {
+    if (fontSize > preferred + WIDTH_EPSILON) continue;
+    const all = fitAllAtFont(chips, safeWidth, fontSize);
+    if (all) {
+      return {
+        fontSize,
+        dotSize: summaryDotSizeForFont(fontSize),
+        shown: chips.slice(0, all.shownCount),
+        shownCount: all.shownCount,
+        hiddenCount: 0,
+        overflowText: null,
+        estimatedWidth: all.estimatedWidth,
+      };
+    }
+  }
+  const fontSize = Math.max(HOST_SUMMARY_MIN_FONT_SIZE, preferred);
+  const fallback = truncateAtFont(chips, safeWidth, fontSize);
+  return {
+    fontSize,
+    dotSize: summaryDotSizeForFont(fontSize),
+    shown: chips.slice(0, fallback.shownCount),
+    shownCount: fallback.shownCount,
+    hiddenCount: fallback.hiddenCount,
+    overflowText: fallback.overflowText,
+    estimatedWidth: fallback.estimatedWidth,
+  };
 }

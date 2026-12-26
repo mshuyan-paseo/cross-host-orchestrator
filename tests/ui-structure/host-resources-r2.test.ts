@@ -192,7 +192,10 @@ test("R148 M-03 UI: cpuReady:false shows — placeholders in summary and rows (n
 
 test("R148 M-04: CPU/memory percentages use theme foreground normally (<65%), warning amber (65–84%) and soft red (>=85%) from theme.colors", async () => {
   resetR144Globals();
-  const values = [0, 32, 64, 65, 72, 84, 85, 88, 100];
+  // R148-r2 X-01: nine hosts no longer all fit in the one-line summary at 304px, so put one
+  // representative per tier first (0 normal / 65 warning / 88 danger) and let the budget keep the
+  // original-order prefix + "+K"; expanded rows below still cover every single value.
+  const values = [0, 65, 88, 32, 72, 100, 64, 84, 85];
   harness.hosts = values.map((pct) => ({ serverId: `srv-${pct}`, label: `host-${pct}`, status: "online" }));
   for (const pct of values) {
     registerHostResourcesExecutor(async () => snapshot(`srv-${pct}`, {
@@ -209,14 +212,26 @@ test("R148 M-04: CPU/memory percentages use theme foreground normally (<65%), wa
   await settle();
   const expectedColor = (pct: number) => pct >= 85 ? theme.colors.statusDanger : pct >= 65 ? theme.colors.statusWarning : theme.colors.foreground;
   // Collapsed Style A summary: per-metric color tiers, normal follows foreground (never green).
+  const summaryTiers = new Set<string>();
+  let summaryChipCount = 0;
   for (const pct of values) {
+    const cpuNode = nodesByTestID(renderer, `host-resources-summary-cpu-srv-${pct}`)[0];
+    const memNode = nodesByTestID(renderer, `host-resources-summary-mem-srv-${pct}`)[0];
+    if (!cpuNode || !memNode) continue;
+    summaryChipCount += 1;
     for (const metric of ["cpu", "mem"]) {
       const node = nodesByTestID(renderer, `host-resources-summary-${metric}-srv-${pct}`)[0];
       assert.ok(node, `summary ${metric} span for ${pct}% exists`);
       assert.equal(textOf(node.children).trim(), String(pct), `${metric} ${pct}% keeps its real value (including genuine 0%)`);
       assert.equal(flattenStyle(node.props.style).color, expectedColor(pct), `summary ${metric} ${pct}% color must be ${expectedColor(pct)}`);
     }
+    summaryTiers.add(pct >= 85 ? "danger" : pct >= 65 ? "warning" : "normal");
   }
+  assert.ok(summaryChipCount >= 1 && summaryChipCount < values.length, `nine hosts at 304px must be truncated by the summary budget (shown ${summaryChipCount})`);
+  assert.deepEqual([...summaryTiers].sort(), ["danger", "normal", "warning"], "visible summary prefix still exercises all three color tiers");
+  const overflowBadge = nodesByTestID(renderer, "host-resources-summary-overflow")[0];
+  assert.ok(overflowBadge, "hidden hosts are represented by the compact +K badge");
+  assert.equal(textOf(overflowBadge.children).trim(), `+${values.length - summaryChipCount}`);
   // Whole summary row expands: inline rows use the same semantic tiers.
   await act(async () => { nodesByTestID(renderer, "host-resources-summary")[0].props.onPress(); });
   for (const pct of values) {

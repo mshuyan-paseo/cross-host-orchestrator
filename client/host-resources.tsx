@@ -14,9 +14,11 @@ import {
   formatMetricPercent,
   formatUsedG,
   metricSeverity,
+  planHostSummaryLayout,
   readyCpuPercent,
   readyMemPercent,
   shortHostNames,
+  type HostSummaryChipModel,
 } from "./host-resources-format.ts";
 
 /**
@@ -100,6 +102,12 @@ function isCpuAvailable(snapshot: HostResourcesSnapshot): boolean {
   return readyCpuPercent(snapshot) !== null && snapshot.cpuUsedCores !== null;
 }
 
+/** W-01: cpuReady:true may still carry cpuUsedCores:null — only a finite non-negative number is usable exact data. */
+function hasCpuUsedCores(snapshot: Pick<HostResourcesSnapshot, "cpuUsedCores"> | null | undefined): boolean {
+  const used = snapshot?.cpuUsedCores;
+  return typeof used === "number" && Number.isFinite(used) && used >= 0;
+}
+
 interface BadgeInfo {
   label: string;
   color: string;
@@ -159,7 +167,9 @@ function hostFullLabel(view: HostResourcesView): string {
   const memPercent = readyMemPercent(snapshot);
   const cpuPart = cpuPercent === null
     ? `CPU ${GPU_SAMPLING_TEXT}`
-    : `CPU ${cpuPercent}%，${formatCpuUsedTotal(snapshot)}`;
+    : hasCpuUsedCores(snapshot)
+      ? `CPU ${cpuPercent}%，${formatCpuUsedTotal(snapshot)}`
+      : `CPU ${cpuPercent}%`;
   const memPart = memPercent === null
     ? `内存 ${GPU_SAMPLING_TEXT}`
     : `内存 ${memPercent}%，${formatMemUsedTotal(snapshot)}`;
@@ -251,6 +261,7 @@ function ExpandedHostRow({
   const snapshot = ready ? (view.snapshot as HostResourcesSnapshot) : null;
   const cpuPercent = snapshot ? readyCpuPercent(snapshot) : null;
   const memPercent = snapshot ? readyMemPercent(snapshot) : null;
+  const showCpuExact = hasCpuUsedCores(snapshot);
   const muted = theme.colors.foregroundMuted;
   const gap = (
     <Text style={[{ flexShrink: 0, fontSize, color: muted }, NUMERIC]}>{" "}</Text>
@@ -267,6 +278,8 @@ function ExpandedHostRow({
         paddingVertical: 3,
         paddingHorizontal: 0,
         borderWidth: 0,
+        minWidth: 0,
+        overflow: "hidden",
         backgroundColor: "transparent",
       }}
     >
@@ -283,7 +296,9 @@ function ExpandedHostRow({
       />
       <Text
         testID={`host-resources-row-name-${view.serverId}`}
-        style={[{ flexShrink: 0, fontSize, fontWeight: "500", color: ready ? theme.colors.foreground : muted }, NUMERIC]}
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={[{ flexShrink: 1, minWidth: 0, fontSize, fontWeight: "500", color: ready ? theme.colors.foreground : muted }, NUMERIC]}
       >
         {view.label}
       </Text>
@@ -294,7 +309,7 @@ function ExpandedHostRow({
       >
         {`CPU ${cpuPercent === null ? "—" : `${cpuPercent}%`}`}
       </Text>
-      {showExactValues && snapshot && cpuPercent !== null ? (
+      {showExactValues && snapshot && cpuPercent !== null && showCpuExact ? (
         <>
           {gap}
           <Text
@@ -338,18 +353,32 @@ export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarIt
   }, []);
   const effectiveWidth = measuredWidth !== null ? measuredWidth : PC_DEFAULT_MEASURED_WIDTH;
   const showExactValues = effectiveWidth >= PC_WIDE_USED_VALUES_MIN_WIDTH;
-  // R148 Style A density: four chips (dot + 1-char alias + CPU/memory ratio) fit on one <=36px row
-  // at every real-Edge width 240..360px, including the 100/100 worst case at 240px.
-  const summaryFont = effectiveWidth < 249 ? 9.5 : effectiveWidth < 289 ? 10.5 : effectiveWidth < 331 ? 11 : 12;
-  const summaryDot = effectiveWidth < 249 ? 4 : 5;
   const rowFont = effectiveWidth < 260 ? 10.5 : 11;
   const shortNames = useMemo(() => shortHostNames(resources.hosts.map((host) => host.label)), [resources.hosts]);
   const hosts = resources.hosts;
+  // R148-r2 X-01/X-03: build deterministic chip models from each host's real CPU/memory text and
+  // let the pure budget planner choose density and, only when necessary, a prefix + compact +K
+  // badge. All hosts remain fully rendered in the expanded area regardless of summary truncation.
+  const summaryChips: HostSummaryChipModel[] = hosts.map((view, index) => {
+    const snapshot = view.status === "ready" && view.snapshot ? view.snapshot : null;
+    const cpuPercent = snapshot ? readyCpuPercent(snapshot) : null;
+    const memPercent = snapshot ? readyMemPercent(snapshot) : null;
+    return {
+      shortName: shortNames[index] ?? view.label.slice(0, 1),
+      cpuText: formatMetricPercent(cpuPercent),
+      memText: formatMetricPercent(memPercent),
+    };
+  });
+  const summaryLayout = planHostSummaryLayout(summaryChips, effectiveWidth);
+  const summaryFont = summaryLayout.fontSize;
+  const summaryDot = summaryLayout.dotSize;
+  const hiddenSummaryCount = summaryLayout.hiddenCount;
   const collapsed = resources.collapsed;
   const intervalSec = resources.intervalSec;
   const onlineCount = resources.onlineCount;
   const hostSummarySemantics = hosts.map((view) => hostFullLabel(view)).join("；");
-  const summaryLabel = `多机资源，${onlineCount} 台在线，共 ${hosts.length} 台主机，每${intervalSec}秒刷新，${collapsed ? "已收起，点击展开" : "已展开，点击收起"}${hostSummarySemantics ? `；${hostSummarySemantics}` : ""}`;
+  const hiddenSemantics = hiddenSummaryCount > 0 ? `，另有 ${hiddenSummaryCount} 台见展开明细` : "";
+  const summaryLabel = `多机资源，${onlineCount} 台在线，共 ${hosts.length} 台主机，每${intervalSec}秒刷新，${collapsed ? "已收起，点击展开" : "已展开，点击收起"}${hiddenSemantics}${hostSummarySemantics ? `；${hostSummarySemantics}` : ""}`;
   const openDetail = () => { openPopover(HostResourcesDetailPopover); };
   return (
     <View
@@ -368,7 +397,7 @@ export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarIt
         testID="host-resources-summary"
         accessibilityRole="button"
         accessibilityLabel={summaryLabel}
-        accessibilityState={{ expanded: !collapsed }}
+        accessibilityState={{ expanded: collapsed === false }}
         onPress={() => { resources.setCollapsed(!collapsed); }}
         style={{
           flexDirection: "row",
@@ -376,7 +405,7 @@ export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarIt
           justifyContent: "space-between",
           width: "100%",
           minHeight: 24,
-          paddingHorizontal: 1,
+          paddingHorizontal: 0,
           paddingVertical: 4,
           margin: 0,
           backgroundColor: "transparent",
@@ -384,16 +413,24 @@ export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarIt
       >
         {hosts.length === 0 ? (
           <Text style={{ fontSize: summaryFont, color: theme.colors.foregroundMuted }}>—</Text>
-        ) : hosts.map((view, index) => (
+        ) : hosts.slice(0, summaryLayout.shownCount).map((view, index) => (
           <SummaryHostChip
             key={view.serverId}
             view={view}
             theme={theme}
-            shortName={shortNames[index] ?? view.label.slice(0, 1)}
+            shortName={summaryLayout.shown[index]?.shortName ?? summaryChips[index]?.shortName ?? view.label.slice(0, 1)}
             fontSize={summaryFont}
             dotSize={summaryDot}
           />
         ))}
+        {summaryLayout.overflowText ? (
+          <Text
+            testID="host-resources-summary-overflow"
+            style={[{ flexShrink: 0, fontSize: summaryFont, fontWeight: "600", color: theme.colors.accent, marginLeft: 1 }, NUMERIC]}
+          >
+            {summaryLayout.overflowText}
+          </Text>
+        ) : null}
       </Pressable>
       {!collapsed ? (
         <Pressable
@@ -548,7 +585,7 @@ export function HostResourcesDetailPopover({ theme, layout }: PluginPopoverProps
                 testID={`host-resources-interval-${seconds}`}
                 accessibilityRole="button"
                 accessibilityLabel={`刷新间隔 ${seconds}s`}
-                accessibilityState={{ selected: active }}
+                accessibilityState={{ selected: active === true }}
                 onPress={() => { resources.setIntervalSec(seconds); }}
                 style={{
                   minHeight: 36,
