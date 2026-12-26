@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.10.0（2026-12-26）
 
 ### 派单 242-CHO-r144 r4 / R144 r4 极速封箱：修 PC 281–315px 连续带 `showUsed` 阈值回归（X-04）+ 补 240–360px 连续扫宽回归（基于 `ef57a82dd690aae6bfde12f43682e2e8b489f7f4` 严格追加单笔新提交，分支 `feat/r144-host-resource-monitor`，提交内版本保持 `0.9.1`）
 
