@@ -5,11 +5,19 @@ import { HostResourcesSidebarItem } from "./client/host-resources.tsx";
 import { registerHostResourcesExecutor } from "./client/host-resources-pool.ts";
 import { createServerIdResolver } from "./client/server-id-resolver.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
+import { getOrchestratorViewRpc, setSchedulerControlRpc } from "./shared/scheduler.ts";
 
 export default function contribute(client: PluginClientContext) {
   // R144: each connected host installation registers its own read-only getHostResources
   // executor in the shared pool, bound to its own daemon serverId (best-effort self lookup).
-  const resourcesRegistration = registerHostResourcesExecutor(async () => await client.rpc(getHostResourcesRpc, {}));
+  const resourcesRegistration = registerHostResourcesExecutor(
+    async () => await client.rpc(getHostResourcesRpc, {}),
+    undefined,
+    {
+      invokeView: async () => await client.rpc(getOrchestratorViewRpc, {}),
+      invokeControl: async (input) => await client.rpc(setSchedulerControlRpc, input),
+    },
+  );
   const serverIdResolver = createServerIdResolver({
     fetchSelfServerId: async () => {
       const directory = await client.paseo.hosts.list();

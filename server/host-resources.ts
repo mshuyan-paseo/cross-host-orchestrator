@@ -37,6 +37,10 @@ export const HOST_RESOURCES_LINUX_PATHS = Object.freeze({
 });
 
 export const DEFAULT_HOST_RESOURCES_CPU_DEBOUNCE_MS = 1_000;
+/** R151: one pure in-memory tick-window ring drives both cpuPercent and the 60s sliding mean. */
+export const DEFAULT_HOST_RESOURCES_CPU_WINDOW_MS = 60_000;
+export const HOST_RESOURCES_CPU_RING_CAPACITY = 256;
+export const DEFAULT_LOCAL_ACTIVITY_TIMEOUT_MS = 750;
 export const DEFAULT_WINDOWS_HOST_MEMORY_STARTUP_TIMEOUT_MS = 8_000;
 export const DEFAULT_WINDOWS_HOST_MEMORY_QUERY_TIMEOUT_MS = 1_000;
 
@@ -51,6 +55,12 @@ export interface HostResourceSchedulingHint {
 export interface HostResourcesPaseoLike {
   hosts?: {
     list?: () => Promise<{ self?: { serverId?: string } } | undefined | null>;
+  };
+  agents?: {
+    list?: (input: { includeBackground: boolean; page: { limit: number; cursor?: string } }) => Promise<{
+      entries?: Array<{ agent?: { status?: string; provider?: string } | null } | null>;
+      pageInfo?: { hasMore?: boolean; nextCursor?: string | null } | null;
+    } | null | undefined>;
   };
 }
 
@@ -69,11 +79,107 @@ export interface HostResourcesServiceOptions {
   freememBytes?: () => number;
   getScheduling?: () => HostResourceSchedulingHint | null | undefined;
   resolveServerId?: (paseo?: HostResourcesPaseoLike | null) => Promise<string | undefined> | string | undefined;
+  /** R151: bounded in-memory agents.list read used only to count local running sessions. */
+  localActivityTimeoutMs?: number;
 }
 
 export interface HostResourcesService {
   getSnapshot(paseo?: HostResourcesPaseoLike | null): Promise<HostResourcesSnapshot>;
   dispose(): void;
+}
+
+export interface HostCpuWindowSample {
+  readonly at: number;
+  readonly ratio: number;
+  readonly weight: number;
+}
+
+/**
+ * R151: pure sliding-window accumulator over the SINGLE tick sampler output. Both the short
+ * cpuPercent and cpuAvg60s come from the same sampled deltas; no second averager or timer exists.
+ * The ring is bounded, timestamps older than 60s are evicted, and only real measured windows enter.
+ */
+export function appendHostCpuWindowSample(
+  ring: HostCpuWindowSample[],
+  sample: HostCpuWindowSample,
+  options: { windowMs?: number; capacity?: number } = {},
+): { ring: HostCpuWindowSample[]; average: number } {
+  const windowMs = Math.max(1, options.windowMs ?? DEFAULT_HOST_RESOURCES_CPU_WINDOW_MS);
+  const capacity = Math.max(1, Math.floor(options.capacity ?? HOST_RESOURCES_CPU_RING_CAPACITY));
+  const at = Number.isFinite(sample.at) ? sample.at : 0;
+  const ratio = clamp01(sample.ratio);
+  const weight = Number.isFinite(sample.weight) && sample.weight > 0 ? sample.weight : 1;
+  const cutoff = at - windowMs;
+  const next: HostCpuWindowSample[] = ring.filter((entry) => entry.at > cutoff).map((entry) => ({ ...entry }));
+  next.push({ at, ratio, weight });
+  while (next.length > capacity) next.shift();
+  let weighted = 0;
+  let totalWeight = 0;
+  for (const entry of next) {
+    weighted += entry.ratio * entry.weight;
+    totalWeight += entry.weight;
+  }
+  return { ring: next, average: totalWeight > 0 ? clamp01(weighted / totalWeight) : ratio };
+}
+
+/**
+ * R151: count local running sessions purely from the public in-memory agents list.
+ * Never touches disk, workspace metadata, agent metadata or any write API. A bounded timeout or
+ * any listing failure returns null/null (honest unavailable), never a fabricated zero.
+ */
+export async function countLocalRunningSessions(
+  paseo: HostResourcesPaseoLike | null | undefined,
+  options: { timeoutMs?: number; pageLimit?: number; maxPages?: number } = {},
+): Promise<{ runningCount: number | null; dshRunningCount: number | null }> {
+  const list = paseo?.agents?.list;
+  if (typeof list !== "function") return { runningCount: null, dshRunningCount: null };
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_LOCAL_ACTIVITY_TIMEOUT_MS);
+  const pageLimit = Math.max(1, Math.floor(options.pageLimit ?? 200));
+  const maxPages = Math.max(1, Math.floor(options.maxPages ?? 10));
+  const consume = async (): Promise<{ runningCount: number; dshRunningCount: number }> => {
+    let runningCount = 0;
+    let dshRunningCount = 0;
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    for (let page = 0; page < maxPages; page += 1) {
+      const result = await list.call(paseo?.agents, {
+        includeBackground: true,
+        page: { limit: pageLimit, ...(cursor ? { cursor } : {}) },
+      });
+      for (const entry of Array.isArray(result?.entries) ? result.entries : []) {
+        const agent = entry?.agent;
+        if (!agent || typeof agent !== "object") continue;
+        const status = typeof agent.status === "string" ? agent.status : "";
+        if (status !== "running" && status !== "initializing") continue;
+        runningCount += 1;
+        const provider = typeof agent.provider === "string" ? agent.provider.trim().toLowerCase() : "";
+        if (provider === "dsh-managed" || provider.startsWith("dsh-managed/")) dshRunningCount += 1;
+      }
+      const pageInfo = result?.pageInfo;
+      if (pageInfo?.hasMore !== true) break;
+      const next = typeof pageInfo.nextCursor === "string" && pageInfo.nextCursor.length > 0 ? pageInfo.nextCursor : null;
+      if (!next || seen.has(next)) break;
+      seen.add(next);
+      cursor = next;
+    }
+    return { runningCount, dshRunningCount };
+  };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const counted = await Promise.race([
+      consume(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (!counted) return { runningCount: null, dshRunningCount: null };
+    return counted;
+  } catch {
+    return { runningCount: null, dshRunningCount: null };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -710,6 +816,19 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
   let previousCgroupCpu: CgroupCpuSample | null = null;
   let cachedCgroupRatio: number | null = null;
   let lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
+  // R151: the one bounded in-memory tick-window ring. Every real measured delta (host ticks or
+  // Linux cgroup accounting) is appended here exactly once; debounced calls never append.
+  let cpuWindowRing: HostCpuWindowSample[] = [];
+  let slidingCpuAverage: number | null = null;
+  const recordCpuWindow = (at: number, ratio: number, weight: number) => {
+    const next = appendHostCpuWindowSample(cpuWindowRing, { at, ratio, weight });
+    cpuWindowRing = next.ring;
+    slidingCpuAverage = next.average;
+  };
+  const localActivityTimeoutMs = Math.max(
+    1,
+    Number.isFinite(options.localActivityTimeoutMs) ? Number(options.localActivityTimeoutMs) : DEFAULT_LOCAL_ACTIVITY_TIMEOUT_MS,
+  );
 
   const resolveServerId = async (paseo?: HostResourcesPaseoLike | null): Promise<string> => {
     if (cachedServerId) return cachedServerId;
@@ -746,6 +865,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
           const hostBusyRatio = clamp01(1 - idleDelta / totalDelta);
           const scaled = cpuCapped ? (hostBusyRatio * hostCores) / Math.max(0.1, effectiveCores) : hostBusyRatio;
           cachedRatio = clamp01(scaled);
+          recordCpuWindow(sampledAt, cachedRatio, Math.max(1, totalDelta));
           previousCpu = counters;
           lastCpuComputedAt = sampledAt;
         }
@@ -783,6 +903,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
     const capacityCoreSeconds = Math.max(0.1, quotaCores) * (elapsedMs / 1000);
     const usedCoreSeconds = usageDelta / current.unitsPerSecond;
     cachedCgroupRatio = clamp01(capacityCoreSeconds > 0 ? usedCoreSeconds / capacityCoreSeconds : 0);
+    recordCpuWindow(sampledAt, cachedCgroupRatio, Math.max(1, elapsedMs));
     previousCgroupCpu = { ...current, sampledAt };
     lastCgroupComputedAt = sampledAt;
     return cachedCgroupRatio;
@@ -791,10 +912,11 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
   return {
     async getSnapshot(paseo?: HostResourcesPaseoLike | null): Promise<HostResourcesSnapshot> {
       const sampledAt = now();
-      const [memory, quota, cgroupCpu] = await Promise.all([
+      const [memory, quota, cgroupCpu, localRunning] = await Promise.all([
         sampleMemory(options, platform),
         sampleCpuQuota(options, platform, hostCores),
         platform === "linux" ? sampleCgroupCpuCounters(options) : Promise.resolve(null),
+        countLocalRunningSessions(paseo, { timeoutMs: localActivityTimeoutMs }),
       ]);
       const effectiveCores = Math.max(0.1, Math.min(hostCores, quota.cores));
       const cpuCores = roundTo(effectiveCores, 1);
@@ -807,6 +929,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       const cpuUsageRatio = cpuReady ? clamp01(ratio as number) : null;
       const cpuUsedCores = cpuUsageRatio !== null ? Math.min(cpuCores, Math.max(0, roundTo(cpuCores * cpuUsageRatio, 1))) : null;
       const cpuPercent = cpuUsageRatio !== null ? Math.min(100, Math.max(0, Math.round(cpuUsageRatio * 100))) : null;
+      const cpuAvg60s = cpuReady && slidingCpuAverage !== null ? roundTo(clamp01(slidingCpuAverage), 4) : null;
       const totalMemMB = Math.max(0, memory.totalMemMB);
       const usedMemMB = Math.min(totalMemMB, Math.max(0, memory.usedMemMB));
       const availMemMB = Math.min(totalMemMB, Math.max(0, totalMemMB - usedMemMB));
@@ -824,6 +947,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
         cpuUsedCores,
         cpuPercent,
         cpuReady,
+        cpuAvg60s,
         totalMemMB,
         availMemMB,
         usedMemMB,
@@ -831,6 +955,8 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
         memPercent,
         containerCapped: Boolean(memory.containerCapped || quota.capped),
         capacityState,
+        runningCount: localRunning.runningCount,
+        dshRunningCount: localRunning.dshRunningCount,
         sampledAt: Number.isFinite(sampledAt) && sampledAt >= 0 ? sampledAt : Date.now(),
       };
       return snapshot;

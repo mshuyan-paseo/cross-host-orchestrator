@@ -8,6 +8,7 @@ import {
   type HostResourcesView,
 } from "./host-resources-store.ts";
 import { hostResourcesWebStorage, isWebDocumentVisible, subscribeWebVisibility } from "./web.ts";
+import type { OrchestratorView, SetSchedulerControlInput } from "../shared/scheduler.ts";
 
 export interface UseHostResourcesResult {
   readonly collapsed: boolean;
@@ -20,9 +21,16 @@ export interface UseHostResourcesResult {
   readonly refreshing: boolean;
   readonly lastUpdatedAt: number | null;
   readonly foreground: boolean;
+  readonly orchestratorView: OrchestratorView | null;
+  readonly orchestratorLoading: boolean;
+  readonly orchestratorControlPending: boolean;
   readonly setCollapsed: (collapsed: boolean) => void;
   readonly setIntervalSec: (intervalSec: number) => void;
   readonly refreshNow: () => Promise<void>;
+  readonly refreshOrchestratorView: () => Promise<void>;
+  readonly controlScheduler: (input: SetSchedulerControlInput) => Promise<boolean>;
+  readonly setSchedulerPaused: (paused: boolean) => Promise<boolean>;
+  readonly cancelDoorbell: (controllerAgentId: string, waitKey: string) => Promise<boolean>;
 }
 
 /**
@@ -81,8 +89,15 @@ export function useHostResources(): UseHostResourcesResult {
     refreshing: state.refreshing,
     lastUpdatedAt: state.lastUpdatedAt,
     foreground: state.foreground,
+    orchestratorView: state.orchestratorView,
+    orchestratorLoading: state.orchestratorLoading,
+    orchestratorControlPending: state.orchestratorControlPending,
     setCollapsed: (value: boolean) => { runtime.setCollapsed(value); },
     setIntervalSec: (value: number) => { runtime.setIntervalSec(value); },
     refreshNow: () => runtime.refresh(),
+    refreshOrchestratorView: () => runtime.refreshOrchestratorView(),
+    controlScheduler: (input: SetSchedulerControlInput) => runtime.controlScheduler(input),
+    setSchedulerPaused: (paused: boolean) => runtime.controlScheduler({ action: "set_paused", paused }),
+    cancelDoorbell: (controllerAgentId: string, waitKey: string) => runtime.controlScheduler({ action: "cancel_doorbell", controllerAgentId, waitKey }),
   }), [runtime, state]);
 }

@@ -1,7 +1,6 @@
 import type { AgentToolContext, PluginLifecycleRegistration } from "@getpaseo/plugin/server";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
 import { describeError } from "./sanitize.ts";
-import type { HostLoadReminder } from "./host-load-reminder.ts";
 
 // 派单 134-D：原 relay-recovery 补发模块已退役（宿主 0.22.2 原生恢复补发），不再产生该前缀的新消息。
 // 此常量原从该模块导入，现内联同值保留，使升级窗口内已排队补发消息的候选过滤与全部既有测试零变化。
@@ -98,12 +97,6 @@ export interface NotificationDeliveryDeps {
   log?: (line: string) => void;
   /** Sanitized stderr line for attach/promote/subscription failures; throttled by failure streak. */
   logError?: (line: string) => void;
-  /**
-   * R115: optional idle-host load reminder driven by the lifecycle chain below.
-   * It is only told about turn starts/ends and root identity confirmation; it never alters the
-   * native completion notification format or the promote/target logic in this module.
-   */
-  loadReminder?: HostLoadReminder;
 }
 
 export interface NotificationDelivery {
@@ -573,10 +566,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
         // recompute immediately so a past-due candidate delivers right after confirmation instead
         // of waiting for the next queue/timeline event.
         state.verifiedRoot = true;
-        // R115: only a refresh-confirmed root controller may receive idle-host load reminders.
-        // refreshCheck runs from attach(), which turn.before starts after setting state.running.
-        deps.loadReminder?.onVerified(state.agentId, state.paseo);
-        if (state.running) deps.loadReminder?.onTurnStarted(state.agentId, state.paseo);
         evaluate(state);
         return true;
       }, (error) => {
@@ -614,8 +603,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     clearRetryTimer(state);
     clearAttachRetryTimer(state);
     teardownSubscriptions(state);
-    // R115: closed/archived/disposed or failed root verification -> forget reminder state/timers.
-    deps.loadReminder?.untrack(agentId);
   }
 
   function trackController(agentId: string, paseo: PaseoApi, options?: { immediateAttach?: boolean }): void {
@@ -664,7 +651,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
 
   function settingsChanged(): void {
     if (disposed) return;
-    deps.loadReminder?.settingsChanged();
     for (const state of controllers.values()) {
       if (state.disposed) continue;
       if (!enabled() || !state.running) {
@@ -702,8 +688,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       // attach (idempotent) and recompute deadlines immediately — regardless of whether this call just
       // attached, so gap/force delivery never stalls. evaluate() itself gates delivery on enabled().
       state.running = true;
-      // R115: an active turn cancels any pending idle reminder retry in the reminder state machine.
-      deps.loadReminder?.onTurnStarted(agent.id, context.paseo);
       attach(state);
       evaluate(state);
     }),
@@ -715,11 +699,6 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
       // Authoritative turn end: stop delivery and reset per-turn state (subscriptions stay attached).
       state.running = false;
       perTurnCleanup(state);
-      // R115: only a normally completed, non-held root turn can schedule an idle-host reminder.
-      deps.loadReminder?.onTurnEnded(agent.id, context.paseo, {
-        outcomeKind: outcome?.kind ?? "completed",
-        held: state.items.some((item) => item.held === true),
-      });
     }),
   );
   hookRemovers.push(

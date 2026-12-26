@@ -1,9 +1,10 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import type { PluginPopoverProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { HostResourceCapacityState, HostResourcesSnapshot } from "../shared/host-resources.ts";
+import type { HostStatusTone, OrchestratorDoorbellView, OrchestratorHostView } from "../shared/scheduler.ts";
 import type { HostResourcesHostStatus, HostResourcesView } from "./host-resources-store.ts";
 import { useHostResources } from "./use-host-resources.ts";
 import {
@@ -564,12 +565,214 @@ function DetailHostCard({ view, theme, fonts }: { view: HostResourcesView; theme
   );
 }
 
+/* ------------------------------------------------------------------------------------------- */
+/* R151 — thin rendering of the server's single-source orchestrator view + scheduler control.   */
+/* ------------------------------------------------------------------------------------------- */
+
+function statusToneColor(theme: PluginTheme, tone: HostStatusTone): string {
+  switch (tone) {
+    case "ok":
+      return theme.colors.statusSuccess;
+    case "cool":
+      return theme.colors.accent;
+    case "busy":
+      return theme.colors.statusWarning;
+    case "warn":
+      return theme.colors.statusDanger;
+    case "offline":
+      return theme.colors.foregroundMuted;
+    case "controller":
+      return theme.colors.accent;
+    default:
+      return theme.colors.foregroundMuted;
+  }
+}
+
+function OrchestratorStatusBar({ resources, theme, fonts }: { resources: ReturnType<typeof useHostResources>; theme: PluginTheme; fonts: FontScale }) {
+  const view = resources.orchestratorView;
+  if (!view) return null;
+  const paused = view.doorbellPaused;
+  const pending = resources.orchestratorControlPending;
+  const label = paused ? "恢复唤醒" : "暂停唤醒";
+  return (
+    <View
+      testID="host-resources-orchestrator-bar"
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        backgroundColor: theme.colors.surface1,
+        borderRadius: 8,
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+      }}
+    >
+      <Text
+        testID="host-resources-orchestrator-summary"
+        style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, marginRight: 8, fontSize: fonts.sm, fontWeight: "600", color: theme.colors.foreground }}
+      >
+        {view.summaryLine}
+      </Text>
+      <Pressable
+        testID="host-resources-pause-toggle"
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        disabled={pending}
+        onPress={() => { void resources.setSchedulerPaused(!paused); }}
+        style={{
+          flexShrink: 0,
+          minHeight: 32,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: paused ? theme.colors.accent : theme.colors.border,
+          backgroundColor: "transparent",
+          alignItems: "center",
+          justifyContent: "center",
+          opacity: pending ? 0.6 : 1,
+        }}
+      >
+        <Text style={{ fontSize: fonts.sm, fontWeight: "600", color: paused ? theme.colors.accent : theme.colors.foreground }}>{label}</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+function OrchestratorWaitingBlock({ resources, doorbells, theme, fonts }: { resources: ReturnType<typeof useHostResources>; doorbells: readonly OrchestratorDoorbellView[]; theme: PluginTheme; fonts: FontScale }) {
+  if (doorbells.length === 0) return null;
+  const pending = resources.orchestratorControlPending;
+  return (
+    <View
+      testID="host-resources-waiting"
+      style={{
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        marginBottom: 10,
+      }}
+    >
+      <Text style={{ fontSize: fonts.sm, fontWeight: "700", color: theme.colors.foregroundMuted, marginBottom: 4 }}>等待空位</Text>
+      {doorbells.map((bell) => (
+        <View
+          key={`${bell.controllerAgentId}:${bell.waitKey}`}
+          testID={`host-resources-doorbell-${bell.waitKey}`}
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 3 }}
+        >
+          <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, marginRight: 8 }}>
+            <Text numberOfLines={1} style={{ fontSize: fonts.sm, fontWeight: "600", color: theme.colors.foreground }}>{bell.label || bell.waitKey}</Text>
+            <Text numberOfLines={1} style={{ fontSize: fonts.sm, color: theme.colors.foregroundMuted }}>{bell.filterSummary}{bell.controllerTitle ? ` · ${bell.controllerTitle}` : ""}</Text>
+          </View>
+          <Pressable
+            testID={`host-resources-doorbell-cancel-${bell.waitKey}`}
+            accessibilityRole="button"
+            accessibilityLabel={`取消等待 ${bell.label || bell.waitKey}`}
+            disabled={pending}
+            onPress={() => { void resources.cancelDoorbell(bell.controllerAgentId, bell.waitKey); }}
+            style={{
+              flexShrink: 0,
+              minHeight: 32,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: pending ? 0.6 : 1,
+            }}
+          >
+            <Text style={{ fontSize: fonts.sm, fontWeight: "600", color: theme.colors.foreground }}>取消</Text>
+          </Pressable>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function OrchestratorHostCard({ host, theme, fonts }: { host: OrchestratorHostView; theme: PluginTheme; fonts: FontScale }) {
+  const color = statusToneColor(theme, host.statusTone);
+  const cpuKnown = host.online && host.cpuReady && typeof host.cpuPercent === "number";
+  const cpuPercent = cpuKnown ? clampPercent(host.cpuPercent as number) : 0;
+  const cpuUsedKnown = typeof host.cpuUsedCores === "number" && Number.isFinite(host.cpuUsedCores) && host.cpuUsedCores >= 0;
+  const cpuValue = !host.online
+    ? host.statusText
+    : cpuKnown
+      ? `${cpuPercent}% · 已用 ${cpuUsedKnown ? `${(host.cpuUsedCores as number).toFixed(1)} 核` : "—"} / 共 ${formatCoresTotal(typeof host.cpuCores === "number" ? host.cpuCores : 0)} 核`
+      : GPU_SAMPLING_TEXT;
+  const memKnown = host.online && typeof host.memPercent === "number";
+  const memPercent = memKnown ? clampPercent(host.memPercent as number) : 0;
+  const memUsed = typeof host.memUsedGB === "number" && Number.isFinite(host.memUsedGB) ? host.memUsedGB : null;
+  const memTotal = typeof host.memTotalGB === "number" && Number.isFinite(host.memTotalGB) ? host.memTotalGB : null;
+  const memValue = memKnown
+    ? `${memPercent}% · 已用 ${memUsed !== null ? `${memUsed.toFixed(1)} GB` : "—"} / 共 ${memTotal !== null ? `${memTotal.toFixed(1)} GB` : "—"}`
+    : GPU_SAMPLING_TEXT;
+  return (
+    <View
+      testID={`host-resources-detail-host-${host.serverId}`}
+      style={{
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        paddingHorizontal: 12,
+        paddingVertical: 15,
+        marginBottom: 12,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+        <Text numberOfLines={1} style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, fontSize: fonts.base, fontWeight: "600", color: theme.colors.foreground, marginRight: 8 }}>
+          {host.label}
+        </Text>
+        <View style={{ borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2, backgroundColor: theme.colors.surface2, flexShrink: 0 }}>
+          <Text testID={`host-resources-status-${host.serverId}`} style={[{ fontSize: fonts.sm, fontWeight: "600", color }, NUMERIC]}>{host.statusText}</Text>
+        </View>
+      </View>
+      {host.online ? (
+        <>
+          <DetailMetric
+            label="CPU"
+            value={cpuValue}
+            fillPercent={cpuKnown ? cpuPercent : 0}
+            barTestID="host-resources-detail-bar-cpu"
+            trackColor={theme.colors.border}
+            fillColor={cpuKnown ? severityColor(theme, cpuPercent) : theme.colors.foregroundMuted}
+            theme={theme}
+            fonts={fonts}
+          />
+          <DetailMetric
+            label="内存"
+            value={memValue}
+            fillPercent={memKnown ? memPercent : 0}
+            barTestID="host-resources-detail-bar-mem"
+            trackColor={theme.colors.border}
+            fillColor={memKnown ? severityColor(theme, memPercent) : theme.colors.foregroundMuted}
+            theme={theme}
+            fonts={fonts}
+          />
+        </>
+      ) : (
+        <Text style={{ fontSize: fonts.sm, color: theme.colors.foregroundMuted, marginTop: 4 }}>{`${host.statusText} · 等待主机重新连接`}</Text>
+      )}
+    </View>
+  );
+}
+
 export function HostResourcesDetailPopover({ theme, layout }: PluginPopoverProps) {
   const resources = useHostResources();
   const fonts = useMemo(() => fontScale(theme), [theme]);
   const compact = Boolean(layout?.compact);
   const updatedText = resources.lastUpdatedAt !== null ? "刚刚更新" : "等待首次更新";
   const subtitle = `每 ${resources.intervalSec}s 自动刷新 · ${updatedText} · 纯内存只读采集`;
+  const view = resources.orchestratorView;
+  // R151: opening the popover (or any background poll completing) refreshes the single-source
+  // get-orchestrator-view; old/erroring endpoints simply leave view null and keep the fallback.
+  useEffect(() => {
+    void resources.refreshOrchestratorView();
+  }, [resources.lastUpdatedAt]);
 
   return (
     <View testID="host-resources-popover" style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
@@ -620,7 +823,7 @@ export function HostResourcesDetailPopover({ theme, layout }: PluginPopoverProps
             testID="host-resources-refresh"
             accessibilityRole="button"
             accessibilityLabel="立即刷新"
-            onPress={() => { void resources.refreshNow(); }}
+            onPress={() => { void resources.refreshNow(); void resources.refreshOrchestratorView(); }}
             style={{
               minHeight: 36,
               paddingHorizontal: 11,
@@ -637,11 +840,27 @@ export function HostResourcesDetailPopover({ theme, layout }: PluginPopoverProps
           </Pressable>
         </View>
       </View>
+      {view ? (
+        <View style={{ flexShrink: 0, paddingHorizontal: compact ? 10 : 12, paddingTop: 8, paddingBottom: 2 }}>
+          <OrchestratorStatusBar resources={resources} theme={theme} fonts={fonts} />
+        </View>
+      ) : null}
       <ScrollView
         style={{ flex: 1 }}
         contentContainerStyle={{ paddingHorizontal: compact ? 10 : 12, paddingTop: 10, paddingBottom: 20 }}
       >
-        {resources.hosts.length === 0 ? (
+        {view ? (
+          <>
+            <OrchestratorWaitingBlock resources={resources} doorbells={view.doorbells} theme={theme} fonts={fonts} />
+            {view.hosts.length === 0 ? (
+              <Text style={{ fontSize: fonts.sm, color: theme.colors.foregroundMuted }}>暂无已配置主机</Text>
+            ) : (
+              view.hosts.map((host) => (
+                <OrchestratorHostCard key={host.serverId} host={host} theme={theme} fonts={fonts} />
+              ))
+            )}
+          </>
+        ) : resources.hosts.length === 0 ? (
           <Text style={{ fontSize: fonts.sm, color: theme.colors.foregroundMuted }}>暂无已配置主机</Text>
         ) : (
           resources.hosts.map((view) => (

@@ -1,11 +1,15 @@
 import {
+  DEFAULT_HOST_RESOURCES_TIMEOUT_MS,
+  getHostResourcesPoolEntries,
   pollHostResources,
   subscribeHostResourcesExecutorBinding,
+  withHostResourcesTimeout,
   type HostResourcesHostResult,
   type HostResourcesHostStatus,
   type HostResourcesHostSummary,
 } from "./host-resources-pool.ts";
 import type { HostResourcesSnapshot } from "../shared/host-resources.ts";
+import { orchestratorViewSchema, type OrchestratorView, type SetSchedulerControlInput } from "../shared/scheduler.ts";
 export type { HostResourcesHostStatus } from "./host-resources-pool.ts";
 
 /**
@@ -64,6 +68,10 @@ export interface HostResourcesState {
   readonly refreshing: boolean;
   readonly lastUpdatedAt: number | null;
   readonly foreground: boolean;
+  /** R151: authoritative controller view (null => old endpoint or unavailable, render fallback). */
+  readonly orchestratorView: OrchestratorView | null;
+  readonly orchestratorLoading: boolean;
+  readonly orchestratorControlPending: boolean;
 }
 
 type RootObject = Record<PropertyKey, unknown>;
@@ -116,6 +124,11 @@ export class HostResourcesController {
   disposed: boolean;
   listeners: Set<() => void>;
   unsubscribeExecutorBinding: () => void;
+  orchestratorView: OrchestratorView | null;
+  orchestratorLoading: boolean;
+  orchestratorControlPending: boolean;
+  orchestratorControllerServerId: string | null;
+  orchestratorRequestSeq: number;
   state: HostResourcesState;
 
   constructor(options: HostResourcesControllerOptions = {}) {
@@ -158,6 +171,11 @@ export class HostResourcesController {
     this.generation = 0;
     this.disposed = false;
     this.listeners = new Set();
+    this.orchestratorView = null;
+    this.orchestratorLoading = false;
+    this.orchestratorControlPending = false;
+    this.orchestratorControllerServerId = null;
+    this.orchestratorRequestSeq = 0;
     this.unsubscribeExecutorBinding = subscribeHostResourcesExecutorBinding((serverId) => {
       this.handleExecutorBound(serverId);
     }, this.root);
@@ -202,7 +220,84 @@ export class HostResourcesController {
       refreshing: this.refreshing,
       lastUpdatedAt: this.lastUpdatedAt,
       foreground: this.foreground,
+      orchestratorView: this.orchestratorView,
+      orchestratorLoading: this.orchestratorLoading,
+      orchestratorControlPending: this.orchestratorControlPending,
     };
+  }
+
+  /**
+   * R151: called when the PC detail popover opens / refreshes. Asks every connected host bundle for
+   * its read-only get-orchestrator-view; the one returning role:"controller" is the deterministic
+   * controller source. Old endpoints (no view executor / RPC error / invalid payload) leave
+   * orchestratorView null so the popover falls back gracefully to get-host-resources snapshots.
+   */
+  async refreshOrchestratorView(): Promise<void> {
+    if (this.disposed) return;
+    const entries = getHostResourcesPoolEntries(this.root).filter((entry) => typeof entry.invokeView === "function");
+    if (entries.length === 0) {
+      if (this.orchestratorView !== null || this.orchestratorLoading) {
+        this.orchestratorView = null;
+        this.orchestratorLoading = false;
+        this.emit();
+      }
+      return;
+    }
+    const seq = ++this.orchestratorRequestSeq;
+    const timeoutMs = this.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS;
+    if (!this.orchestratorLoading) {
+      this.orchestratorLoading = true;
+      this.emit();
+    }
+    const results = await Promise.all(entries.map(async (entry) => {
+      try {
+        const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokeView!()), timeoutMs);
+        const parsed = orchestratorViewSchema.safeParse(raw);
+        return parsed.success ? { entry, view: parsed.data } : { entry, view: null };
+      } catch {
+        return { entry, view: null };
+      }
+    }));
+    if (this.disposed || seq !== this.orchestratorRequestSeq) return;
+    const controller = results.find((item) => item.view?.role === "controller" && item.entry.serverId) ?? results.find((item) => item.view?.role === "controller");
+    this.orchestratorLoading = false;
+    if (controller?.view) {
+      this.orchestratorView = controller.view;
+      this.orchestratorControllerServerId = controller.entry.serverId ?? this.orchestratorControllerServerId;
+    } else {
+      this.orchestratorView = null;
+      this.orchestratorControllerServerId = null;
+    }
+    this.emit();
+  }
+
+  /** R151: pause/resume or owner-scoped doorbell cancel through set-scheduler-control. */
+  async controlScheduler(input: SetSchedulerControlInput): Promise<boolean> {
+    if (this.disposed || this.orchestratorControlPending) return false;
+    const entries = getHostResourcesPoolEntries(this.root).filter((entry) => typeof entry.invokeControl === "function");
+    const entry = entries.find((candidate) => candidate.serverId !== null && candidate.serverId === this.orchestratorControllerServerId) ?? (entries.length === 1 ? entries[0] : undefined);
+    if (!entry) return false;
+    const timeoutMs = this.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS;
+    this.orchestratorControlPending = true;
+    this.emit();
+    try {
+      const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokeControl!(input)), timeoutMs);
+      const parsed = orchestratorViewSchema.safeParse(raw);
+      if (this.disposed) return false;
+      if (parsed.success) {
+        this.orchestratorView = parsed.data;
+        this.orchestratorControllerServerId = entry.serverId ?? this.orchestratorControllerServerId;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      if (!this.disposed) {
+        this.orchestratorControlPending = false;
+        this.emit();
+      }
+    }
   }
 
   emit(): void {
@@ -562,6 +657,7 @@ export class HostResourcesController {
     if (this.disposed) return;
     this.disposed = true;
     this.generation += 1;
+    this.orchestratorRequestSeq += 1;
     this.clearTimer();
     this.resetIncrementalTracking();
     try { this.unsubscribeExecutorBinding(); } catch { /* best effort */ }

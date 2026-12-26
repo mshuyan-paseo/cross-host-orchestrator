@@ -362,14 +362,19 @@ test("134-D: section nine tells the controller to resume a closed child via send
   assert.ok(ORCHESTRATOR_CORE_RULES.includes("已关闭（closed）子会话"), "the default rendering carries the closed-resume guidance");
 });
 
-test("section nine renumbers the old items 2 and 3 to 3 and 4", () => {
+test("section nine renumbers the old items 2 and 3 to 3 and 4 and appends the R151 doorbell item 5 only when list_host_load is mounted", () => {
   const section = sectionNine();
   const item3 = section.split("\n3. ")[1].split("\n4. ")[0];
-  const item4 = section.split("\n4. ")[1];
+  const item4 = section.split("\n4. ")[1].split("\n5. ")[0];
+  const item5 = section.split("\n5. ")[1];
   assert.ok(item3.includes("唤醒后先用 `get_agent_status` 与 `get_agent_activity`"), "old item 2 becomes item 3");
   assert.ok(item3.includes("needs permission"), "item 3 keeps the permission branch");
   assert.ok(item4.includes("只处理自己派出的会话"), "old item 3 becomes item 4");
-  assert.ok(!section.includes("\n5. "), "section nine has exactly four items");
+  assert.ok(item5.includes("一次性空位门铃"), "R151 item 5 documents the one-shot capacity doorbell");
+  assert.ok(item5.includes("严禁为了等自己派出的运行中子会话而传 waitKey"), "R151 item 5 carries the anti-misuse red line");
+  assert.ok(item5.includes("activeTurnBehavior:\"queue\""), "R151 item 5 states queued non-interrupting delivery");
+  const unmountedSection = buildCrossHostPrompt(baseValues, { includeListHostLoadTool: false }).split("# 九、")[1].split("# 十、")[0];
+  assert.ok(!unmountedSection.includes("\n5. "), "without list_host_load section nine keeps its original four items");
 });
 
 // ---- CH-L1: the injected prompt renders the configured force wait dynamically ----

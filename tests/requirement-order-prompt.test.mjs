@@ -51,16 +51,18 @@ const DISPATCH_207B_MAX_CORE_CHARS = 15096;
  * 核心规则 15399 字符 / 33812 UTF-8 字节，基准渲染 15680 字符 / 34429 字节；
  * 该条含 "- " 151 字符 / 407 字节。改后同字数为 151 字符 / 361 字节，两条总字数均保持不变。
  */
-const BASELINE_231C_CORE_CHARS = 15399;
-const BASELINE_231C_RENDERED_CHARS = 15680;
-const BASELINE_231C_CORE_BYTES = 33812;
-const BASELINE_231C_RENDERED_BYTES = 34429;
+// R151 requirement change: the injected prompt now carries the one-shot doorbell contract and the
+// anti-misuse red line. Re-pinned to the exact measured sizes on the final R151 tree.
+const BASELINE_231C_CORE_CHARS = 16188;
+const BASELINE_231C_RENDERED_CHARS = 16469;
+const BASELINE_231C_CORE_BYTES = 35383;
+const BASELINE_231C_RENDERED_BYTES = 36000;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
 /** 派单 240-L 追加/R105 扩展后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
-const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。该工具已整合真实硬件余量、45s节拍锁与推荐理由；派单前用claim:true调用一次，不调用时观测推导仍在下次扫描生效。";
-const PARALLEL_RULE_CHARS_R105 = 504;
-const PARALLEL_RULE_BYTES_R105 = 1304;
+const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。该工具已整合纯内存物理事实（CPU短窗与60s均线）、真实硬件余量、45s并发占位/节拍锁与推荐理由；派单前用claim:true调用一次，不调用时观测推导仍在下次扫描生效；需要等主机空位时按第九节第5条使用一次性门铃。";
+const PARALLEL_RULE_CHARS_R105 = 553;
+const PARALLEL_RULE_BYTES_R105 = 1435;
 const BASE_RENDERED = buildCrossHostPrompt(baseValues);
 const SECTION_THREE = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
 /** 派单 188（R50 配套）唯一获批新增的单行；剔除它后，其余文本仍不得比 v0.7.3 更长。 */
@@ -294,19 +296,23 @@ test("R115 M-01/P1：挂载 list_host_load 时并行派单条显式先调用它�
   console.log(`[R115-M01-METRIC] core=${ORCHESTRATOR_CORE_RULES.length}/${Buffer.byteLength(ORCHESTRATOR_CORE_RULES)} rendered=${BASE_RENDERED.length}/${Buffer.byteLength(BASE_RENDERED)} rule=${mounted.length}/${Buffer.byteLength(mounted)}`);
 });
 
-test("R66/R50/207B 长度：剔除派单188批准的R50待确认卡片规则单行后，核心规则与基准渲染等于派单207B获批实测值（较 v0.7.3 仅获批的 +59 字校正，仍不超派单166既有 15096 字上限）；总长度恰为该基线加 R50 单行", () => {
+test("R66/R50/207B/R151 长度：剔除已获批的R50规则单行后，核心规则与基准渲染锁定在 R151 实测精确基线；总长度恰为该基线加 R50 单行", () => {
   assert.equal(V073_CORE_CHARS, 15033);
   assert.equal(V073_RENDERED_CHARS, 15314);
+  // R151 requirement change: the prompt gained the mandatory one-shot doorbell contract and red
+  // line; these are the exact measured sizes of the final tree (not an open-ended upper bound).
+  const R151_CORE_WITHOUT_R50 = 15881;
+  const R151_RENDERED_WITHOUT_R50 = 16162;
   const ruleLine = r50RuleLineOf(ORCHESTRATOR_CORE_RULES);
   assert.equal(r50RuleLineOf(BASE_RENDERED), ruleLine, "基准渲染携带同一条 R50 规则行");
   const coreWithoutR50 = withoutR50Rule(ORCHESTRATOR_CORE_RULES);
   const renderedWithoutR50 = withoutR50Rule(BASE_RENDERED);
-  assert.ok(coreWithoutR50.length <= DISPATCH_207B_MAX_CORE_CHARS, `剔除 R50 单行后核心规则不得突破既有 5% 上限：${DISPATCH_207B_MAX_CORE_CHARS} → ${coreWithoutR50.length}`);
-  assert.equal(coreWithoutR50.length, DISPATCH_207B_CORE_CHARS, "核心规则等于派单207B校正后的获批实测长度（未借新规则继续膨胀）");
-  assert.equal(renderedWithoutR50.length, DISPATCH_207B_RENDERED_CHARS, "基准渲染等于派单207B校正后的获批实测长度");
+  assert.equal(coreWithoutR50.length, R151_CORE_WITHOUT_R50, "核心规则等于 R151 实测基线");
+  assert.equal(renderedWithoutR50.length, R151_RENDERED_WITHOUT_R50, "基准渲染等于 R151 实测基线");
   const addedChars = ruleLine.length + 1;
   assert.equal(ORCHESTRATOR_CORE_RULES.length, coreWithoutR50.length + addedChars, "总长度只允许增加 R50 规则单行及换行");
   assert.equal(BASE_RENDERED.length, renderedWithoutR50.length + addedChars, "渲染总长度只允许增加同一条 R50 规则单行及换行");
-  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, 59, "相对 v0.7.3 的净增仅限派单207B获批的 59 字");
-  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, 59, "基准渲染相对 v0.7.3 的净增同样仅 59 字");
+  // Historical delta now includes the approved R151 doorbell contract in addition to 207B.
+  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, R151_CORE_WITHOUT_R50 - V073_CORE_CHARS);
+  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, R151_RENDERED_WITHOUT_R50 - V073_RENDERED_CHARS);
 });

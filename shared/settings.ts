@@ -37,8 +37,9 @@ export const crossHostOrchestratorSettingsSchema = z.object({
   paused: z.boolean().default(false),
   /** R123 controller-side preferred execution host (serverId) for light-load affinity. */
   preferredTargetHost: z.string().trim().max(120).default(""),
-  /** R123 optional active workspace directory whose metadata carries this host's telemetry. */
-  telemetryWorkspaceDir: z.string().trim().max(260).default(""),
+  // R151: the old optional metadata carrier for the retired 60s workspace-metadata telemetry was
+  // removed. Old settings documents may still carry that key; Zod strips unknown keys on parse so
+  // existing saved files load cleanly without any zombie option.
 });
 
 export const crossHostOrchestratorSettings = defineSettings({
@@ -100,7 +101,6 @@ const FIELD_LABELS: Record<string, string> = {
   hostRole: "本机角色画像",
   paused: "暂勿扰标志",
   preferredTargetHost: "首选执行主机 serverId",
-  telemetryWorkspaceDir: "遥测挂载工作区目录",
 };
 
 /** Integer-second fields with a min/max range, for precise validation messages. */

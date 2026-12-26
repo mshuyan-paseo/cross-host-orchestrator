@@ -8,7 +8,7 @@ import {
   type HostCapacityState,
   type HostRole,
   type HostTelemetrySignal,
-} from "./host-telemetry.ts";
+} from "./capacity-signal.ts";
 import { sanitizeErrorText } from "./sanitize.ts";
 
 /**
@@ -90,7 +90,7 @@ import { sanitizeErrorText } from "./sanitize.ts";
  * target's autonomous signal and the next observation-derived scan.
  */
 
-export type TaskWeight = "light" | "heavy";
+export type TaskWeight = "light" | "normal" | "heavy";
 export type TelemetryStatus = "valid" | "stale" | "unavailable";
 
 export type ElasticState =
@@ -104,10 +104,11 @@ export type ElasticState =
   | "degraded"
   | "offline"
   | "error"
-  | "truncated";
+  | "truncated"
+  | "dsh_busy";
 
 export const DEFAULT_TASK_WEIGHT: TaskWeight = "heavy";
-export const TASK_MEMORY_BUFFER_MB: Readonly<Record<TaskWeight, number>> = Object.freeze({ light: 512, heavy: 2048 });
+export const TASK_MEMORY_BUFFER_MB: Readonly<Record<TaskWeight, number>> = Object.freeze({ light: 512, normal: 1024, heavy: 2048 });
 export const HOST_WARMUP_MS = 45_000;
 export const HOST_BACKOFF_BASE_MS = 45_000;
 export const HOST_BACKOFF_MAX_MS = 300_000;
@@ -231,6 +232,10 @@ export interface ElasticHostInput {
   running?: readonly (ElasticRunningTask | TaskWeight | string | null | undefined)[] | null;
   sessions?: readonly ObservedSessionSummary[] | null;
   telemetry?: unknown;
+  /** R151: number of running/initializing dsh-managed sessions from the pure facts layer. */
+  dshRunningCount?: number | null;
+  /** R151: production facts are authoritative; missing/stale facts must never degrade into admission. */
+  requireAuthoritativeTelemetry?: boolean;
 }
 
 export interface HostDispatchReservation {
@@ -259,6 +264,8 @@ export interface ElasticScheduleInput {
   reservations?: readonly HostDispatchReservation[] | null;
   /** Explicit optional local observation memory. Omitted => stateless clamped-timestamp fallback. */
   observationMemory?: HostObservationMemory | null;
+  /** R151: when true only hosts with dshRunningCount === 0 are admissible. */
+  requireZeroDsh?: boolean;
 }
 
 export interface ElasticHostEvaluation {
@@ -343,7 +350,9 @@ export interface HostDispatchClaimResult {
 }
 
 function normalizeTaskWeight(value: unknown): TaskWeight {
-  return typeof value === "string" && value.trim().toLowerCase() === "light" ? "light" : "heavy";
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (normalized === "light" || normalized === "normal" || normalized === "heavy") return normalized;
+  return "heavy";
 }
 
 /** Infer a running task's weight from known labels; anything unknown/unlabelled is heavy. */
@@ -363,7 +372,7 @@ export function inferTaskWeightFromLabels(labels: Readonly<Record<string, unknow
     const raw = labels[key];
     if (typeof raw !== "string") continue;
     const normalized = raw.trim().toLowerCase();
-    if (normalized === "light" || normalized === "heavy") return normalized;
+    if (normalized === "light" || normalized === "normal" || normalized === "heavy") return normalized;
   }
   return "heavy";
 }
@@ -375,7 +384,7 @@ export function getRunningTaskWeight(task: ElasticRunningTask | TaskWeight | str
   const explicit = task.taskWeight ?? task.weight;
   if (typeof explicit === "string") {
     const normalized = explicit.trim().toLowerCase();
-    if (normalized === "light" || normalized === "heavy") return normalized;
+    if (normalized === "light" || normalized === "normal" || normalized === "heavy") return normalized;
   }
   return inferTaskWeightFromLabels(task.labels);
 }
@@ -1355,6 +1364,7 @@ function evaluateHost(
     reservations?: readonly HostDispatchReservation[] | null;
     memoryEntries?: Record<string, ObservedSessionMemoryEntry> | null;
     clearedFailureEpoch?: number;
+    requireZeroDsh?: boolean;
   },
 ): MutableEvaluation {
   const serverId = typeof host.serverId === "string" ? host.serverId : "";
@@ -1386,6 +1396,11 @@ function evaluateHost(
   if (!reachable || host.status === "error") return notAdmitted(evaluation, "error", "不可用(查询失败)");
   if (host.truncated === true) return notAdmitted(evaluation, "truncated", "计数截断");
   if (runningCount === null) return notAdmitted(evaluation, "error", "计数不可用");
+  if (context.requireZeroDsh === true) {
+    const dsh = host.dshRunningCount;
+    if (typeof dsh !== "number" || !Number.isFinite(dsh) || dsh < 0) return notAdmitted(evaluation, "dsh_busy", "DSH 计数不可用");
+    if (dsh !== 0) return notAdmitted(evaluation, "dsh_busy", `有 DSH 在跑(${dsh})`);
+  }
 
   const now = context.now;
   const nowFinite = Number.isFinite(now);
@@ -1450,6 +1465,10 @@ function evaluateHost(
   // Feed-forward conservative degradation: missing, stale (including future/rollback/non-finite
   // clock) or os.freemem fallback memory may admit at most one task on a zero-running host.
   if (status !== "valid" || !signal || memoryFallback) {
+    if (host.requireAuthoritativeTelemetry === true) {
+      const reason = memoryFallback ? "内存口径降级(不可承接)" : status === "stale" ? "指标过时(不可承接)" : "指标未就绪(不可承接)";
+      return notAdmitted(evaluation, "degraded", reason);
+    }
     if (signal && memoryFallback && signal.state === "cruise") return notAdmitted(evaluation, "cruise", `巡航中(CPU ${cpuLabel}%)`);
     if (signal && memoryFallback && signal.state === "full") return notAdmitted(evaluation, "full", `饱和中(CPU ${cpuLabel}%)`);
     const prefix = memoryFallback ? "内存回退降级" : status === "stale" ? "指标过时降级" : "未装采集降级";
@@ -1553,6 +1572,7 @@ export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticSch
       reservations,
       memoryEntries: workingMemory ? workingMemory.hosts[host.serverId] ?? {} : undefined,
       clearedFailureEpoch: workingMemory ? workingMemory.hostEpochs?.[host.serverId]?.clearedFailureEpoch ?? 0 : 0,
+      requireZeroDsh: input?.requireZeroDsh === true,
     }),
   );
 

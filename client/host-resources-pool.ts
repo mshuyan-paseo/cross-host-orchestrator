@@ -1,4 +1,5 @@
 import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
+import type { OrchestratorView, SetSchedulerControlInput } from "../shared/scheduler.ts";
 
 /**
  * R144: shared pool of read-only `getHostResources` RPC executors across host plugin instances.
@@ -18,11 +19,17 @@ const HOST_RESOURCES_POOL_BINDING_LISTENERS_KEY: symbol = Symbol.for(
 export const DEFAULT_HOST_RESOURCES_TIMEOUT_MS = 4_000;
 
 export type HostResourcesInvoke = () => Promise<HostResourcesSnapshot>;
+/** R151: each connected host installation also exposes its read-only orchestrator view RPC. */
+export type OrchestratorViewInvoke = () => Promise<OrchestratorView>;
+/** R151: control RPC (only the discovered controller host is ever called). */
+export type SchedulerControlInvoke = (input: SetSchedulerControlInput) => Promise<OrchestratorView>;
 
 export interface HostResourcesPoolSnapshot {
   readonly id: symbol;
   readonly serverId: string | null;
   readonly invoke: HostResourcesInvoke;
+  readonly invokeView?: OrchestratorViewInvoke;
+  readonly invokeControl?: SchedulerControlInvoke;
 }
 
 export interface HostResourcesPoolRegistration {
@@ -33,6 +40,8 @@ export interface HostResourcesPoolRegistration {
 interface MutablePoolEntry {
   serverId: string | null;
   invoke: HostResourcesInvoke;
+  invokeView?: OrchestratorViewInvoke;
+  invokeControl?: SchedulerControlInvoke;
 }
 
 type PoolMap = Map<symbol, MutablePoolEntry>;
@@ -84,10 +93,16 @@ export function subscribeHostResourcesExecutorBinding(
 export function registerHostResourcesExecutor(
   invoke: HostResourcesInvoke,
   root: RootObject = globalThis as unknown as RootObject,
+  options: { invokeView?: OrchestratorViewInvoke; invokeControl?: SchedulerControlInvoke } = {},
 ): HostResourcesPoolRegistration {
   const pool = ensurePool(root);
   const id = Symbol("host-resources-rpc-executor");
-  const entry: MutablePoolEntry = { serverId: null, invoke };
+  const entry: MutablePoolEntry = {
+    serverId: null,
+    invoke,
+    ...(typeof options.invokeView === "function" ? { invokeView: options.invokeView } : {}),
+    ...(typeof options.invokeControl === "function" ? { invokeControl: options.invokeControl } : {}),
+  };
   pool.set(id, entry);
   return {
     setServerId(serverId: string): void {
@@ -127,7 +142,13 @@ export function getHostResourcesPoolEntries(
   if (!pool) return [];
   const snapshots: HostResourcesPoolSnapshot[] = [];
   for (const [id, entry] of [...pool.entries()].reverse()) {
-    snapshots.push(Object.freeze({ id, serverId: entry.serverId, invoke: entry.invoke }));
+    snapshots.push(Object.freeze({
+      id,
+      serverId: entry.serverId,
+      invoke: entry.invoke,
+      ...(entry.invokeView ? { invokeView: entry.invokeView } : {}),
+      ...(entry.invokeControl ? { invokeControl: entry.invokeControl } : {}),
+    }));
   }
   return snapshots;
 }

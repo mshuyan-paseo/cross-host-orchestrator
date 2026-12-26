@@ -29,6 +29,12 @@ export const hostResourcesSnapshotSchema = z
     cpuPercent: z.number().int().min(0).max(100).nullable(),
     /** False until a real short-window delta exists; never report a fabricated 0% as ready. */
     cpuReady: z.boolean(),
+    /**
+     * R151: 60s sliding mean (0..1) from the SAME pure in-memory CPU tick ring that feeds
+     * cpuPercent. Null while no real delta exists. Optional for backward compatibility with
+     * R144/R148/R149 readers; the scheduler treats a missing/null average as not ready.
+     */
+    cpuAvg60s: z.number().finite().min(0).max(1).nullable().optional(),
     totalMemMB: z.number().finite().min(0).max(1_000_000_000),
     availMemMB: z.number().finite().min(0).max(1_000_000_000),
     usedMemMB: z.number().finite().min(0).max(1_000_000_000),
@@ -37,6 +43,13 @@ export const hostResourcesSnapshotSchema = z
     /** True when a finite cgroup memory/cpu quota below the host total was applied. */
     containerCapped: z.boolean(),
     capacityState: hostResourceCapacityStateSchema,
+    /**
+     * R151: live local running sessions (running + initializing) counted from the public
+     * in-memory agents list only. Null when that read was unavailable; never a fabricated 0.
+     */
+    runningCount: z.number().int().min(0).max(1_000_000).nullable().optional(),
+    /** R151: running/initializing sessions whose provider is dsh-managed. */
+    dshRunningCount: z.number().int().min(0).max(1_000_000).nullable().optional(),
     /** Epoch milliseconds when this snapshot was sampled. */
     sampledAt: z.number().finite().min(0),
   })

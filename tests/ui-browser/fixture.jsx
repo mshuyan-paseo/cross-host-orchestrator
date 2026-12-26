@@ -118,11 +118,19 @@ controls.r144 = {
   registrations: [],
   invocations: [],
   snapshots: new Map(),
+  views: new Map(),
+  viewFailures: new Set(),
+  controlFailures: false,
+  controlCalls: [],
   failures: new Set(),
   delays: new Map(),
   cleanups: [],
   setSnapshot(serverId, snapshot) {
     controls.r144.snapshots.set(serverId, snapshot);
+  },
+  setView(serverId, view) {
+    if (view) controls.r144.views.set(serverId, view);
+    else controls.r144.views.delete(serverId);
   },
   setHosts(next) {
     hostDirectoryStore.set(next);
@@ -138,6 +146,7 @@ controls.mountHostResources = async (options = {}) => {
   controls.unmount();
   const {
     mobile = false, compact = mobile, theme = lightTheme, hosts = [], snapshots = {},
+    views = {}, viewFailures = [], controlFailures = false,
     selectedServerId = hosts[0]?.serverId, delays = {}, failures = [], sidebarWidth = 320,
     preserveStorage = false,
   } = options;
@@ -155,6 +164,10 @@ controls.mountHostResources = async (options = {}) => {
   r144.registrations = [];
   r144.invocations = [];
   r144.snapshots = new Map(Object.entries(snapshots));
+  r144.views = new Map(Object.entries(views));
+  r144.viewFailures = new Set(viewFailures);
+  r144.controlFailures = Boolean(controlFailures);
+  r144.controlCalls = [];
   r144.failures = new Set(failures);
   r144.delays = new Map(Object.entries(delays));
   r144.cleanups = [];
@@ -162,12 +175,44 @@ controls.mountHostResources = async (options = {}) => {
   for (const hostEntry of hosts) {
     const serverId = hostEntry.serverId;
     const client = {
-      rpc: async (contract) => {
-        r144.invocations.push({ serverId, name: contract?.name ?? '' });
+      rpc: async (contract, input) => {
+        const contractName = contract?.name ?? '';
+        r144.invocations.push({ serverId, name: contractName });
+        if (contractName === 'cross-host-orchestrator.set-scheduler-control') {
+          r144.controlCalls.push({ serverId, input: JSON.parse(JSON.stringify(input ?? null)) });
+          if (r144.controlFailures) throw new Error('simulated scheduler control failure');
+          const current = r144.views.get(serverId) ?? [...r144.views.values()].find((view) => view?.role === 'controller');
+          if (!current) throw new Error(`unknown plugin rpc on ${serverId}: no orchestrator view for control`);
+          const next = JSON.parse(JSON.stringify(current));
+          if (input?.action === 'set_paused') next.doorbellPaused = input.paused === true;
+          if (input?.action === 'cancel_doorbell') {
+            next.doorbells = (next.doorbells ?? []).filter((bell) => !(bell.controllerAgentId === input.controllerAgentId && (bell.waitKey === input.waitKey || input.waitKey === '*')));
+          }
+          // Mirrors the server's single-source summary formulas for browser click-flow assertions.
+          const running = (next.hosts ?? []).reduce((sum, host) => sum + (typeof host.runningCount === 'number' ? host.runningCount : 0), 0);
+          const waiting = (next.doorbells ?? []).length;
+          next.summaryLine = next.doorbellPaused
+            ? `自动唤醒已暂停 · 共 ${running} 个会话在跑${waiting > 0 ? ` · ${waiting} 项等待空位` : ''}`
+            : waiting > 0
+              ? `${waiting} 项任务正等主机空位 · ${running} 个会话在跑`
+              : running === 0
+                ? '当前无任务被主机资源卡住 · 暂无运行中会话'
+                : `当前无任务被主机资源卡住 · ${running} 个会话在跑（其余受前置/同仓约束，见需求胶囊）`;
+          for (const [key, value] of r144.views.entries()) {
+            if (value?.role === 'controller') r144.views.set(key, JSON.parse(JSON.stringify(next)));
+          }
+          return JSON.parse(JSON.stringify(next));
+        }
         if (r144.failures.has(serverId)) throw new Error(`simulated failure for ${serverId}`);
         const delayMs = r144.delays.get(serverId) ?? 0;
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
         else await Promise.resolve();
+        if (contractName === 'cross-host-orchestrator.get-orchestrator-view') {
+          if (r144.viewFailures.has(serverId)) throw new Error(`simulated view failure for ${serverId}`);
+          const view = r144.views.get(serverId);
+          if (!view) throw new Error(`unknown plugin rpc on ${serverId}: orchestrator view not installed (old endpoint)`);
+          return JSON.parse(JSON.stringify(view));
+        }
         const snapshot = r144.snapshots.get(serverId);
         if (!snapshot) throw new Error(`unknown plugin rpc on ${serverId}: host-resources not installed`);
         return JSON.parse(JSON.stringify(snapshot));
@@ -215,6 +260,7 @@ controls.mountHostResources = async (options = {}) => {
 };
 
 controls.r144SetSnapshot = (serverId, snapshot) => { controls.r144.setSnapshot(serverId, snapshot); };
+controls.r144SetView = (serverId, view) => { controls.r144.setView(serverId, view); };
 controls.r144SetHosts = (hosts) => { controls.r144.setHosts(hosts); };
 controls.r144Unmount = () => { controls.unmount(); };
 controls.r144PoolEntries = () => {

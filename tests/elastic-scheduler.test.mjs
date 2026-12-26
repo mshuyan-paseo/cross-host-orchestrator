@@ -3,7 +3,7 @@ import { test } from "node:test";
 import {
   buildHostTelemetrySignal,
   createCpuRollingAverager,
-} from "../server/host-telemetry.ts";
+} from "../server/capacity-signal.ts";
 import {
   classifyObservedErrorReason,
   computeRunningBufferMB,
@@ -125,11 +125,13 @@ test("R123 scheduler: hard gate 1/2/3 - health, paused/cruise/full, missing/stal
   }
 });
 
-test("R123 scheduler: dynamic light/heavy memory floor (light=512MB, heavy=2048MB, unlabeled=heavy) with strict > comparison", () => {
+test("R123/R151 scheduler: dynamic light/normal/heavy memory floor (light=512MB, normal=1024MB, heavy=2048MB, unlabeled=heavy) with strict > comparison", () => {
   const now = T0 + 1000;
-  assert.deepEqual(TASK_MEMORY_BUFFER_MB, { light: 512, heavy: 2048 });
+  assert.deepEqual(TASK_MEMORY_BUFFER_MB, { light: 512, normal: 1024, heavy: 2048 });
   assert.equal(inferTaskWeightFromLabels({}), "heavy");
   assert.equal(inferTaskWeightFromLabels({ "cross-host-orchestrator.task-weight": "light" }), "light");
+  assert.equal(inferTaskWeightFromLabels({ "cross-host-orchestrator.task-weight": "normal" }), "normal");
+  assert.equal(computeRunningBufferMB({ runningCount: 1, running: [{ weight: "normal" }] }), 1024);
   assert.equal(computeRunningBufferMB({ runningCount: 2, running: [{ weight: "light" }, { weight: "heavy" }] }), 2560);
   assert.equal(computeRunningBufferMB({ runningCount: 3, running: [{ weight: "light" }] }), 512 + 2048 + 2048, "short list remainder counts as heavy");
   assert.equal(computeRunningBufferMB({ runningCount: 0, running: [{ weight: "heavy" }] }), 0);

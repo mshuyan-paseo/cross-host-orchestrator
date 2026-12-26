@@ -16,7 +16,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(readFileSync(join(root, "node_modules", "@getpaseo", "plugin", "package.json"), "utf8"));
 const lifecycleDts = readFileSync(join(root, "node_modules", "@getpaseo", "plugin", "dist", "server", "lifecycle.d.ts"), "utf8");
 const lifecycleJs = readFileSync(join(root, "node_modules", "@getpaseo", "plugin", "dist", "server", "lifecycle.js"), "utf8");
-const reminderSource = readFileSync(join(root, "server", "host-load-reminder.ts"), "utf8");
+const doorbellSource = readFileSync(join(root, "server", "doorbell-scheduler.ts"), "utf8");
+const schedulerLifecycleSource = readFileSync(join(root, "server", "scheduler-lifecycle.ts"), "utf8");
 const hostLoadSource = readFileSync(join(root, "server", "host-load.ts"), "utf8");
 const indexSource = readFileSync(join(root, "index.server.ts"), "utf8");
 const manifest = JSON.parse(readFileSync(join(root, "paseo-plugin.json"), "utf8"));
@@ -64,26 +65,26 @@ test("R115 contract: only agent.open.before can append system instructions, at s
   assert.match(lifecycleDts, /export interface PluginSessionOpenCapabilities \{[\s\S]*?readonly appendSystemPrompt: boolean;/, "open capability reports whether appendSystemPrompt is applied");
 });
 
-test("R115 contract: reminder uses only non-replacing queue follow-ups and never returns prompt injection from turn hooks", () => {
-  const reminderCode = reminderSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  assert.match(reminderCode, /activeTurnBehavior:\s*"queue"/, "the reminder is queued behind the finished turn, never interrupt/steer");
-  const behaviors = [...reminderCode.matchAll(/activeTurnBehavior\s*:\s*"([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual([...new Set(behaviors)], ["queue"], "never steer (can replace non-steering turns) or interrupt");
-  assert.match(reminderSource, /queue\.withdraw/, "a reminder queued while another wake raced in is withdrawn");
-  assert.match(reminderSource, /outcomeKind\s*!==\s*"completed"/, "only completed turns can schedule an idle reminder");
-  assert.match(hostLoadSource, /controllerRunningCount/, "eligibility requires this controller's own active sub-sessions");
-  // R124: the old session-count-gap trigger is replaced in place by the elastic single-step wake
-  // planner (real admitted target + SW dispatchable-work projection + local rotation/lease/backoff).
-  assert.match(reminderSource, /planElasticWake/, "R124: elastic single-step planner is the only wake authority");
-  assert.doesNotMatch(reminderSource, /isLoadReminderEligible/, "R115 runningCount-gap eligibility is no longer consulted by the reminder");
-  assert.match(reminderSource, /releaseWakeLease/);
-  assert.match(reminderSource, /recordIdleSpin/);
-  assert.match(reminderSource, /cross-host-orchestrator-requirement-wake-lease|REQUIREMENT_WAKE_LEASE_METADATA_KEY|writeLeaseMetadata/);
-  assert.doesNotMatch(reminderSource, /isIdleSkewRemindable/, "the narrow idle-only predicate is gone");
+test("R151 contract: doorbell wakes only use non-interrupting queued follow-ups with idle>=2s, cooldown, timeout and edge/hardware invariants; turn hooks stay observe-only", () => {
+  const doorbellCode = doorbellSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  assert.match(doorbellCode, /activeTurnBehavior:\s*"queue"/, "wakes are queued behind the finished turn, never interrupt/steer");
+  assert.doesNotMatch(doorbellCode, /["']interrupt["']|["']steer["']/, "no interrupt/steer behavior literal exists in the scheduler");
+  assert.match(doorbellSource, /DOORBELL_IDLE_MIN_MS\s*=\s*2_000/);
+  assert.match(doorbellSource, /DOORBELL_COOLDOWN_MS\s*=\s*60_000/);
+  assert.match(doorbellSource, /DOORBELL_TIMEOUT_MS\s*=\s*60 \* 60_000/);
+  assert.match(doorbellSource, /DOORBELL_HARDWARE_RECOVERY_BEATS\s*=\s*2/);
+  assert.match(doorbellSource, /renameSync\(tempPath, stateFilePath\)/, "state persists through atomic tmp+rename");
+  assert.doesNotMatch(doorbellSource, /recordIdleSpin|planElasticWake|releaseWakeLease|requirement-wake|queue\.withdraw/, "no old idle-spin/lease/broadcast machinery survives");
+  assert.doesNotMatch(hostLoadSource, /createWorkspaceMetadataTelemetryTransport|invokePluginRpc\([^)]*host-telemetry|buildLoadReminderText|isLoadReminderEligible/, "old metadata telemetry and periodic reminder builders are gone");
+  // The separate observe-only lifecycle module feeds turn/edge facts; index.server never injects from them.
+  assert.match(schedulerLifecycleSource, /agent\.turn\.before/);
+  assert.match(schedulerLifecycleSource, /agent\.turn\.after/);
+  assert.match(schedulerLifecycleSource, /agent\.close\.after/);
+  assert.match(schedulerLifecycleSource, /agent\.archive\.after/);
+  assert.doesNotMatch(schedulerLifecycleSource, /appendSystemPrompt|metadata\s*=|setMetadata/);
   assert.match(hostLoadSource, /lowLoadTargets/, "aggregation exposes low-load takers");
   assert.match(hostLoadSource, /canAcceptTargets/, "aggregation exposes the union of idle and low-load takers");
   assert.match(hostLoadSource, /hasSlack/, "aggregation exposes whether relative slack exists");
-  assert.match(hostLoadSource, /任务空等、主机空转/, "tool summary drives immediate dispatch of waiting work");
   // index.server only registers the open hook itself; turn hooks are registered inside notification-delivery.
   assert.doesNotMatch(indexSource, /addHook\(\s*"agent\.turn\./);
   assert.doesNotMatch(indexSource, /agent\.turn\.before[\s\S]{0,200}appendSystemPrompt/, "no pretend turn-time prompt injection");
@@ -91,8 +92,8 @@ test("R115 contract: reminder uses only non-replacing queue follow-ups and never
 });
 
 test("R115 M-01/P1 contract: mounted prompt names list_host_load, unmounted never does, strict budget not exceeded", () => {
-  assert.equal(ORCHESTRATOR_CORE_RULES.length, 15399);
-  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 33812);
+  assert.equal(ORCHESTRATOR_CORE_RULES.length, 16188);
+  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 35400);
   assert.match(ORCHESTRATOR_CORE_RULES, /派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐\/低负载可承接主机，勿自行轮询 `list_agents`/);
   const unmounted = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmounted.includes("list_host_load"), false);

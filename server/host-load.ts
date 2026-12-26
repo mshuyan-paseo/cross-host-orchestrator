@@ -7,8 +7,8 @@ import {
   type PaseoApiLike,
 } from "./target-host-client.ts";
 import { sanitizeErrorText } from "./sanitize.ts";
-import type { HostTelemetrySignal } from "./host-telemetry.ts";
-import { createWorkspaceMetadataTelemetryTransport, type HostTelemetryTransport } from "./telemetry-transport.ts";
+import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
+import { buildHostTelemetrySignal, roundCpuAvg60s, type HostTelemetrySignal } from "./capacity-signal.ts";
 import {
   advanceObservationMemory,
   cloneHostObservationMemory,
@@ -55,6 +55,8 @@ export type ImbalanceKind = "idle_vs_busy" | "load_spread" | null;
 export interface HostLoadEntry {
   label: string;
   serverId: string;
+  /** R151: true when this registered target is the controller's own host (pure local facts read). */
+  isLocal: boolean;
   /** Directory says enabled+online (self target is always online). */
   online: boolean;
   /** The host answered the live session query inside the budget. */
@@ -67,6 +69,8 @@ export interface HostLoadEntry {
   totalRunningCount: number | null;
   /** Running/initializing sessions whose `paseo.parent-agent-id` equals the calling controller id. */
   controllerRunningCount: number | null;
+  /** R151: running/initializing dsh-managed sessions from the pure facts layer. */
+  dshRunningCount: number | null;
   /** True when pagination was truncated or malformed: the numeric counts are incomplete lower bounds. */
   truncated?: boolean;
   error?: string;
@@ -92,6 +96,17 @@ export interface HostLoadEntry {
   elasticScore?: number;
   admitted?: boolean;
   taskWeight?: TaskWeight;
+  /** R151 physical fields mirrored from the pure in-memory facts snapshot for the view builder. */
+  cpuReady?: boolean;
+  cpuPercent?: number | null;
+  cpuUsedCores?: number | null;
+  memTotalMB?: number;
+  memUsedMB?: number;
+  memPercent?: number;
+  /** True when the latest facts read failed and the host is inside its error backoff window. */
+  backoff?: boolean;
+  /** True when the facts snapshot could not be trusted as fresh. */
+  factsStale?: boolean;
 }
 
 export interface RecommendedTarget {
@@ -162,8 +177,13 @@ export interface HostLoadServiceOptions {
   maxConcurrency?: number;
   pageLimit?: number;
   maxPages?: number;
-  /** R123: telemetry transport (defaults to the workspace-metadata implementation; injectable for tests/future RPC). */
-  telemetryTransport?: HostTelemetryTransport;
+  /**
+   * R151: the ONLY physical facts source. Local host is read directly from hostResourcesService;
+   * remote hosts are read through the bounded get-host-resources plugin RPC. Injectable for tests.
+   */
+  readHostFacts?: (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string }) => Promise<HostResourcesSnapshot | unknown>;
+  /** Bounded per-host error backoff for the facts RPC (defaults to 5s/15s/30s/60s). */
+  factsBackoffScheduleMs?: readonly number[];
   /** R123 r2: local reservation TTL (defaults to 45s; tests may shorten). */
   reservationTtlMs?: number;
 }
@@ -179,6 +199,9 @@ export interface HostLoadSnapshotOptions {
   requireLocal?: boolean;
   /** R123 overrides settings.preferredTargetHost for this read. */
   preferredServerId?: string;
+  /** R151 top-level unified filters (also used by claim and the doorbell binding). */
+  hostPolicy?: { include?: readonly string[]; exclude?: readonly string[] } | null;
+  requireZeroDsh?: boolean;
 }
 
 export interface HostLoadService {
@@ -204,7 +227,9 @@ export const DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS = 2500;
 export const DEFAULT_HOST_LOAD_DIRECTORY_TIMEOUT_MS = 1500;
 export const DEFAULT_HOST_LOAD_OVERALL_TIMEOUT_MS = 8000;
 export const DEFAULT_HOST_LOAD_MAX_CONCURRENCY = 4;
-export const HOST_LOAD_REMINDER_CHAR_BUDGET = 400;
+/** R151: bounded error backoff for a remote facts RPC failure; success resets the streak. */
+export const DEFAULT_HOST_FACTS_BACKOFF_MS: readonly number[] = Object.freeze([5_000, 15_000, 30_000, 60_000]);
+const FACTS_SIGNAL_TTL_MS = 30_000;
 const DEFAULT_PAGE_LIMIT = 200;
 const DEFAULT_MAX_PAGES = 10;
 
@@ -214,6 +239,8 @@ interface RunningAgentFact {
   id: string;
   parentAgentId: string | null;
   weight: TaskWeight;
+  /** Provider is dsh-managed (counted for requireZeroDsh even if facts counters are absent). */
+  dsh: boolean;
 }
 
 /** Public Paseo AgentSnapshot fields retained from one observed session (no private/internal fields). */
@@ -233,7 +260,11 @@ type RawHostResult =
       observedSessions: ObservedSessionFact[];
       idleCount: number;
       truncated: boolean;
-      telemetry?: HostTelemetrySignal | null;
+      isLocal: boolean;
+      facts: HostResourcesSnapshot | null;
+      factsStale: boolean;
+      runningFromFacts: number | null;
+      dshRunningCount: number | null;
     }
   | {
       label: string;
@@ -241,6 +272,10 @@ type RawHostResult =
       online: boolean;
       status: "offline" | "error";
       error?: string;
+      isLocal: boolean;
+      /** True when the failure is the facts RPC and the host is now inside its backoff window. */
+      backoff?: boolean;
+      stale?: boolean;
     };
 
 interface RawScan {
@@ -277,7 +312,77 @@ interface MeasuredAgents {
   idleCount: number;
   truncated: boolean;
   truncationReason: "page_cap" | "missing_cursor" | "cursor_loop" | null;
-  telemetry?: HostTelemetrySignal | null;
+  facts?: HostResourcesSnapshot;
+}
+
+const FACTS_PLUGIN_ID = "cross-host-orchestrator";
+const FACTS_RPC_NAME = "cross-host-orchestrator.get-host-resources";
+
+/** Internal marker: the agents scan succeeded but the physical facts RPC failed/invalidated. */
+class HostFactsReadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HostFactsReadError";
+  }
+}
+
+type FactsReader = (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string }) => Promise<HostResourcesSnapshot | unknown>;
+
+/** Remote facts RPC boundary: bounded by the caller's QueryDeadline, never writes anything. */
+export async function invokeHostFactsRpc(input: { serverId: string; api: PaseoApiLike }): Promise<unknown> {
+  const invoker = (input.api as unknown as { invokePluginRpc?: (pluginId: string, method: string, payload: unknown) => Promise<unknown> }).invokePluginRpc;
+  if (typeof invoker !== "function") throw new Error("主机资源事实 RPC 不可用");
+  return await invoker.call(input.api, FACTS_PLUGIN_ID, FACTS_RPC_NAME, {});
+}
+
+async function readValidatedFacts(
+  reader: FactsReader,
+  deadline: QueryDeadline,
+  input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string },
+): Promise<HostResourcesSnapshot> {
+  let raw: unknown;
+  try {
+    raw = await deadline.race(Promise.resolve().then(() => reader(input)));
+  } catch (error) {
+    if (error instanceof QueryCancelled) throw error;
+    if (error instanceof QueryDeadlineExceeded) throw new HostFactsReadError(createTimeoutError(deadline.timeoutMs).message);
+    throw new HostFactsReadError(sanitizeErrorText(error));
+  }
+  const parsed = hostResourcesSnapshotSchema.safeParse(raw);
+  if (!parsed.success) throw new HostFactsReadError("主机资源事实响应无效");
+  if (parsed.data.serverId !== input.serverId) throw new HostFactsReadError("主机资源事实身份不匹配");
+  return parsed.data;
+}
+
+/**
+ * R151: project the pure in-memory physical facts into the scheduler's validated capacity document.
+ * CPU admission uses the 60s sliding mean from the same tick ring; missing CPU/warm-up yields null
+ * (never a fabricated zero), and the caller keeps the host non-admissible.
+ */
+export function capacitySignalFromFacts(facts: HostResourcesSnapshot, serverId: string): HostTelemetrySignal | null {
+  if (facts.cpuReady !== true) return null;
+  const avg = typeof facts.cpuAvg60s === "number" && Number.isFinite(facts.cpuAvg60s) ? facts.cpuAvg60s : typeof facts.cpuUsageRatio === "number" && Number.isFinite(facts.cpuUsageRatio) ? facts.cpuUsageRatio : null;
+  if (avg === null) return null;
+  // The pure facts layer does not publish a role; interactive keeps the documented 6GB reserve.
+  const profileAvg = roundCpuAvg60s(avg);
+  let state: "open" | "cruise" | "full" | "paused" = "open";
+  if (facts.capacityState === "paused") state = "paused";
+  else if (profileAvg >= 0.6) state = "full";
+  else if (profileAvg >= 0.45) state = "cruise";
+  try {
+    return buildHostTelemetrySignal({
+      serverId,
+      state,
+      role: "interactive",
+      cpuCores: facts.cpuCores,
+      cpuAvg60s: profileAvg,
+      availMemMB: facts.availMemMB,
+      sampledAt: facts.sampledAt,
+      ttlMs: FACTS_SIGNAL_TTL_MS,
+    });
+  } catch {
+    return null;
+  }
 }
 
 async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLimit: number, maxPages: number): Promise<MeasuredAgents> {
@@ -316,7 +421,9 @@ async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLim
       if (status === "running" || status === "initializing") {
         const rawParent = agent.labels?.[PARENT_AGENT_LABEL];
         const parent = typeof rawParent === "string" && rawParent.trim().length > 0 ? rawParent.trim() : null;
-        runningAgents.push({ id: observedId, parentAgentId: parent, weight });
+        const providerRaw = (agent as { provider?: unknown }).provider;
+        const provider = typeof providerRaw === "string" ? providerRaw.trim().toLowerCase() : "";
+        runningAgents.push({ id: observedId, parentAgentId: parent, weight, dsh: provider === "dsh-managed" || provider.startsWith("dsh-managed/") });
       } else if (status === "idle") {
         idleCount += 1;
       }
@@ -346,34 +453,20 @@ async function measureAgents(api: PaseoApiLike, deadline: QueryDeadline, pageLim
   return { runningAgents, observedSessions, idleCount, truncated, truncationReason };
 }
 
-async function readHostTelemetry(
-  api: PaseoApiLike,
-  transport: HostTelemetryTransport | undefined,
-  deadline: QueryDeadline,
-  signal?: AbortSignal,
-): Promise<HostTelemetrySignal | null> {
-  if (!transport) return null;
-  try {
-    const signalValue = await transport.read(api, { deadline, signal });
-    return signalValue ?? null;
-  } catch {
-    // Telemetry is best-effort feed-forward input; a read failure only degrades to unavailable.
-    return null;
-  }
-}
-
 async function measureSelf(
   paseo: PaseoApiLike,
+  serverId: string,
+  label: string,
   budgetMs: number,
   pageLimit: number,
   maxPages: number,
+  readFacts: FactsReader,
   signal?: AbortSignal,
-  telemetryTransport?: HostTelemetryTransport,
 ): Promise<MeasuredAgents> {
   const deadline = new QueryDeadline(Math.max(1, budgetMs), signal);
   try {
     const measured = await measureAgents(paseo, deadline, pageLimit, maxPages);
-    measured.telemetry = await readHostTelemetry(paseo, telemetryTransport, deadline, signal);
+    measured.facts = await readValidatedFacts(readFacts, deadline, { serverId, api: paseo, isSelf: true, label });
     if (signal?.aborted) throw new QueryCancelled();
     return measured;
   } finally {
@@ -387,8 +480,10 @@ async function measureRemote(
   budgetMs: number,
   pageLimit: number,
   maxPages: number,
+  readFacts: FactsReader,
+  selfServerId: string,
+  label: string,
   signal?: AbortSignal,
-  telemetryTransport?: HostTelemetryTransport,
 ): Promise<MeasuredAgents> {
   const timeoutMs = Math.max(1, budgetMs);
   if (signal?.aborted) throw new QueryCancelled();
@@ -418,7 +513,7 @@ async function measureRemote(
       throw error;
     }
     const measured = await measureAgents(client, deadline, pageLimit, maxPages);
-    measured.telemetry = await readHostTelemetry(client, telemetryTransport, deadline, signal);
+    measured.facts = await readValidatedFacts(readFacts, deadline, { serverId, api: client, isSelf: serverId === selfServerId, label });
     if (signal?.aborted) throw new QueryCancelled();
     return measured;
   } finally {
@@ -446,7 +541,12 @@ async function scanRegisteredTargets(
     maxConcurrency: number;
     pageLimit: number;
     maxPages: number;
-    telemetryTransport?: HostTelemetryTransport;
+    readFacts: FactsReader;
+    factsBackoff: {
+      isBlocked(serverId: string): boolean;
+      recordFailure(serverId: string): void;
+      recordSuccess(serverId: string): void;
+    };
   },
   signal?: AbortSignal,
 ): Promise<RawScan> {
@@ -487,7 +587,7 @@ async function scanRegisteredTargets(
     const isSelf = serverId === selfServerId;
     const online = isSelf ? true : (onlineById.get(serverId)?.online ?? false);
     if (!online) {
-      results[index] = { label, serverId, online: false, status: "offline" };
+      results[index] = { label, serverId, online: false, status: "offline", isLocal: isSelf };
     } else {
       pending.push(index);
     }
@@ -505,16 +605,20 @@ async function scanRegisteredTargets(
       const serverId = target.serverId;
       const label = results[index]?.label ?? sanitizeLabel(target.label, serverId);
       const isSelf = serverId === selfServerId;
+      if (config.factsBackoff.isBlocked(serverId)) {
+        results[index] = { label, serverId, online: true, status: "error", error: "主机资源事实读取退避中", isLocal: isSelf, backoff: true, stale: true };
+        continue;
+      }
       const remaining = overallDeadlineAt - Date.now();
       if (remaining <= 0) {
-        results[index] = { label, serverId, online: true, status: "error", error: "总查询预算已用完（毫秒预算内未轮到该主机）" };
+        results[index] = { label, serverId, online: true, status: "error", error: "总查询预算已用完（毫秒预算内未轮到该主机）", isLocal: isSelf };
         continue;
       }
       const budget = Math.max(1, Math.min(config.perHostTimeoutMs, remaining));
       try {
         const measured = isSelf
-          ? await measureSelf(paseo, budget, config.pageLimit, config.maxPages, signal, config.telemetryTransport)
-          : await measureRemote(paseo, serverId, budget, config.pageLimit, config.maxPages, signal, config.telemetryTransport);
+          ? await measureSelf(paseo, serverId, label, budget, config.pageLimit, config.maxPages, config.readFacts, signal)
+          : await measureRemote(paseo, serverId, budget, config.pageLimit, config.maxPages, config.readFacts, selfServerId, label, signal);
         if (measured.truncated) {
           const reason =
             measured.truncationReason === "missing_cursor"
@@ -524,6 +628,10 @@ async function scanRegisteredTargets(
                 : "超过分页上限";
           warnings.push(`主机 "${label}" 的会话列表${reason}，计数不完整，已排除出推荐与可承接判定。`);
         }
+        const facts = measured.facts as HostResourcesSnapshot;
+        config.factsBackoff.recordSuccess(serverId);
+        const runningFromFacts = typeof facts.runningCount === "number" && Number.isFinite(facts.runningCount) ? facts.runningCount : null;
+        const dshFromFacts = typeof facts.dshRunningCount === "number" && Number.isFinite(facts.dshRunningCount) ? facts.dshRunningCount : null;
         results[index] = {
           label,
           serverId,
@@ -533,19 +641,28 @@ async function scanRegisteredTargets(
           observedSessions: measured.observedSessions,
           idleCount: measured.idleCount,
           truncated: measured.truncated,
-          telemetry: measured.telemetry ?? null,
+          isLocal: isSelf,
+          facts,
+          factsStale: runningFromFacts === null || dshFromFacts === null,
+          runningFromFacts,
+          dshRunningCount: dshFromFacts ?? measured.runningAgents.filter((agent) => agent.dsh).length,
         };
       } catch (error) {
         if (error instanceof QueryCancelled) {
           if (signal?.aborted) return;
-          results[index] = { label, serverId, online: true, status: "error", error: "查询已取消" };
+          results[index] = { label, serverId, online: true, status: "error", error: "查询已取消", isLocal: isSelf };
+          continue;
+        }
+        if (error instanceof HostFactsReadError) {
+          config.factsBackoff.recordFailure(serverId);
+          results[index] = { label, serverId, online: true, status: "error", error: sanitizeErrorText(`主机资源事实读取失败：${error.message}`), isLocal: isSelf, backoff: true, stale: true };
           continue;
         }
         const message =
           error instanceof QueryDeadlineExceeded
             ? createTimeoutError(budget).message
             : sanitizeErrorText(error);
-        results[index] = { label, serverId, online: true, status: "error", error: message };
+        results[index] = { label, serverId, online: true, status: "error", error: message, isLocal: isSelf };
       }
     }
   };
@@ -565,6 +682,7 @@ async function scanRegisteredTargets(
           serverId: targets[index].serverId,
           online: false,
           status: "offline",
+          isLocal: targets[index].serverId === selfServerId,
         },
     ),
     warnings,
@@ -573,6 +691,35 @@ async function scanRegisteredTargets(
 
 function settingsKey(targets: CrossHostOrchestratorSettingsValues["targetHosts"]): string {
   return targets.map((target) => `${target.serverId}\u0000${target.label}`).join("\u0001");
+}
+
+/** R151: normalize a top-level hostPolicy (trimmed, deduplicated, blanks dropped). */
+export function normalizeHostPolicy(policy: { include?: readonly string[]; exclude?: readonly string[] } | null | undefined): { include: string[]; exclude: string[] } {
+  const clean = (values: readonly string[] | undefined): string[] => {
+    const out: string[] = [];
+    for (const value of Array.isArray(values) ? values : []) {
+      if (typeof value !== "string") continue;
+      const trimmed = value.trim();
+      if (trimmed.length > 0 && !out.includes(trimmed)) out.push(trimmed);
+    }
+    return out;
+  };
+  return { include: clean(policy?.include), exclude: clean(policy?.exclude) };
+}
+
+/** R151: a host matches by serverId OR its registered label; exclude always wins over include. */
+export function hostMatchesPolicy(host: { serverId: string; label: string }, policy: { include?: readonly string[]; exclude?: readonly string[] } | null | undefined): boolean {
+  const normalized = normalizeHostPolicy(policy);
+  const names = [host.serverId, host.label];
+  if (normalized.include.length > 0 && !normalized.include.some((token) => names.includes(token))) return false;
+  if (normalized.exclude.length > 0 && normalized.exclude.some((token) => names.includes(token))) return false;
+  return true;
+}
+
+function filterRawScan(raw: RawScan, policy: { include?: readonly string[]; exclude?: readonly string[] } | null | undefined): RawScan {
+  const normalized = normalizeHostPolicy(policy);
+  if (normalized.include.length === 0 && normalized.exclude.length === 0) return raw;
+  return { ...raw, hosts: raw.hosts.filter((host) => hostMatchesPolicy(host, normalized)) };
 }
 
 export interface HostLoadDerivationMeta {
@@ -587,6 +734,8 @@ export interface HostLoadDerivationMeta {
   reservations?: readonly HostDispatchReservation[] | null;
   /** Explicit bounded local observation memory (r3 R2-01/S2-01); pure input, never mutated here. */
   observationMemory?: HostObservationMemory | null;
+  /** R151 top-level zero-DSH gate applied inside the pure scheduler. */
+  requireZeroDsh?: boolean;
 }
 
 /** Map raw controller-independent scan facts to the pure scheduler input (public fields only). */
@@ -597,11 +746,13 @@ export function toElasticHostInputs(raw: RawScan): ElasticHostInput[] {
     online: entry.online,
     reachable: entry.status === "ok",
     status: entry.status === "ok" ? "ok" : entry.status,
-    runningCount: entry.status === "ok" ? entry.runningAgents.length : null,
+    runningCount: entry.status === "ok" ? (entry.runningFromFacts ?? entry.runningAgents.length) : null,
     truncated: entry.status === "ok" ? entry.truncated : false,
     running: entry.status === "ok" ? entry.runningAgents.map((agent) => ({ id: agent.id, weight: agent.weight })) : [],
     sessions: entry.status === "ok" && Array.isArray(entry.observedSessions) ? entry.observedSessions : [],
-    telemetry: entry.status === "ok" ? entry.telemetry ?? null : null,
+    dshRunningCount: entry.status === "ok" ? entry.dshRunningCount : null,
+    requireAuthoritativeTelemetry: true,
+    telemetry: entry.status === "ok" && entry.facts ? capacitySignalFromFacts(entry.facts, entry.serverId) : null,
   }));
 }
 
@@ -614,6 +765,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
       return {
         label: entry.label,
         serverId: entry.serverId,
+        isLocal: entry.isLocal,
         online: entry.online,
         reachable: false,
         status: entry.status,
@@ -621,14 +773,16 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
         idleCount: null,
         totalRunningCount: null,
         controllerRunningCount: null,
+        dshRunningCount: null,
         truncated: false,
-        elasticState: "offline",
+        elasticState: entry.status === "offline" ? "offline" : "error",
         telemetryStatus: "unavailable",
         reason: entry.status === "offline" ? "离线" : "不可用(查询失败)",
         ...(entry.error !== undefined ? { error: sanitizeErrorText(entry.error) } : {}),
+        ...(entry.backoff === true ? { backoff: true, factsStale: true } : {}),
       };
     }
-    const totalRunning = entry.runningAgents.length;
+    const totalRunning = entry.runningFromFacts ?? entry.runningAgents.length;
     const controllerRunning = controllerId === null ? 0 : entry.runningAgents.filter((agent) => agent.parentAgentId === controllerId).length;
     for (const agent of entry.runningAgents) {
       const parent = agent.parentAgentId;
@@ -641,6 +795,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     return {
       label: entry.label,
       serverId: entry.serverId,
+      isLocal: entry.isLocal,
       online: true,
       reachable: true,
       status: "ok",
@@ -648,10 +803,22 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
       idleCount: entry.idleCount,
       totalRunningCount: totalRunning,
       controllerRunningCount: controllerRunning,
+      dshRunningCount: entry.dshRunningCount,
       truncated: entry.truncated,
       elasticState: "open",
       telemetryStatus: "unavailable",
       reason: "",
+      cpuReady: entry.facts?.cpuReady === true,
+      ...(entry.facts
+        ? {
+            cpuPercent: entry.facts.cpuPercent,
+            cpuUsedCores: entry.facts.cpuUsedCores,
+            memTotalMB: entry.facts.totalMemMB,
+            memUsedMB: entry.facts.usedMemMB,
+            memPercent: entry.facts.memPercent,
+          }
+        : {}),
+      ...(entry.factsStale === true ? { factsStale: true } : {}),
     };
   });
   hosts.sort((left, right) => {
@@ -687,6 +854,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     requireLocal: meta.requireLocal === true,
     reservations: meta.reservations ?? null,
     observationMemory: meta.observationMemory ?? null,
+    requireZeroDsh: meta.requireZeroDsh === true,
   });
   const admittedTargets: RecommendedTarget[] = schedule.recommendedOrder.map((evaluation) => ({
     label: evaluation.label,
@@ -729,6 +897,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
     host.elasticScore = evaluation.score;
     host.admitted = evaluation.admitted;
     host.taskWeight = evaluation.taskWeight;
+    if (evaluation.telemetryStatus !== "valid") host.factsStale = true;
   }
   return {
     generatedAt: meta.generatedAt,
@@ -772,6 +941,25 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
     return typeof value === "number" && Number.isFinite(value) ? value : undefined;
   };
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_HOST_LOAD_CACHE_TTL_MS;
+  const factsBackoffSchedule = Array.isArray(options.factsBackoffScheduleMs) && options.factsBackoffScheduleMs.length > 0 ? options.factsBackoffScheduleMs : DEFAULT_HOST_FACTS_BACKOFF_MS;
+  const factsFailureState = new Map<string, { failures: number; until: number }>();
+  const factsBackoff = {
+    isBlocked(serverId: string): boolean {
+      const state = factsFailureState.get(serverId);
+      return Boolean(state && now() < state.until);
+    },
+    recordFailure(serverId: string): void {
+      const failures = (factsFailureState.get(serverId)?.failures ?? 0) + 1;
+      const delay = factsBackoffSchedule[Math.min(failures - 1, factsBackoffSchedule.length - 1)] ?? 0;
+      factsFailureState.set(serverId, { failures, until: now() + Math.max(0, delay) });
+    },
+    recordSuccess(serverId: string): void {
+      factsFailureState.delete(serverId);
+    },
+  };
+  const readFacts: FactsReader = options.readHostFacts
+    ? async (input) => await options.readHostFacts!(input)
+    : async (input) => await invokeHostFactsRpc(input);
   const config = {
     perHostTimeoutMs: options.perHostTimeoutMs ?? DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS,
     directoryTimeoutMs: options.directoryTimeoutMs ?? DEFAULT_HOST_LOAD_DIRECTORY_TIMEOUT_MS,
@@ -779,7 +967,8 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
     maxConcurrency: Math.max(1, options.maxConcurrency ?? DEFAULT_HOST_LOAD_MAX_CONCURRENCY),
     pageLimit: Math.max(1, options.pageLimit ?? DEFAULT_PAGE_LIMIT),
     maxPages: Math.max(1, options.maxPages ?? DEFAULT_MAX_PAGES),
-    telemetryTransport: options.telemetryTransport ?? createWorkspaceMetadataTelemetryTransport(),
+    readFacts,
+    factsBackoff,
   };
 
   let epoch = 0;
@@ -894,6 +1083,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         requireLocal: snapshotOptions.requireLocal === true,
         reservations: activeReservationsAt(nowMs, monoMs),
         observationMemory,
+        requireZeroDsh: snapshotOptions.requireZeroDsh === true,
       });
       if (targets.length === 0) {
         const raw: RawScan = { hosts: [], warnings: [] };
@@ -939,7 +1129,8 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       if (Number.isFinite(nowMs)) {
         observationMemory = advanceObservationMemory(observationMemory, toElasticHostInputs(raw), nowMs, reservations, monoMs);
       }
-      return deriveHostLoadSnapshot(raw, snapshotOptions.controllerAgentId, metaFor(source, monoMs));
+      const visibleRaw = filterRawScan(raw, snapshotOptions.hostPolicy);
+      return deriveHostLoadSnapshot(visibleRaw, snapshotOptions.controllerAgentId, metaFor(source, monoMs));
     },
     invalidate() {
       cache = null;
@@ -957,10 +1148,12 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       reservations = [];
       lastRaw = null;
       observationMemory = createHostObservationMemory();
+      factsFailureState.clear();
     },
     tryClaimDispatch(host, taskWeight) {
       const claimTime = now();
-      const weight: TaskWeight = typeof taskWeight === "string" && taskWeight.trim().toLowerCase() === "light" ? "light" : "heavy";
+      const normalizedWeight = typeof taskWeight === "string" ? taskWeight.trim().toLowerCase() : "";
+      const weight: TaskWeight = normalizedWeight === "light" || normalizedWeight === "normal" ? normalizedWeight : "heavy";
       if (!Number.isFinite(claimTime)) {
         return { granted: false, ...(typeof host === "string" && host.length > 0 ? { serverId: host } : {}), taskWeight: weight, reason: "时钟异常，无法预派" };
       }
@@ -1097,78 +1290,4 @@ export function capReminderText(text: string, maxChars: number): string {
   // Do not leave a lone high surrogate when a cut lands inside an astral character.
   if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) cut = cut.slice(0, -1);
   return `${cut}…`;
-}
-
-const REMINDER_ACTION_TAIL =
-  "。请检查未开工、可拆分或原本在等忙机而可改派的任务，能跑就当轮立即派出，勿让任务空等、主机空转；若无待派任务可忽略本提醒。";
-
-/**
- * R123 r2 M-01 reminder text: observation line + the SAME admitted host order/reasons produced
- * by the pure elastic engine. Never recommends a host the engine rejected. Hard-capped at
- * HOST_LOAD_REMINDER_CHAR_BUDGET even for 20 hosts with 80-char labels.
- */
-export function buildLoadReminderText(snapshot: HostLoadSnapshot): string {
-  const complete = snapshot.hosts.filter((host) => host.status === "ok" && host.truncated !== true);
-  if (complete.length === 0) {
-    return capReminderText("[跨主机实时负载] 暂无可用的完整主机计数。", HOST_LOAD_REMINDER_CHAR_BUDGET);
-  }
-  const admitted = snapshot.recommendedOrder ?? snapshot.elasticSchedule?.recommendedOrder ?? [];
-  const parts = complete.map((host) => {
-    const label = shortenLabel(host.label, 24);
-    const count = host.runningCount ?? 0;
-    return `${label}: ${count}在跑`;
-  });
-  const observedBase = `[跨主机实时负载]（仅会话数观测）${parts.join(" | ")}`;
-  if (admitted.length === 0) {
-    return capReminderText(`${observedBase}；【弹性调度】暂无可承接主机，请以 list_host_load 的原因码为准。`, HOST_LOAD_REMINDER_CHAR_BUDGET);
-  }
-  const describe = (host: ElasticHostEvaluation, labelChars: number) => `${shortenLabel(host.label, labelChars)}(${host.reason})`;
-  const recommended = admitted.map((host) => describe(host, 24)).join("、");
-  const full = `${observedBase}；【弹性调度推荐】推荐立即派给：${recommended}${REMINDER_ACTION_TAIL}`;
-  if (full.length <= HOST_LOAD_REMINDER_CHAR_BUDGET) return full;
-
-  const counts = complete.map((host) => host.runningCount ?? 0);
-  const idleCount = counts.filter((count) => count === 0).length;
-  const minRunning = Math.min(...counts);
-  const maxRunning = Math.max(...counts);
-  let compact = "";
-  for (let labelChars = 16; labelChars >= 2; labelChars -= 1) {
-    const recList = admitted.slice(0, 2).map((host) => describe(host, labelChars)).join("、") + (admitted.length > 2 ? `等${admitted.length}台` : "");
-    compact =
-      `[跨主机实时负载] 共${complete.length}台可达在线主机：空闲${idleCount}台、最少${minRunning}在跑、最多${maxRunning}在跑；` +
-      `【弹性调度推荐】推荐立即派给：${recList}${REMINDER_ACTION_TAIL}`;
-    if (compact.length <= HOST_LOAD_REMINDER_CHAR_BUDGET) break;
-  }
-  return capReminderText(compact, HOST_LOAD_REMINDER_CHAR_BUDGET);
-}
-
-/**
- * True whenever there is relative slack among >=2 measured hosts (an idle host, or a low-load host
- * strictly below the busiest host — not limited to 0-vs-2+ skew) AND this controller still owns
- * running sub-sessions so the reminder cannot wake an idle session with no work in flight.
- */
-export function isLoadReminderEligible(snapshot: HostLoadSnapshot): boolean {
-  if (snapshot.error !== undefined) return false;
-  // R123 r2 M-01: only the new engine's admitted hosts may drive a reminder.
-  const admitted = snapshot.recommendedOrder ?? snapshot.elasticSchedule?.recommendedOrder ?? [];
-  if (!Array.isArray(admitted) || admitted.length === 0) return false;
-  // M-07/S-01: truncated hosts only provide incomplete lower bounds and never participate in the
-  // exact min/max comparison that could wake the controller.
-  const measured = snapshot.hosts.filter((host) => host.status === "ok" && host.truncated !== true);
-  if (measured.length < 2) return false;
-  const counts = measured.map((host) => host.runningCount ?? 0);
-  const minRunning = Math.min(...counts);
-  const maxRunning = Math.max(...counts);
-  if (maxRunning <= minRunning) return false;
-  const ownRunning = measured.reduce((sum, host) => sum + (host.controllerRunningCount ?? 0), 0);
-  return ownRunning > 0;
-}
-
-/** Stable fact fingerprint for anti-storm dedupe: measured host loads + this controller's share. */
-export function buildLoadFingerprint(snapshot: Pick<HostLoadSnapshot, "hosts">): string {
-  return snapshot.hosts
-    .filter((host) => host.status === "ok" && host.truncated !== true)
-    .map((host) => `${host.serverId}:${host.runningCount ?? 0}:${host.controllerRunningCount ?? 0}`)
-    .sort()
-    .join("|");
 }

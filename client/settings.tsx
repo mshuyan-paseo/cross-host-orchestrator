@@ -99,7 +99,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
   const [hostRole, setHostRole] = useState<CrossHostOrchestratorSettingsValues["hostRole"]>("interactive");
   const [paused, setPaused] = useState(false);
   const [preferredTargetHost, setPreferredTargetHost] = useState("");
-  const [telemetryWorkspaceDir, setTelemetryWorkspaceDir] = useState("");
   const [errors, setErrors] = useState<KeyedSettingsErrors | null>(null);
   const [notice, setNotice] = useState("");
   // The revision whose values have actually been hydrated into the draft state. SettingsInput is
@@ -128,7 +127,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
       setHostRole(values.hostRole);
       setPaused(values.paused);
       setPreferredTargetHost(values.preferredTargetHost);
-      setTelemetryWorkspaceDir(values.telemetryWorkspaceDir);
       setErrors(null);
       setNotice("");
       setHydratedRevision(revision);
@@ -163,7 +161,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     hostRole,
     paused,
     preferredTargetHost,
-    telemetryWorkspaceDir,
   }), [
     enabled,
     controllerLabel,
@@ -179,7 +176,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
     hostRole,
     paused,
     preferredTargetHost,
-    telemetryWorkspaceDir,
   ]);
 
   const preview = useMemo(() => ({
@@ -407,14 +403,6 @@ export function CrossHostOrchestratorSettings(_props: PluginSurfaceProps) {
           placeholder="例如：srv_home_pc"
           initialValue={preferredTargetHost}
           onChangeText={setPreferredTargetHost}
-          disabled={settings.saving}
-        />
-        <SettingsInput
-          key={`${hydratedRevision ?? "init"}-telemetryWorkspaceDir`}
-          label="遥测挂载工作区目录（可选）"
-          placeholder="留空时自动选择首个非临时常驻活跃工作区"
-          initialValue={telemetryWorkspaceDir}
-          onChangeText={setTelemetryWorkspaceDir}
           disabled={settings.saving}
         />
       </SettingsCard>

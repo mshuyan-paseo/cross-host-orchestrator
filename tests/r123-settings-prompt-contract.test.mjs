@@ -17,11 +17,11 @@ import {
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-test("R123 settings: hostRole/paused/preferredTargetHost/telemetryWorkspaceDir have safe defaults and keep legacy settings compatible", () => {
+test("R123/R151 settings: hostRole/paused/preferredTargetHost keep safe defaults and legacy settings stay compatible; retired telemetry workspace carrier is gone and stripped", () => {
   assert.equal(DEFAULT_CROSS_HOST_SETTINGS.hostRole, "interactive", "default role is the conservative interactive profile");
   assert.equal(DEFAULT_CROSS_HOST_SETTINGS.paused, false, "R124 one-click DND switch defaults off (single paused field)");
   assert.equal(DEFAULT_CROSS_HOST_SETTINGS.preferredTargetHost, "");
-  assert.equal(DEFAULT_CROSS_HOST_SETTINGS.telemetryWorkspaceDir, "");
+  assert.equal(Object.prototype.hasOwnProperty.call(DEFAULT_CROSS_HOST_SETTINGS, "telemetryWorkspaceDir"), false, "R151 retired the workspace-metadata telemetry carrier setting");
   const parsed = crossHostOrchestratorSettingsSchema.parse({});
   assert.equal(parsed.hostRole, "interactive");
   assert.equal(parsed.paused, false);
@@ -44,7 +44,11 @@ test("R123 settings: hostRole/paused/preferredTargetHost/telemetryWorkspaceDir h
   assert.equal(loaded.hostRole, "interactive");
   assert.equal(loaded.paused, false);
   assert.equal(loaded.preferredTargetHost, "");
-  assert.equal(loaded.telemetryWorkspaceDir, "");
+  assert.equal(Object.prototype.hasOwnProperty.call(loaded, "telemetryWorkspaceDir"), false);
+  // A saved old document that still carries the retired key loads cleanly (Zod strips it, no zombie option).
+  const loadedLegacyTelemetryDoc = crossHostOrchestratorSettingsSchema.parse({ ...legacy, telemetryWorkspaceDir: "E:\\old" });
+  assert.equal(loadedLegacyTelemetryDoc.enabled, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(loadedLegacyTelemetryDoc, "telemetryWorkspaceDir"), false);
   const { values, errors } = validateCrossHostSettingsDraft(legacy);
   assert.equal(errors, null);
   assert.equal(values.hostRole, "interactive");
@@ -54,16 +58,13 @@ test("R123 settings: hostRole/paused/preferredTargetHost/telemetryWorkspaceDir h
     hostRole: "worker",
     paused: true,
     preferredTargetHost: "  srv-home-pc  ",
-    telemetryWorkspaceDir: "  E:\\ai-workspace\\杂项  ",
   });
   assert.equal(configured.hostRole, "worker");
   assert.equal(configured.paused, true);
   assert.equal(configured.preferredTargetHost, "srv-home-pc");
-  assert.equal(configured.telemetryWorkspaceDir, "E:\\ai-workspace\\杂项");
   assert.equal(crossHostOrchestratorSettingsSchema.safeParse({ hostRole: "gpu" }).success, false);
   assert.equal(crossHostOrchestratorSettingsSchema.safeParse({ paused: "yes" }).success, false);
   assert.equal(crossHostOrchestratorSettingsSchema.safeParse({ preferredTargetHost: "x".repeat(121) }).success, false);
-  assert.equal(crossHostOrchestratorSettingsSchema.safeParse({ telemetryWorkspaceDir: "x".repeat(261) }).success, false);
   const badDraft = validateCrossHostSettingsDraft({ hostRole: "gpu" });
   assert.ok(badDraft.errors?.general?.length > 0, "invalid role is reported as a draft error");
 });
@@ -77,13 +78,14 @@ test("R123 prompt: list_host_load guidance stays concise within the existing cha
   assert.match(mounted, /推荐理由|理由/);
   // The R115 actionable guidance is still present verbatim as a prefix of the mounted rule.
   assert.ok(mounted.includes("派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`"));
-  // Existing budgets are not relaxed (same limits as R115 r3 / R105).
-  assert.ok(mounted.length <= 15399, `core rules chars must stay <= 15399, got ${mounted.length}`);
-  assert.ok(Buffer.byteLength(mounted, "utf8") <= 33812, `core rules bytes must stay <= 33812, got ${Buffer.byteLength(mounted, "utf8")}`);
+  // R151 requirement change: the prompt now carries the one-shot doorbell contract and red line;
+  // the measured baseline is updated to the new exact size, not an open-ended relaxation.
+  assert.equal(mounted.length, 16188, `core rules chars must equal the R151 measured baseline, got ${mounted.length}`);
+  assert.ok(Buffer.byteLength(mounted, "utf8") <= 35383, `core rules bytes must stay <= 35383, got ${Buffer.byteLength(mounted, "utf8")}`);
   const baseValues = crossHostOrchestratorSettingsSchema.parse({ enabled: true, controllerLabel: "主控" });
   const rendered = buildCrossHostPrompt(baseValues);
-  assert.ok(rendered.length <= 15680, `rendered chars must stay <= 15680, got ${rendered.length}`);
-  assert.ok(Buffer.byteLength(rendered, "utf8") <= 34429, `rendered bytes must stay <= 34429, got ${Buffer.byteLength(rendered, "utf8")}`);
+  assert.equal(rendered.length, 16441, `rendered chars must equal the R151 measured baseline, got ${rendered.length}`);
+  assert.ok(Buffer.byteLength(rendered, "utf8") <= 35958, `rendered bytes must stay <= 35958, got ${Buffer.byteLength(rendered, "utf8")}`);
 
   const unmountedCore = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmountedCore.includes("list_host_load"), false);

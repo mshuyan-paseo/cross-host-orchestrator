@@ -1814,3 +1814,217 @@ test('R148-r3 W-01 real DOM: known cpuReady:true cpuPercent:50 with cpuUsedCores
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
 });
+
+// ---------------------------------------------------------------------------
+// R151 — real Edge PC detail popover on top of get-orchestrator-view +
+// set-scheduler-control: summary/pause toggle, per-host server status badge,
+// conditional compact waiting block with cancel, 5/10/15/30s + manual refresh,
+// graceful get-host-resources fallback for old endpoints.
+// ---------------------------------------------------------------------------
+function r151ViewHost(serverId, overrides = {}) {
+  return {
+    serverId,
+    label: serverId === 'srv-pc' ? '公司-pc' : '家-pc',
+    isLocal: serverId === 'srv-pc',
+    isController: serverId === 'srv-pc',
+    online: true,
+    cpuReady: true,
+    cpuPercent: 32,
+    cpuAvg60s: 0.28,
+    cpuCores: 16,
+    cpuUsedCores: 5.1,
+    memPercent: 53,
+    memUsedGB: 17.0,
+    memTotalGB: 32.0,
+    availMemMB: 15401,
+    runningCount: 1,
+    dshRunningCount: 1,
+    stale: false,
+    error: null,
+    statusText: '主控机',
+    statusTone: 'controller',
+    ...overrides,
+  };
+}
+
+function r151ControllerView() {
+  return {
+    version: 1,
+    role: 'controller',
+    generatedAt: '2026-12-26T12:00:00.000Z',
+    doorbellPaused: false,
+    summaryLine: '1 项任务正等主机空位 · 1 个会话在跑',
+    hosts: [
+      r151ViewHost('srv-pc'),
+      r151ViewHost('srv-home', {
+        isLocal: false, isController: false, cpuPercent: 41, cpuAvg60s: 0.39, cpuCores: 8, cpuUsedCores: 3.3,
+        memPercent: 88, memUsedGB: 14.1, memTotalGB: 16.0, availMemMB: 1966,
+        runningCount: 0, dshRunningCount: 0, statusText: '可承接 · 空闲', statusTone: 'ok',
+      }),
+    ],
+    doorbells: [
+      {
+        waitKey: 'R141', controllerAgentId: 'ctrl-a', controllerTitle: '主控A',
+        label: 'R141 共享母版 r4', filterSummary: '仅公司-pc', armedAt: 1_800_000_000_000,
+      },
+    ],
+  };
+}
+
+function r151WorkerView() {
+  return {
+    version: 1,
+    role: 'worker',
+    generatedAt: '2026-12-26T12:00:00.000Z',
+    doorbellPaused: false,
+    summaryLine: '当前无任务被主机资源卡住 · 暂无运行中会话',
+    hosts: [],
+    doorbells: [],
+  };
+}
+
+const R151_HOSTS = [
+  { serverId: 'srv-pc', label: '公司-pc', status: 'online' },
+  { serverId: 'srv-home', label: '家-pc', status: 'online' },
+];
+
+const R151_SNAPSHOTS = {
+  'srv-pc': r148Snapshot('srv-pc', { cpuCores: 16, cpuUsageRatio: 0.32, cpuUsedCores: 5.1, cpuPercent: 32, cpuAvg60s: 0.28, runningCount: 1, dshRunningCount: 1 }),
+  'srv-home': r148Snapshot('srv-home', { cpuUsageRatio: 0.41, cpuUsedCores: 3.3, cpuPercent: 41, cpuAvg60s: 0.39, totalMemMB: 16384, availMemMB: 1966, usedMemMB: 14418, memPercent: 88, runningCount: 0, dshRunningCount: 0 }),
+};
+
+test('R151 real Edge PC detail popover: controller discovery, server summary/status badges, pause/resume + cancel click flows, refresh controls, no overflow', async () => {
+  await fx(async (options) => {
+    await window.fixture.mountHostResources(options);
+  }, {
+    hosts: R151_HOSTS,
+    snapshots: R151_SNAPSHOTS,
+    views: { 'srv-pc': r151ControllerView(), 'srv-home': r151WorkerView() },
+  });
+  // Sidebar collapsed Style A is untouched: summary renders the real snapshots.
+  await page.getByTestId('host-resources-summary').waitFor({ state: 'visible' });
+  const summaryText = await page.getByTestId('host-resources-summary').textContent();
+  assert.ok(summaryText.includes('32/53') && summaryText.includes('41/88'), `R148 Style A summary remains intact: ${summaryText}`);
+  // Expand, then click anywhere in the expanded area to open the detail popover.
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-detail-area').waitFor({ state: 'visible' });
+  await page.getByTestId('host-resources-row-srv-home').click();
+  const popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+
+  // Opening the popover calls get-orchestrator-view; the controller bundle is found even though
+  // the worker bundle is the newest pool entry.
+  await page.getByTestId('host-resources-orchestrator-summary').waitFor({ state: 'visible' });
+  const viewCalls = await fx(() => window.fixture.r144.invocations.filter((entry) => entry.name === 'cross-host-orchestrator.get-orchestrator-view'));
+  assert.ok(viewCalls.some((entry) => entry.serverId === 'srv-pc'), 'controller view RPC was invoked');
+  assert.equal(await page.getByTestId('host-resources-orchestrator-summary').textContent(), '1 项任务正等主机空位 · 1 个会话在跑');
+  const pauseButton = page.getByTestId('host-resources-pause-toggle');
+  assert.equal((await pauseButton.textContent()).trim(), '暂停唤醒');
+  assert.equal(await pauseButton.getAttribute('role'), 'button');
+
+  // R148 header controls remain: 5/10/15/30 with explicit aria-selected and manual refresh.
+  for (const seconds of [5, 10, 15, 30]) {
+    assert.equal(await page.getByTestId(`host-resources-interval-${seconds}`).count(), 1, `interval ${seconds}s exists`);
+  }
+  assert.equal(await page.getByTestId('host-resources-interval-10').getAttribute('aria-selected'), 'true');
+  assert.equal(await page.getByTestId('host-resources-refresh').count(), 1);
+
+  // Each host keeps its real CPU/memory progress bars and gains the server statusText badge.
+  assert.equal(await popover.locator('[data-testid^="host-resources-detail-host-"]').count(), 2);
+  assert.equal(await page.getByTestId('host-resources-detail-bar-cpu').count(), 2);
+  assert.equal(await page.getByTestId('host-resources-detail-bar-mem').count(), 2);
+  assert.equal((await page.getByTestId('host-resources-status-srv-pc').textContent()).trim(), '主控机');
+  assert.equal((await page.getByTestId('host-resources-status-srv-home').textContent()).trim(), '可承接 · 空闲');
+  const pcCard = await page.getByTestId('host-resources-detail-host-srv-pc').textContent();
+  assert.ok(pcCard.includes('32% · 已用 5.1 核 / 共 16 核'), `server view CPU metrics render: ${pcCard}`);
+  assert.ok(pcCard.includes('53% · 已用 17.0 GB / 共 32.0 GB'), `server view memory metrics render: ${pcCard}`);
+  const cpuFill = await fx(() => {
+    const bar = document.querySelector('[data-testid="host-resources-detail-host-srv-pc"] [data-testid="host-resources-detail-bar-cpu"]');
+    return { inline: bar.style.width, color: getComputedStyle(bar).backgroundColor, width: bar.getBoundingClientRect().width };
+  });
+  assert.equal(cpuFill.inline, '32%');
+  assert.equal(cpuFill.color, 'rgb(32, 116, 74)');
+  assert.ok(cpuFill.width > 0, 'CPU progress bar has real pixels');
+
+  // Compact waiting block only because doorbells.length > 0.
+  const waiting = page.getByTestId('host-resources-waiting');
+  await waiting.waitFor({ state: 'visible' });
+  const waitingText = await waiting.textContent();
+  assert.ok(waitingText.includes('等待空位'));
+  assert.ok(waitingText.includes('R141 共享母版 r4'));
+  assert.ok(waitingText.includes('仅公司-pc'));
+  const cancelButton = page.getByTestId('host-resources-doorbell-cancel-R141');
+  assert.equal((await cancelButton.textContent()).trim(), '取消');
+
+  // Pause click -> set-scheduler-control set_paused true; summary and button update authoritatively.
+  await pauseButton.click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-orchestrator-summary"]')?.textContent === '自动唤醒已暂停 · 共 1 个会话在跑 · 1 项等待空位');
+  assert.equal((await pauseButton.textContent()).trim(), '恢复唤醒');
+  let calls = await fx(() => window.fixture.r144.controlCalls.map((entry) => ({ ...entry })));
+  assert.deepEqual(calls.at(-1), { serverId: 'srv-pc', input: { action: 'set_paused', paused: true } });
+  assert.equal(await waiting.isVisible(), true, 'pausing never removes armed doorbells from the view');
+  assert.equal(await cancelButton.isVisible(), true, 'cancel stays available while paused');
+
+  // Resume click -> paused false, original summary returns.
+  await pauseButton.click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-orchestrator-summary"]')?.textContent === '1 项任务正等主机空位 · 1 个会话在跑');
+  assert.equal((await pauseButton.textContent()).trim(), '暂停唤醒');
+  calls = await fx(() => window.fixture.r144.controlCalls.map((entry) => ({ ...entry })));
+  assert.deepEqual(calls.at(-1), { serverId: 'srv-pc', input: { action: 'set_paused', paused: false } });
+
+  // Cancel click -> owner-scoped cancel_doorbell; waiting block disappears completely (no blank area).
+  await cancelButton.click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="host-resources-waiting"]'));
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resources-orchestrator-summary"]')?.textContent === '当前无任务被主机资源卡住 · 1 个会话在跑（其余受前置/同仓约束，见需求胶囊）');
+  calls = await fx(() => window.fixture.r144.controlCalls.map((entry) => ({ ...entry })));
+  assert.deepEqual(calls.at(-1), { serverId: 'srv-pc', input: { action: 'cancel_doorbell', controllerAgentId: 'ctrl-a', waitKey: 'R141' } });
+  assert.equal(await popover.getByTestId('host-resources-waiting').count(), 0);
+  assert.equal(await popover.locator('[data-testid^="host-resources-detail-host-"]').count(), 2, 'host cards remain after cancelling a bell');
+
+  // Manual refresh re-invokes the view RPC and the per-host snapshots; layout remains bounded.
+  const beforeRefresh = await fx(() => window.fixture.r144.invocations.filter((entry) => entry.name === 'cross-host-orchestrator.get-orchestrator-view').length);
+  await page.getByTestId('host-resources-refresh').click();
+  await page.waitForFunction((count) => window.fixture.r144.invocations.filter((entry) => entry.name === 'cross-host-orchestrator.get-orchestrator-view').length > count, beforeRefresh);
+  const geometry = await fx(() => {
+    const root = document.querySelector('[data-testid="host-resources-popover"]');
+    const pop = document.querySelector('[data-testid="r144-popover"]');
+    const r = pop.getBoundingClientRect();
+    const cards = [...root.querySelectorAll('[data-testid^="host-resources-detail-host-"]')];
+    return {
+      overflowX: root.scrollWidth - root.clientWidth,
+      cardsInside: cards.every((card) => { const cr = card.getBoundingClientRect(); return cr.left >= r.left - 1 && cr.right <= r.right + 1; }),
+      summaryVisible: Boolean(document.querySelector('[data-testid="host-resources-orchestrator-summary"]')),
+    };
+  });
+  assert.ok(geometry.overflowX <= 1, `detail content has no horizontal overflow (${geometry.overflowX})`);
+  assert.equal(geometry.cardsInside, true);
+  assert.equal(geometry.summaryVisible, true);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
+
+test('R151 real Edge fallback: old/erroring get-orchestrator-view gracefully falls back to get-host-resources without breaking the R148 popover', async () => {
+  await fx(async (options) => {
+    await window.fixture.mountHostResources(options);
+  }, {
+    hosts: R151_HOSTS,
+    snapshots: R151_SNAPSHOTS,
+    views: { 'srv-pc': r151ControllerView() },
+    viewFailures: ['srv-pc', 'srv-home'],
+  });
+  await page.getByTestId('host-resources-summary').click();
+  await page.getByTestId('host-resources-row-srv-pc').click();
+  const popover = page.getByTestId('host-resources-popover');
+  await popover.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid^="host-resources-detail-host-"]').length === 2);
+  const body = await popover.textContent();
+  assert.ok(body.includes('跨主机实时资源'));
+  assert.ok(body.includes('53% · 已用 17.0 GB / 共 32.0 GB'), `fallback still uses get-host-resources snapshots: ${body}`);
+  assert.equal(await page.getByTestId('host-resources-orchestrator-summary').count(), 0, 'no orchestrator status bar on the legacy fallback');
+  assert.equal(await page.getByTestId('host-resources-waiting').count(), 0);
+  assert.equal(await page.getByTestId('host-resources-detail-bar-cpu').count(), 2);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await fx(() => window.fixture.r144Unmount());
+});
