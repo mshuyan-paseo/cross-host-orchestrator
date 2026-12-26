@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.11.1（2026-12-26）
 
 ### 派单 242-CHO-r159 / R159：P0 紧急修复 Linux 主控机 `cage` 上 `@getpaseo/client/node` 运行时不可用 + PC 调度弹层暂停/恢复唤醒改用原生矢量图标（基线 `origin/main`=`origin/dev`=`v0.11.0^{commit}`=`fa9421dc5e621ec2322a843a050de15a1e78dd0f`，分支 `feat/r159-bundle-paseo-client-and-clean-pause-icon`，版本保持 `0.11.0`）
 
