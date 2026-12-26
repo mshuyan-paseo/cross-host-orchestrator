@@ -51,12 +51,15 @@ export class QueryCancelled extends Error {
 export class QueryDeadline {
   readonly timeoutMs: number;
   #timer: ReturnType<typeof setTimeout>;
+  readonly #deadlineAt: number;
+  readonly #controller = new AbortController();
   #expired = false;
   #cancelled = false;
   #waiting = new Set<(error: Error) => void>();
   #signal: AbortSignal | undefined;
   readonly #onAbort = () => {
     this.#cancelled = true;
+    this.#controller.abort();
     const error = new QueryCancelled();
     for (const reject of this.#waiting) reject(error);
     this.#waiting.clear();
@@ -64,8 +67,10 @@ export class QueryDeadline {
 
   constructor(timeoutMs: number, signal?: AbortSignal) {
     this.timeoutMs = timeoutMs;
+    this.#deadlineAt = Date.now() + timeoutMs;
     this.#timer = setTimeout(() => {
       this.#expired = true;
+      this.#controller.abort();
       const error = new QueryDeadlineExceeded(timeoutMs);
       for (const reject of this.#waiting) reject(error);
       this.#waiting.clear();
@@ -74,9 +79,23 @@ export class QueryDeadline {
     this.#timer.unref();
     this.#signal = signal;
     if (signal) {
-      if (signal.aborted) this.#cancelled = true;
+      if (signal.aborted) {
+        this.#cancelled = true;
+        this.#controller.abort();
+      }
       else signal.addEventListener("abort", this.#onAbort, { once: true });
     }
+  }
+
+  /** Cooperative cancellation signal for downstream transports (aborts on budget expiry or caller cancel). */
+  get signal(): AbortSignal {
+    return this.#controller.signal;
+  }
+
+  /** Milliseconds left before this budget expires (0 once expired/cancelled). */
+  remainingMs(): number {
+    if (this.#expired || this.#cancelled) return 0;
+    return Math.max(0, this.#deadlineAt - Date.now());
   }
 
   /** Settles with the request, or rejects with `QueryDeadlineExceeded` once the budget is spent. */

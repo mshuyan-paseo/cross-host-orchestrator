@@ -182,7 +182,7 @@ export interface HostLoadServiceOptions {
    * R151: the ONLY physical facts source. Local host is read directly from hostResourcesService;
    * remote hosts are read through the bounded get-host-resources plugin RPC. Injectable for tests.
    */
-  readHostFacts?: (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string }) => Promise<HostResourcesSnapshot | unknown>;
+  readHostFacts?: (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string; timeoutMs: number; signal: AbortSignal }) => Promise<HostResourcesSnapshot | unknown>;
   /**
    * R151 r2 M-01: real DaemonClient-backed facts reader used when no explicit readHostFacts
    * callback is injected. Production wires the same reader for remote hosts.
@@ -245,7 +245,7 @@ interface RunningAgentFact {
   id: string;
   parentAgentId: string | null;
   weight: TaskWeight;
-  /** Provider is dsh-managed (counted for requireZeroDsh even if facts counters are absent). */
+  /** Provider is dsh-managed (diagnostic weight only; missing R151 counters are never inferred). */
   dsh: boolean;
 }
 
@@ -329,7 +329,25 @@ class HostFactsReadError extends Error {
   }
 }
 
-type FactsReader = (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string }) => Promise<HostResourcesSnapshot | unknown>;
+type FactsReader = (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string; timeoutMs: number; signal: AbortSignal }) => Promise<HostResourcesSnapshot | unknown>;
+
+/** Bound how long a timed-out/cancelled call may take to finish cooperative transport cleanup. */
+const READER_CANCEL_SETTLE_GRACE_MS = 250;
+
+async function settleReaderCleanup(task: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      task.then(() => undefined, () => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, READER_CANCEL_SETTLE_GRACE_MS);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 async function readValidatedFacts(
   reader: FactsReader,
@@ -337,9 +355,21 @@ async function readValidatedFacts(
   input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string },
 ): Promise<HostResourcesSnapshot> {
   let raw: unknown;
+  // r3 F-02: propagate the remaining per-host budget and cooperative cancellation into the
+  // real reader. Its exclusive routed client/route must be closed even if the SDK's own RPC
+  // timeout is much longer (60s). The outer deadline remains the hard upper bound.
+  const task = Promise.resolve().then(() =>
+    reader({ ...input, timeoutMs: Math.max(1, deadline.remainingMs()), signal: deadline.signal }),
+  );
+  task.catch(() => undefined);
   try {
-    raw = await deadline.race(Promise.resolve().then(() => reader(input)));
+    raw = await deadline.race(task);
   } catch (error) {
+    if (error instanceof QueryDeadlineExceeded || error instanceof QueryCancelled) {
+      // The abort signal has already fired synchronously. Give a cooperative reader a short,
+      // bounded window to complete its route/socket teardown before the per-host result returns.
+      await settleReaderCleanup(task);
+    }
     if (error instanceof QueryCancelled) throw error;
     if (error instanceof QueryDeadlineExceeded) throw new HostFactsReadError(createTimeoutError(deadline.timeoutMs).message);
     throw new HostFactsReadError(sanitizeErrorText(error));
@@ -351,14 +381,32 @@ async function readValidatedFacts(
 }
 
 /**
+ * r3 F-03: explicit, user-readable reason why a facts snapshot cannot authorize admission.
+ * Legacy plugins predating R151 omit cpuAvg60s/runningCount/dshRunningCount; those absences are
+ * hard "unreported/old plugin" conditions, never zeros and never short-window CPU fallbacks.
+ */
+export function hostFactsTelemetryIssue(facts: HostResourcesSnapshot): string | null {
+  if (facts.cpuReady !== true) return "CPU 指标尚未就绪（不可承接）";
+  const avg = facts.cpuAvg60s;
+  if (avg === undefined || avg === null) return "目标主机未上报 60 秒 CPU 均线（插件尚未升级，不可承接）";
+  if (typeof avg !== "number" || !Number.isFinite(avg) || avg < 0 || avg > 1) return "目标主机上报的 60 秒 CPU 均线无效（不可承接）";
+  if (typeof facts.runningCount !== "number" || !Number.isFinite(facts.runningCount) || facts.runningCount < 0) return "目标主机未上报运行会话计数（插件尚未升级，不可承接）";
+  if (typeof facts.dshRunningCount !== "number" || !Number.isFinite(facts.dshRunningCount) || facts.dshRunningCount < 0) return "目标主机未上报 DSH 运行计数（插件尚未升级，不可承接）";
+  return null;
+}
+
+/**
  * R151: project the pure in-memory physical facts into the scheduler's validated capacity document.
  * CPU admission uses the 60s sliding mean from the same tick ring; missing CPU/warm-up yields null
  * (never a fabricated zero), and the caller keeps the host non-admissible.
  */
 export function capacitySignalFromFacts(facts: HostResourcesSnapshot, serverId: string): HostTelemetrySignal | null {
   if (facts.cpuReady !== true) return null;
-  const avg = typeof facts.cpuAvg60s === "number" && Number.isFinite(facts.cpuAvg60s) ? facts.cpuAvg60s : typeof facts.cpuUsageRatio === "number" && Number.isFinite(facts.cpuUsageRatio) ? facts.cpuUsageRatio : null;
-  if (avg === null) return null;
+  // r3 F-03: ONLY the explicit 60s sliding average from the R151 pure facts layer is admissible.
+  // A missing/null/non-finite average means the target is an older plugin (or still warming up);
+  // never masquerade the short-window cpuUsageRatio as the long-window admission signal.
+  const avg = facts.cpuAvg60s;
+  if (typeof avg !== "number" || !Number.isFinite(avg) || avg < 0 || avg > 1) return null;
   // The pure facts layer does not publish a role; interactive keeps the documented 6GB reserve.
   const profileAvg = roundCpuAvg60s(avg);
   let state: "open" | "cruise" | "full" | "paused" = "open";
@@ -626,8 +674,8 @@ async function scanRegisteredTargets(
         }
         const facts = measured.facts as HostResourcesSnapshot;
         config.factsBackoff.recordSuccess(serverId);
-        const runningFromFacts = typeof facts.runningCount === "number" && Number.isFinite(facts.runningCount) ? facts.runningCount : null;
-        const dshFromFacts = typeof facts.dshRunningCount === "number" && Number.isFinite(facts.dshRunningCount) ? facts.dshRunningCount : null;
+        const runningFromFacts = typeof facts.runningCount === "number" && Number.isFinite(facts.runningCount) && facts.runningCount >= 0 ? facts.runningCount : null;
+        const dshFromFacts = typeof facts.dshRunningCount === "number" && Number.isFinite(facts.dshRunningCount) && facts.dshRunningCount >= 0 ? facts.dshRunningCount : null;
         results[index] = {
           label,
           serverId,
@@ -641,7 +689,9 @@ async function scanRegisteredTargets(
           facts,
           factsStale: runningFromFacts === null || dshFromFacts === null,
           runningFromFacts,
-          dshRunningCount: dshFromFacts ?? measured.runningAgents.filter((agent) => agent.dsh).length,
+          // r3 F-03: a legacy snapshot lacking the R151 DSH counter is unreported (null), never
+          // synthesized as zero or from a different carrier; requireZeroDsh must reject it.
+          dshRunningCount: dshFromFacts,
         };
       } catch (error) {
         if (error instanceof QueryCancelled) {
@@ -736,20 +786,26 @@ export interface HostLoadDerivationMeta {
 
 /** Map raw controller-independent scan facts to the pure scheduler input (public fields only). */
 export function toElasticHostInputs(raw: RawScan): ElasticHostInput[] {
-  return raw.hosts.map((entry) => ({
-    serverId: entry.serverId,
-    label: entry.label,
-    online: entry.online,
-    reachable: entry.status === "ok",
-    status: entry.status === "ok" ? "ok" : entry.status,
-    runningCount: entry.status === "ok" ? (entry.runningFromFacts ?? entry.runningAgents.length) : null,
-    truncated: entry.status === "ok" ? entry.truncated : false,
-    running: entry.status === "ok" ? entry.runningAgents.map((agent) => ({ id: agent.id, weight: agent.weight })) : [],
-    sessions: entry.status === "ok" && Array.isArray(entry.observedSessions) ? entry.observedSessions : [],
-    dshRunningCount: entry.status === "ok" ? entry.dshRunningCount : null,
-    requireAuthoritativeTelemetry: true,
-    telemetry: entry.status === "ok" && entry.facts ? capacitySignalFromFacts(entry.facts, entry.serverId) : null,
-  }));
+  return raw.hosts.map((entry) => {
+    const issue = entry.status === "ok" && entry.facts ? hostFactsTelemetryIssue(entry.facts) : null;
+    return {
+      serverId: entry.serverId,
+      label: entry.label,
+      online: entry.online,
+      reachable: entry.status === "ok",
+      status: entry.status === "ok" ? "ok" : entry.status,
+      // r3 F-03: counts are authoritative only when the R151 facts layer actually reported them.
+      // Missing legacy counts stay null and are rejected by the engine gates (never coerced to 0).
+      runningCount: entry.status === "ok" ? entry.runningFromFacts : null,
+      truncated: entry.status === "ok" ? entry.truncated : false,
+      running: entry.status === "ok" ? entry.runningAgents.map((agent) => ({ id: agent.id, weight: agent.weight })) : [],
+      sessions: entry.status === "ok" && Array.isArray(entry.observedSessions) ? entry.observedSessions : [],
+      dshRunningCount: entry.status === "ok" ? entry.dshRunningCount : null,
+      requireAuthoritativeTelemetry: true,
+      telemetry: entry.status === "ok" && entry.facts ? capacitySignalFromFacts(entry.facts, entry.serverId) : null,
+      ...(issue ? { telemetryIssue: issue } : {}),
+    };
+  });
 }
 
 /** Pure derivation of the public snapshot from the cached controller-independent facts. */
@@ -778,7 +834,8 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
         ...(entry.backoff === true ? { backoff: true, factsStale: true } : {}),
       };
     }
-    const totalRunning = entry.runningFromFacts ?? entry.runningAgents.length;
+    // r3 F-03: never present a legacy snapshot's missing R151 counter as an observed zero/count.
+    const totalRunning = entry.runningFromFacts;
     const controllerRunning = controllerId === null ? 0 : entry.runningAgents.filter((agent) => agent.parentAgentId === controllerId).length;
     for (const agent of entry.runningAgents) {
       const parent = agent.parentAgentId;
@@ -961,7 +1018,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
     ? async (input) => await options.readHostFacts!(input)
     : async (input) => {
         if (!factsReader) throw new Error("主机资源事实读取器不可用");
-        return await factsReader.read(input.serverId);
+        return await factsReader.read(input.serverId, { timeoutMs: input.timeoutMs, signal: input.signal });
       };
   const config = {
     perHostTimeoutMs: options.perHostTimeoutMs ?? DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS,

@@ -236,6 +236,11 @@ export interface ElasticHostInput {
   dshRunningCount?: number | null;
   /** R151: production facts are authoritative; missing/stale facts must never degrade into admission. */
   requireAuthoritativeTelemetry?: boolean;
+  /**
+   * R3 F-03: explicit hard-gate explanation from the facts projection (for example a legacy target
+   * that never reported the 60s CPU average or the R151 running counters). Never admits.
+   */
+  telemetryIssue?: string;
 }
 
 export interface HostDispatchReservation {
@@ -1395,6 +1400,21 @@ function evaluateHost(
   if (!online || host.status === "offline") return notAdmitted(evaluation, "offline", "离线");
   if (!reachable || host.status === "error") return notAdmitted(evaluation, "error", "不可用(查询失败)");
   if (host.truncated === true) return notAdmitted(evaluation, "truncated", "计数截断");
+  if (typeof host.telemetryIssue === "string" && host.telemetryIssue.length > 0 && host.requireAuthoritativeTelemetry === true) {
+    // Hydrate obviously-reported physical fields for honest display (for example a snapshot that
+    // carries a finite 60s average but omits R151 counters); the hard-gate verdict stays rejected.
+    const issueParsed = host.telemetry === undefined || host.telemetry === null ? null : hostTelemetrySignalSchema.safeParse(host.telemetry);
+    if (issueParsed && issueParsed.success && issueParsed.data.serverId === serverId) {
+      const issueSignal = issueParsed.data;
+      evaluation.cpuCores = issueSignal.cpuCores;
+      evaluation.cpuAvg60s = issueSignal.cpuAvg60s;
+      evaluation.availMemMB = issueSignal.availMemMB;
+      evaluation.baseReserveMB = issueSignal.baseReserveMB;
+      evaluation.memHeadroomMB = issueSignal.availMemMB - issueSignal.baseReserveMB;
+      evaluation.netFreeCores = issueSignal.netFreeCores;
+    }
+    return notAdmitted(evaluation, "degraded", host.telemetryIssue);
+  }
   if (runningCount === null) return notAdmitted(evaluation, "error", "计数不可用");
   if (context.requireZeroDsh === true) {
     const dsh = host.dshRunningCount;

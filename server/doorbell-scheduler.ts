@@ -291,7 +291,14 @@ export function deriveOrchestratorHostStatus(entry: HostLoadEntry, options: { is
     return { statusText: "不可用(查询失败)", statusTone: "warn" };
   }
   if (options.isController) return { statusText: "主控机", statusTone: "controller" };
-  if (entry.cpuReady === false || typeof entry.cpuAvg60s !== "number") return { statusText: "CPU 采样中", statusTone: "warn" };
+  if (entry.cpuReady === false) return { statusText: "CPU 采样中", statusTone: "warn" };
+  if (typeof entry.cpuAvg60s !== "number") {
+    // r3 F-03: an older target that simply never reports the 60s average is not merely "sampling";
+    // it is explicitly unreported and never admitted by this controller.
+    return { statusText: entry.factsStale === true ? "CPU 均线未上报 · 不放行" : "CPU 采样中", statusTone: "warn" };
+  }
+  if (typeof entry.runningCount !== "number") return { statusText: "运行计数未上报 · 不放行", statusTone: "warn" };
+  if (typeof entry.dshRunningCount !== "number" && entry.factsStale === true && entry.admitted !== true) return { statusText: "DSH 计数未上报 · 不放行", statusTone: "warn" };
   const suffix = suffixOfRunning(entry.runningCount);
   const state = entry.elasticState;
   if (state === "paused") return { statusText: `已暂停接单 · ${suffix}`, statusTone: "warn" };

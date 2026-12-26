@@ -6,15 +6,24 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 /**
- * R151 r2 M-01 — real remote plugin-RPC transport.
+ * R151 r2/r3 — real remote plugin-RPC transport.
  *
  * `createPaseoApi()` is only the high-level action facade: in @getpaseo/client 0.22.4 its returned
  * object has no `invokePluginRpc`. That method lives on `DaemonClient`. We therefore keep a real
  * `DaemonClient` (created by the public `@getpaseo/client/node` `createHostClient`) connected to
- * this machine's daemon, and for each remote server open the same authenticated host route the SDK
- * uses internally: `createHostChannelTransport(origin, serverId, scopeId, routeId)` feeds a routed
- * real `DaemonClient`, whose `invokePluginRpc(pluginId, method, {})` emits genuine
+ * this machine's daemon, and for each remote server open the same host route the SDK uses:
+ * `createHostChannelTransport(origin, serverId, scopeId, routeId)` feeds a routed real
+ * `DaemonClient`, whose `invokePluginRpc(pluginId, method, {})` emits genuine
  * `plugin.rpc.invoke.request` frames and returns the validated remote `get-host-resources` output.
+ *
+ * r3 resilience:
+ *  - F-01: origin creation+connect is strict single-flight (`originPromise`). dispose() during
+ *    pending creation marks disposed, tracks/awaits the in-flight promise, closes the resolved
+ *    client even though it never reaches reusable state, and all later reads fail closed.
+ *  - F-02: every per-host call owns a timeout/AbortSignal scope. The exclusive routed client and
+ *    its daemon route are actively released on success, timeout, caller cancellation, or connect
+ *    failure; a timeout during openHostRoute cancels the pending scope. The reusable origin stays
+ *    open for other concurrent calls.
  *
  * No credentials are read or logged here: the local daemon trusts this machine's loopback WebSocket
  * (the same local transport used by the CLI), and remote reachability/permissions remain owned by
@@ -24,6 +33,8 @@ import { pathToFileURL } from "node:url";
 const FACTS_PLUGIN_ID = "cross-host-orchestrator";
 const FACTS_RPC_NAME = "cross-host-orchestrator.get-host-resources";
 const DEFAULT_CONNECT_TIMEOUT_MS = 2_500;
+const DEFAULT_READ_TIMEOUT_MS = 30_000;
+const READER_CLOSED_MESSAGE = "主机资源事实读取器已关闭";
 
 /** Structural subset of the real @getpaseo/client 0.22.4 DaemonClient used here. */
 export interface HostFactsDaemonClient {
@@ -33,8 +44,16 @@ export interface HostFactsDaemonClient {
   getFrameCodecs(): readonly unknown[];
   openHostRoute(serverId: string, scopeId: string): Promise<string>;
   closeHostRoute(routeId: string): void;
+  cancelHostRoute(scopeId: string): void;
   connect(): Promise<void>;
   close(): Promise<void>;
+}
+
+export interface HostFactsReadOptions {
+  /** Remaining per-host budget. The reader enforces it even if the SDK's own RPC timeout is longer. */
+  timeoutMs?: number;
+  /** Host/tool cancellation; aborts the read and actively closes this call's routed handle. */
+  signal?: AbortSignal;
 }
 
 interface HostClientSdk {
@@ -45,8 +64,8 @@ interface HostClientSdk {
 let sdkPromise: Promise<HostClientSdk> | null = null;
 
 /**
- * Load the host-provided @getpaseo/client/node runtime. A type-only import keeps the plugin
- * server bundle self-contained for Paseo's managed-install compiler (which has no node_modules);
+ * Load the host-provided @getpaseo/client/node runtime. A structural type keeps the plugin server
+ * bundle self-contained for Paseo's managed-install compiler (which has no node_modules);
  * resolution is anchored to the already-running host plugin process (process.argv[1], inside the
  * installed Paseo app.asar), then to this module as a development/test fallback.
  */
@@ -79,12 +98,12 @@ async function loadHostClientSdk(): Promise<HostClientSdk> {
 
 export interface HostFactsReader {
   /** Read the real in-memory facts of one Paseo serverId through DaemonClient.invokePluginRpc. */
-  read(serverId: string): Promise<unknown>;
+  read(serverId: string, options?: HostFactsReadOptions): Promise<unknown>;
   dispose(): Promise<void>;
 }
 
 export interface HostFactsReaderOptions {
-  /** Real DaemonClient (tests inject one backed by a mock transport; production omits this). */
+  /** Real DaemonClient (tests may inject one; production omits this and connects lazily). */
   origin?: HostFactsDaemonClient;
   /** Optional factory used to create the real local DaemonClient lazily. */
   createOrigin?: () => HostFactsDaemonClient;
@@ -118,12 +137,81 @@ export function resolveLocalDaemonConnection(
   return `ws://${authority}`;
 }
 
+interface CallScope {
+  readonly signal: AbortSignal;
+  failure(): Error;
+  dispose(): void;
+}
+
+/** Per-read timeout + caller-cancellation scope, independent from the reusable origin lifetime. */
+function createCallScope(timeoutMs: number | undefined, external?: AbortSignal): CallScope {
+  const effective = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.max(1, Math.floor(timeoutMs))
+    : DEFAULT_READ_TIMEOUT_MS;
+  const controller = new AbortController();
+  let kind: "timeout" | "cancelled" | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onExternalAbort = () => {
+    if (controller.signal.aborted) return;
+    kind = "cancelled";
+    controller.abort();
+  };
+  if (external?.aborted) {
+    kind = "cancelled";
+    controller.abort();
+  } else {
+    external?.addEventListener("abort", onExternalAbort, { once: true });
+    timer = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      kind = "timeout";
+      controller.abort();
+    }, effective);
+    timer.unref?.();
+  }
+  return {
+    signal: controller.signal,
+    failure(): Error {
+      return kind === "cancelled"
+        ? new Error("主机资源事实读取已取消")
+        : new Error(`主机资源事实读取超时（${effective} 毫秒）`);
+    },
+    dispose(): void {
+      if (timer !== undefined) clearTimeout(timer);
+      external?.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
+/** Observe cancellation of a single SDK promise. Late rejection/fulfillment is always consumed. */
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, failure: () => Error): Promise<T> {
+  if (signal.aborted) {
+    promise.then(() => undefined, () => undefined);
+    return Promise.reject(failure());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(failure());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function createHostFactsReader(options: HostFactsReaderOptions = {}): HostFactsReader {
   const connectTimeoutMs = typeof options.connectTimeoutMs === "number" && Number.isFinite(options.connectTimeoutMs) && options.connectTimeoutMs > 0
     ? options.connectTimeoutMs
     : DEFAULT_CONNECT_TIMEOUT_MS;
   let origin: HostFactsDaemonClient | null = options.origin ?? null;
-  let connectPromise: Promise<HostFactsDaemonClient> | null = null;
+  /** Strict single-flight: at most one origin is ever created and connected for this reader. */
+  let originPromise: Promise<HostFactsDaemonClient> | null = null;
+  let closingPromise: Promise<void> | null = null;
   let disposed = false;
   let clientSequence = 0;
 
@@ -140,30 +228,113 @@ export function createHostFactsReader(options: HostFactsReaderOptions = {}): Hos
     });
   };
 
-  const ensureOrigin = async (): Promise<HostFactsDaemonClient> => {
-    if (disposed) throw new Error("主机资源事实读取器已关闭");
-    if (!origin) origin = await makeOrigin();
-    const current = origin;
-    if (current.getConnectionState().status === "connected") return current;
-    if (!connectPromise) {
-      connectPromise = current.connect().then(
-        () => current,
-        (error) => {
-          connectPromise = null;
-          throw error;
-        },
-      );
-    }
-    return await connectPromise;
+  const closeClient = async (client: HostFactsDaemonClient | null): Promise<void> => {
+    if (!client) return;
+    try { await client.close(); } catch { /* best-effort idempotent close */ }
   };
 
-  /** Real routed DaemonClient -> DaemonClient.invokePluginRpc; always closes route and socket. */
-  const invokeRemote = async (client: HostFactsDaemonClient, serverId: string): Promise<unknown> => {
-    const { createHostChannelTransport, createHostClient } = await loadHostClientSdk();
-    const scopeId = `cho-facts-${randomUUID()}`;
-    const routeId = await client.openHostRoute(serverId, scopeId);
-    let routed: HostFactsDaemonClient | null = null;
+  const createAndConnectOrigin = async (): Promise<HostFactsDaemonClient> => {
+    let client: HostFactsDaemonClient | null = null;
     try {
+      if (origin) {
+        client = origin;
+      } else {
+        const created = await makeOrigin();
+        client = created;
+        if (disposed) {
+          await closeClient(created);
+          throw new Error(READER_CLOSED_MESSAGE);
+        }
+        // Publish only after creation settled; dispose() tracks originPromise as well, so a
+        // resolved client is always either held in `origin` or closed inside this function.
+        origin = created;
+      }
+      if (client.getConnectionState().status !== "connected") {
+        await client.connect();
+      }
+      if (disposed) {
+        await closeClient(client);
+        if (origin === client) origin = null;
+        throw new Error(READER_CLOSED_MESSAGE);
+      }
+      return client;
+    } catch (error) {
+      if (client) {
+        await closeClient(client);
+        if (origin === client) origin = null;
+      }
+      throw error;
+    }
+  };
+
+  const ensureOrigin = (): Promise<HostFactsDaemonClient> => {
+    if (disposed) return Promise.reject(new Error(READER_CLOSED_MESSAGE));
+    if (originPromise) return originPromise;
+    const pending = createAndConnectOrigin();
+    let tracked: Promise<HostFactsDaemonClient>;
+    tracked = pending.catch((error) => {
+      if (originPromise === tracked) originPromise = null;
+      throw error;
+    });
+    originPromise = tracked;
+    return tracked;
+  };
+
+  /** Shared origin invocation for this machine; timeout never tears down the reusable origin. */
+  const invokeLocal = async (client: HostFactsDaemonClient, scope: CallScope): Promise<unknown> => {
+    if (scope.signal.aborted) throw scope.failure();
+    const pending = client.invokePluginRpc(FACTS_PLUGIN_ID, FACTS_RPC_NAME, {});
+    pending.then(() => undefined, () => undefined);
+    return await raceAbort(pending, scope.signal, () => scope.failure());
+  };
+
+  /**
+   * Exclusive routed call. The routed client is created per read and actively closed on every
+   * exit path; openHostRoute timeout cancels its scope instead of leaving a daemon route behind.
+   */
+  const invokeRemote = async (client: HostFactsDaemonClient, serverId: string, scope: CallScope): Promise<unknown> => {
+    const { createHostClient, createHostChannelTransport } = await loadHostClientSdk();
+    if (scope.signal.aborted) throw scope.failure();
+    const scopeId = `cho-facts-${randomUUID()}`;
+    let routeId: string | null = null;
+    let routed: HostFactsDaemonClient | null = null;
+    let closing: Promise<void> | null = null;
+
+    const cleanup = (): Promise<void> => {
+      if (closing) return closing;
+      closing = (async () => {
+        if (routed) {
+          // routed.close() synchronously closes its transport/route before awaiting teardown.
+          try { await routed.close(); } catch { /* best-effort exclusive handle release */ }
+        } else if (routeId) {
+          try { client.closeHostRoute(routeId); } catch { /* route already gone */ }
+        } else {
+          // openHostRoute may still be pending: cancel by scopeId so the daemon drops it at once.
+          try { client.cancelHostRoute(scopeId); } catch { /* origin disconnected */ }
+        }
+        // Yield macrotasks so the close frame is flushed and the peer has observed route release
+        // before this call returns (timeout and success paths alike).
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      })();
+      return closing;
+    };
+    const onAbort = () => { void cleanup(); };
+    scope.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      if (scope.signal.aborted) throw scope.failure();
+      const opening = client.openHostRoute(serverId, scopeId);
+      opening.then(
+        (lateRouteId) => {
+          if (scope.signal.aborted) {
+            try { client.closeHostRoute(lateRouteId); } catch { /* route/origin already closed */ }
+          }
+        },
+        () => undefined,
+      );
+      routeId = await raceAbort(opening, scope.signal, () => scope.failure());
+      if (scope.signal.aborted) throw scope.failure();
+
       const codecs = client.getFrameCodecs();
       routed = createHostClient("ws://routed-host/ws", {
         clientId: scopeId,
@@ -175,39 +346,78 @@ export function createHostFactsReader(options: HostFactsReaderOptions = {}): Hos
         ...(codecs.length > 0 ? { frameCodecs: codecs } : { frameCodecs: [] }),
         transportFactory: createHostChannelTransport(client, serverId, scopeId, routeId),
       });
-      await routed.connect();
-      return await routed.invokePluginRpc(FACTS_PLUGIN_ID, FACTS_RPC_NAME, {});
+      const connecting = routed.connect();
+      connecting.catch(() => undefined);
+      await raceAbort(connecting, scope.signal, () => scope.failure());
+      if (scope.signal.aborted) throw scope.failure();
+
+      const invoking = routed.invokePluginRpc(FACTS_PLUGIN_ID, FACTS_RPC_NAME, {});
+      invoking.catch(() => undefined);
+      const result = await raceAbort(invoking, scope.signal, () => scope.failure());
+      if (scope.signal.aborted) throw scope.failure();
+      await cleanup();
+      return result;
+    } catch (error) {
+      await cleanup();
+      if (scope.signal.aborted) throw scope.failure();
+      throw error;
     } finally {
-      if (routed) {
-        try { await routed.close(); } catch { /* best-effort route/socket release */ }
-      } else {
-        try { client.closeHostRoute(routeId); } catch { /* route never opened */ }
-      }
+      scope.signal.removeEventListener("abort", onAbort);
     }
   };
 
   return {
-    async read(serverId: string): Promise<unknown> {
+    async read(serverId: string, readOptions: HostFactsReadOptions = {}): Promise<unknown> {
+      if (disposed) throw new Error(READER_CLOSED_MESSAGE);
       const target = typeof serverId === "string" ? serverId.trim() : "";
       if (target.length === 0) throw new Error("主机资源事实目标无效");
-      const client = await ensureOrigin();
-      // DaemonClient.invokePluginRpc is local-host scoped by the wire protocol. A routed real
-      // DaemonClient targets the remote daemon; the local serverId can be invoked on the origin.
-      if (client.getLastServerInfoMessage()?.serverId === target) {
-        return await client.invokePluginRpc(FACTS_PLUGIN_ID, FACTS_RPC_NAME, {});
+      const scope = createCallScope(readOptions.timeoutMs, readOptions.signal);
+      try {
+        if (scope.signal.aborted) throw scope.failure();
+        let client: HostFactsDaemonClient;
+        try {
+          client = await raceAbort(ensureOrigin(), scope.signal, () => scope.failure());
+        } catch (error) {
+          if (scope.signal.aborted) throw scope.failure();
+          throw error;
+        }
+        if (disposed) throw new Error(READER_CLOSED_MESSAGE);
+        if (scope.signal.aborted) throw scope.failure();
+        // DaemonClient.invokePluginRpc targets the daemon this socket is connected to. The origin
+        // serves this machine; each remote server gets its own routed real DaemonClient above.
+        if (client.getLastServerInfoMessage()?.serverId === target) {
+          return await invokeLocal(client, scope);
+        }
+        return await invokeRemote(client, target, scope);
+      } finally {
+        scope.dispose();
       }
-      return await invokeRemote(client, target);
     },
-    async dispose(): Promise<void> {
-      if (disposed) return;
+    dispose(): Promise<void> {
+      if (closingPromise) return closingPromise;
       disposed = true;
-      const current = origin;
-      origin = null;
-      try { await connectPromise?.catch(() => undefined); } catch { /* ignore */ }
-      connectPromise = null;
-      if (current) {
-        try { await current.close(); } catch { /* best effort */ }
-      }
+      closingPromise = (async () => {
+        const pending = originPromise;
+        const current = origin;
+        // Actively closing a connecting/connected origin unblocks any pending connect immediately.
+        if (current) {
+          await closeClient(current);
+          if (origin === current) origin = null;
+        }
+        if (pending) {
+          try { await pending; } catch { /* creation/connect observed disposal and closed itself */ }
+        }
+        // Include a creation that became in-flight between our snapshot and setting disposed=true.
+        const latest = originPromise;
+        if (latest && latest !== pending) {
+          try { await latest; } catch { /* fail-closed */ }
+        }
+        const leftover = origin;
+        origin = null;
+        originPromise = null;
+        if (leftover && leftover !== current) await closeClient(leftover);
+      })();
+      return closingPromise;
     },
   };
 }
