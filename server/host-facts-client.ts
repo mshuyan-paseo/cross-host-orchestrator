@@ -150,7 +150,9 @@ function normalizeWildcardHost(hostname: string, port: string): string | null {
   return hostname;
 }
 
-/** Normalizes ws(s)/http(s)/tcp URLs while keeping an explicit wss:// upgrade and path/query. */
+const PROTOCOL_URL_RE = /^([a-z][a-z0-9+.-]*):\/\//i;
+
+/** Normalizes complete ws(s)/http(s) URLs while keeping wss:// upgrades and literal commas in path/query. */
 function normalizeSchemeListen(main: string, scheme: string): string {
   const targetScheme = scheme === "wss" || scheme === "https" ? "wss" : "ws";
   let url: URL;
@@ -164,6 +166,45 @@ function normalizeSchemeListen(main: string, scheme: string): string {
   if (!host) return DEFAULT_LOCAL_DAEMON_CONNECTION;
   const suffix = `${url.pathname && url.pathname !== "/" ? url.pathname : ""}${url.search}`;
   return `${targetScheme}://${host}${url.port ? `:${url.port}` : ""}${suffix}`;
+}
+
+/**
+ * Keeps complete tcp:// URLs on the tcp:// scheme so the real @getpaseo/client parser decides
+ * TLS (`?ssl=true` → wss://, never downgraded to ws://). Only wildcard hosts are rewritten;
+ * ssl, path, password and every query parameter (including literal commas) stay untouched.
+ */
+function normalizeTcpListen(main: string): string {
+  let url: URL;
+  try {
+    url = new URL(main);
+  } catch {
+    return DEFAULT_LOCAL_DAEMON_CONNECTION;
+  }
+  if (!url.hostname) return DEFAULT_LOCAL_DAEMON_CONNECTION;
+  const host = normalizeWildcardHost(url.hostname, url.port);
+  if (!host) return DEFAULT_LOCAL_DAEMON_CONNECTION;
+  if (host === url.hostname) return main;
+  url.hostname = host;
+  return url.toString();
+}
+
+/**
+ * Protocol URLs are complete URLs, never bare listen lists: inspect the scheme before any comma
+ * splitting. ws/wss stay ws/wss; http/https map to ws/wss keeping full path+query; tcp stays
+ * tcp for the real client parser; ssh/relay/unix/pipe and other protocol URLs pass through.
+ */
+function normalizeProtocolUrl(url: string, scheme: string): string {
+  switch (scheme) {
+    case "ws":
+    case "wss":
+    case "http":
+    case "https":
+      return normalizeSchemeListen(url, scheme);
+    case "tcp":
+      return normalizeTcpListen(url);
+    default:
+      return url;
+  }
 }
 
 /** Normalizes a bare TCP listen target (port, host:port, IPv6 bracket form, wildcard binding). */
@@ -184,25 +225,31 @@ function normalizeBareListen(main: string): string {
 
 /**
  * Normalize one daemon.listen value using the Paseo server listeners.js + client host-target
- * contract: socket targets pass through verbatim; TCP lists split on commas and use the first
+ * contract. Socket targets and protocol URLs (ws/wss/http/https/tcp/ssh/relay/unix/pipe/…)
+ * are complete targets and are never split on literal commas inside paths, queries or passwords:
+ * ws/wss keep their scheme, http/https map to ws/wss, tcp stays tcp for the real parser, and
+ * other protocol URLs pass through. Only bare listen lists split on commas and take the first
  * non-empty main address (like getMainListenAddress, with an empty-first fallback); wildcard
- * binds map to loopback; wss/https stay wss; tcp/ws/http become ws; bare numeric ports and an
- * empty authority fall back to the documented local loopback endpoint.
+ * binds map to loopback; bare numeric ports and an empty authority fall back to the documented
+ * local loopback endpoint.
  */
 function normalizeDaemonListenTarget(listen: string): string {
   if (isSocketListenTarget(listen)) return listen;
+  const protocol = PROTOCOL_URL_RE.exec(listen);
+  if (protocol) return normalizeProtocolUrl(listen, protocol[1].toLowerCase());
   const main = listen.split(",").map((entry) => entry.trim()).find((entry) => entry.length > 0);
   if (!main) return DEFAULT_LOCAL_DAEMON_CONNECTION;
-  const scheme = /^(wss|https|ws|http|tcp):\/\//i.exec(main);
-  if (scheme) return normalizeSchemeListen(main, scheme[1].toLowerCase());
+  const mainProtocol = PROTOCOL_URL_RE.exec(main);
+  if (mainProtocol) return normalizeProtocolUrl(main, mainProtocol[1].toLowerCase());
   return normalizeBareListen(main);
 }
 
 /**
  * Resolve the loopback WebSocket of this machine's Paseo daemon from its documented public
  * location. Only the non-secret `daemon.listen` address is read; credentials are never inspected.
- * Linux (`cage`) may configure comma-separated multi-listen, IPv6/wildcard binds, ws(s)/tcp URLs,
- * Unix sockets or Windows named pipes; resolve to a target accepted by the real client parser.
+ * Linux (`cage`) may configure comma-separated multi-listen, IPv6/wildcard binds, complete
+ * ws(s)/http(s)/tcp/ssh/relay protocol URLs, Unix sockets or Windows named pipes; resolve to a
+ * target accepted by the real client parser without truncating URLs at literal commas.
  */
 export function resolveLocalDaemonConnection(
   env: Record<string, string | undefined> = process.env,
