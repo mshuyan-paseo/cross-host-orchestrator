@@ -710,6 +710,10 @@ test("R188-15 exhaustive tri-state combination table: first-match priority is to
     assert.equal(verdict.label, shared.CAPACITY_VERDICT_LABELS[verdict.code]);
     const expectedTone = verdict.code === "ok" ? "ok" : verdict.code === "red" ? "danger" : verdict.code === "small_only" || verdict.code === "wait" || verdict.code === "backing_off" || verdict.code === "probing" || verdict.code === "paused" ? "warning" : "muted";
     assert.equal(verdict.tone, expectedTone);
+    if (verdict.code === "ok" || verdict.code === "unknown") {
+      assert.equal(verdict.cpuTriggered, false, `${verdict.code} never triggers CPU`);
+      assert.equal(verdict.memoryTriggered, false, `${verdict.code} never triggers memory`);
+    }
     counts.set(verdict.code, (counts.get(verdict.code) ?? 0) + 1);
   }
   assert.equal(total, templates.length ** 3);

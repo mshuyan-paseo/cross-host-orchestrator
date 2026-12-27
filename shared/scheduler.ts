@@ -72,6 +72,8 @@ export const capacityEvaluationViewSchema = z
     pendingBufferMB: z.number().finite().min(0).max(1_000_000_000).optional(),
     pendingTaskBufferMB: z.number().finite().min(0).max(1_000_000_000).optional(),
     pendingReservationCores: z.number().finite().min(0).max(4096).optional(),
+    activeReservedMemMB: z.number().finite().min(0).max(1_000_000_000).optional(),
+    activeReservedCores: z.number().finite().min(0).max(4096).optional(),
     requiredMemMB: z.number().finite().min(0).max(1_000_000_000).optional(),
     virtualMemMB: z.number().finite().min(0).max(1_000_000_000).optional(),
     virtualCores: z.number().finite().min(0).max(4096).optional(),

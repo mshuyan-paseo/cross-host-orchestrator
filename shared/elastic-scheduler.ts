@@ -14,6 +14,8 @@ import { sanitizeErrorText } from "./sanitize.ts";
 import { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_CPU_CORES_BUFFER, TASK_MEMORY_BUFFER_MB } from "./scheduler-policy.ts";
 import type { CapacityLimitSignals } from "./capacity-verdict.ts";
 import {
+  classifyCpuColor,
+  classifyMemoryColor,
   judgeHostCapacity,
   type CapacityCoreVerdictCode,
   type CapacityMetricColor,
@@ -301,6 +303,10 @@ export interface ElasticHostEvaluation {
   pendingBufferMB?: number;
   /** R188 read-only: CPU cores reserved by those same unretired local reservations. */
   pendingReservationCores?: number;
+  /** R196 B-02 single-source active warmup reserved memory MB (unretired claims + observed 0~20s linear warmup). */
+  activeReservedMemMB?: number;
+  /** R196 B-02 single-source active warmup reserved CPU cores (unretired claims + observed 0~20s linear warmup). */
+  activeReservedCores?: number;
   /** Memory buffer reserved for the pending task hint of this evaluation. */
   pendingTaskBufferMB?: number;
   /** baseReserveMB + virtualMemMB (weighted running + active reservations + pending task). */
@@ -1816,33 +1822,12 @@ function evaluateHost(
     ...(context.monotonicNow !== undefined ? { monotonicNow: context.monotonicNow } : {}),
   });
   const runningBufferMB = runningVirtual.memMB;
-  if (signal) {
-    evaluation.cpuCores = signal.cpuCores;
-    evaluation.cpuAvg60s = signal.cpuAvg60s;
-    evaluation.hostRole = signal.role;
-    evaluation.availMemMB = signal.availMemMB;
-    if (signal.totalMemMB !== undefined) evaluation.totalMemMB = signal.totalMemMB;
-    evaluation.baseReserveMB = signal.baseReserveMB;
-    evaluation.memHeadroomMB = signal.availMemMB - signal.baseReserveMB;
-    evaluation.runningBufferMB = runningBufferMB;
-    evaluation.netFreeCores = signal.netFreeCores;
-  }
-
-  // Gate: paused is always a do-not-disturb state.
-  if (signal && signal.state === "paused") return notAdmitted(evaluation, "paused", "勿扰中");
-
   const sessions = Array.isArray(host.sessions) ? host.sessions : [];
-  const feedback = deriveObservedHostFeedbackCore(sessions, now, context.memoryEntries, context.clearedFailureEpoch ?? 0).feedback;
 
-  // Feedback backoff lock derived from real observed sessions is a hard gate.
-  if (feedback.phase === "backing_off" && feedback.backoffUntil !== null) {
-    const remainingSec = Math.max(1, Math.ceil((feedback.backoffUntil - now) / 1000));
-    evaluation.backoffUntil = feedback.backoffUntil;
-    return notAdmitted(evaluation, "backing_off", `退避中(${feedback.reason ?? "上次异常"},剩${remainingSec}s)`);
-  }
-
-  // R178 Part 3 — the ONE virtual ledger. Unretired active reservations and the current pending
-  // task stay at full weight w=1.0; observed active sessions decay linearly from 1→0 over warmup.
+  // R178 Part 3 + R196 B-02/S-02 — compute the ONE virtual reservation ledger before paused /
+  // backing_off early returns so raw evaluations always expose consistent true-remaining colours
+  // and active warmup reservations (unretired local claims + observed 0~20s linear warmup only;
+  // stateless mocks without timestamps have observedRemainingMs === 0 so they never draw gray bars).
   const activeReservations = getActiveHostReservations(context.reservations, host, now, context.monotonicNow, context.memoryEntries);
   // R178 r5 REV178-01-BIT: deterministic canonical accumulation order for pending reservations too.
   const pendingContributions = activeReservations
@@ -1871,9 +1856,6 @@ function evaluateHost(
   }
   const pendingTaskBufferMB = TASK_MEMORY_BUFFER_MB[context.taskWeight];
   const pendingTaskCores = TASK_CPU_CORES_BUFFER[context.taskWeight];
-  evaluation.pendingBufferMB = pendingReservationBufferMB;
-  evaluation.pendingReservationCores = pendingReservationCores;
-  evaluation.pendingTaskBufferMB = pendingTaskBufferMB;
   const observedRemainingMs = latestObservedDispatchRemainingMs(sessions, now, context.memoryEntries, context.monotonicNow);
   let reservationRemainingMs = 0;
   for (const reservation of activeReservations) {
@@ -1881,6 +1863,44 @@ function evaluateHost(
     if (rem > reservationRemainingMs) reservationRemainingMs = rem;
   }
   const pacingRemainingMs = Math.max(observedRemainingMs, reservationRemainingMs);
+  const activeRunningReservedMemMB = observedRemainingMs > 0 ? runningVirtual.memMB : 0;
+  const activeRunningReservedCores = observedRemainingMs > 0 ? runningVirtual.cpuCores : 0;
+  const activeReservedMemMB = activeRunningReservedMemMB + pendingReservationBufferMB;
+  const activeReservedCores = activeRunningReservedCores + pendingReservationCores;
+
+  evaluation.pendingBufferMB = pendingReservationBufferMB;
+  evaluation.pendingReservationCores = pendingReservationCores;
+  evaluation.pendingTaskBufferMB = pendingTaskBufferMB;
+  evaluation.activeReservedMemMB = activeReservedMemMB;
+  evaluation.activeReservedCores = activeReservedCores;
+
+  if (signal) {
+    evaluation.cpuCores = signal.cpuCores;
+    evaluation.cpuAvg60s = signal.cpuAvg60s;
+    evaluation.hostRole = signal.role;
+    evaluation.availMemMB = signal.availMemMB;
+    if (signal.totalMemMB !== undefined) evaluation.totalMemMB = signal.totalMemMB;
+    evaluation.baseReserveMB = signal.baseReserveMB;
+    evaluation.memHeadroomMB = signal.availMemMB - signal.baseReserveMB;
+    evaluation.runningBufferMB = runningBufferMB;
+    evaluation.netFreeCores = signal.netFreeCores;
+    // R196 S-02: populate true-remaining colours before paused/backing_off early returns.
+    evaluation.cpuColor = classifyCpuColor((1 - signal.cpuAvg60s) * 100);
+    evaluation.memoryColor = classifyMemoryColor(signal.availMemMB, signal.totalMemMB ?? null);
+  }
+
+  // Gate: paused is always a do-not-disturb state.
+  if (signal && signal.state === "paused") return notAdmitted(evaluation, "paused", "勿扰中");
+
+  const feedback = deriveObservedHostFeedbackCore(sessions, now, context.memoryEntries, context.clearedFailureEpoch ?? 0).feedback;
+
+  // Feedback backoff lock derived from real observed sessions is a hard gate.
+  if (feedback.phase === "backing_off" && feedback.backoffUntil !== null) {
+    const remainingSec = Math.max(1, Math.ceil((feedback.backoffUntil - now) / 1000));
+    evaluation.backoffUntil = feedback.backoffUntil;
+    return notAdmitted(evaluation, "backing_off", `退避中(${feedback.reason ?? "上次异常"},剩${remainingSec}s)`);
+  }
+
   const warmupCooldownReason = (remainingMs: number) => `警惕区冷却中(剩${Math.max(1, Math.ceil(remainingMs / 1000))}s)`;
 
   const memoryFallback = signal !== null && signal.memoryBasis === "fallback-os-freemem";
@@ -1920,10 +1940,8 @@ function evaluateHost(
   const baseReserveMB = signal.baseReserveMB;
   const cpuAvg60s = signal.cpuAvg60s;
   const cpuShortRatio = typeof signal.cpuShortRatio === "number" && Number.isFinite(signal.cpuShortRatio) ? signal.cpuShortRatio : cpuAvg60s;
-  const activeReservedMemMB = runningVirtual.memMB + pendingReservationBufferMB;
-  const activeReservedCores = runningVirtual.cpuCores + pendingReservationCores;
-  const virtualMemMB = activeReservedMemMB + pendingTaskBufferMB;
-  const virtualCores = activeReservedCores + pendingTaskCores;
+  const virtualMemMB = runningVirtual.memMB + pendingReservationBufferMB + pendingTaskBufferMB;
+  const virtualCores = runningVirtual.cpuCores + pendingReservationCores + pendingTaskCores;
   const projectedMemAvailMB = signal.availMemMB - virtualMemMB;
   const projectedCpu60s = clamp01(cpuAvg60s + virtualCores / signal.cpuCores);
   const projectedCpuPeak = Math.max(cpuAvg60s, cpuShortRatio) + virtualCores / signal.cpuCores;
@@ -2110,6 +2128,8 @@ export function evaluateElasticSchedule(input: ElasticScheduleInput): ElasticSch
       preferredEvaluation !== undefined &&
       preferredEvaluation.elasticState === "open" &&
       preferredEvaluation.telemetryStatus === "valid" &&
+      preferredEvaluation.verdictCode === "ok" &&
+      preferredEvaluation.rankClass === 0 &&
       !preferredEvaluation.halfOpenProbe &&
       typeof preferredEvaluation.cpuAvg60s === "number" &&
       preferredEvaluation.cpuAvg60s < PREFERRED_LIGHT_LOAD_CPU_MAX &&

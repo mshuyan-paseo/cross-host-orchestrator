@@ -67,8 +67,8 @@ export function deriveCapacityFromSnapshot(snapshot: HostResourcesSnapshot, opti
     paused,
     facts: {
       role,
-      totalMemMB: snapshot.totalMemMB,
-      availMemMB: snapshot.availMemMB,
+      totalMemMB: evaluations.heavy.totalMemMB ?? snapshot.totalMemMB,
+      availMemMB: evaluations.heavy.availMemMB ?? snapshot.availMemMB,
       memPercent: snapshot.memPercent,
       baseReserveMB: evaluations.heavy.baseReserveMB,
       cpuCores: snapshot.cpuCores,

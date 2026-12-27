@@ -7,7 +7,7 @@ import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
 import { buildCapacityHostView } from "../shared/capacity-build.ts";
 import { deriveCapacityFromSnapshot } from "../shared/capacity-fallback.ts";
 import { buildHostTelemetrySignal, evaluateElasticSchedule, HOST_RESERVATION_TTL_MS } from "../shared/elastic-scheduler.ts";
-import { buildCapacityMetrics, selectCapacityVerdict } from "../shared/capacity-verdict.ts";
+import { buildCapacityMetrics, classifyMemoryColor, floorOneDecimal, selectCapacityVerdict } from "../shared/capacity-verdict.ts";
 import { buildCapacityRowModel, CAPACITY_DOT_SHAPES, formatCollapsedMetric } from "../client/capacity-view-model.ts";
 
 /**
@@ -85,7 +85,7 @@ function makeFacts(serverId, overrides = {}) {
   };
 }
 
-function createMultiHostHarness(hostSpecs, initialNow = T0) {
+function createMultiHostHarness(hostSpecs, initialNow = T0, extraSettings = {}) {
   const clock = { now: initialNow };
   const stateById = new Map(
     hostSpecs.map((spec) => [
@@ -102,6 +102,7 @@ function createMultiHostHarness(hostSpecs, initialNow = T0) {
     enabled: true,
     controllerLabel: "r196-ctrl",
     targetHosts: hostSpecs.map((spec) => ({ label: spec.label, serverId: spec.serverId, os: "windows" })),
+    ...extraSettings,
   });
   const paseo = {
     hosts: {
@@ -493,6 +494,113 @@ test("R196-04 20s cooldown counts down from real dispatch time, never self-renew
     assert.equal(expiredSnap.hosts[0].capacity.verdict.reasonText, null);
     assert.equal(expiredView.hosts[0].capacity.metrics.reservedCpuSegment, 0, "gray segment disappears at expiry");
     assert.equal(expiredView.hosts[0].capacity.metrics.reservedMemSegment, 0);
+
+    // B-02 Phase 2: claim 3 heavy tasks then retire them 1-to-1 via setAgents while still in 0~20s warmup.
+    // The UI gray reservation segment must stay non-zero and decay linearly alongside evaluateHost, then hit 0 at 20s.
+    const T1 = T0 + 30_000;
+    h.clock.now = T1;
+    await h.runTool({ weight: "heavy" });
+    for (let i = 0; i < 3; i += 1) {
+      const claim = h.service.tryClaimDispatch("srv-h3", "heavy");
+      assert.equal(claim.granted, true, `T1 claim #${i + 1} should succeed`);
+    }
+    h.setAgents("srv-h3", [
+      { id: "run-1", status: "running", provider: "claude", labels: { "paseo.task-weight": "heavy" }, createdAt: iso(T1 + 1_000), updatedAt: iso(T1 + 1_000) },
+      { id: "run-2", status: "running", provider: "claude", labels: { "paseo.task-weight": "heavy" }, createdAt: iso(T1 + 1_000), updatedAt: iso(T1 + 1_000) },
+      { id: "run-3", status: "running", provider: "claude", labels: { "paseo.task-weight": "heavy" }, createdAt: iso(T1 + 1_000), updatedAt: iso(T1 + 1_000) },
+    ]);
+    // Observe at T1 + 2s: all 3 local claims retired 1-to-1 (pendingBufferMB === 0), running warmup served 2s (w=0.9) => 2.7 cores / 2764.8 MB!
+    h.clock.now = T1 + 2_000;
+    const retired2Snap = (await h.runTool({ weight: "heavy" })).structuredContent;
+    const retired2View = await h.view();
+    const r2Host = retired2Snap.hosts[0];
+    const r2Metrics = retired2View.hosts[0].capacity.metrics;
+    assert.equal(r2Host.capacity.evaluations.heavy.pendingBufferMB, 0, "local claims retired 1-to-1");
+    assert.equal(r2Host.capacity.verdict.code, "wait", "still in 20s temporary insufficiency after retirement");
+    close(r2Host.capacity.verdict.reservedCores, 2.7, 1e-6, "B-02 retired 2s reservedCores decays linearly");
+    close(r2Host.capacity.verdict.reservedMemMB, 2764.8, 1e-6, "B-02 retired 2s reservedMemMB decays linearly");
+    close(r2Metrics.reservedCpuSegment, 2.7 / 8, 1e-6, "B-02 retired 2s gray CPU segment stays visible");
+    close(r2Metrics.reservedMemSegment, 2764.8 / 32_768, 1e-6, "B-02 retired 2s gray mem segment stays visible");
+    close(r2Metrics.netCpuRemaining + r2Metrics.reservedCpuSegment, r2Metrics.cpuRemainingFraction, 1e-9, "solid + gray === total");
+    close(r2Metrics.netMemRemaining + r2Metrics.reservedMemSegment, r2Metrics.memRemainingFraction, 1e-9, "mem solid + gray === total");
+
+    // At T1 + 10s: served 10s (w=0.5) => 1.5 cores / 1536 MB (still decaying smoothly, strictly smaller than at 2s).
+    h.clock.now = T1 + 10_000;
+    const retired10View = await h.view();
+    const r10Metrics = retired10View.hosts[0].capacity.metrics;
+    close(retired10View.hosts[0].capacity.verdict.reservedCores, 1.5, 1e-6, "B-02 retired 10s reservedCores");
+    close(retired10View.hosts[0].capacity.verdict.reservedMemMB, 1536, 1e-6, "B-02 retired 10s reservedMemMB");
+    assert.ok(r10Metrics.reservedCpuSegment > 0 && r10Metrics.reservedCpuSegment < r2Metrics.reservedCpuSegment, "gray CPU segment decays monotonically");
+    assert.ok(r10Metrics.reservedMemSegment > 0 && r10Metrics.reservedMemSegment < r2Metrics.reservedMemSegment, "gray mem segment decays monotonically");
+
+    // At T1 + 20s: warmup complete => active reservations and gray segments hit 0 and host immediately recovers to ok.
+    h.clock.now = T1 + HOST_RESERVATION_TTL_MS;
+    const retired20Snap = (await h.runTool({ weight: "heavy" })).structuredContent;
+    const retired20View = await h.view();
+    assert.equal(retired20Snap.hosts[0].admitted, true, "at 20s post-retirement host immediately admits again");
+    assert.equal(retired20Snap.hosts[0].capacity.verdict.code, "ok");
+    assert.equal(retired20View.hosts[0].capacity.verdict.reservedCores, 0);
+    assert.equal(retired20View.hosts[0].capacity.verdict.reservedMemMB, 0);
+    assert.equal(retired20View.hosts[0].capacity.metrics.reservedCpuSegment, 0);
+    assert.equal(retired20View.hosts[0].capacity.metrics.reservedMemSegment, 0);
+
+    // B-02 Phase 3: direct dispatch WITHOUT claim:true also surfaces linear-decaying gray reservation and clears at 20s.
+    const T2 = T1 + 30_000;
+    h.clock.now = T2;
+    h.setAgents("srv-h3", [
+      { id: "direct-1", status: "running", provider: "claude", labels: { "paseo.task-weight": "heavy" }, createdAt: iso(T2), updatedAt: iso(T2) },
+      { id: "direct-2", status: "running", provider: "claude", labels: { "paseo.task-weight": "heavy" }, createdAt: iso(T2), updatedAt: iso(T2) },
+      { id: "direct-3", status: "running", provider: "claude", labels: { "paseo.task-weight": "heavy" }, createdAt: iso(T2), updatedAt: iso(T2) },
+    ]);
+    const direct0View = await h.view();
+    assert.equal(direct0View.hosts[0].capacity.verdict.code, "wait", "direct dispatch without claim still enters temporary wait");
+    close(direct0View.hosts[0].capacity.verdict.reservedCores, 3, 1e-6, "direct dispatch T2+0s reservedCores");
+    close(direct0View.hosts[0].capacity.metrics.reservedCpuSegment, 3 / 8, 1e-6, "direct dispatch T2+0s gray CPU segment");
+    h.clock.now = T2 + 5_000;
+    const direct5View = await h.view();
+    close(direct5View.hosts[0].capacity.verdict.reservedCores, 2.25, 1e-6, "direct dispatch T2+5s decays linearly");
+    close(direct5View.hosts[0].capacity.metrics.reservedCpuSegment, 2.25 / 8, 1e-6, "direct dispatch T2+5s gray CPU segment decays");
+    h.clock.now = T2 + HOST_RESERVATION_TTL_MS;
+    const direct20View = await h.view();
+    assert.equal(direct20View.hosts[0].capacity.verdict.code, "ok");
+    assert.equal(direct20View.hosts[0].capacity.verdict.reservedCores, 0);
+    assert.equal(direct20View.hosts[0].capacity.metrics.reservedCpuSegment, 0);
+
+    // B-02 Phase 4: static mock without timestamps (observedRemainingMs === 0) must NEVER draw bogus gray segments.
+    const staticHost = {
+      serverId: "srv-static",
+      label: "Static",
+      online: true,
+      reachable: true,
+      status: "ok",
+      runningCount: 1,
+      running: ["heavy"],
+      sessions: [],
+      requireAuthoritativeTelemetry: true,
+      telemetry: buildHostTelemetrySignal({
+        serverId: "srv-static",
+        state: "open",
+        role: "interactive",
+        cpuCores: 8,
+        cpuAvg60s: 0.2,
+        availMemMB: 24_576,
+        totalMemMB: 32_768,
+        sampledAt: T2,
+      }),
+    };
+    const staticEvals = {
+      heavy: evaluateElasticSchedule({ hosts: [staticHost], now: T2, taskWeight: "heavy" }).hosts[0],
+      normal: evaluateElasticSchedule({ hosts: [staticHost], now: T2, taskWeight: "normal" }).hosts[0],
+      light: evaluateElasticSchedule({ hosts: [staticHost], now: T2, taskWeight: "light" }).hosts[0],
+    };
+    const staticView = buildCapacityHostView({
+      evaluations: staticEvals,
+      facts: { role: "interactive", cpuCores: 8, cpuAvg60s: 0.2, totalMemMB: 32_768, availMemMB: 24_576, cpuAvg60sSpanMs: 60_000 },
+    });
+    assert.equal(staticView.verdict.reservedCores, 0, "static mock without timestamps must not draw reservedCores");
+    assert.equal(staticView.verdict.reservedMemMB, 0, "static mock without timestamps must not draw reservedMemMB");
+    assert.equal(staticView.metrics.reservedCpuSegment, 0, "static mock without timestamps must not draw gray CPU bar");
+    assert.equal(staticView.metrics.reservedMemSegment, 0, "static mock without timestamps must not draw gray mem bar");
   } finally {
     h.dispose();
   }
@@ -654,4 +762,155 @@ test("R196-06 single verdict authority across UI, list_host_load, claim:true, do
   } finally {
     h.dispose();
   }
+});
+
+test("R196-07 B-01 preferredTargetHost cannot let yellow small_only jump ahead of green ok host for light dispatch and claim", async () => {
+  // Case A: preferred host has CPU 35% remaining (yellow small_only), peer has CPU 75% remaining (green ok).
+  const hCpu = createMultiHostHarness(
+    [
+      { serverId: "srv-pref", label: "首选机-CPU黄", facts: { cpuCores: 8, cpuAvg60s: 0.65, totalMemMB: 32_768, availMemMB: 24_576 } },
+      { serverId: "srv-green", label: "绿色机-可承接", facts: { cpuCores: 8, cpuAvg60s: 0.25, totalMemMB: 32_768, availMemMB: 24_576 } },
+    ],
+    T0,
+    { preferredTargetHost: "srv-pref" },
+  );
+  try {
+    const res = (await hCpu.runTool({ weight: "light", claim: true })).structuredContent;
+    assert.equal(res.recommendedOrder[0].serverId, "srv-green", "green ok must rank ahead of yellow small_only preferred host (CPU)");
+    assert.equal(res.recommendedOrder[1].serverId, "srv-pref");
+    assert.equal(res.claim.granted, true);
+    assert.equal(res.claim.serverId, "srv-green", "claim:true must pick green ok host, not yellow preferred host");
+  } finally {
+    hCpu.dispose();
+  }
+
+  // Case B: preferred host has memory 4.8GB/32GB (yellow small_only), peer is green ok.
+  const hMem = createMultiHostHarness(
+    [
+      { serverId: "srv-pref", label: "首选机-内存黄", facts: { cpuCores: 8, cpuAvg60s: 0.20, totalMemMB: 32_768, availMemMB: 4_916 } },
+      { serverId: "srv-green", label: "绿色机-可承接", facts: { cpuCores: 8, cpuAvg60s: 0.30, totalMemMB: 32_768, availMemMB: 24_576 } },
+    ],
+    T0,
+    { preferredTargetHost: "srv-pref" },
+  );
+  try {
+    const res = (await hMem.runTool({ weight: "light", claim: true })).structuredContent;
+    assert.equal(res.recommendedOrder[0].serverId, "srv-green", "green ok must rank ahead of yellow small_only preferred host (memory)");
+    assert.equal(res.recommendedOrder[1].serverId, "srv-pref");
+    assert.equal(res.claim.granted, true);
+    assert.equal(res.claim.serverId, "srv-green", "claim:true must pick green ok host over memory-yellow preferred host");
+  } finally {
+    hMem.dispose();
+  }
+
+  // Control Case C: healthy green ok preferred host still wins when both are ok and preferred is lightly loaded.
+  const hOk = createMultiHostHarness(
+    [
+      { serverId: "srv-pref", label: "首选机-绿色", facts: { cpuCores: 8, cpuAvg60s: 0.45, totalMemMB: 32_768, availMemMB: 24_576 } },
+      { serverId: "srv-green", label: "绿色机-更空", facts: { cpuCores: 16, cpuAvg60s: 0.15, totalMemMB: 32_768, availMemMB: 24_576 } },
+    ],
+    T0,
+    { preferredTargetHost: "srv-pref" },
+  );
+  try {
+    const res = (await hOk.runTool({ weight: "light", claim: true })).structuredContent;
+    assert.equal(res.recommendedOrder[0].serverId, "srv-pref", "green ok preferred host still ranks #1 under light load");
+    assert.equal(res.claim.granted, true);
+    assert.equal(res.claim.serverId, "srv-pref");
+  } finally {
+    hOk.dispose();
+  }
+});
+
+test("R196-08 S-01 fractional availMemMB/totalMemMB stay unrounded in telemetry signal, engine and snapshot fallback", async () => {
+  // S-01: buildHostTelemetrySignal preserves fractional availMemMB/totalMemMB without Math.round;
+  // boundary 3071.6MB/16384MB (<3GB red) and 4095.6MB/10240MB (<40% yellow) agree across engine, tool and fallback.
+  const sig = buildHostTelemetrySignal({
+    serverId: "srv-frac",
+    state: "open",
+    role: "interactive",
+    cpuCores: 8,
+    cpuAvg60s: 0.2,
+    availMemMB: 3071.6,
+    totalMemMB: 16384.4,
+    sampledAt: T0,
+  });
+  assert.equal(sig.availMemMB, 3071.6, "S-01 buildHostTelemetrySignal must not Math.round availMemMB");
+  assert.equal(sig.totalMemMB, 16384.4, "S-01 buildHostTelemetrySignal must not Math.round totalMemMB");
+
+  const hFrac = createMultiHostHarness([
+    { serverId: "srv-red-frac", label: "3071.6MB边界", facts: { cpuCores: 8, cpuAvg60s: 0.2, totalMemMB: 16_384, availMemMB: 3071.6 } },
+    { serverId: "srv-yel-frac", label: "4095.6MB边界", facts: { cpuCores: 8, cpuAvg60s: 0.2, totalMemMB: 10_240, availMemMB: 4095.6 } },
+  ]);
+  try {
+    const snap = (await hFrac.runTool({ weight: "heavy" })).structuredContent;
+    const redHost = snap.hosts.find((x) => x.serverId === "srv-red-frac");
+    const yelHost = snap.hosts.find((x) => x.serverId === "srv-yel-frac");
+    assert.equal(redHost.capacity.verdict.memoryColor, "red", "3071.6MB < 3072MB must stay red in engine");
+    assert.equal(redHost.capacity.verdict.code, "red");
+    assert.equal(redHost.capacity.metrics.displayAvailMemGB, 2.9);
+    assert.equal(yelHost.capacity.verdict.memoryColor, "yellow", "4095.6MB / 10240MB (<40%) must stay yellow in engine");
+    assert.equal(yelHost.capacity.verdict.code, "small_only");
+    assert.equal(yelHost.capacity.metrics.remainingMemPercent, 39);
+    assert.equal(yelHost.capacity.metrics.displayAvailMemGB, 3.9);
+
+    const fbRed = deriveCapacityFromSnapshot(makeFacts("srv-red-frac", { cpuCores: 8, cpuAvg60s: 0.2, totalMemMB: 16_384, availMemMB: 3071.6 }), { now: T0 });
+    const fbYel = deriveCapacityFromSnapshot(makeFacts("srv-yel-frac", { cpuCores: 8, cpuAvg60s: 0.2, totalMemMB: 10_240, availMemMB: 4095.6 }), { now: T0 });
+    assert.equal(fbRed.verdict.memoryColor, "red");
+    assert.equal(fbRed.metrics.availMemMB, 3071.6);
+    assert.equal(fbYel.verdict.memoryColor, "yellow");
+    assert.equal(fbYel.metrics.availMemMB, 4095.6);
+  } finally {
+    hFrac.dispose();
+  }
+});
+
+test("R196-09 S-02 paused and backing_off early returns preserve raw cpuColor/memoryColor and active reservation segments", async () => {
+  const hSpecial = createMultiHostHarness([
+    { serverId: "srv-pause", label: "暂停保留预留", facts: { cpuCores: 8, cpuAvg60s: 0.65, totalMemMB: 32_768, availMemMB: 24_576 } },
+    {
+      serverId: "srv-backoff",
+      label: "退避保留预留",
+      facts: { cpuCores: 8, cpuAvg60s: 0.65, totalMemMB: 32_768, availMemMB: 24_576 },
+      agents: [{ id: "existing-s02", status: "running", provider: "claude", labels: {}, createdAt: iso(T0 - 30_000), updatedAt: iso(T0 - 30_000) }],
+    },
+  ]);
+  try {
+    await hSpecial.runTool({ weight: "light" });
+    assert.equal(hSpecial.service.tryClaimDispatch("srv-pause", "light").granted, true);
+    assert.equal(hSpecial.service.tryClaimDispatch("srv-backoff", "light").granted, true);
+
+    // Flip srv-pause to paused and fail the pre-existing session on srv-backoff (keeping the new claim active).
+    hSpecial.setFacts("srv-pause", { capacityState: "paused" });
+    hSpecial.setAgents("srv-backoff", [
+      { id: "existing-s02", status: "error", provider: "claude", labels: {}, createdAt: iso(T0 - 30_000), updatedAt: iso(T0 + 1_000), lastError: "429 rate limited" },
+    ]);
+    hSpecial.clock.now = T0 + 2_000;
+    const snap = (await hSpecial.runTool({ weight: "light" })).structuredContent;
+    const view = await hSpecial.view();
+    for (const [id, expectedCode] of [["srv-pause", "paused"], ["srv-backoff", "backing_off"]]) {
+      const host = snap.hosts.find((x) => x.serverId === id);
+      const vHost = view.hosts.find((x) => x.serverId === id);
+      assert.equal(host.capacity.verdict.code, expectedCode);
+      assert.equal(host.capacity.evaluations.heavy.cpuColor, "yellow", `S-02 ${id} raw eval carries cpuColor`);
+      assert.equal(host.capacity.evaluations.heavy.memoryColor, "normal", `S-02 ${id} raw eval carries memoryColor`);
+      assert.equal(host.capacity.evaluations.heavy.activeReservedCores, 0.25, `S-02 ${id} raw eval preserves activeReservedCores`);
+      assert.equal(host.capacity.evaluations.heavy.activeReservedMemMB, 256, `S-02 ${id} raw eval preserves activeReservedMemMB`);
+      assert.equal(vHost.capacity.verdict.reservedCores, 0.25, `S-02 ${id} verdict preserves reservedCores across ${expectedCode}`);
+      assert.equal(vHost.capacity.verdict.reservedMemMB, 256, `S-02 ${id} verdict preserves reservedMemMB across ${expectedCode}`);
+      close(vHost.capacity.metrics.reservedCpuSegment, 0.25 / 8, 1e-6, `S-02 ${id} gray CPU bar survives ${expectedCode}`);
+      close(vHost.capacity.metrics.reservedMemSegment, 256 / 32_768, 1e-6, `S-02 ${id} gray mem bar survives ${expectedCode}`);
+    }
+  } finally {
+    hSpecial.dispose();
+  }
+});
+
+test("R196-10 S-03 floorOneDecimal aligns 1e-9 tolerance scale with classifyMemoryColor at 3.0GB and 5.0GB boundaries", () => {
+  assert.equal(classifyMemoryColor((3.0 - 5e-10) * 1024, 16_384), "yellow");
+  assert.equal(floorOneDecimal(3.0 - 5e-10), 3.0, "S-03 3.0 - 5e-10 must floor to 3.0 (aligned with classifyMemoryColor EPS)");
+  assert.equal(classifyMemoryColor((5.0 - 5e-10) * 1024, 20_480), "normal");
+  assert.equal(floorOneDecimal(5.0 - 5e-10), 5.0, "S-03 5.0 - 5e-10 must floor to 5.0");
+  assert.equal(classifyMemoryColor((3.0 - 1e-4) * 1024, 16_384), "red");
+  assert.equal(floorOneDecimal(3.0 - 1e-4), 2.9, "S-03 genuine sub-3GB still floors to 2.9 and is red");
 });

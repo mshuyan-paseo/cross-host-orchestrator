@@ -31,6 +31,8 @@ const EVALUATION_KEYS = [
   "pendingBufferMB",
   "pendingTaskBufferMB",
   "pendingReservationCores",
+  "activeReservedMemMB",
+  "activeReservedCores",
   "requiredMemMB",
   "virtualMemMB",
   "virtualCores",

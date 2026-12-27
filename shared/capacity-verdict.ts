@@ -105,6 +105,8 @@ export interface CapacityRawEvaluation {
   readonly pendingBufferMB?: number;
   readonly pendingTaskBufferMB?: number;
   readonly pendingReservationCores?: number;
+  readonly activeReservedMemMB?: number;
+  readonly activeReservedCores?: number;
   readonly requiredMemMB?: number;
   readonly virtualMemMB?: number;
   readonly virtualCores?: number;
@@ -318,10 +320,15 @@ function evaluationReservations(
   evals: Partial<Record<CapacityTaskWeight, CapacityRawEvaluation | null>> | null | undefined,
 ): { reservedCores: number; reservedMemMB: number } {
   const source = evals?.heavy ?? evals?.normal ?? evals?.light ?? null;
-  return {
-    reservedCores: finiteNonNegative(source?.pendingReservationCores),
-    reservedMemMB: finiteNonNegative(source?.pendingBufferMB),
-  };
+  const reservedCores =
+    source?.activeReservedCores !== undefined
+      ? finiteNonNegative(source.activeReservedCores)
+      : finiteNonNegative(source?.pendingReservationCores);
+  const reservedMemMB =
+    source?.activeReservedMemMB !== undefined
+      ? finiteNonNegative(source.activeReservedMemMB)
+      : finiteNonNegative(source?.pendingBufferMB);
+  return { reservedCores, reservedMemMB };
 }
 
 /**

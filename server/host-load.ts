@@ -970,7 +970,7 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
       isController: meta.isControllerLocal === true && entry.isLocal === true,
       facts: {
         role,
-        totalMemMB: facts.totalMemMB,
+        totalMemMB: heavy?.totalMemMB ?? facts.totalMemMB,
         availMemMB: heavy?.availMemMB ?? facts.availMemMB,
         memPercent: facts.memPercent,
         baseReserveMB: heavy?.baseReserveMB ?? getHostRoleProfile(role).baseReserveMB,

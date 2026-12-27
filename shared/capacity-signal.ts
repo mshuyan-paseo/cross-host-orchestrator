@@ -219,10 +219,12 @@ export function buildHostTelemetrySignal(input: BuildHostTelemetrySignalInput): 
     typeof input.cpuShortRatio === "number" && Number.isFinite(input.cpuShortRatio)
       ? clamp01(input.cpuShortRatio)
       : undefined;
-  const availMemMB = Math.max(0, Number.isFinite(input.availMemMB) ? Math.round(input.availMemMB) : 0);
+  // R196 S-01: keep raw memory MB precision (no Math.round) so boundary values like 3071.6MB /
+  // 4095.6MB produce identical verdict and floor display across engine, tool and fallback.
+  const availMemMB = Math.max(0, Number.isFinite(input.availMemMB) ? input.availMemMB : 0);
   const totalMemMB =
     typeof input.totalMemMB === "number" && Number.isFinite(input.totalMemMB) && input.totalMemMB > 0
-      ? Math.round(input.totalMemMB)
+      ? input.totalMemMB
       : undefined;
   const baseReserveMB = Number.isFinite(input.baseReserveMB) ? Math.max(0, input.baseReserveMB as number) : profile.baseReserveMB;
   return hostTelemetrySignalSchema.parse({

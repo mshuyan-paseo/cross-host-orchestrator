@@ -8,6 +8,7 @@
   - **状态与可派对齐 + 20 秒真实倒计时**：任一红 → `不可承接`（不可派）；否则 CPU `[20%,30%)` 或刚派任务 20s 临时不足 → `稍后再派`（不可派，写明「刚派出任务，约 X 秒后再看」）；否则 CPU `[30%,40%)` 或内存黄 → `仅小任务`（仅 `light` 可派，排在 `可承接` 后）；否则 `可承接`（全档位可派）；`paused`/`backing_off`/`offline` 保持专用状态且不可派，同时 `paused`/`backing_off` 仍按真实剩余对 CPU/内存独立着色。修复 20 秒冷却倒计时按真实派单时间推进、到期/核销立即解除、绝不被重复查询自续期；刚派任务与 5s 瞬时波动不让数字变色且不再产生突发箭头或「CPU 剩余持续偏低」旧误导文案。
   - **真实剩余横条与内部浅灰预留段**：展开面板横条总长 = 真实剩余百分比（CPU 60s 平均剩余、内存物理可用/总内存），浅灰预留段仅标在总长内部 `min(预留比例, 总长)`，恒满足 `实心 + 预留 = 总长`；收起态双竖立柱高度与双同心圆弧度与向下取整数字一致；既有整体布局、图形、字号、配色、中性数字与绿色「可承接」圆点保持不变。
   - **先红后绿与全套验证**：未改生产代码 `d62e4ac` 上新增 `tests/r196-verdict-align.test.mjs` 红基线 **6/6 失败（exit 1）**；实现并同步旧契约测试后全绿，含 122,412 组合穷举 0 矛盾与新增 2 项真实 Edge R196 验证；详见 `REQUIREMENTS.md::REQ-29`。
+  - **r2 跨机独立终审集中根治（`B-01`/`B-02`/`S-01`/`S-02`/`S-03`，基于 `9bde2ed1` 追加普通提交）**：`preferredLightLoad` 增加 `verdictCode === "ok" && rankClass === 0` 防止发黄 `small_only` 首选机插队绿色 `ok` 主机；`evaluateHost` 单源透出 `activeReservedMemMB`/`activeReservedCores`（未核销占位 + `observedRemainingMs > 0` 的线性衰减在跑热身，静态无时间戳 mock 为 0）供 `evaluationReservations` 直接消费，消除占位落地核销与无 claim 直派后 0~20s 灰段归零；移除 `buildHostTelemetrySignal` 对 `availMemMB`/`totalMemMB` 的 `Math.round` 并统一引擎/降级路径原始精度；`paused`/`backing_off` 提前返回前填充真实 `cpuColor`/`memoryColor` 与活跃占位预留量；`floorOneDecimal` 对齐 `1e-9` 浮点容差量级；补回 `R188-15` `ok`/`unknown` 零触发守卫。先红后绿 5/5 真实复现 → 全绿并通过全套门禁。
 
 ## v0.12.5（2026-12-27）
 

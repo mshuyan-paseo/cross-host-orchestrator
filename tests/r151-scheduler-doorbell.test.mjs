@@ -875,10 +875,10 @@ test("R151 view: server single source returns deterministic role, full physical 
 });
 
 test("R151 view status: cooling after claim, memory safety line, high CPU, RPC backoff, offline and pause summary are all deterministic server phrases without countdowns", async () => {
-  // Cooling: once recent dispatches temporarily push projected remaining below 40%, status shows 稍后再派 without ticking countdown in statusText.
+  // Cooling: once a real claim temporarily pushes projected remaining below 40% (45% - 12.5% = 32.5%), status shows 稍后再派 without ticking countdown in statusText.
   const cool = await harness({ sendWake: capturedWake });
   try {
-    cool.mutate(COMPANY, { runningCount: 2, cpuAvg60s: 0.35, cpuPercent: 35, cpuUsageRatio: 0.35 });
+    cool.mutate(COMPANY, { runningCount: 2, cpuAvg60s: 0.55, cpuPercent: 55, cpuUsageRatio: 0.55 });
     cool.mutate(HOME, { runningCount: 0 });
     const claimed = await cool.call({ claim: true, hostPolicy: { include: [COMPANY] } });
     assert.equal(claimed.structuredContent.claim.granted, true);

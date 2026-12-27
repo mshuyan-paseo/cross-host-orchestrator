@@ -47,7 +47,7 @@ export function floorPercent(rawPct: number): number {
 /** Floor non-negative GB value to one decimal place (e.g. 2.99 -> 2.9, 3.0 -> 3.0). */
 export function floorOneDecimal(rawValue: number): number {
   if (!Number.isFinite(rawValue) || rawValue <= 0) return 0;
-  return Math.floor(rawValue * 10 + EPS) / 10;
+  return Math.floor((rawValue + EPS) * 10) / 10;
 }
 
 /** Format non-negative GB value floored to one decimal place. */
