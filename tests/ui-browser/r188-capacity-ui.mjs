@@ -192,8 +192,11 @@ function fixtureFor(specs) {
 }
 
 const RGB = {
-  light: { success: "rgb(32, 116, 74)", warning: "rgb(180, 83, 9)", danger: "rgb(176, 65, 56)", neutralBar: "rgb(161, 161, 170)", reservation: "rgb(212, 212, 216)", foreground: "rgb(26, 26, 30)", muted: "rgb(113, 113, 122)", surface: "rgb(255, 255, 255)", surface2: "rgb(244, 244, 245)" },
-  dark: { success: "rgb(74, 222, 128)", warning: "rgb(245, 158, 11)", danger: "rgb(255, 123, 114)", neutralBar: "rgb(113, 113, 122)", reservation: "rgb(82, 82, 91)", foreground: "rgb(244, 244, 245)", muted: "rgb(161, 161, 170)", surface: "rgb(11, 11, 14)", surface2: "rgb(27, 27, 34)" },
+  // R188 r3: capacity rows use the approved lightly-deepened light muted token #6a6a73
+  // (rgb 106,106,115) so the collapsed mobile bar on surface2 reaches >=4.5:1. The ordinary
+  // host theme muted #71717a stays for non-row chrome such as icons/labels/supplements.
+  light: { success: "rgb(32, 116, 74)", warning: "rgb(180, 83, 9)", danger: "rgb(176, 65, 56)", neutralBar: "rgb(161, 161, 170)", reservation: "rgb(212, 212, 216)", foreground: "rgb(26, 26, 30)", muted: "rgb(106, 106, 115)", themeMuted: "rgb(113, 113, 122)", surface: "rgb(255, 255, 255)", surface1: "rgb(250, 250, 250)", surface2: "rgb(244, 244, 245)" },
+  dark: { success: "rgb(74, 222, 128)", warning: "rgb(245, 158, 11)", danger: "rgb(255, 123, 114)", neutralBar: "rgb(113, 113, 122)", reservation: "rgb(82, 82, 91)", foreground: "rgb(244, 244, 245)", muted: "rgb(161, 161, 170)", themeMuted: "rgb(161, 161, 170)", surface: "rgb(11, 11, 14)", surface1: "rgb(19, 19, 24)", surface2: "rgb(27, 27, 34)" },
 };
 const TRANSPARENT = "rgba(0, 0, 0, 0)";
 
@@ -561,6 +564,77 @@ async function assertMutedScenario(mobile, themeName) {
     mkdirSync(EVIDENCE_DIR, { recursive: true });
     await page.screenshot({ path: join(EVIDENCE_DIR, `r188-${suffix}-collapsed.png`), fullPage: false });
   }
+  // R188 r3 R2-01: collapsed muted chips must be measured against their real rendered
+  // background (mobile opaque surface2 bar; desktop footer over sidebar surface1), including
+  // foreground alpha and every ancestor opacity, before opening the drawer/popover.
+  const mutedIds = fixture.records.filter((record) => ["controller", "offline"].includes(record.capacity.verdict.code)).map((record) => record.spec.serverId);
+  const collapsedMuted = await fx(({ mobileFlag, ids }) => {
+    const parseRgb = (value) => {
+      const m = /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?/.exec(String(value));
+      return m ? { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) } : null;
+    };
+    const channel = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+    const lum = ({ r, g, b }) => 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+    const contrast = (a, b) => { const l1 = lum(a); const l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+    const backgroundOf = (el) => {
+      // Collect nontransparent ancestor backgrounds from the nearest outward until an opaque layer,
+      // then alpha-composite any translucent layers back over that base. Real fixture backgrounds
+      // are opaque surface tokens, so this resolves the actual rendered bar/sidebar surface.
+      const layers = [];
+      for (let cur = el; cur; cur = cur.parentElement) {
+        const c = parseRgb(getComputedStyle(cur).backgroundColor);
+        if (c && c.a > 0) {
+          layers.push(c);
+          if (c.a >= 1) break;
+        }
+      }
+      let composed = layers.length > 0 ? { ...layers[layers.length - 1] } : { r: 255, g: 255, b: 255, a: 1 };
+      for (let i = layers.length - 2; i >= 0; i -= 1) {
+        const top = layers[i];
+        composed = { r: top.r * top.a + composed.r * (1 - top.a), g: top.g * top.a + composed.g * (1 - top.a), b: top.b * top.a + composed.b * (1 - top.a), a: 1 };
+      }
+      return composed;
+    };
+    const targets = (id) => mobileFlag
+      ? [[`host-resource-chip-name-${id}`, "name"], [`host-resource-value-cpu-${id}`, "cpu"], [`host-resource-value-mem-${id}`, "mem"]]
+      : [[`host-resources-pc-name-${id}`, "name"], [`host-resources-pc-value-cpu-${id}`, "cpu"], [`host-resources-pc-value-mem-${id}`, "mem"]];
+    return ids.flatMap((id) => targets(id).map(([testId, kind]) => {
+      const el = document.querySelector(`[data-testid="${testId}"]`);
+      if (!el) return { id, kind, testId, missing: true };
+      const cs = getComputedStyle(el);
+      const fg = parseRgb(cs.color);
+      const bg = backgroundOf(el);
+      let opacity = 1;
+      for (let cur = el; cur; cur = cur.parentElement) {
+        const value = Number.parseFloat(getComputedStyle(cur).opacity);
+        if (Number.isFinite(value)) opacity *= value;
+      }
+      const alpha = Math.max(0, Math.min(1, fg.a * opacity));
+      const effective = { r: fg.r * alpha + bg.r * (1 - alpha), g: fg.g * alpha + bg.g * (1 - alpha), b: fg.b * alpha + bg.b * (1 - alpha) };
+      return {
+        id, kind, testId, text: el.textContent ?? "", rawColor: cs.color,
+        background: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})`,
+        effectiveColor: `rgb(${Math.round(effective.r)}, ${Math.round(effective.g)}, ${Math.round(effective.b)})`,
+        effectiveOpacity: Number(opacity.toFixed(4)), contrast: contrast(effective, bg),
+      };
+    }));
+  }, { mobileFlag: mobile, ids: mutedIds });
+  assert.equal(mutedIds.length, 2, `${suffix} fixture has controller and offline muted chips`);
+  assert.equal(collapsedMuted.length, 6, `${suffix} six collapsed muted text nodes (alias + CPU + memory per quiet chip)`);
+  const expectedCollapsedBackground = mobile ? colors.surface2 : colors.surface1;
+  for (const entry of collapsedMuted) {
+    assert.notEqual(entry.missing, true, `${suffix}/${entry.id} collapsed ${entry.kind} node exists`);
+    assert.ok(entry.text.trim().length > 0, `${suffix}/${entry.id} collapsed ${entry.kind} has visible text`);
+    assert.equal(entry.background, expectedCollapsedBackground, `${suffix}/${entry.id} ${entry.kind} measured on its real collapsed background surface`);
+    assert.equal(entry.effectiveOpacity, 1, `${suffix}/${entry.id} collapsed ${entry.kind} has no ancestor opacity`);
+    assert.ok(entry.contrast >= 4.5, `${suffix}/${entry.id} collapsed ${entry.kind} "${entry.text}" composited contrast ${entry.contrast.toFixed(4)} on ${entry.background} < 4.5`);
+    assert.equal(entry.rawColor, colors.muted, `${suffix}/${entry.id} collapsed ${entry.kind} uses the approved muted row token`);
+    assert.equal(entry.effectiveColor, colors.muted, `${suffix}/${entry.id} collapsed ${entry.kind} composites to the approved muted row token`);
+  }
+  if (themeName === "light") {
+    const target = mobile ? 4.7 : 5.0;
+    for (const entry of collapsedMuted) assert.ok(entry.contrast >= target, `${suffix}/${entry.id} collapsed ${entry.kind} approved token should reach >=${target}:1 on light ${mobile ? "surface2" : "surface1"}, got ${entry.contrast.toFixed(4)}`);
+  }
   await openExpanded(mobile);
   const data = await readPanel(mobile);
   assert.ok(data, "muted panel present");
@@ -614,7 +688,7 @@ async function assertMutedScenario(mobile, themeName) {
     assert.equal(button.innerStyle.borderTopWidth, "0px", `${suffix} ${key} wrapper has no border`);
     assert.equal(button.innerStyle.backgroundColor, TRANSPARENT, `${suffix} ${key} wrapper rests without fill`);
     assert.equal(button.innerStyle.borderRadius, "0px", `${suffix} ${key} wrapper has no circular chip radius`);
-    assert.equal(button.icons[0].color, colors.muted, `${suffix} ${key} icon is muted at rest`);
+    assert.equal(button.icons[0].color, colors.themeMuted, `${suffix} ${key} icon uses the host muted chrome color at rest`);
     const testId = `${prefix}-${key}`;
     await page.getByTestId(testId).hover();
     await page.waitForFunction(({ id, expected }) => {
@@ -723,7 +797,7 @@ r188Test("R188 real Edge burst and worker scale: short-window burst shows colour
   assert.match(await supp.textContent(), /CPU 突然升高，当前 50%/);
   const suppStyle = await supp.evaluate((el) => ({ fontSize: getComputedStyle(el).fontSize, color: getComputedStyle(el).color }));
   assert.equal(suppStyle.fontSize, "12px");
-  assert.equal(suppStyle.color, RGB.light.muted);
+  assert.equal(suppStyle.color, RGB.light.themeMuted);
   // Tap sustained row: burst supplement closes, only one supplemental row exists.
   await page.getByTestId("host-capacity-row-srv-sustained").click();
   await page.getByTestId("host-capacity-supplement-srv-sustained").waitFor({ state: "visible" });
@@ -752,13 +826,12 @@ r188Test("R188 real Edge burst and worker scale: short-window burst shows colour
 });
 
 r188Test("R188 r2 real Edge muted rows and borderless title actions: controller/offline use one contrast-safe gray without opacity; refresh/pause/settings are quiet icons with soft hover feedback", async () => {
-  for (const mobile of [false, true]) {
-    for (const themeName of ["light", "dark"]) {
-      const data = await assertMutedScenario(mobile, themeName);
-      assert.equal(data.rows.length, 3);
-      assert.equal(data.rows.some((row) => row.verdict.text === "主控机"), true);
-      assert.equal(data.rows.some((row) => row.verdict.text === "离线"), true);
-    }
+  // R3 R2-01: mobile light first so a token regression surfaces the exact surface2 ratio.
+  for (const [mobile, themeName] of [[true, "light"], [true, "dark"], [false, "light"], [false, "dark"]]) {
+    const data = await assertMutedScenario(mobile, themeName);
+    assert.equal(data.rows.length, 3);
+    assert.equal(data.rows.some((row) => row.verdict.text === "主控机"), true);
+    assert.equal(data.rows.some((row) => row.verdict.text === "离线"), true);
   }
 });
 

@@ -497,15 +497,16 @@ function MetricCell({
     ? capacityMetricColor(true, metric.colorRole as any, isDark, colors)
     : muted ? palette.foregroundMuted : palette.foreground;
   const barColor = capacityBarColor(metric.triggered, metric.colorRole as any, isDark, colors);
+  const subduedColor = muted ? palette.foregroundMuted : colors.foregroundMuted;
   const fillPct = metric.barFraction === null ? 0 : Math.max(0, Math.min(100, metric.barFraction * 100));
   const reservedPct = Math.max(0, Math.min(100 - fillPct, metric.reservedFraction * 100));
   return (
     <View testID={`host-capacity-${kind}-col-${serverId}`} style={{ width, flexShrink: 0, minWidth: 0 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", height: 18 }}>
         <Text testID={`host-capacity-${kind}-value-${serverId}`} numberOfLines={1} style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: numberColor }}>{metric.text}</Text>
-        {metric.unit ? <Text testID={`host-capacity-${kind}-unit-${serverId}`} numberOfLines={1} style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 1.5, color: colors.foregroundMuted }}>{metric.unit}</Text> : null}
+        {metric.unit ? <Text testID={`host-capacity-${kind}-unit-${serverId}`} numberOfLines={1} style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 1.5, color: subduedColor }}>{metric.unit}</Text> : null}
         {metric.arrow ? <Text testID={`host-capacity-cpu-arrow-${serverId}`} numberOfLines={1} style={{ fontSize: 12.5, lineHeight: 18, fontWeight: "600", marginLeft: 1.5, color: numberColor }}>↑</Text> : null}
-        {metric.star ? <Text testID={`host-capacity-cpu-star-${serverId}`} numberOfLines={1} style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 1.5, color: colors.foregroundMuted }}>*</Text> : null}
+        {metric.star ? <Text testID={`host-capacity-cpu-star-${serverId}`} numberOfLines={1} style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 1.5, color: subduedColor }}>*</Text> : null}
       </View>
       {metric.barFraction !== null ? (
         <View
@@ -558,7 +559,7 @@ function HostCapacityRow({
   const mutedRow = controller || offline;
   const nameColor = mutedRow ? palette.foregroundMuted : colors.foreground;
   const supplemental = expanded && row.supplementalText ? (
-    <Text testID={`host-capacity-supplement-${row.serverId}`} style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, paddingBottom: 8, paddingRight: 4 }}>{row.supplementalText}</Text>
+    <Text testID={`host-capacity-supplement-${row.serverId}`} style={{ fontSize: 12, lineHeight: 16, color: mutedRow ? palette.foregroundMuted : colors.foregroundMuted, paddingBottom: 8, paddingRight: 4 }}>{row.supplementalText}</Text>
   ) : null;
   if (variant === "desktop") {
     return (

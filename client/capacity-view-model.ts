@@ -55,7 +55,12 @@ export interface CapacityPalette {
   readonly foregroundMuted: string;
 }
 
-/** Approved reference colours (light/dark) that keep ≥4.5:1 on the panel surfaces. */
+/**
+ * Approved reference colours (light/dark) that keep ≥4.5:1 on every surface these rows use.
+ * R188 r3 R2-01: the light muted row token is deliberately one restrained step deeper than the
+ * host's generic #71717a (4.3969:1 on the collapsed mobile bar's surface2 #f4f4f5). #6a6a73
+ * reaches 4.8713:1 on surface2, 5.1299:1 on surface1 and 5.3544:1 on surface0 while staying quiet.
+ */
 export const CAPACITY_PALETTES: Readonly<Record<"light" | "dark", CapacityPalette>> = Object.freeze({
   light: Object.freeze({
     success: "#20744A",
@@ -64,7 +69,7 @@ export const CAPACITY_PALETTES: Readonly<Record<"light" | "dark", CapacityPalett
     neutralBar: "#a1a1aa",
     reservation: "#d4d4d8",
     foreground: "#1a1a1e",
-    foregroundMuted: "#71717a",
+    foregroundMuted: "#6a6a73",
   }),
   dark: Object.freeze({
     success: "#4ade80",
@@ -84,7 +89,10 @@ export function capacityPalette(isDark: boolean, colors?: ThemeColorLike | null)
   return {
     ...base,
     foreground: typeof colors?.foreground === "string" ? colors.foreground : base.foreground,
-    foregroundMuted: typeof colors?.foregroundMuted === "string" ? colors.foregroundMuted : base.foregroundMuted,
+    // Capacity rows can sit on surface2 (collapsed mobile bar), surface1 (desktop footer) or
+    // surface0 (expanded panel). Keep the approved contrast-checked muted token in both themes
+    // instead of inheriting a lighter generic host muted value.
+    foregroundMuted: base.foregroundMuted,
   };
 }
 

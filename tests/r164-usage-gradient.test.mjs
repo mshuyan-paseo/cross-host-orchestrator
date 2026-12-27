@@ -8,7 +8,9 @@ import { test } from "node:test";
  */
 const loadModel = () => import("../client/capacity-view-model.ts");
 
-const lightColors = Object.freeze({ foreground: "#1a1a1e", foregroundMuted: "#71717a" });
+// R188 r3 R2-01: approved light capacity muted token is slightly deeper (#6a6a73) than the
+// host theme's generic foregroundMuted (#71717a), because muted rows also render on surface2.
+const lightColors = Object.freeze({ foreground: "#1a1a1e", foregroundMuted: "#6a6a73" });
 const darkColors = Object.freeze({ foreground: "#f4f4f5", foregroundMuted: "#a1a1aa" });
 
 function luminance(hex) {
@@ -32,6 +34,10 @@ test("R188 colors: neutral metric defaults, triggered-only warning/danger colour
   assert.equal(palette.success, "#20744A");
   assert.equal(palette.warning, "#b45309");
   assert.equal(palette.danger, "#b04138");
+  assert.equal(palette.foregroundMuted, "#6a6a73", "approved light muted row token");
+  assert.equal(model.CAPACITY_PALETTES.light.foregroundMuted, "#6a6a73");
+  const legacyHostTheme = model.capacityPalette(false, { foreground: "#1a1a1e", foregroundMuted: "#71717a" });
+  assert.equal(legacyHostTheme.foregroundMuted, "#6a6a73", "capacity rows use the approved token, not the light host default #71717a that fails on surface2");
   // Not triggered: neutral foreground regardless of how high the raw percentage is.
   for (const tone of ["ok", "warning", "danger", "muted"]) {
     assert.equal(model.capacityMetricColor(false, tone, false, lightColors), lightColors.foreground);
@@ -76,15 +82,16 @@ test("R188 colors: green conclusion text uses normal foreground while warning/da
 
 test("R188 colors: all small text colours reach 4.5:1 contrast on their light and dark surfaces", async () => {
   const model = await loadModel();
-  // Test-double theme surfaces (tests/ui-browser/browser-host.jsx): light surface0 #ffffff / surface1 #fafafa, dark #0b0b0e / #131318.
+  // Test-double theme surfaces (tests/ui-browser/browser-host.jsx): light surface0 #ffffff / surface1 #fafafa / surface2 #f4f4f5 (collapsed mobile bar), dark #0b0b0e / #131318 / #1b1b22.
   for (const [label, fg, bg] of [
     ["light warning on surface0", "#b45309", "#ffffff"],
     ["light warning on surface1", "#b45309", "#fafafa"],
     ["light danger on surface0", "#b04138", "#ffffff"],
     ["light danger on surface1", "#b04138", "#fafafa"],
     ["light foreground on surface0", "#1a1a1e", "#ffffff"],
-    ["light muted on surface0", "#71717a", "#ffffff"],
-    ["light muted on surface1", "#71717a", "#fafafa"],
+    ["light muted on surface0", "#6a6a73", "#ffffff"],
+    ["light muted on surface1", "#6a6a73", "#fafafa"],
+    ["light muted on surface2 collapsed mobile bar", "#6a6a73", "#f4f4f5"],
     ["dark warning on surface0", "#f59e0b", "#0b0b0e"],
     ["dark warning on surface1", "#f59e0b", "#131318"],
     ["dark danger on surface0", "#ff7b72", "#0b0b0e"],
@@ -92,9 +99,14 @@ test("R188 colors: all small text colours reach 4.5:1 contrast on their light an
     ["dark foreground on surface0", "#f4f4f5", "#0b0b0e"],
     ["dark muted on surface0", "#a1a1aa", "#0b0b0e"],
     ["dark muted on surface1", "#a1a1aa", "#131318"],
+    ["dark muted on surface2 collapsed mobile bar", "#a1a1aa", "#1b1b22"],
   ]) {
     assert.ok(contrast(fg, bg) >= 4.5, `${label}: ${contrast(fg, bg).toFixed(2)} < 4.5`);
   }
+  // R188 r3 explicit approved-token headroom: light muted reaches >=4.7 on surface2 and >=5.0 on surface1/0.
+  assert.ok(contrast("#6a6a73", "#f4f4f5") >= 4.7, `light muted token on surface2 ${contrast("#6a6a73", "#f4f4f5").toFixed(4)}`);
+  assert.ok(contrast("#6a6a73", "#fafafa") >= 5.0, `light muted token on surface1 ${contrast("#6a6a73", "#fafafa").toFixed(4)}`);
+  assert.ok(contrast("#6a6a73", "#ffffff") >= 5.0, `light muted token on surface0 ${contrast("#6a6a73", "#ffffff").toFixed(4)}`);
   for (const isDark of [false, true]) {
     const colors = isDark ? darkColors : lightColors;
     const surface = isDark ? "#0b0b0e" : "#ffffff";
