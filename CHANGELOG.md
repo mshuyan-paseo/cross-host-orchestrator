@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.12.4（2026-12-27）
 
 - **R188 r3 R2-01 收起态 muted 对比度收口（派单 242-CHO-r188 r3，基于 `5c0498a` 普通追加，版本保持 `0.12.3`，不改写历史、不改 `scripts/**`/母版/向量、不发版/不打 tag）**：浅色批准 muted 行文字 token 由主机通用的 `#71717a` 精准加深一档为 **`#6a6a73`**（`client/capacity-view-model.ts::CAPACITY_PALETTES.light.foregroundMuted`）；`capacityPalette` 在浅/深两主题均保留该经对比度验证的 capacity muted token，不再被通用宿主 muted 覆盖。实测 WCAG 对比度：旧 `#71717a` 在浅色手机 390 收起条 `surface2 #f4f4f5` 仅 **4.3969:1 < 4.5**（新真实 Edge 红基线原文复现）；新 `#6a6a73` 在 `surface2` **4.8713:1**、`surface1 #fafafa` **5.1299:1**、`surface0 #ffffff` **5.3544:1**，深色不变 `#a1a1aa` 在 `#1b1b22/#131318/#0b0b0e` 为 6.6808/7.2254/7.6690:1。主控/离线收起 chip 的别名、CPU/内存数值与 `—` 以及展开行 muted 单元（含 `%`/`GB` 单位、补充说明）统一使用新 token；普通行、图标、其他中性标签保持原主题色不动。`tests/ui-browser/r188-capacity-ui.mjs::assertMutedScenario` 在展开前新增真实收起态 DOM 合成对比度断言：桌面/手机 390 × 浅/深全部主控/离线 chip 文本节点（每组合 2 chip×3 文本=6 节点）逐项解析真实前景/背景（手机 bar `surface2`、桌面 footer 叠加 `surface1`）与祖先 opacity，断言原始色=批准 token、有效对比度 ≥4.5（浅色另核 ≥4.7@surface2 / ≥5.0@surface1）；`tests/r164-usage-gradient.test.mjs` 增加 `#6a6a73` 批准 token、忽略旧 `#71717a` 主题覆盖及三表面下限断言。真实 Edge muted 专项旧码红（`mobile-390-light-muted/srv-controller collapsed name "本" composited contrast 4.3969 on rgb(244, 244, 245) < 4.5`）→ 新 token 绿；全套官方门禁见 `logs/r3-gate-scheduler.log`。
 
