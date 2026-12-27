@@ -148,10 +148,18 @@ test("R151 prompt + tool schema dual-write: both describe the single atomic list
   }
 });
 
-test("R151/R159/R164/R168 version lock: branch keeps released 0.12.1 and protected release/redaction gate files are untouched in content shape", () => {
+test("R151/R159/R164/R168 version and gate-shape lock: package version is a stable semver mirrored by lockfile and manifest; host pin and protected release/redaction gate files keep their required shape", () => {
   const pkg = JSON.parse(read("package.json"));
-  // R188: based on released v0.12.2 (0533f316); the feature branch keeps 0.12.2 unchanged.
-  assert.equal(pkg.version, "0.12.2");
+  const lock = JSON.parse(read("package-lock.json"));
+  const manifest = JSON.parse(read("paseo-plugin.json"));
+  // Version-agnostic so release.mjs can bump to the next target version before running this gate on the
+  // materialized release tree. The package version remains the authority; every other version source in
+  // this repo (lockfile root entries and manifest description prefix) must agree with it.
+  assert.equal(typeof pkg.version, "string", "package.json version must be a string");
+  assert.match(pkg.version, /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/, "package.json version must be a stable X.Y.Z semver");
+  assert.equal(lock.version, pkg.version, "package-lock.json version must mirror package.json");
+  assert.equal(lock.packages?.[""]?.version, pkg.version, "package-lock.json root package version must mirror package.json");
+  assert.ok(manifest.description.startsWith(`v${pkg.version} · `), `paseo-plugin.json description must start with v${pkg.version} · `);
   assert.equal(pkg.devDependencies["@getpaseo/plugin"], "0.22.4");
   assert.ok(existsSync(join(root, "shared/private-text-redaction.ts")));
   assert.ok(existsSync(join(root, "tests/fixtures/path-redaction-vectors.json")));

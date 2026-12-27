@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 
 /**
@@ -58,6 +60,10 @@ test("派单188/192 SDK lock: package-lock.json 根声明与四个 @getpaseo 包
 });
 
 test("派单188 SDK installed: node_modules 实际安装的 SDK 与声明 pin 一致为 0.22.4", () => {
-  const installed = readJson("../node_modules/@getpaseo/plugin/package.json");
+  // Resolve the installed package via Node module lookup so the check also works on the release.mjs
+  // materialized target tree (under .git), where tests/../node_modules does not exist.
+  const require = createRequire(import.meta.url);
+  const lifecycleEntry = require.resolve("@getpaseo/plugin/internal/lifecycle");
+  const installed = JSON.parse(readFileSync(resolve(dirname(lifecycleEntry), "..", "..", "package.json"), "utf8"));
   assert.equal(installed.version, SDK_PIN, "已安装 @getpaseo/plugin 必须与声明 pin 一致");
 });

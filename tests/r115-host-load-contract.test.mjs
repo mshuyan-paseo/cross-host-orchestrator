@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ORCHESTRATOR_CORE_RULES, renderOrchestratorCoreRules, formatForceWaitLabel } from "../shared/prompt.ts";
@@ -13,9 +14,15 @@ import { ORCHESTRATOR_CORE_RULES, renderOrchestratorCoreRules, formatForceWaitLa
  * public follow-up message and never returns context from a turn hook.
  */
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const pkg = JSON.parse(readFileSync(join(root, "node_modules", "@getpaseo", "plugin", "package.json"), "utf8"));
-const lifecycleDts = readFileSync(join(root, "node_modules", "@getpaseo", "plugin", "dist", "server", "lifecycle.d.ts"), "utf8");
-const lifecycleJs = readFileSync(join(root, "node_modules", "@getpaseo", "plugin", "dist", "server", "lifecycle.js"), "utf8");
+// Resolve the installed public SDK through Node module lookup: release.mjs runs this gate on a
+// materialized target tree under the repo .git metadata directory, where a worktree-relative
+// root/node_modules path does not exist. Bare package resolution still reaches the repo node_modules.
+const require = createRequire(import.meta.url);
+const lifecycleJs = require.resolve("@getpaseo/plugin/internal/lifecycle");
+const sdkRoot = resolve(dirname(lifecycleJs), "..", "..");
+const pkg = JSON.parse(readFileSync(join(sdkRoot, "package.json"), "utf8"));
+const lifecycleDts = readFileSync(join(dirname(lifecycleJs), "lifecycle.d.ts"), "utf8");
+const lifecycleJsSource = readFileSync(lifecycleJs, "utf8");
 const doorbellSource = readFileSync(join(root, "server", "doorbell-scheduler.ts"), "utf8");
 const schedulerLifecycleSource = readFileSync(join(root, "server", "scheduler-lifecycle.ts"), "utf8");
 const hostLoadSource = readFileSync(join(root, "server", "host-load.ts"), "utf8");
@@ -55,7 +62,7 @@ test("R115 contract: agent.turn.before is observe-only (payload agent+turnId, wa
   );
   assert.match(lifecycleDts, /"agent\.turn\.before":\s*\{\s*readonly waits:\s*false;\s*\};/);
   assert.match(lifecycleDts, /"agent\.turn\.after":\s*\{\s*readonly waits:\s*false;\s*\};/);
-  assert.match(lifecycleJs, /"agent\.turn\.before":\s*\{\s*waits:\s*false\s*\}/);
+  assert.match(lifecycleJsSource, /"agent\.turn\.before":\s*\{\s*waits:\s*false\s*\}/);
 });
 
 test("R115 contract: only agent.open.before can append system instructions, at session open", () => {
