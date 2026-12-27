@@ -120,21 +120,17 @@ function assertRawEqualsView(toolEval, viewEval, context) {
 test("R188-20 list_host_load tool and orchestrator view share one builder across all three task sizes and every boundary/state", async () => {
   const row = (name, role, overrides, expectedCode) => ({ name, role, overrides, expectedCode });
   const scenarios = [
-    row("green idle", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.20, cpuUsageRatio: 0.20, cpuPercent: 20, availMemMB: 24_576 }, "ok"),
-    row("small-only sustained CPU 50% 16c", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.50, cpuUsageRatio: 0.50, cpuPercent: 50, availMemMB: 24_576 }, "small_only"),
-    row("small-only memory alert 6GB", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, cpuPercent: 10, availMemMB: 6_144 }, "small_only"),
-    row("small-only CPU burst 50%", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.50, cpuPercent: 50, availMemMB: 24_576 }, "small_only"),
-    row("wait CPU 65% 8c", "worker", { hostRole: "interactive", cpuCores: 8, cpuAvg60s: 0.65, cpuUsageRatio: 0.65, cpuPercent: 65, availMemMB: 24_576 }, "wait"),
-    row("wait memory 4GB 16c", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, cpuPercent: 10, availMemMB: 4_096 }, "wait"),
-    row("red CPU 70% 8c", "worker", { hostRole: "interactive", cpuCores: 8, cpuAvg60s: 0.70, cpuUsageRatio: 0.70, cpuPercent: 70, availMemMB: 24_576 }, "red"),
-    row("red memory bottom line", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, cpuPercent: 10, availMemMB: 3_328 }, "red"),
-    row("wait alert boundary 55% 16c", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.55, cpuUsageRatio: 0.55, cpuPercent: 55, availMemMB: 24_576 }, "wait"),
-    row("small-only just below 55% alert 53% 16c", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.53, cpuUsageRatio: 0.53, cpuPercent: 53, availMemMB: 24_576 }, "small_only"),
-    row("worker role 70% stays cooling", "worker", { hostRole: "worker", cpuCores: 16, cpuAvg60s: 0.70, cpuUsageRatio: 0.70, cpuPercent: 70, availMemMB: 24_576 }, "wait"),
-    row("worker role 80% admit line red", "worker", { hostRole: "worker", cpuCores: 16, cpuAvg60s: 0.80, cpuUsageRatio: 0.80, cpuPercent: 80, availMemMB: 24_576 }, "red"),
-    row("worker role 65% alert boundary 8c", "worker", { hostRole: "worker", cpuCores: 8, cpuAvg60s: 0.65, cpuUsageRatio: 0.65, cpuPercent: 65, availMemMB: 24_576 }, "wait"),
-    row("paused", "worker", { hostRole: "interactive", capacityState: "paused", cpuAvg60s: 0.10, cpuUsageRatio: 0.10, availMemMB: 24_576 }, "paused"),
-    row("controller local", "controller", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, availMemMB: 24_576, memPercent: 25 }, "controller"),
+    row("green idle", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.20, cpuUsageRatio: 0.20, cpuPercent: 20, totalMemMB: 32_768, availMemMB: 24_576 }, "ok"),
+    row("small-only CPU 35% remaining", "worker", { hostRole: "interactive", cpuCores: 8, cpuAvg60s: 0.65, cpuUsageRatio: 0.65, cpuPercent: 65, totalMemMB: 32_768, availMemMB: 24_576 }, "small_only"),
+    row("small-only memory 4.8GB/32GB", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, cpuPercent: 10, totalMemMB: 32_768, availMemMB: 4_916 }, "small_only"),
+    row("green 5s burst does not trigger", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.43, cpuUsageRatio: 0.90, cpuPercent: 90, totalMemMB: 32_768, availMemMB: 24_576 }, "ok"),
+    row("wait CPU 25% remaining", "worker", { hostRole: "interactive", cpuCores: 8, cpuAvg60s: 0.75, cpuUsageRatio: 0.75, cpuPercent: 75, totalMemMB: 32_768, availMemMB: 24_576 }, "wait"),
+    row("small-only memory 4.0GB/16GB", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, cpuPercent: 10, totalMemMB: 16_384, availMemMB: 4_096 }, "small_only"),
+    row("red CPU 14% remaining", "worker", { hostRole: "interactive", cpuCores: 8, cpuAvg60s: 0.86, cpuUsageRatio: 0.86, cpuPercent: 86, totalMemMB: 32_768, availMemMB: 24_576 }, "red"),
+    row("red memory <3GB on 8GB host", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, cpuPercent: 10, totalMemMB: 8_192, availMemMB: 2_868 }, "red"),
+    row("ok small memory 10GB 49%", "worker", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.15, cpuUsageRatio: 0.15, cpuPercent: 15, totalMemMB: 10_240, availMemMB: 5_018 }, "ok"),
+    row("paused", "worker", { hostRole: "interactive", capacityState: "paused", cpuAvg60s: 0.10, cpuUsageRatio: 0.10, totalMemMB: 32_768, availMemMB: 24_576 }, "paused"),
+    row("controller local", "controller", { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, totalMemMB: 32_768, availMemMB: 24_576, memPercent: 25 }, "controller"),
   ];
   for (const scenario of scenarios) {
     const h = await harness({ role: scenario.role, initialFacts: scenario.overrides });
@@ -262,7 +258,8 @@ test("R188-20b R-03 query filters requireLocal/requireZeroDsh/hostPolicy only ga
 });
 
 test("R188-21 unretired reservation flows through tool and view identically; green turns to 稍后再派, gray segments and numbers mirror the ledger", async () => {
-  const h = await harness({ role: "worker", initialFacts: { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.48, cpuUsageRatio: 0.48, cpuPercent: 48, availMemMB: 24_576 } });
+  // R196: 16c at 55% used (45% remaining) => ok; 1 heavy reservation (1 core = 6.25%) drops projected remaining to 38.75% < 40% => wait (稍后再派), numbers stay neutral!
+  const h = await harness({ role: "worker", initialFacts: { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.55, cpuUsageRatio: 0.55, cpuPercent: 55, totalMemMB: 32_768, availMemMB: 24_576 } });
   try {
     const before = await h.toolSnapshot("heavy");
     const beforeView = await h.view();
@@ -401,36 +398,36 @@ test("R188-23 mutation sensitivity: real edits to the production admit threshold
   const clean = runMutation({ file: "tests/r188-tool-view-consistency.test.mjs", pattern: "^R188-20 ", mutate: () => {} });
   assert.equal(clean.status, 0, `unmutated temp copy must stay green:\n${clean.output.slice(-3000)}`);
 
-  // Mutation A — production policy threshold: interactive admit 0.70 -> 0.60 in shared/scheduler-policy.ts.
-  // Tool and view both recompute from the edited policy; fixed boundary expectations in R188-20 must fail.
+  // Mutation A — production R196 threshold: cpuNormalMinPct 40 -> 25 in shared/capacity-judge.ts.
+  // Tool and view both recompute from the edited single authority; R188-20 expectations must fail.
   const policyMutation = runMutation({
     file: "tests/r188-tool-view-consistency.test.mjs",
     pattern: "^R188-20 ",
     mutate(dir) {
-      const file = join(dir, "shared", "scheduler-policy.ts");
+      const file = join(dir, "shared", "capacity-judge.ts");
       const source = readFileSync(file, "utf8");
-      const needle = "admitThreshold: 0.7,";
-      assert.equal(source.split(needle).length - 1, 1, "interactive admit threshold anchor exists exactly once");
-      writeFileSync(file, source.replace(needle, "admitThreshold: 0.6,"), "utf8");
+      const needle = "cpuNormalMinPct: 40,";
+      assert.equal(source.split(needle).length - 1, 1, "R196 CPU normal threshold anchor exists exactly once");
+      writeFileSync(file, source.replace(needle, "cpuNormalMinPct: 25,"), "utf8");
     },
   });
-  assert.notEqual(policyMutation.status, 0, `edited production admit threshold must be caught by R188-20:\n${policyMutation.output.slice(-3000)}`);
+  assert.notEqual(policyMutation.status, 0, `edited production CPU threshold must be caught by R188-20:\n${policyMutation.output.slice(-3000)}`);
   assert.match(policyMutation.output, /AssertionError|not ok|failing tests/);
 
-  // Mutation B — production bar denominator: CPU gauge uses a fixed 0.80 instead of the role admit line.
-  // shared/capacity-verdict.ts feeds tool, view and UI; R188-14's real boundary expectations must fail.
+  // Mutation B — production bar total: CPU remaining bar uses a distorted formula instead of true 1 - cpuRatio.
+  // shared/capacity-judge.ts feeds tool, view and UI; R188-14's real boundary expectations must fail.
   const barMutation = runMutation({
     file: "tests/r188-capacity-display.test.mjs",
     pattern: "^R188-14",
     mutate(dir) {
-      const file = join(dir, "shared", "capacity-verdict.ts");
+      const file = join(dir, "shared", "capacity-judge.ts");
       const source = readFileSync(file, "utf8");
-      const needle = "clamp01(1 - ratio / admit) : null";
-      assert.equal(source.split(needle).length - 1, 1, "R190 CPU remaining denominator anchor exists exactly once");
-      writeFileSync(file, source.replace(needle, "clamp01(1 - ratio / 0.8) : null"), "utf8");
+      const needle = "cpuRemainingFraction = clamp01(1 - clamp01(input.cpuRatio));";
+      assert.equal(source.split(needle).length - 1, 1, "R196 CPU bar total anchor exists exactly once");
+      writeFileSync(file, source.replace(needle, "cpuRemainingFraction = clamp01(1 - clamp01(input.cpuRatio) / 0.7);"), "utf8");
     },
   });
-  assert.notEqual(barMutation.status, 0, `edited production CPU bar denominator must be caught by R188-14:\n${barMutation.output.slice(-3000)}`);
+  assert.notEqual(barMutation.status, 0, `edited production CPU bar formula must be caught by R188-14:\n${barMutation.output.slice(-3000)}`);
   assert.match(barMutation.output, /AssertionError|not ok|failing tests/);
 });
 /* --------------------------------------------------------------------------------------------- */
@@ -456,11 +453,11 @@ test("R188-24 no scheduler view: fall back to the same pure engine from the snap
   assert.equal(row.reservationNotice, "未含刚派出任务的预留");
   assert.ok(row.accessibilityLabel.includes("未含刚派出任务的预留"));
   assert.equal(row.verdict.code, "ok");
-  assert.equal(row.cpu.text, "80", "R190 expanded CPU shows remaining percent (avg 20% used -> 80% remaining)");
+  assert.equal(row.cpu.text, "80", "R196 expanded CPU shows floored remaining percent (avg 20% used -> 80% remaining)");
   assert.equal(row.cpu.star, false);
-  assert.equal(row.memory.text, "7.0", "10GB avail - 3GB reserve = 7.0GB");
+  assert.equal(row.memory.text, "10.0", "R196 expanded memory shows physical available GB (10240MB = 10.0GB, no 3GB pre-deduction)");
   assert.ok(row.accessibilityLabel.includes("CPU 剩余 80%"));
-  assert.ok(row.accessibilityLabel.includes("内存剩余 7.0 GB"));
+  assert.ok(row.accessibilityLabel.includes("内存剩余 10.0 GB"));
   // Directly matches the real evaluateHost outputs for the same snapshot.
   const view = deriveCapacityFromSnapshot(snap, { now: snap.sampledAt });
   assert.equal(view.verdict.code, row.verdict.code);
@@ -543,7 +540,7 @@ test("R188-27 offline rows show dashes only; controller rows are muted with blan
     { view: { serverId: "r", label: "红", status: "ready", snapshot: snapshot({ serverId: "r", cpuAvg60s: 0.9, cpuUsageRatio: 0.9, cpuAvg60sSpanMs: 60_000, runningCount: 0, dshRunningCount: 0 }) }, now: Date.now() },
     { view: { serverId: "g", label: "绿", status: "ready", snapshot: snapshot({ serverId: "g", cpuAvg60s: 0.1, cpuUsageRatio: 0.1, cpuAvg60sSpanMs: 60_000, runningCount: 0, dshRunningCount: 0 }) }, now: Date.now() },
     { view: { serverId: "o", label: "离", status: "offline" } },
-    { view: { serverId: "y", label: "黄", status: "ready", snapshot: snapshot({ serverId: "y", cpuAvg60s: 0.47, cpuUsageRatio: 0.47, cpuAvg60sSpanMs: 60_000, runningCount: 0, dshRunningCount: 0 }) }, now: Date.now() },
+    { view: { serverId: "y", label: "黄", status: "ready", snapshot: snapshot({ serverId: "y", cpuAvg60s: 0.65, cpuUsageRatio: 0.65, cpuAvg60sSpanMs: 60_000, runningCount: 0, dshRunningCount: 0 }) }, now: Date.now() },
   ]);
   assert.deepEqual(rows.map((row) => row.serverId), ["r", "g", "o", "y"]);
   assert.deepEqual(rows.map((row) => row.verdict.code), ["red", "ok", "offline", "small_only"]);

@@ -90,8 +90,8 @@ test("R123 scheduler: hard gate 1/2/3 - health, paused/cruise/full, missing/stal
     [host("h2", { status: "error", telemetry: null }), "error", "不可用(查询失败)", false],
     [host("h3", { truncated: true }), "truncated", "计数截断", false],
     [host("h4", { telemetry: sig("h4", { state: "paused", sampledAt: now }) }), "paused", "勿扰中", false],
-    [host("h5", { telemetry: sig("h5", { state: "cruise", cpuAvg60s: 0.5, sampledAt: now }) }), "cruise", "巡航中(CPU 50%)", false],
-    [host("h6", { telemetry: sig("h6", { state: "full", cpuAvg60s: 0.93, sampledAt: now }) }), "full", "饱和中(CPU 93%)", false],
+    [host("h5", { telemetry: sig("h5", { state: "cruise", cpuAvg60s: 0.5, sampledAt: now }) }), "cruise", "资源仅适合小任务", false],
+    [host("h6", { telemetry: sig("h6", { state: "full", cpuAvg60s: 0.93, sampledAt: now }) }), "full", "CPU 仅剩 7%", false],
     [host("h7", { telemetry: null }), "degraded", "未装采集降级(0在跑可接1路)", true],
     [host("h8", { runningCount: 2, running: [{ weight: "light" }, { weight: "heavy" }], telemetry: null }), "degraded", "未装采集降级(2在跑暂缓)", false],
     [host("h11", { telemetry: { ...sig("h11", { sampledAt: now }), forged: true } }), "degraded", "未装采集降级(0在跑可接1路)", true],
@@ -137,28 +137,30 @@ test("R123/R151 scheduler: dynamic light/normal/heavy memory floor (light=256MB,
   assert.equal(computeRunningBufferMB({ runningCount: 3, running: [{ weight: "light" }] }), 256 + 1024 + 1024, "short list remainder counts as heavy");
   assert.equal(computeRunningBufferMB({ runningCount: 0, running: [{ weight: "heavy" }] }), 0);
 
-  // Static legacy running inputs without observation timestamps stay on the conservative startup path.
+  // R196 unified memory grading (no 3GB pre-deduction): <3GB red (full), [3GB,5GB) yellow (small_only: light admitted, heavy denied), >=5GB normal (ok).
   const base = HOST_ROLE_PROFILES.interactive.baseReserveMB;
   assert.equal(base, 3072);
   const running = [{ weight: "light" }, { weight: "heavy" }]; // startup buffer 256 + 1024 = 1280
   const pendingHeavy = 1024;
   const exact = base + 1280 + pendingHeavy;
-  const equal = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: exact } })], taskWeight: "heavy" }).hosts[0];
-  assert.equal(equal.requiredMemMB, exact);
-  assert.equal(equal.runningBufferMB, 1280);
-  assert.equal(equal.pendingTaskBufferMB, 1024);
-  assert.equal(equal.admitted, false, "strict > rejects equality");
-  assert.equal(equal.reason, "内存留底线(可用5.3GB/需要5.3GB，含基础保留3.0GB)");
-  assert.equal(equal.elasticState, "full");
-  // R178 Part 3: one byte above the hard floor is in the interactive alert-memory band
-  // (base 3072 + alert buffer 2048 = 5120MB), so it is dynamic cooling rather than hard full.
-  const above = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: exact + 1 } })], taskWeight: "heavy" }).hosts[0];
-  assert.equal(above.elasticState, "warming");
-  assert.equal(above.admitted, false);
-  assert.equal(above.requiredMemMB, exact);
-  assert.equal(above.projectedMemAvailMB, base + 1);
-  assert.equal(above.inAlertZone, true);
-  // Strictly above the alert band memory is abundant and the same ledger admits immediately.
+  const below3GB = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: 3000 } })], taskWeight: "heavy" }).hosts[0];
+  assert.equal(below3GB.requiredMemMB, exact);
+  assert.equal(below3GB.runningBufferMB, 1280);
+  assert.equal(below3GB.pendingTaskBufferMB, 1024);
+  assert.equal(below3GB.admitted, false, "physical available < 3GB is red");
+  assert.equal(below3GB.reason, "内存仅剩 2.9GB");
+  assert.equal(below3GB.elasticState, "full");
+  // Between 3GB and 5GB (without totalMemMB): yellow => small_only (heavy denied, light admitted).
+  const yellowHeavy = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: 4096 } })], taskWeight: "heavy" }).hosts[0];
+  assert.equal(yellowHeavy.elasticState, "cruise");
+  assert.equal(yellowHeavy.admitted, false);
+  assert.equal(yellowHeavy.verdictCode, "small_only");
+  assert.equal(yellowHeavy.reason, "内存仅剩 4.0GB");
+  const yellowLight = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: 4096 } })], taskWeight: "light" }).hosts[0];
+  assert.equal(yellowLight.pendingTaskBufferMB, 256);
+  assert.equal(yellowLight.admitted, true, "small_only admits light tasks");
+  assert.equal(yellowLight.elasticState, "open");
+  // Physical available >= 5GB (with totalMemMB absent or >=20%): normal => ok for heavy.
   const abundantMem = base + HOST_ROLE_PROFILES.interactive.alertMemBufferMB + 1280 + pendingHeavy + 1;
   const abundant = evaluateElasticSchedule({ now, hosts: [host("edge", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: abundantMem } })], taskWeight: "heavy" }).hosts[0];
   assert.equal(abundant.admitted, true);
@@ -166,14 +168,7 @@ test("R123/R151 scheduler: dynamic light/normal/heavy memory floor (light=256MB,
   assert.equal(abundant.requiredMemMB, exact);
   assert.equal(abundant.projectedMemAvailMB, base + HOST_ROLE_PROFILES.interactive.alertMemBufferMB + 1);
   assert.ok(Math.abs(abundant.netFreeMemGB - (HOST_ROLE_PROFILES.interactive.alertMemBufferMB + 1) / 1024) < 1e-9);
-  // A light pending task needs 256MB rather than 1024MB, so the same boundary opens earlier.
-  const lightAtOldExact = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: base + 1280 + 256 } })], taskWeight: "light" }).hosts[0];
-  assert.equal(lightAtOldExact.pendingTaskBufferMB, 256);
-  assert.equal(lightAtOldExact.admitted, false, "light at exact equality still rejected");
-  const lightAbove = evaluateElasticSchedule({ now, hosts: [host("light", { runningCount: 2, running, signal: { sampledAt: now, availMemMB: base + 1280 + 256 + 1 } })], taskWeight: "light" }).hosts[0];
-  assert.equal(lightAbove.admitted, false, "inside the alert memory band: warming instead of immediate admission");
-  assert.equal(lightAbove.elasticState, "warming");
-  // role-specific base reserve is used from the signed signal.
+  // role-specific base reserve is still carried in the signed signal and netFreeMemGB projection.
   const worker = evaluateElasticSchedule({ now, hosts: [host("worker", { signal: { role: "worker", sampledAt: now, availMemMB: 2048 + 2048 + 1024 + 1 } })], taskWeight: "heavy" }).hosts[0];
   assert.equal(worker.baseReserveMB, 2048);
   assert.equal(worker.projectedMemAvailMB, 4097);
@@ -378,7 +373,7 @@ test("R123 scheduler: human-readable one-line summary and per-host reason codes 
   assert.equal(result.recommendedOrder.length, 1);
   assert.match(result.summary, /^\[弹性调度\] 任务重量:light；推荐:1\.能接机\(可承接/);
   assert.match(result.summary, /能接机:/);
-  assert.match(result.summary, /满载机:饱和中\(CPU 92%\)/);
+  assert.match(result.summary, /满载机:CPU 仅剩 8%/);
   assert.match(result.summary, /离线机:离线/);
   assert.equal(result.summary.includes("\n"), false, "summary is one line");
   assert.equal(formatElasticScheduleLine(result), result.summary);

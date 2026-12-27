@@ -25,6 +25,7 @@ const EVALUATION_KEYS = [
   "cpuAvg60s",
   "cpuShortRatio",
   "availMemMB",
+  "totalMemMB",
   "baseReserveMB",
   "runningBufferMB",
   "pendingBufferMB",
@@ -42,6 +43,10 @@ const EVALUATION_KEYS = [
   "netFreeMemGB",
   "score",
   "hostRole",
+  "cpuColor",
+  "memoryColor",
+  "verdictCode",
+  "recentDispatchRemainingMs",
   "capacityLimit",
   "localBlocked",
 ] as const;
@@ -95,6 +100,7 @@ export function buildCapacityHostView(input: BuildCapacityHostViewInput): Capaci
     offline: input.offline === true,
     paused: input.paused === true,
     unknown: input.unknown === true,
+    facts: input.facts,
   });
   const metrics = buildCapacityMetrics(input.facts, verdict);
   let bundle: CapacityEvaluationBundle | null = null;

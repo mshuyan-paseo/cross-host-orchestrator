@@ -315,81 +315,77 @@ test("R178-P3 05 continuous linear warmup ledger: 0s=100%, 5s=75%, 10s=50%, 15s=
 });
 
 test("R178-P3 06 alert-zone gate: consecutive abundant claims project into alert and the next claim immediately returns warming 警惕区冷却中", async () => {
+  // R196: 8-core host at 20% used (80% remaining) admits 4 consecutive heavy claims (projected 30% < 40% after 4th),
+  // then the 5th claim immediately returns warming "刚派出任务，约 20 秒后再看" without adding a reservation.
   const h = harness({ serverId: "srv-alert" });
   try {
     await h.snapshot();
-    const c1 = h.service.tryClaimDispatch(h.serverId, "heavy");
-    const c2 = h.service.tryClaimDispatch(h.serverId, "heavy");
-    assert.equal(c1.granted, true, c1.reason);
-    assert.equal(c2.granted, true, c2.reason);
-    const c3 = h.service.tryClaimDispatch(h.serverId, "heavy");
-    assert.equal(c3.granted, false, "third consecutive heavy claim projects CPU peak 0.575 >= interactive 0.55 alert");
-    assert.equal(c3.elasticState, "warming");
-    assert.match(c3.reason, /^警惕区冷却中/);
-    assert.equal(h.service.getActiveReservations().length, 2, "denied third claim records no reservation");
+    for (let i = 0; i < 4; i += 1) {
+      const c = h.service.tryClaimDispatch(h.serverId, "heavy");
+      assert.equal(c.granted, true, c.reason);
+    }
+    const denied = h.service.tryClaimDispatch(h.serverId, "heavy");
+    assert.equal(denied.granted, false, "5th consecutive heavy claim drops projected remaining to 30% < 40%");
+    assert.equal(denied.elasticState, "warming");
+    assert.equal(denied.reason, "刚派出任务，约 20 秒后再看");
+    assert.equal(h.service.getActiveReservations().length, 4, "denied claim records no reservation");
   } finally {
     h.dispose();
   }
 });
 
 test("R178-P3 07 symmetric memory alert band uses projectedMemAvailMB <= baseReserveMB + alertMemBufferMB (interactive 5120MB / worker 4096MB)", () => {
+  // R196: physical available memory grading replaces the old 5120/4096 alert band:
+  // >=40% always normal; <40% uses <10%||<3GB red, >=20%&&>=5GB normal, else yellow (small_only).
   const now = T0;
-  const evalAt = (availMemMB, role) => evaluateElasticSchedule({
-    now, taskWeight: "heavy",
-    hosts: [host(`srv-${role}`, { signal: { role, sampledAt: now, cpuAvg60s: 0.1, cpuShortRatio: 0.1, availMemMB } })],
+  const evalAt = (availMemMB, totalMemMB, taskWeight = "heavy") => evaluateElasticSchedule({
+    now, taskWeight,
+    hosts: [host("srv-mem", { signal: { role: "interactive", sampledAt: now, cpuAvg60s: 0.1, cpuShortRatio: 0.1, availMemMB, totalMemMB } })],
   }).hosts[0];
-  // Pending heavy adds 1024MB: projected = avail - 1024.
-  const iAlert = evalAt(5120 + 1024, "interactive");
-  assert.equal(iAlert.projectedMemAvailMB, 5120);
-  assert.equal(iAlert.elasticState, "warming");
-  assert.equal(iAlert.admitted, false);
-  assert.match(iAlert.reason, /警惕区冷却中/);
-  const iOpen = evalAt(5120 + 1024 + 1, "interactive");
-  assert.equal(iOpen.projectedMemAvailMB, 5121);
-  assert.equal(iOpen.elasticState, "open");
-  assert.equal(iOpen.admitted, true);
-  const wAlert = evalAt(4096 + 1024, "worker");
-  assert.equal(wAlert.projectedMemAvailMB, 4096);
-  assert.equal(wAlert.elasticState, "warming");
-  assert.equal(wAlert.admitted, false);
-  const wOpen = evalAt(4096 + 1024 + 1, "worker");
-  assert.equal(wOpen.admitted, true);
+  const smallMemNormal = evalAt(5018, 10_240);
+  assert.equal(smallMemNormal.elasticState, "open");
+  assert.equal(smallMemNormal.admitted, true);
+  const yellowHeavy = evalAt(4916, 32_768, "heavy");
+  assert.equal(yellowHeavy.verdictCode, "small_only");
+  assert.equal(yellowHeavy.admitted, false);
+  assert.equal(yellowHeavy.reason, "内存仅剩 4.8GB");
+  const yellowLight = evalAt(4916, 32_768, "light");
+  assert.equal(yellowLight.admitted, true);
+  const red = evalAt(2868, 8_192, "light");
+  assert.equal(red.elasticState, "full");
+  assert.equal(red.admitted, false);
+  assert.equal(red.reason, "内存仅剩 2.8GB");
 });
 
 test("R178-P3 08 5s CPU burst only triggers alert cooling, never hard stop, and clears on the very next tick when the short window falls", () => {
+  // R196: 5s instantaneous CPU spikes stay read-only diagnostics (accessibility only) and NEVER block/colour dispatch.
   const now = T0;
   const evAt = (cpuShortRatio, cpuAvg60s = 0.2, extra = {}) => evaluateElasticSchedule({
     now, taskWeight: "heavy",
-    hosts: [host("srv-burst", { signal: { sampledAt: now, cpuAvg60s, cpuShortRatio, availMemMB: 32_768 }, ...extra })],
+    hosts: [host("srv-burst", { signal: { sampledAt: now, cpuAvg60s, cpuShortRatio, availMemMB: 32_768, totalMemMB: 32_768 }, ...extra })],
   }).hosts[0];
   const burst = evAt(0.75);
   assert.equal(burst.cpuShortRatio, 0.75);
   close(burst.projectedCpu60s, 0.325, 1e-12, "sustained projection uses 60s average only");
-  close(burst.projectedCpuPeak, 0.875, 1e-12, "peak uses max(60s,5s short)+virtual/(cores)");
-  assert.equal(burst.elasticState, "warming", "burst is slowed, not hard-stopped");
-  assert.equal(burst.admitted, false);
-  assert.match(burst.reason, /警惕区冷却中/);
-  assert.notEqual(burst.elasticState, "full");
-  assert.notEqual(burst.elasticState, "cruise");
+  close(burst.projectedCpuPeak, 0.875, 1e-12, "diagnostic peak still recorded");
+  assert.equal(burst.elasticState, "open", "R196: 5s spike alone never blocks or colours");
+  assert.equal(burst.admitted, true);
+  assert.equal(burst.cpuColor, "normal");
 
   const extremeBurst = evAt(0.98);
-  close(extremeBurst.projectedCpuPeak, 1.105, 1e-12);
-  assert.equal(extremeBurst.elasticState, "warming", "alert peak is never a hard stop even above 100%");
-  assert.equal(extremeBurst.admitted, false);
+  assert.equal(extremeBurst.elasticState, "open");
+  assert.equal(extremeBurst.admitted, true);
 
-  const recovered = evAt(0.15);
-  close(recovered.projectedCpuPeak, 0.325, 1e-12);
-  assert.equal(recovered.elasticState, "open", "short-window fall immediately releases cooling, no 20s wait");
-  assert.equal(recovered.admitted, true);
-  assert.match(recovered.reason, /^可承接/);
-
-  // Real sustained 60s stop threshold remains a hard full gate (evaluateHost sole judge).
+  // Real 60s sustained remaining thresholds drive red (<20%), wait ([20%,30%)), small_only ([30%,40%)).
   const stopped = evAt(0.15, 0.82);
   assert.equal(stopped.elasticState, "full");
   assert.equal(stopped.admitted, false);
-  const cruise = evAt(0.15, 0.70);
-  assert.equal(cruise.elasticState, "cruise");
-  assert.equal(cruise.admitted, false);
+  const wait = evAt(0.15, 0.75);
+  assert.equal(wait.verdictCode, "wait");
+  assert.equal(wait.admitted, false);
+  const small = evAt(0.15, 0.65);
+  assert.equal(small.verdictCode, "small_only");
+  assert.equal(small.admitted, false);
   // Legacy externally supplied signal.state verdicts stay honored.
   const legacyFull = evaluateElasticSchedule({ now, hosts: [host("legacy-full", { signal: { state: "full", sampledAt: now } })] }).hosts[0];
   assert.equal(legacyFull.elasticState, "full");
@@ -452,7 +448,7 @@ test("R178-P3 11 single-source copy: settings role labels, list_host_load and pr
   const description = tool.description;
   const coresCopy = `${policy.TASK_CPU_CORES_BUFFER.light}/${policy.TASK_CPU_CORES_BUFFER.normal}/${policy.TASK_CPU_CORES_BUFFER.heavy}`;
   const memCopy = `${TASK_MEMORY_BUFFER_MB.light}/${TASK_MEMORY_BUFFER_MB.normal}/${TASK_MEMORY_BUFFER_MB.heavy}MB`;
-  for (const needle of [coresCopy, "0.25/0.5/1", memCopy, "256/512/1024MB", "线性衰减", "虚拟账本", "警惕区冷却", "充裕区", "0秒", "1对1", "警惕区", "5120", "4096"]) {
+  for (const needle of [coresCopy, "0.25/0.5/1", memCopy, "256/512/1024MB", "线性衰减", "虚拟账本", "稍后再派", "1对1", "5120", "4096"]) {
     assert.ok(description.includes(needle), `tool description missing ${needle}`);
   }
   for (const stale of ["节拍锁", "45s观察期", "刚派单冷却中"]) assert.equal(description.includes(stale), false, `tool description still carries stale ${stale}`);
@@ -483,25 +479,27 @@ test("R178-P3 12 deriveOrchestratorHostStatus and list_host_load agree: freshly 
     assert.equal(statusAbundant.statusTone, "ok");
     assert.ok(toolAbundant.text.includes("可承接"));
 
-    const c2 = h.service.tryClaimDispatch(h.serverId, "heavy");
-    assert.equal(c2.granted, true);
-    assert.equal(h.service.getActiveReservations().length, 2);
-    // The second claim filled the ledger into alert projection; both the tool snapshot and the UI
-    // status phrase must read that same engine verdict.
+    for (let i = 0; i < 3; i += 1) {
+      const ci = h.service.tryClaimDispatch(h.serverId, "heavy");
+      assert.equal(ci.granted, true);
+    }
+    assert.equal(h.service.getActiveReservations().length, 4);
+    // The 4th claim drops projected remaining CPU to 30% < 40%; tool snapshot, claim rejection and
+    // UI status phrase all read that same R196 engine verdict (稍后再派).
     const coolingSnap = await h.snapshot();
     const cooling = coolingSnap.hosts[0];
     assert.equal(cooling.admitted, false);
     assert.equal(cooling.elasticState, "warming");
-    assert.match(cooling.reason, /^警惕区冷却中/);
+    assert.equal(cooling.reason, "刚派出任务，约 20 秒后再看");
     const statusCooling = deriveOrchestratorHostStatus(cooling, { isController: false });
-    assert.equal(statusCooling.statusText, "警惕区冷却中 · 空闲");
+    assert.equal(statusCooling.statusText, "稍后再派 · 空闲");
     assert.equal(statusCooling.statusTone, "cool");
     const toolCooling = await tool.execute({ weight: "heavy" }, h.ctx());
     const fromTool = toolCooling.structuredContent.hosts[0];
     assert.equal(fromTool.elasticState, cooling.elasticState);
     assert.equal(fromTool.admitted, cooling.admitted);
     assert.equal(fromTool.reason, cooling.reason);
-    assert.ok(toolCooling.text.includes("警惕区冷却中"));
+    assert.ok(toolCooling.text.includes("刚派出任务，约 20 秒后再看"));
     assert.equal(toolCooling.text.includes("刚派单冷却中"), false);
     const denied = h.service.tryClaimDispatch(h.serverId, "heavy");
     assert.equal(denied.granted, false);

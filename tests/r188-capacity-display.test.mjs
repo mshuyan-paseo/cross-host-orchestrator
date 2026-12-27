@@ -385,7 +385,7 @@ const NOW = 1_000_000;
 const T0 = NOW - 45_000;
 
 function rawHost(doc, overrides = {}) {
-  const { cores = 16, role = "interactive", avg = 0.1, short = avg, availMB = 16_384, state = "open", sampledAt = NOW, reservations = null, sessionList = null, runningCount = 0 } = overrides;
+  const { cores = 16, role = "interactive", avg = 0.1, short = avg, availMB = 16_384, totalMB = 32_768, state = "open", sampledAt = NOW, reservations = null, sessionList = null, runningCount = 0 } = overrides;
   const signal = doc.buildHostTelemetrySignal({
     serverId: "srv-r188-eval",
     state,
@@ -394,6 +394,7 @@ function rawHost(doc, overrides = {}) {
     cpuAvg60s: avg,
     ...(short !== null && short !== undefined ? { cpuShortRatio: short } : {}),
     availMemMB: availMB,
+    totalMemMB: totalMB,
     sampledAt,
     ttlMs: 90_000,
   });
@@ -443,12 +444,24 @@ test("R188-07 frozen labels and tone/color semantics for the four capacity concl
 });
 
 test("R188-08 five reported scenarios follow the ruling: 仅小任务, 仅小任务, 仅小任务, 稍后再派, 稍后再派", async () => {
+  // R196 unified remaining thresholds: CPU [30,40) / mem yellow => small_only; CPU [20,30) / recent dispatch => wait.
   const cases = [
-    { name: "A 16c avg/short 50%", overrides: { cores: 16, avg: 0.50, short: 0.50, availMB: 16_384 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "CPU 剩余持续偏低", cpu: true, memory: false, burst: false },
-    { name: "G 16c avg 10% avail 6GB", overrides: { cores: 16, avg: 0.10, short: 0.10, availMB: 6_144 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "可用内存接近保留线", cpu: false, memory: true, burst: false },
-    { name: "D 16c avg 10% burst 50%", overrides: { cores: 16, avg: 0.10, short: 0.50, availMB: 16_384 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "CPU 剩余骤降，当前剩 50%", cpu: true, memory: false, burst: true },
-    { name: "B 8c avg/short 65%", overrides: { cores: 8, avg: 0.65, short: 0.65, availMB: 16_384 }, code: "wait", label: "稍后再派", primary: "light", reason: "CPU 剩余持续偏低", cpu: true, memory: false, burst: false },
-    { name: "H 16c avg 10% avail 4GB", overrides: { cores: 16, avg: 0.10, short: 0.10, availMB: 4_096 }, code: "wait", label: "稍后再派", primary: "light", reason: "可用内存接近保留线", cpu: false, memory: true, burst: false },
+    { name: "CPU 35% remaining", overrides: { cores: 8, avg: 0.65, short: 0.65, availMB: 24_576, totalMB: 32_768 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "CPU 仅剩 35%", cpu: true, memory: false, burst: false },
+    { name: "Mem 4.8GB/32GB (15%)", overrides: { cores: 16, avg: 0.10, short: 0.10, availMB: 4_916, totalMB: 32_768 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "内存仅剩 4.8GB", cpu: false, memory: true, burst: false },
+    { name: "Mem 4.0GB/16GB (25%)", overrides: { cores: 16, avg: 0.10, short: 0.10, availMB: 4_096, totalMB: 16_384 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "内存仅剩 4.0GB", cpu: false, memory: true, burst: false },
+    { name: "CPU 25% remaining", overrides: { cores: 8, avg: 0.75, short: 0.75, availMB: 24_576, totalMB: 32_768 }, code: "wait", label: "稍后再派", primary: "light", reason: "CPU 仅剩 25%", cpu: true, memory: false, burst: false },
+    {
+      name: "Recent dispatch 3 heavy on 8c 65% rem",
+      overrides: {
+        cores: 8, avg: 0.35, short: 0.35, availMB: 24_576, totalMB: 32_768,
+        reservations: [
+          { id: "r1", serverId: "srv-r188-eval", taskWeight: "heavy", claimedAt: NOW, expiresAt: NOW + 20_000, knownSessionIds: [] },
+          { id: "r2", serverId: "srv-r188-eval", taskWeight: "heavy", claimedAt: NOW, expiresAt: NOW + 20_000, knownSessionIds: [] },
+          { id: "r3", serverId: "srv-r188-eval", taskWeight: "heavy", claimedAt: NOW, expiresAt: NOW + 20_000, knownSessionIds: [] },
+        ],
+      },
+      code: "wait", label: "稍后再派", primary: "light", reason: "刚派出任务，约 20 秒后再看", cpu: false, memory: false, burst: false,
+    },
   ];
   for (const item of cases) {
     const { evaluations, verdict } = await verdictFor(item.overrides);
@@ -464,7 +477,7 @@ test("R188-08 five reported scenarios follow the ruling: 仅小任务, 仅小任
 });
 
 test("R188-09 green only when heavy is admitted and not in alert; red only when light is denied for a hard reason", async () => {
-  const ok = await verdictFor({ cores: 16, avg: 0.20, short: 0.20, availMB: 16_384 });
+  const ok = await verdictFor({ cores: 16, avg: 0.20, short: 0.20, availMB: 16_384, totalMB: 32_768 });
   assert.equal(ok.verdict.code, "ok");
   assert.equal(ok.verdict.label, "可承接");
   assert.equal(ok.verdict.tone, "ok");
@@ -474,24 +487,24 @@ test("R188-09 green only when heavy is admitted and not in alert; red only when 
   assert.equal(ok.verdict.memoryTriggered, false);
   assert.equal(ok.verdict.burst, false);
 
-  const redCpu = await verdictFor({ cores: 8, avg: 0.70, short: 0.70, availMB: 16_384 });
+  const redCpu = await verdictFor({ cores: 8, avg: 0.86, short: 0.86, availMB: 16_384, totalMB: 32_768 });
   assert.equal(redCpu.verdict.code, "red");
   assert.equal(redCpu.verdict.label, "不可承接");
   assert.equal(redCpu.verdict.tone, "danger");
   assert.equal(redCpu.verdict.primaryWeight, "light");
-  assert.equal(redCpu.verdict.reasonText, "CPU 剩余持续偏低");
+  assert.equal(redCpu.verdict.reasonText, "CPU 仅剩 14%");
   assert.equal(redCpu.verdict.cpuTriggered, true);
   assert.equal(redCpu.verdict.memoryTriggered, false);
   assert.equal(redCpu.evaluations.light.admitted, false);
 
-  // Worker role uses its own 80% admit line; heavy projected CPU can fall before avg reaches it.
-  const workerOk = await verdictFor({ cores: 16, role: "worker", avg: 0.55, short: 0.55, availMB: 16_384 });
-  assert.equal(workerOk.verdict.code, "ok", `worker avg55 heavy projected=${workerOk.evaluations.heavy.projectedCpu60s}`);
+  // Any >=40% remaining (55% used => 45% remaining) is green/ok.
+  const workerOk = await verdictFor({ cores: 16, role: "worker", avg: 0.55, short: 0.55, availMB: 16_384, totalMB: 32_768 });
+  assert.equal(workerOk.verdict.code, "ok");
 });
 
 test("R188-10 hard memory bottom line for light is red with memory trigger only", async () => {
-  // avail 3328MB; light virtual 256MB => projected 3072MB == base reserve => light full (memory bottom line).
-  const { evaluations, verdict } = await verdictFor({ cores: 16, avg: 0.10, short: 0.10, availMB: 3_328 });
+  // R196: 8GB host with 2.8GB available (<40% and <3GB) is red with memory trigger only.
+  const { evaluations, verdict } = await verdictFor({ cores: 16, avg: 0.10, short: 0.10, availMB: 2_868, totalMB: 8_192 });
   assert.equal(evaluations.light.admitted, false);
   assert.equal(evaluations.light.elasticState, "full");
   assert.equal(verdict.code, "red");
@@ -500,50 +513,45 @@ test("R188-10 hard memory bottom line for light is red with memory trigger only"
   assert.equal(verdict.primaryWeight, "light");
   assert.equal(verdict.cpuTriggered, false);
   assert.equal(verdict.memoryTriggered, true);
-  assert.equal(verdict.reasonText, "可用内存不足");
+  assert.equal(verdict.reasonText, "内存仅剩 2.8GB");
 });
 
 test("R188-11 CPU burst turns yellow immediately, never red by burst alone, and only burst-limited CPU gets the R190 ↓ marker", async () => {
-  const small = await verdictFor({ cores: 16, avg: 0.10, short: 0.50, availMB: 16_384 });
-  assert.equal(small.verdict.code, "small_only");
-  assert.equal(small.verdict.tone, "warning");
-  assert.equal(small.verdict.burst, true);
-  assert.equal(small.verdict.reasonText, "CPU 剩余骤降，当前剩 50%");
+  // R196: 5s instantaneous spikes NEVER colour numbers, trigger ↓ arrows or block dispatch.
+  const spike1 = await verdictFor({ cores: 16, avg: 0.10, short: 0.50, availMB: 16_384, totalMB: 32_768 });
+  assert.equal(spike1.verdict.code, "ok");
+  assert.equal(spike1.verdict.burst, false);
+  assert.equal(spike1.verdict.cpuColor, "normal");
+  assert.equal(spike1.verdict.reasonText, null);
 
-  const allCooling = await verdictFor({ cores: 16, avg: 0.20, short: 0.90, availMB: 16_384 });
-  assert.equal(allCooling.evaluations.light.elasticState, "warming");
-  assert.equal(allCooling.verdict.code, "wait");
-  assert.equal(allCooling.verdict.tone, "warning", "burst alone never makes the verdict red");
-  assert.equal(allCooling.verdict.burst, true);
-  assert.equal(allCooling.verdict.reasonText, "CPU 剩余骤降，当前剩 10%");
+  const spike2 = await verdictFor({ cores: 16, avg: 0.43, short: 0.90, availMB: 24_576, totalMB: 32_768 });
+  assert.equal(spike2.verdict.code, "ok");
+  assert.equal(spike2.verdict.burst, false);
+  assert.equal(spike2.verdict.cpuColor, "normal");
 
-  // Sustained load (short == avg) is yellow/red for sustained reasons, never marked as burst.
-  const sustained = await verdictFor({ cores: 16, avg: 0.50, short: 0.50, availMB: 16_384 });
+  const sustained = await verdictFor({ cores: 16, avg: 0.65, short: 0.65, availMB: 16_384, totalMB: 32_768 });
+  assert.equal(sustained.verdict.code, "small_only");
   assert.equal(sustained.verdict.burst, false);
-  assert.equal(sustained.verdict.reasonText, "CPU 剩余持续偏低");
+  assert.equal(sustained.verdict.reasonText, "CPU 仅剩 35%");
 
-  // Short-window spike while the projected sustained CPU is already over the admit line:
-  // the real trigger is sustained projected CPU, so no burst arrow.
-  const hardCpu = await verdictFor({ cores: 8, avg: 0.68, short: 0.95, availMB: 16_384 });
-  assert.equal(hardCpu.evaluations.light.elasticState, "cruise");
+  const hardCpu = await verdictFor({ cores: 8, avg: 0.86, short: 0.95, availMB: 16_384, totalMB: 32_768 });
+  assert.equal(hardCpu.evaluations.light.elasticState, "full");
   assert.equal(hardCpu.verdict.code, "red");
-  assert.equal(hardCpu.verdict.burst, false, `state=${hardCpu.evaluations.light.elasticState}`);
-  assert.equal(hardCpu.verdict.reasonText, "CPU 剩余持续偏低");
+  assert.equal(hardCpu.verdict.burst, false);
+  assert.equal(hardCpu.verdict.reasonText, "CPU 仅剩 14%");
 });
 
 test("R188-12 both CPU and memory triggers colour both metrics; a single trigger colours only that metric", async () => {
-  // CPU alert and memory alert simultaneously for heavy: avg 50% on 16c leaves CPU near alert;
-  // avail 6GB puts heavy projected memory at 5120MB alert line too.
-  const both = await verdictFor({ cores: 16, avg: 0.50, short: 0.50, availMB: 6_144 });
+  const both = await verdictFor({ cores: 16, avg: 0.65, short: 0.65, availMB: 4_916, totalMB: 32_768 });
   assert.equal(both.verdict.code, "small_only");
   assert.equal(both.verdict.cpuTriggered, true);
   assert.equal(both.verdict.memoryTriggered, true);
-  assert.equal(both.verdict.reasonText, "CPU 剩余持续偏低；可用内存接近保留线");
+  assert.equal(both.verdict.reasonText, "CPU 仅剩 35%；内存仅剩 4.8GB");
 
-  const cpuOnly = await verdictFor({ cores: 16, avg: 0.50, short: 0.50, availMB: 16_384 });
+  const cpuOnly = await verdictFor({ cores: 16, avg: 0.65, short: 0.65, availMB: 24_576, totalMB: 32_768 });
   assert.equal(cpuOnly.verdict.cpuTriggered, true);
   assert.equal(cpuOnly.verdict.memoryTriggered, false);
-  const memOnly = await verdictFor({ cores: 16, avg: 0.10, short: 0.10, availMB: 6_144 });
+  const memOnly = await verdictFor({ cores: 16, avg: 0.10, short: 0.10, availMB: 4_916, totalMB: 32_768 });
   assert.equal(memOnly.verdict.cpuTriggered, false);
   assert.equal(memOnly.verdict.memoryTriggered, true);
 });
@@ -622,83 +630,38 @@ test("R188-13 special states pre-empt task-size verdicts: probing yellow even if
 
 test("R188-14 display verdict agrees with evaluateHost at every alert/admit/stop and memory threshold boundary", async () => {
   const shared = await loadVerdict();
-  const engine = await loadEngine();
   for (const role of ["interactive", "worker"]) {
-    const profile = engine.HOST_ROLE_PROFILES[role];
     for (const cores of [8, 16]) {
-      const avgCases = [
-        profile.alertCpuThreshold - 0.02,
-        profile.alertCpuThreshold,
-        profile.alertCpuThreshold + 0.001,
-        profile.admitThreshold - 0.02,
-        profile.admitThreshold,
-        profile.admitThreshold + 0.001,
-        profile.stopThreshold - 0.001,
-        profile.stopThreshold,
-        profile.stopThreshold + 0.001,
-      ].filter((value) => value > 0 && value <= 1);
+      const avgCases = [0.20, 0.59, 0.60, 0.601, 0.699, 0.70, 0.701, 0.799, 0.80, 0.801, 0.90];
       for (const avg of avgCases) {
-        const { evaluations, verdict } = await verdictFor({ cores, role, avg: Math.round(avg * 1000) / 1000, short: Math.round(avg * 1000) / 1000, availMB: 32_768 });
-        // Reference: first-match priority evaluated over the REAL raw outputs.
-        const h = evaluations.heavy;
-        const n = evaluations.normal;
-        const l = evaluations.light;
-        let expected;
-        if (h.elasticState === "degraded") expected = "unknown";
-        else if ([h, n, l].some((e) => e.elasticState === "half_open")) expected = "probing";
-        else if (h.elasticState === "paused") expected = "paused";
-        else if (h.admitted) expected = "ok";
-        else if (n.admitted || l.admitted) expected = "small_only";
-        else if (l.elasticState === "warming") expected = "wait";
-        else expected = "red";
-        assert.equal(verdict.code, expected, `${role} ${cores}c avg=${avg}: heavy=${h.elasticState}/${h.admitted} normal=${n.elasticState}/${n.admitted} light=${l.elasticState}/${l.admitted}`);
-        if (h.admitted) assert.equal(h.inAlertZone, false, "admitted heavy can never be in alert zone");
-        if (avg >= profile.admitThreshold + 1e-9) {
-          assert.equal(verdict.code, "red", `${role} ${cores}c avg ${avg} at/above admit line must be 不可承接`);
-          const metrics = shared.buildCapacityMetrics({ role, totalMemMB: 65_536, availMemMB: 32_768, baseReserveMB: profile.baseReserveMB, cpuCores: cores, cpuAvg60s: avg, cpuShortRatio: avg, cpuAvg60sSpanMs: 60_000 }, verdict);
-          assert.equal(metrics.cpuBarFraction, 1, "CPU bar is full at/above admit line");
-          assert.equal(metrics.cpuRemainingFraction, 0, "R190 CPU remaining battery is empty at/above admit line");
-          assert.equal(metrics.netCpuRemaining, 0);
-          assert.equal(metrics.reservedCpuSegment, 0);
-        }
+        const { evaluations, verdict } = await verdictFor({ cores, role, avg, short: avg, availMB: 24_576, totalMB: 32_768 });
+        const remPct = (1 - avg) * 100;
+        const expected = remPct + 1e-9 < 20 ? "red" : remPct + 1e-9 < 30 ? "wait" : remPct + 1e-9 < 40 ? "small_only" : "ok";
+        assert.equal(verdict.code, expected, `${role} ${cores}c avg=${avg}: got ${verdict.code}`);
+        assert.equal(evaluations.heavy.admitted, expected === "ok");
+        assert.equal(evaluations.normal.admitted, expected === "ok");
+        assert.equal(evaluations.light.admitted, expected === "ok" || expected === "small_only");
+        const metrics = shared.buildCapacityMetrics({ role, totalMemMB: 32_768, availMemMB: 24_576, cpuCores: cores, cpuAvg60s: avg, cpuShortRatio: avg, cpuAvg60sSpanMs: 60_000 }, verdict);
+        assert.ok(Math.abs(metrics.cpuRemainingFraction - (1 - avg)) < 1e-9, "R196 CPU bar total === true remaining");
       }
-      const profile2 = profile;
       const memCases = [
-        profile2.baseReserveMB - 100,
-        profile2.baseReserveMB,
-        profile2.baseReserveMB + 1,
-        profile2.baseReserveMB + 512,
-        profile2.baseReserveMB + 1024,
-        profile2.baseReserveMB + profile2.alertMemBufferMB - 1,
-        profile2.baseReserveMB + profile2.alertMemBufferMB,
-        profile2.baseReserveMB + profile2.alertMemBufferMB + 1,
-        profile2.baseReserveMB + 4096,
-        profile2.baseReserveMB + 8192,
+        [8_192, 2_868, "red"],
+        [8_192, 3_277, "ok"], // 40.002% >= 40% => always normal!
+        [10_240, 5_018, "ok"], // 49.0% >= 40% => always normal!
+        [10_240, 4_086, "small_only"], // 39.9%, 3.99GB => yellow
+        [16_384, 3_062, "red"], // 2.99GB < 3GB => red
+        [16_384, 4_096, "small_only"], // 25%, 4GB => yellow
+        [32_768, 4_916, "small_only"], // 15%, 4.8GB => yellow
+        [32_768, 3_072, "red"], // 9.375% < 10% => red
+        [65_536, 13_108, "ok"], // 20%, 12.8GB => normal
       ];
-      for (const availMB of memCases) {
-        const { evaluations, verdict } = await verdictFor({ cores, role, avg: 0.1, short: 0.1, availMB });
-        const h = evaluations.heavy;
-        const n = evaluations.normal;
-        const l = evaluations.light;
-        let expected;
-        if (h.admitted) expected = "ok";
-        else if (n.admitted || l.admitted) expected = "small_only";
-        else if (l.elasticState === "warming") expected = "wait";
-        else expected = "red";
-        assert.equal(verdict.code, expected, `${role} ${cores}c avail=${availMB}: heavy=${h.elasticState}/${h.admitted} normal=${n.elasticState}/${n.admitted} light=${l.elasticState}/${l.admitted}`);
-        const metrics = shared.buildCapacityMetrics({ role, totalMemMB: 16_384, availMemMB: availMB, baseReserveMB: profile2.baseReserveMB, cpuCores: cores, cpuAvg60s: 0.1, cpuShortRatio: 0.1, cpuAvg60sSpanMs: 60_000 }, verdict);
-        const availableAfter = Math.max(0, availMB - profile2.baseReserveMB);
-        assert.ok(Math.abs(metrics.availableAfterReserveMB - availableAfter) < 1e-6, "non-negative headroom after reserve");
-        if (availableAfter === 0) {
-          assert.equal(verdict.code, "red", "zero available memory after reserve must be 不可承接");
-          assert.equal(metrics.memoryBarFraction, 1, "memory bar full when available memory after reserve reaches zero");
-          assert.equal(metrics.memRemainingFraction, 0, "R190 memory remaining battery is empty when net available reaches zero");
-          assert.equal(metrics.netMemRemaining, 0);
-        }
-        if (verdict.code === "ok") {
-          assert.ok(metrics.cpuBarFraction < 1 && metrics.memoryBarFraction < 1);
-          assert.ok(metrics.cpuRemainingFraction > 0 && metrics.memRemainingFraction > 0, "an admitted host has remaining battery on both resources");
-        }
+      for (const [totalMB, availMB, expected] of memCases) {
+        const { evaluations, verdict } = await verdictFor({ cores, role, avg: 0.1, short: 0.1, availMB, totalMB });
+        assert.equal(verdict.code, expected, `${role} ${cores}c ${availMB}/${totalMB}`);
+        assert.equal(evaluations.heavy.admitted, expected === "ok");
+        assert.equal(evaluations.light.admitted, expected === "ok" || expected === "small_only");
+        const metrics = shared.buildCapacityMetrics({ role, totalMemMB: totalMB, availMemMB: availMB, cpuCores: cores, cpuAvg60s: 0.1, cpuShortRatio: 0.1, cpuAvg60sSpanMs: 60_000 }, verdict);
+        assert.ok(Math.abs(metrics.memRemainingFraction - availMB / totalMB) < 1e-9, "R196 mem bar total === physical remaining");
       }
     }
   }
@@ -710,13 +673,12 @@ test("R188-15 exhaustive tri-state combination table: first-match priority is to
   const templates = [
     { key: "open", admitted: true, elasticState: "open", reason: "可承接", capacityLimit: limit() },
     { key: "probe", admitted: true, elasticState: "half_open", reason: "半开试探", capacityLimit: limit() },
-    { key: "warming-cpu", admitted: false, elasticState: "warming", reason: "警惕区冷却中(剩20s)", capacityLimit: limit({ cpu: true, cpuSustained: true }) },
-    { key: "warming-burst", admitted: false, elasticState: "warming", reason: "警惕区冷却中(剩20s)", capacityLimit: limit({ cpu: true, cpuBurst: true }) },
-    { key: "warming-mem", admitted: false, elasticState: "warming", reason: "警惕区冷却中(剩20s)", capacityLimit: limit({ memory: true, memoryAlert: true }) },
-    { key: "cruise-cpu", admitted: false, elasticState: "cruise", reason: "巡航中(CPU 60%)", capacityLimit: limit({ cpu: true, cpuSustained: true }) },
-    { key: "full-cpu", admitted: false, elasticState: "full", reason: "饱和中(CPU 90%)", capacityLimit: limit({ cpu: true, cpuSustained: true }) },
-    { key: "full-mem", admitted: false, elasticState: "full", reason: "内存留底线", capacityLimit: limit({ memory: true, memoryBottomLine: true }) },
-    { key: "cruise-both", admitted: false, elasticState: "cruise", reason: "巡航中", capacityLimit: limit({ cpu: true, cpuSustained: true, memory: true, memoryBottomLine: true }) },
+    { key: "warming-cpu", admitted: false, elasticState: "warming", reason: "刚派出任务，约 20 秒后再看", capacityLimit: limit({ cpu: true, cpuSustained: true }) },
+    { key: "warming-mem", admitted: false, elasticState: "warming", reason: "刚派出任务，约 20 秒后再看", capacityLimit: limit({ memory: true, memoryAlert: true }) },
+    { key: "cruise-cpu", admitted: false, elasticState: "cruise", reason: "CPU 仅剩 35%", capacityLimit: limit({ cpu: true, cpuSustained: true }) },
+    { key: "full-cpu", admitted: false, elasticState: "full", reason: "CPU 仅剩 10%", capacityLimit: limit({ cpu: true, cpuSustained: true }) },
+    { key: "full-mem", admitted: false, elasticState: "full", reason: "内存仅剩 2.5GB", capacityLimit: limit({ memory: true, memoryBottomLine: true }) },
+    { key: "cruise-both", admitted: false, elasticState: "cruise", reason: "CPU 仅剩 35%；内存仅剩 4.0GB", capacityLimit: limit({ cpu: true, cpuSustained: true, memory: true, memoryBottomLine: true }) },
     { key: "backoff", admitted: false, elasticState: "backing_off", reason: "退避中(429,剩30s)", capacityLimit: limit() },
     { key: "degraded", admitted: false, elasticState: "degraded", reason: "指标未就绪(不可承接)", capacityLimit: limit() },
     { key: "paused", admitted: false, elasticState: "paused", reason: "勿扰中", capacityLimit: limit() },
@@ -725,36 +687,32 @@ test("R188-15 exhaustive tri-state combination table: first-match priority is to
   const counts = new Map();
   for (const h of templates) for (const n of templates) for (const l of templates) {
     total += 1;
-    const evaluations = { heavy: { ...h, cpuAvg60s: 0.5, cpuShortRatio: h.key === "warming-burst" ? 0.8 : 0.5, pendingBufferMB: 0, pendingReservationCores: 0 }, normal: { ...n }, light: { ...l } };
+    const evaluations = { heavy: { ...h, pendingBufferMB: 0, pendingReservationCores: 0 }, normal: { ...n }, light: { ...l } };
     const verdict = shared.selectCapacityVerdict({ evaluations });
     const anyHalfOpen = [h, n, l].some((e) => e.elasticState === "half_open");
+    const anyBackoff = [h, n, l].some((e) => e.elasticState === "backing_off");
     const reference = h.elasticState === "degraded"
       ? "unknown"
       : h.elasticState === "paused"
         ? "paused"
-        : anyHalfOpen
-          ? "probing"
-          : h.admitted
-            ? "ok"
-            : n.admitted || l.admitted
-              ? "small_only"
-              : l.elasticState === "warming"
-                ? "wait"
-                : "red";
+        : anyBackoff
+          ? "backing_off"
+          : anyHalfOpen
+            ? "probing"
+            : h.admitted
+              ? "ok"
+              : n.admitted || l.admitted
+                ? "small_only"
+                : l.elasticState === "warming"
+                  ? "wait"
+                  : "red";
     assert.equal(verdict.code, reference, `combo h=${h.key} n=${n.key} l=${l.key}`);
-    // Exactly one label/tone and the label matches the selected code.
     assert.equal(verdict.label, shared.CAPACITY_VERDICT_LABELS[verdict.code]);
-    const expectedTone = verdict.code === "ok" ? "ok" : verdict.code === "red" ? "danger" : verdict.code === "small_only" || verdict.code === "wait" || verdict.code === "probing" || verdict.code === "paused" ? "warning" : "muted";
+    const expectedTone = verdict.code === "ok" ? "ok" : verdict.code === "red" ? "danger" : verdict.code === "small_only" || verdict.code === "wait" || verdict.code === "backing_off" || verdict.code === "probing" || verdict.code === "paused" ? "warning" : "muted";
     assert.equal(verdict.tone, expectedTone);
-    // Capacity limitations only color metrics on non-green capacity verdicts.
-    if (verdict.code === "ok" || verdict.code === "probing" || verdict.code === "paused" || verdict.code === "unknown") {
-      assert.equal(verdict.cpuTriggered, false);
-      assert.equal(verdict.memoryTriggered, false);
-    }
     counts.set(verdict.code, (counts.get(verdict.code) ?? 0) + 1);
   }
   assert.equal(total, templates.length ** 3);
-  for (const code of ["ok", "small_only", "wait", "red", "probing", "paused", "unknown"]) assert.ok((counts.get(code) ?? 0) > 0, `reachable ${code}`);
+  for (const code of ["ok", "small_only", "wait", "red", "backing_off", "probing", "paused", "unknown"]) assert.ok((counts.get(code) ?? 0) > 0, `reachable ${code}`);
   assert.equal(counts.get("controller") ?? 0, 0);
-  void limit;
 });

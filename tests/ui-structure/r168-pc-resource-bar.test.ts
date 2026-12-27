@@ -43,9 +43,9 @@ function snapshot(serverId: string, cpuAvg: number, short: number, cores: number
 }
 const SNAPSHOTS: Record<string, any> = {
   "srv-green": snapshot("srv-green", 0.20, 0.20, 16, 24576, 1),
-  "srv-small": snapshot("srv-small", 0.47, 0.47, 8, 22528, 0),
-  "srv-wait": snapshot("srv-wait", 0.57, 0.57, 8, 24576, 0),
-  "srv-red": snapshot("srv-red", 0.72, 0.72, 8, 22528, 0),
+  "srv-small": snapshot("srv-small", 0.65, 0.65, 8, 22528, 0),
+  "srv-wait": snapshot("srv-wait", 0.75, 0.75, 8, 24576, 0),
+  "srv-red": snapshot("srv-red", 0.86, 0.86, 8, 22528, 0),
   "srv-long": snapshot("srv-long", 1.0, 1.0, 16, 134656, 128, 262144),
 };
 
@@ -130,25 +130,24 @@ test("R188 PC popover (replaces 2×2 cards): one unified list with fixed desktop
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-col-srv-green").props.style).width, 88);
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-mem-col-srv-green").props.style).width, 96);
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-sessions-srv-green").props.style).width, 30);
-    // R190 extreme row values: used 100% CPU -> 0% remaining (empty battery), 128.5GB net available
-    // memory remaining, 128 sessions, long name ellipsized.
+    // R196 extreme row values: used 100% CPU -> 0% remaining, 131.5GB physical available memory
+    // (134656 / 1024 = 131.5, no 3GB pre-deduction), 128 sessions, long name ellipsized.
     assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-long")), "0");
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-long")), "128.5");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-long")), "131.5");
     assert.equal(textOf(nodeByTestID(renderer, "host-capacity-sessions-srv-long")), "128");
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-name-srv-long").props.style).overflow, "hidden");
     assert.equal(nodeByTestID(renderer, "host-capacity-name-srv-long").props.numberOfLines, 1);
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-fill-srv-long").props.style).width, "0%");
     assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-green")), "80");
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-green")), "21.0");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-green")), "24.0");
     // Accessible hover text carries conclusion, real reason and secondary instantaneous/total values.
     const longRow = nodeByTestID(renderer, "host-capacity-row-srv-long");
     const aria = String(longRow.props.accessibilityLabel);
     assert.ok(aria.includes("结论：不可承接"));
-    assert.ok(aria.includes("原因：CPU 剩余持续偏低"));
+    assert.ok(aria.includes("原因：CPU 仅剩 0%"));
     assert.ok(aria.includes("已统计") === false && aria.includes("60 秒平均"));
-    assert.ok(aria.includes("剩余可派余量"));
     assert.ok(aria.includes("CPU 剩余 0%"));
-    assert.ok(aria.includes("内存剩余 128.5 GB"));
+    assert.ok(aria.includes("内存剩余 131.5 GB"));
     assert.ok(aria.includes("128 个会话"));
     assert.ok(aria.includes("瞬时 CPU"));
     assert.ok(aria.includes("内存总量 256.0 GB"));

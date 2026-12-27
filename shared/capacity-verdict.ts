@@ -1,16 +1,51 @@
 import { getHostRoleProfile, type HostRole } from "./scheduler-policy.ts";
+import {
+  classifyCpuColor,
+  classifyMemoryColor,
+  computeCapacityBars,
+  floorOneDecimal,
+  floorPercent,
+  formatFloorOneDecimal,
+  judgeHostCapacity,
+  R196_CAPACITY_THRESHOLDS,
+  type CapacityCoreVerdictCode,
+  type CapacityJudgment,
+  type CapacityMetricColor,
+} from "./capacity-judge.ts";
+
+export {
+  classifyCpuColor,
+  classifyMemoryColor,
+  computeCapacityBars,
+  floorOneDecimal,
+  floorPercent,
+  formatFloorOneDecimal,
+  judgeHostCapacity,
+  R196_CAPACITY_THRESHOLDS,
+};
+export type { CapacityCoreVerdictCode, CapacityJudgment, CapacityMetricColor };
 
 /**
- * R188 — browser-safe single authority for the host capacity verdict shown in the UI.
+ * R188/R196 — browser-safe single authority for the host capacity verdict shown in the UI.
  *
- * Pure data + deterministic first-match rules only (zero I/O, zero timers, zero React).
- * The three raw evaluations are the REAL outputs of evaluateHost for heavy/normal/light over
- * the same facts and virtual ledger. This module never re-implements a threshold: it selects a
- * conclusion from those outputs and reads the structured trigger flags evaluateHost recorded.
+ * Pure data + deterministic rules only (zero I/O, zero timers, zero React).
+ * Both evaluateHost (shared/elastic-scheduler.ts) and this module call the exact same
+ * shared/capacity-judge.ts authority so display colours, reasons, bars, list_host_load,
+ * claim:true, doorbell waitKey and recommendedOrder can never diverge.
  */
 
 export type CapacityTaskWeight = "heavy" | "normal" | "light";
-export type CapacityVerdictCode = "ok" | "small_only" | "wait" | "red" | "probing" | "paused" | "controller" | "offline" | "unknown";
+export type CapacityVerdictCode =
+  | "ok"
+  | "small_only"
+  | "wait"
+  | "red"
+  | "backing_off"
+  | "probing"
+  | "paused"
+  | "controller"
+  | "offline"
+  | "unknown";
 export type CapacityVerdictTone = "ok" | "warning" | "danger" | "muted";
 
 export const CAPACITY_TASK_WEIGHTS: readonly CapacityTaskWeight[] = Object.freeze(["heavy", "normal", "light"]);
@@ -20,6 +55,7 @@ export const CAPACITY_VERDICT_LABELS: Readonly<Record<CapacityVerdictCode, strin
   small_only: "仅小任务",
   wait: "稍后再派",
   red: "不可承接",
+  backing_off: "退避中",
   probing: "试探中",
   paused: "已暂停接单",
   controller: "主控机",
@@ -33,13 +69,13 @@ export interface CapacityLimitSignals {
   readonly cpu: boolean;
   /** Memory is (one of) the resources limiting this evaluation. */
   readonly memory: boolean;
-  /** Restriction comes from sustained CPU (avg/stop/admit projection or sustained alert pressure). */
+  /** Restriction comes from sustained 60s CPU remaining below normal. */
   readonly cpuSustained: boolean;
-  /** CPU is restricted specifically by the short-window burst while sustained projected CPU still fits. */
+  /** Deprecated burst trigger (always false in R196; 5s instantaneous spikes never trigger UI colour/cooling). */
   readonly cpuBurst: boolean;
-  /** Hard memory bottom line (projected available <= base reserve) is hit. */
+  /** Red memory condition (<40% and (<10% or <3GB)). */
   readonly memoryBottomLine: boolean;
-  /** Memory alert buffer is hit (and bottom line is not). */
+  /** Yellow memory condition (<40%, not red, and not (>=20% && >=5GB)). */
   readonly memoryAlert: boolean;
 }
 
@@ -63,6 +99,7 @@ export interface CapacityRawEvaluation {
   readonly cpuAvg60s?: number;
   readonly cpuShortRatio?: number;
   readonly availMemMB?: number;
+  readonly totalMemMB?: number;
   readonly baseReserveMB?: number;
   readonly runningBufferMB?: number;
   readonly pendingBufferMB?: number;
@@ -80,6 +117,10 @@ export interface CapacityRawEvaluation {
   readonly netFreeMemGB?: number;
   readonly score?: number;
   readonly hostRole?: HostRole;
+  readonly cpuColor?: CapacityMetricColor;
+  readonly memoryColor?: CapacityMetricColor;
+  readonly verdictCode?: CapacityCoreVerdictCode;
+  readonly recentDispatchRemainingMs?: number;
   readonly capacityLimit?: CapacityLimitSignals;
   readonly localBlocked?: boolean;
 }
@@ -96,6 +137,7 @@ export interface CapacityVerdictInput {
   readonly offline?: boolean;
   readonly paused?: boolean;
   readonly unknown?: boolean;
+  readonly facts?: CapacityMetricFacts | null;
 }
 
 export interface CapacityVerdict {
@@ -104,6 +146,14 @@ export interface CapacityVerdict {
   readonly tone: CapacityVerdictTone;
   readonly primaryWeight: CapacityTaskWeight | null;
   readonly reasonText: string | null;
+  /** Independent CPU remaining colour (only from true 60s average remaining). */
+  readonly cpuColor: CapacityMetricColor;
+  /** Independent physical memory remaining colour (never bleeds from CPU/status). */
+  readonly memoryColor: CapacityMetricColor;
+  /** Single-source dispatch eligibility: true only for ok / small_only. */
+  readonly canDispatch: boolean;
+  /** Real remaining ms of active 20s dispatch insufficiency cooldown (0 when not cooling). */
+  readonly recentDispatchRemainingMs: number;
   readonly cpuTriggered: boolean;
   readonly memoryTriggered: boolean;
   readonly burst: boolean;
@@ -117,6 +167,7 @@ export const CAPACITY_VERDICT_TONES: Readonly<Record<CapacityVerdictCode, Capaci
   small_only: "warning",
   wait: "warning",
   red: "danger",
+  backing_off: "warning",
   probing: "warning",
   paused: "warning",
   controller: "muted",
@@ -128,19 +179,33 @@ function verdictOf(
   code: CapacityVerdictCode,
   primaryWeight: CapacityTaskWeight | null,
   reasonText: string | null,
-  extra: Partial<Pick<CapacityVerdict, "cpuTriggered" | "memoryTriggered" | "burst" | "reservedCores" | "reservedMemMB">> = {},
+  extra: Partial<
+    Pick<
+      CapacityVerdict,
+      "cpuColor" | "memoryColor" | "canDispatch" | "recentDispatchRemainingMs" | "cpuTriggered" | "memoryTriggered" | "burst" | "reservedCores" | "reservedMemMB"
+    >
+  > = {},
 ): CapacityVerdict {
+  const cpuColor: CapacityMetricColor = extra.cpuColor ?? "normal";
+  const memoryColor: CapacityMetricColor = extra.memoryColor ?? "normal";
+  const canDispatch = extra.canDispatch ?? (code === "ok" || code === "small_only");
+  const cpuTriggered = extra.cpuTriggered ?? (cpuColor !== "normal");
+  const memoryTriggered = extra.memoryTriggered ?? (memoryColor !== "normal");
   return Object.freeze({
     code,
     label: CAPACITY_VERDICT_LABELS[code],
     tone: CAPACITY_VERDICT_TONES[code],
     primaryWeight,
     reasonText,
-    cpuTriggered: extra.cpuTriggered === true,
-    memoryTriggered: extra.memoryTriggered === true,
-    burst: extra.burst === true,
-    reservedCores: extra.reservedCores ?? 0,
-    reservedMemMB: extra.reservedMemMB ?? 0,
+    cpuColor,
+    memoryColor,
+    canDispatch,
+    recentDispatchRemainingMs: finiteNonNegative(extra.recentDispatchRemainingMs),
+    cpuTriggered,
+    memoryTriggered,
+    burst: false,
+    reservedCores: finiteNonNegative(extra.reservedCores),
+    reservedMemMB: finiteNonNegative(extra.reservedMemMB),
   });
 }
 
@@ -148,68 +213,110 @@ function finiteNonNegative(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 export function capacityPercentText(ratio: number | null | undefined): string {
   if (typeof ratio !== "number" || !Number.isFinite(ratio)) return "0%";
-  return `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`;
+  return `${floorPercent((1 - Math.max(0, Math.min(1, ratio))) * 100)}%`;
+}
+
+function formatR196ReasonFromFields(input: {
+  verdictCode: CapacityCoreVerdictCode;
+  cpuColor: CapacityMetricColor;
+  memoryColor: CapacityMetricColor;
+  cpuAvg60s?: number | null;
+  availMemMB?: number | null;
+  recentDispatchRemainingMs?: number;
+}): string | null {
+  if (input.verdictCode === "ok") return null;
+  const parts: string[] = [];
+  if (input.cpuColor !== "normal" && typeof input.cpuAvg60s === "number" && Number.isFinite(input.cpuAvg60s)) {
+    const cpuPct = floorPercent((1 - Math.max(0, Math.min(1, input.cpuAvg60s))) * 100);
+    parts.push(`CPU 仅剩 ${cpuPct}%`);
+  }
+  if (input.memoryColor !== "normal" && typeof input.availMemMB === "number" && Number.isFinite(input.availMemMB)) {
+    parts.push(`内存仅剩 ${formatFloorOneDecimal(input.availMemMB / 1024)}GB`);
+  }
+  const remMs = finiteNonNegative(input.recentDispatchRemainingMs);
+  if (input.verdictCode !== "red" && remMs > 0) {
+    parts.push(`刚派出任务，约 ${Math.max(1, Math.ceil(remMs / 1000))} 秒后再看`);
+  }
+  return parts.length > 0 ? parts.join("；") : null;
 }
 
 /**
- * User-facing reason generated ONLY from evaluateHost's structured trigger record. Raw tool
- * reasons stay untouched; the UI never shows the self-renewing "剩 20s" alert countdown.
+ * User-facing reason generated from the single R196 authority. Never outputs old misleading
+ * copy like "CPU 剩余持续偏低" or "可用内存接近保留线".
  */
-export function deriveCapacityReasonText(evaluation: CapacityRawEvaluation | null | undefined): string | null {
+export function deriveCapacityReasonText(
+  evaluation: CapacityRawEvaluation | null | undefined,
+  facts?: CapacityMetricFacts | null,
+): string | null {
   if (!evaluation) return null;
-  const limit = evaluation.capacityLimit;
-  const parts: string[] = [];
-  if (limit) {
-    if (limit.cpu) {
-      if (limit.cpuBurst) {
-        const current = typeof evaluation.cpuShortRatio === "number" && Number.isFinite(evaluation.cpuShortRatio)
-          ? evaluation.cpuShortRatio
-          : evaluation.cpuAvg60s;
-        // R190: the burst sentence speaks remaining capacity (short-window usage 65% -> 当前剩 35%).
-        if (typeof current === "number" && Number.isFinite(current)) {
-          const usedPercent = Math.round(Math.max(0, Math.min(1, current)) * 100);
-          const remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent));
-          parts.push(`CPU 剩余骤降，当前剩 ${remainingPercent}%`);
-        } else {
-          parts.push("CPU 剩余骤降");
-        }
-      } else {
-        parts.push("CPU 剩余持续偏低");
-      }
-    }
-    if (limit.memory) {
-      parts.push(limit.memoryBottomLine ? "可用内存不足" : "可用内存接近保留线");
-    }
-  }
-  if (parts.length > 0) return parts.join("；");
-  switch (evaluation.elasticState) {
-    case "backing_off":
-      return "上次任务异常，正在退避";
-    case "dsh_busy":
-      return "有 DSH 任务在运行";
-    case "degraded":
-      return "指标未就绪或已过期";
-    case "error":
-      return "运行计数不可用";
-    case "truncated":
-      return "会话计数不完整";
-    default:
-      return evaluation.reason.trim().length > 0 ? "资源暂不可用" : null;
-  }
+  if (evaluation.elasticState === "paused") return "已暂停接单，暂不派发新任务";
+  if (evaluation.elasticState === "backing_off") return "上次任务异常，正在退避";
+  if (evaluation.elasticState === "offline") return "主机离线，无法读取资源";
+  if (evaluation.elasticState === "half_open") return "半开试探中，仅放行一路探针";
+  if (evaluation.elasticState === "dsh_busy") return "有 DSH 任务在运行";
+  if (evaluation.elasticState === "degraded") return "指标未就绪或已过期";
+  if (evaluation.elasticState === "error") return "运行计数不可用";
+  if (evaluation.elasticState === "truncated") return "会话计数不完整";
+
+  const cpuAvg = finiteNumber(evaluation.cpuAvg60s) ?? finiteNumber(facts?.cpuAvg60s);
+  const availMB = finiteNumber(evaluation.availMemMB) ?? finiteNumber(facts?.availMemMB);
+  const totalMB = finiteNumber(evaluation.totalMemMB) ?? finiteNumber(facts?.totalMemMB);
+  const cpuColor: CapacityMetricColor =
+    evaluation.cpuColor ??
+    (cpuAvg !== null ? classifyCpuColor((1 - Math.max(0, Math.min(1, cpuAvg))) * 100) : evaluation.capacityLimit?.cpu ? (evaluation.elasticState === "full" ? "red" : "yellow") : "normal");
+  const memoryColor: CapacityMetricColor =
+    evaluation.memoryColor ??
+    (availMB !== null ? classifyMemoryColor(availMB, totalMB) : evaluation.capacityLimit?.memory ? (evaluation.capacityLimit.memoryBottomLine ? "red" : "yellow") : "normal");
+  const verdictCode: CapacityCoreVerdictCode =
+    evaluation.verdictCode ??
+    (cpuColor === "red" || memoryColor === "red" || evaluation.elasticState === "full"
+      ? "red"
+      : evaluation.elasticState === "warming" || (cpuAvg !== null && (1 - cpuAvg) * 100 + 1e-9 < 30)
+        ? "wait"
+        : cpuColor === "yellow" || memoryColor === "yellow" || evaluation.elasticState === "cruise"
+          ? "small_only"
+          : "ok");
+
+  const structured = formatR196ReasonFromFields({
+    verdictCode,
+    cpuColor,
+    memoryColor,
+    cpuAvg60s: cpuAvg,
+    availMemMB: availMB,
+    recentDispatchRemainingMs: evaluation.recentDispatchRemainingMs,
+  });
+  if (structured) return structured;
+  if (verdictCode === "ok") return null;
+  if (evaluation.capacityLimit?.cpu && evaluation.capacityLimit?.memory) return "CPU 与内存剩余不足";
+  if (evaluation.capacityLimit?.cpu) return "CPU 剩余不足";
+  if (evaluation.capacityLimit?.memory) return "内存剩余不足";
+  return evaluation.reason.trim().length > 0 ? evaluation.reason : null;
 }
 
-function triggerFields(evaluation: CapacityRawEvaluation): Pick<CapacityVerdict, "cpuTriggered" | "memoryTriggered" | "burst"> {
-  const limit = evaluation.capacityLimit;
-  return {
-    cpuTriggered: limit?.cpu === true,
-    memoryTriggered: limit?.memory === true,
-    burst: limit?.cpu === true && limit?.cpuBurst === true,
-  };
+function realColorsFor(
+  evals: Partial<Record<CapacityTaskWeight, CapacityRawEvaluation | null>> | null | undefined,
+  facts: CapacityMetricFacts | null | undefined,
+): { cpuColor: CapacityMetricColor; memoryColor: CapacityMetricColor } {
+  const source = evals?.heavy ?? evals?.normal ?? evals?.light ?? null;
+  const cpuAvg = finiteNumber(source?.cpuAvg60s) ?? finiteNumber(facts?.cpuAvg60s);
+  const availMB = finiteNumber(source?.availMemMB) ?? finiteNumber(facts?.availMemMB);
+  const totalMB = finiteNumber(source?.totalMemMB) ?? finiteNumber(facts?.totalMemMB);
+  const cpuColor: CapacityMetricColor =
+    source?.cpuColor ?? (cpuAvg !== null ? classifyCpuColor((1 - Math.max(0, Math.min(1, cpuAvg))) * 100) : "normal");
+  const memoryColor: CapacityMetricColor =
+    source?.memoryColor ?? (availMB !== null ? classifyMemoryColor(availMB, totalMB) : "normal");
+  return { cpuColor, memoryColor };
 }
 
-function evaluationReservations(evals: Partial<Record<CapacityTaskWeight, CapacityRawEvaluation | null>> | null | undefined): { reservedCores: number; reservedMemMB: number } {
+function evaluationReservations(
+  evals: Partial<Record<CapacityTaskWeight, CapacityRawEvaluation | null>> | null | undefined,
+): { reservedCores: number; reservedMemMB: number } {
   const source = evals?.heavy ?? evals?.normal ?? evals?.light ?? null;
   return {
     reservedCores: finiteNonNegative(source?.pendingReservationCores),
@@ -218,41 +325,139 @@ function evaluationReservations(evals: Partial<Record<CapacityTaskWeight, Capaci
 }
 
 /**
- * Frozen R188 verdict rules — top-down, first match wins, mutually exclusive and exhaustive:
- *  1. offline / unknown-or-stale / (controller local, paused, half-open probe) pre-empt task size;
- *     a half-open probe always shows 试探中 (yellow) even when admitted=true.
- *  2. heavy.admitted === true → 可承接 (green).
- *  3. normal.admitted || light.admitted → 仅小任务 (yellow); reason/triggers from the heavy run.
- *  4. all denied and light.elasticState === "warming" → 稍后再派 (yellow); from the light run.
- *  5. everything else → 不可承接 (red); from the light run.
+ * R196 verdict selection:
+ *  1. Special states (offline, unknown/degraded/error/truncated, controller, paused, backing_off,
+ *     probing) keep their dedicated status and canDispatch=false; paused/backing_off/probing still
+ *     colour CPU and memory strictly from their true remaining values (never from the status itself).
+ *  2. Normal hosts consume the single R196 verdict produced by evaluateHost (red > wait > small_only > ok).
  */
 export function selectCapacityVerdict(input: CapacityVerdictInput): CapacityVerdict {
   const evals = input?.evaluations ?? null;
   const heavy = evals?.heavy ?? null;
   const normal = evals?.normal ?? null;
   const light = evals?.light ?? null;
+  const facts = input?.facts ?? null;
   const reservations = evaluationReservations(evals);
-  const special = (code: CapacityVerdictCode, reason: string | null) => verdictOf(code, null, reason, reservations);
-  if (input?.offline === true) return special("offline", "主机离线，无法读取资源");
-  if (input?.unknown === true || !heavy || !normal || !light) return special("unknown", "指标未就绪或已过期");
-  if (heavy.elasticState === "offline") return special("offline", "主机离线，无法读取资源");
+
+  const quietSpecial = (code: CapacityVerdictCode, reason: string | null) =>
+    verdictOf(code, null, reason, {
+      ...reservations,
+      cpuColor: "normal",
+      memoryColor: "normal",
+      canDispatch: false,
+      cpuTriggered: false,
+      memoryTriggered: false,
+    });
+
+  if (input?.offline === true) return quietSpecial("offline", "主机离线，无法读取资源");
+  if (input?.unknown === true || !heavy || !normal || !light) return quietSpecial("unknown", "指标未就绪或已过期");
+  if (heavy.elasticState === "offline") return quietSpecial("offline", "主机离线，无法读取资源");
   if (heavy.elasticState === "degraded" || heavy.elasticState === "error" || heavy.elasticState === "truncated") {
-    const reason = deriveCapacityReasonText(heavy);
-    return special("unknown", reason === "资源暂不可用" ? "指标未就绪或已过期" : reason);
+    const reason = deriveCapacityReasonText(heavy, facts);
+    return quietSpecial("unknown", reason ?? "指标未就绪或已过期");
   }
-  if (input?.isController === true) return special("controller", "本机为主控，不参与派单");
-  if (heavy.elasticState === "paused" || input?.paused === true) return special("paused", "已暂停接单，暂不派发新任务");
+
+  const realColors = realColorsFor(evals, facts);
+
+  if (input?.isController === true) {
+    return verdictOf("controller", null, "本机为主控，不参与派单", {
+      ...reservations,
+      cpuColor: realColors.cpuColor,
+      memoryColor: realColors.memoryColor,
+      canDispatch: false,
+    });
+  }
+  if (heavy.elasticState === "paused" || input?.paused === true) {
+    return verdictOf("paused", null, "已暂停接单，暂不派发新任务", {
+      ...reservations,
+      cpuColor: realColors.cpuColor,
+      memoryColor: realColors.memoryColor,
+      canDispatch: false,
+    });
+  }
+  if (heavy.elasticState === "backing_off" || normal.elasticState === "backing_off" || light.elasticState === "backing_off") {
+    return verdictOf("backing_off", null, "上次任务异常，正在退避", {
+      ...reservations,
+      cpuColor: realColors.cpuColor,
+      memoryColor: realColors.memoryColor,
+      canDispatch: false,
+    });
+  }
   if (heavy.elasticState === "half_open" || normal.elasticState === "half_open" || light.elasticState === "half_open") {
-    return special("probing", "半开试探中，仅放行一路探针");
+    return verdictOf("probing", null, "半开试探中，仅放行一路探针", {
+      ...reservations,
+      cpuColor: realColors.cpuColor,
+      memoryColor: realColors.memoryColor,
+      canDispatch: false,
+    });
   }
-  if (heavy.admitted === true) return verdictOf("ok", "heavy", null, reservations);
+
+  // Authoritative path: evaluateHost already ran judgeHostCapacity and stamped verdictCode/colors.
+  const authored = heavy.verdictCode ?? light.verdictCode ?? normal.verdictCode ?? null;
+  if (authored !== null) {
+    const primaryWeight: CapacityTaskWeight = authored === "ok" || authored === "small_only" ? "heavy" : "light";
+    const source = primaryWeight === "heavy" ? heavy : light;
+    const recentMs = finiteNonNegative(source.recentDispatchRemainingMs ?? heavy.recentDispatchRemainingMs ?? light.recentDispatchRemainingMs);
+    const reasonText = authored === "ok" ? null : deriveCapacityReasonText(source, facts);
+    return verdictOf(authored, primaryWeight, reasonText, {
+      ...reservations,
+      cpuColor: realColors.cpuColor,
+      memoryColor: realColors.memoryColor,
+      canDispatch: authored === "ok" || authored === "small_only",
+      recentDispatchRemainingMs: authored === "red" ? 0 : recentMs,
+    });
+  }
+
+  // Legacy synthetic evaluation fallback (unit tests passing raw { admitted, elasticState, capacityLimit } without verdictCode).
+  if (heavy.admitted === true) {
+    return verdictOf("ok", "heavy", null, {
+      ...reservations,
+      cpuColor: realColors.cpuColor,
+      memoryColor: realColors.memoryColor,
+      canDispatch: true,
+    });
+  }
   if (normal.admitted === true || light.admitted === true) {
-    return verdictOf("small_only", "heavy", deriveCapacityReasonText(heavy), { ...triggerFields(heavy), ...reservations });
+    const fallbackCpu: CapacityMetricColor =
+      realColors.cpuColor !== "normal" ? realColors.cpuColor : heavy.capacityLimit?.cpu ? "yellow" : "normal";
+    const fallbackMem: CapacityMetricColor =
+      realColors.memoryColor !== "normal" ? realColors.memoryColor : heavy.capacityLimit?.memory ? "yellow" : "normal";
+    return verdictOf("small_only", "heavy", deriveCapacityReasonText(heavy, facts), {
+      ...reservations,
+      cpuColor: fallbackCpu,
+      memoryColor: fallbackMem,
+      canDispatch: true,
+    });
   }
   if (light.elasticState === "warming") {
-    return verdictOf("wait", "light", deriveCapacityReasonText(light), { ...triggerFields(light), ...reservations });
+    const fallbackCpu: CapacityMetricColor =
+      realColors.cpuColor !== "normal" ? realColors.cpuColor : light.capacityLimit?.cpu ? "yellow" : "normal";
+    const fallbackMem: CapacityMetricColor =
+      realColors.memoryColor !== "normal" ? realColors.memoryColor : light.capacityLimit?.memory ? "yellow" : "normal";
+    return verdictOf("wait", "light", deriveCapacityReasonText(light, facts), {
+      ...reservations,
+      cpuColor: fallbackCpu,
+      memoryColor: fallbackMem,
+      canDispatch: false,
+      recentDispatchRemainingMs: finiteNonNegative(light.recentDispatchRemainingMs),
+    });
   }
-  return verdictOf("red", "light", deriveCapacityReasonText(light), { ...triggerFields(light), ...reservations });
+  const fallbackCpu: CapacityMetricColor =
+    realColors.cpuColor !== "normal" ? realColors.cpuColor : light.capacityLimit?.cpu ? "red" : "normal";
+  const fallbackMem: CapacityMetricColor =
+    realColors.memoryColor !== "normal"
+      ? realColors.memoryColor
+      : light.capacityLimit?.memory
+        ? light.capacityLimit.memoryBottomLine
+          ? "red"
+          : "yellow"
+        : "normal";
+  return verdictOf("red", "light", deriveCapacityReasonText(light, facts), {
+    ...reservations,
+    cpuColor: fallbackCpu,
+    memoryColor: fallbackMem,
+    canDispatch: false,
+  });
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -278,9 +483,9 @@ export interface CapacityMetricFacts {
 export interface CapacityMetrics {
   /** Displayed CPU usage ratio: 60s average when available, otherwise the honest short-window fallback. */
   readonly cpuRatio: number | null;
-  /** Legacy used percentage (kept for existing tool consumers). R190 display uses remainingCpuPercent. */
+  /** Legacy used percentage (kept for existing tool consumers). Display uses remainingCpuPercent. */
   readonly cpuPercent: number | null;
-  /** R190 remaining CPU percent: max(0, min(100, 100 - cpuPercent)). 25% used -> 75 remaining. */
+  /** R196 floored remaining CPU percent: floor((1 - cpuRatio) * 100). */
   readonly remainingCpuPercent: number | null;
   readonly cpuSource: "avg60s" | "fallback-short" | "unavailable";
   readonly cpuSpanMs: number | null;
@@ -293,40 +498,44 @@ export interface CapacityMetrics {
   readonly cpuShortRatio: number | null;
   /** Instantaneous short-window CPU usage percent (legacy read-only fact). */
   readonly instantaneousCpuPercent: number | null;
-  /** R190 remaining instantaneous CPU percent: max(0, min(100, 100 - instantaneousCpuPercent)). */
+  /** R196 floored remaining instantaneous CPU percent (accessibility only; never drives colour/cooling). */
   readonly instantaneousRemainingCpuPercent: number | null;
   readonly admitCpuThreshold: number;
   readonly cpuCores: number | null;
-  /** Legacy used-pressure fraction 0..1: 60s avg ÷ role admit threshold (full = reached admit line). Kept for backward compatibility. */
+  /** Legacy used-pressure fraction 0..1 (kept for backward compatibility). */
   readonly cpuBarFraction: number | null;
-  /** Legacy used-scale light-gray reservation segment adjacent to the CPU fill (kept for backward compatibility). */
+  /** Legacy used-scale light-gray reservation segment (kept for backward compatibility). */
   readonly reservedCpuBarFraction: number;
-  /** R190 battery fraction 0..1: clamp01(1 - cpuRatio / admitCpuThreshold). Full = idle, empty = at admit line. */
+  /** R196 expanded CPU bar total length: true remaining fraction clamp01(1 - cpuRatio). */
   readonly cpuRemainingFraction: number | null;
-  /** R190 solid net remaining fraction after subtracting just-dispatched reserved cores. */
+  /** R196 solid segment = max(0, cpuRemainingFraction - reservedCpuSegment). */
   readonly netCpuRemaining: number;
-  /** R190 light-gray segment right after the solid fill: max(0, cpuRemainingFraction - netCpuRemaining). */
+  /** R196 light-gray reservation segment inside total length: min(total, reservedCores / cpuCores). */
   readonly reservedCpuSegment: number;
   readonly totalMemMB: number | null;
   readonly availMemMB: number | null;
-  /** Current memory usage percentage (rounded like the snapshot); never averaged. Legacy used value. */
+  /** R196 physical available memory in GB (exact float, no 3GB pre-deduction). */
+  readonly availMemGB: number | null;
+  /** R196 displayed physical available memory in GB, floored to 1 decimal place (e.g. 2.99 -> 2.9). */
+  readonly displayAvailMemGB: number | null;
+  /** Current memory usage percentage (legacy used value). */
   readonly memPercent: number | null;
-  /** R190 remaining memory percent: max(0, min(100, 100 - memPercent)). */
+  /** R196 floored physical remaining memory percent: floor((availMemMB / totalMemMB) * 100). */
   readonly remainingMemPercent: number | null;
   readonly baseReserveMB: number;
   readonly usableMemMB: number;
-  /** max(0, availMemMB - baseReserveMB), never negative. */
+  /** Legacy net available after baseReserveMB (kept for backward compatibility). */
   readonly availableAfterReserveMB: number;
   readonly availableAfterReserveGB: number;
-  /** Legacy used-pressure fraction 0..1: 1 - (availableAfterReserve / usableCapacity). Kept for backward compatibility. */
+  /** Legacy used-pressure fraction 0..1 (kept for backward compatibility). */
   readonly memoryBarFraction: number | null;
-  /** Legacy used-scale light-gray reservation memory segment adjacent to the memory fill (kept for backward compatibility). */
+  /** Legacy used-scale light-gray reservation segment (kept for backward compatibility). */
   readonly reservedMemBarFraction: number;
-  /** R190 battery fraction 0..1: clamp01(availableAfterReserveMB / usableMemMB). Full = all usable memory available, empty = 0 GB. */
+  /** R196 expanded memory bar total length: physical remaining fraction availMemMB / totalMemMB. */
   readonly memRemainingFraction: number | null;
-  /** R190 solid net remaining fraction after subtracting just-dispatched reserved memory. */
+  /** R196 solid segment = max(0, memRemainingFraction - reservedMemSegment). */
   readonly netMemRemaining: number;
-  /** R190 light-gray segment right after the solid fill: max(0, memRemainingFraction - netMemRemaining). */
+  /** R196 light-gray reservation segment inside total length: min(total, reservedMemMB / totalMemMB). */
   readonly reservedMemSegment: number;
   readonly reservedCores: number;
   readonly reservedMemMB: number;
@@ -339,14 +548,11 @@ function clamp01(value: number): number {
   return value;
 }
 
-function finiteNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
 /**
- * Build the displayed numbers/bars from real facts plus the selected verdict. CPU bar uses the
- * role admit threshold from shared/scheduler-policy; memory is expressed only in usable GB after
- * reserve. Reservation gray segments use the same scales and never exceed the track.
+ * Build displayed numbers and bars from real facts plus the single verdict.
+ *  - Every displayed percentage and expanded GB value is floored;
+ *  - Expanded memory shows physical available GB (no 3GB pre-deduction);
+ *  - Expanded bar total length equals true remaining fraction; reservation gray sits inside total.
  */
 export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: CapacityVerdict): CapacityMetrics {
   const profile = getHostRoleProfile(facts.role);
@@ -361,58 +567,68 @@ export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: Capaci
   const partial = source === "avg60s" && span !== null && span < CAPACITY_WINDOW_MS;
   const spanSeconds = span !== null ? Math.max(1, Math.round(span / 1000)) : null;
   const star = source === "fallback-short" || partial;
-  const starReason = source === "fallback-short"
-    ? "旧版主机未上报 60 秒平均，CPU 剩余显示的是短窗值"
-    : partial && spanSeconds !== null
-      ? `CPU 剩余平均已统计 ${spanSeconds} 秒，不足 60 秒`
-      : null;
+  const starReason =
+    source === "fallback-short"
+      ? "旧版主机未上报 60 秒平均，CPU 剩余显示的是短窗值"
+      : partial && spanSeconds !== null
+        ? `CPU 剩余平均已统计 ${spanSeconds} 秒，不足 60 秒`
+        : null;
+
   const cpuPercent = ratio !== null ? Math.round(ratio * 100) : null;
-  const remainingCpuPercent = cpuPercent !== null ? Math.max(0, Math.min(100, 100 - cpuPercent)) : null;
+  const remainingCpuPercent = ratio !== null ? floorPercent((1 - ratio) * 100) : null;
   const instantaneous = short !== null ? Math.round(short * 100) : null;
-  const instantaneousRemainingCpuPercent = instantaneous !== null ? Math.max(0, Math.min(100, 100 - instantaneous)) : null;
+  const instantaneousRemainingCpuPercent = short !== null ? floorPercent((1 - short) * 100) : null;
   const coresRaw = finiteNumber(facts.cpuCores);
   const cpuCores = coresRaw !== null && coresRaw > 0 ? coresRaw : null;
   const admit = profile.admitThreshold;
   const cpuBarFraction = ratio !== null && admit > 0 ? clamp01(ratio / admit) : null;
   const reservedCores = finiteNonNegative(verdict.reservedCores);
-  const rawReservedCpu = cpuCores !== null && admit > 0 ? clamp01((reservedCores / cpuCores) / admit) : 0;
+  const rawReservedCpu = cpuCores !== null && admit > 0 ? clamp01(reservedCores / cpuCores / admit) : 0;
   const reservedCpuBarFraction = cpuBarFraction === null ? 0 : Math.min(rawReservedCpu, Math.max(0, 1 - cpuBarFraction));
-  // R190 — battery-style remaining CPU: full track = 100% of the role admit-line headroom.
-  const cpuRemainingFraction = ratio !== null && admit > 0 ? clamp01(1 - ratio / admit) : null;
-  const reservedCpuRatio = ratio !== null && cpuCores !== null && admit > 0 ? reservedCores / cpuCores : 0;
-  const netCpuRemaining = cpuRemainingFraction === null ? 0 : clamp01(1 - ((ratio ?? 0) + reservedCpuRatio) / admit);
-  const reservedCpuSegment = cpuRemainingFraction === null ? 0 : Math.max(0, cpuRemainingFraction - netCpuRemaining);
 
   const totalRaw = finiteNumber(facts.totalMemMB);
   const totalMemMB = totalRaw !== null && totalRaw > 0 ? totalRaw : null;
   const availRaw = finiteNumber(facts.availMemMB);
   const availMemMB = availRaw !== null && availRaw >= 0 ? availRaw : null;
+  const availMemGB = availMemMB !== null ? availMemMB / 1024 : null;
+  const displayAvailMemGB = availMemGB !== null ? floorOneDecimal(availMemGB) : null;
   const baseRaw = finiteNumber(facts.baseReserveMB);
   const baseReserveMB = baseRaw !== null && baseRaw >= 0 ? baseRaw : profile.baseReserveMB;
   const usableMemMB = totalMemMB !== null ? Math.max(0, totalMemMB - baseReserveMB) : 0;
   const availableAfterReserveMB = availMemMB !== null ? Math.max(0, availMemMB - baseReserveMB) : 0;
   const availableAfterReserveGB = availableAfterReserveMB / 1024;
   const memPercentRaw = finiteNumber(facts.memPercent);
-  const memPercent = memPercentRaw !== null && memPercentRaw >= 0 && memPercentRaw <= 100
-    ? Math.round(memPercentRaw)
-    : totalMemMB !== null && availMemMB !== null && totalMemMB > 0
-      ? Math.min(100, Math.max(0, Math.round((1 - availMemMB / totalMemMB) * 100)))
-      : null;
-  const remainingMemPercent = memPercent !== null ? Math.max(0, Math.min(100, 100 - memPercent)) : null;
-  const memoryBarFraction = totalMemMB !== null && availMemMB !== null && usableMemMB > 0
-    ? clamp01(1 - availableAfterReserveMB / usableMemMB)
-    : totalMemMB !== null && availMemMB !== null
-      ? 1
-      : null;
+  const memPercent =
+    memPercentRaw !== null && memPercentRaw >= 0 && memPercentRaw <= 100
+      ? Math.round(memPercentRaw)
+      : totalMemMB !== null && availMemMB !== null && totalMemMB > 0
+        ? Math.min(100, Math.max(0, Math.round((1 - availMemMB / totalMemMB) * 100)))
+        : null;
+  const remainingMemPercent =
+    totalMemMB !== null && availMemMB !== null && totalMemMB > 0
+      ? floorPercent((availMemMB / totalMemMB) * 100)
+      : memPercent !== null
+        ? Math.max(0, Math.min(100, 100 - memPercent))
+        : null;
+  const memoryBarFraction =
+    totalMemMB !== null && availMemMB !== null && usableMemMB > 0
+      ? clamp01(1 - availableAfterReserveMB / usableMemMB)
+      : totalMemMB !== null && availMemMB !== null
+        ? 1
+        : null;
   const reservedMemMB = finiteNonNegative(verdict.reservedMemMB);
   const rawReservedMem = usableMemMB > 0 ? clamp01(reservedMemMB / usableMemMB) : 0;
   const reservedMemBarFraction = memoryBarFraction === null ? 0 : Math.min(rawReservedMem, Math.max(0, 1 - memoryBarFraction));
-  // R190 — battery-style remaining memory: full track = all usable memory (total minus base reserve).
-  const memRemainingFraction = totalMemMB !== null && availMemMB !== null
-    ? usableMemMB > 0 ? clamp01(availableAfterReserveMB / usableMemMB) : 0
-    : null;
-  const netMemRemaining = memRemainingFraction === null ? 0 : usableMemMB > 0 ? clamp01((availableAfterReserveMB - reservedMemMB) / usableMemMB) : 0;
-  const reservedMemSegment = memRemainingFraction === null ? 0 : Math.max(0, memRemainingFraction - netMemRemaining);
+
+  // R196 unified bar geometry: total === true remaining fraction; reserved sits inside total.
+  const bars = computeCapacityBars({
+    cpuRatio: ratio,
+    cpuCores,
+    availMemMB,
+    totalMemMB,
+    reservedCores,
+    reservedMemMB,
+  });
 
   return Object.freeze({
     cpuRatio: ratio,
@@ -431,11 +647,13 @@ export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: Capaci
     cpuCores,
     cpuBarFraction,
     reservedCpuBarFraction,
-    cpuRemainingFraction,
-    netCpuRemaining,
-    reservedCpuSegment,
+    cpuRemainingFraction: bars.cpuRemainingFraction,
+    netCpuRemaining: bars.netCpuRemaining,
+    reservedCpuSegment: bars.reservedCpuSegment,
     totalMemMB,
     availMemMB,
+    availMemGB,
+    displayAvailMemGB,
     memPercent,
     remainingMemPercent,
     baseReserveMB,
@@ -444,9 +662,9 @@ export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: Capaci
     availableAfterReserveGB,
     memoryBarFraction,
     reservedMemBarFraction,
-    memRemainingFraction,
-    netMemRemaining,
-    reservedMemSegment,
+    memRemainingFraction: bars.memRemainingFraction,
+    netMemRemaining: bars.netMemRemaining,
+    reservedMemSegment: bars.reservedMemSegment,
     reservedCores,
     reservedMemMB,
   });

@@ -301,10 +301,34 @@ export function deriveOrchestratorHostStatus(entry: HostLoadEntry, options: { is
   if (typeof entry.runningCount !== "number") return { statusText: "运行计数未上报 · 不放行", statusTone: "warn" };
   if (typeof entry.dshRunningCount !== "number" && entry.factsStale === true && entry.admitted !== true) return { statusText: "DSH 计数未上报 · 不放行", statusTone: "warn" };
   const suffix = suffixOfRunning(entry.runningCount);
+  const verdict = entry.capacity?.verdict;
+  if (verdict) {
+    switch (verdict.code) {
+      case "ok":
+        return { statusText: `${verdict.label} · ${suffix}`, statusTone: "ok" };
+      case "small_only":
+        return { statusText: `${verdict.label} · ${suffix}`, statusTone: "warn" };
+      case "wait":
+        return { statusText: `${verdict.label} · ${suffix}`, statusTone: "cool" };
+      case "red":
+        return { statusText: `${verdict.label} · ${suffix}`, statusTone: "busy" };
+      case "paused":
+      case "backing_off":
+      case "probing":
+        return { statusText: `${verdict.label} · ${suffix}`, statusTone: "warn" };
+      case "offline":
+        return { statusText: "离线", statusTone: "offline" };
+      case "controller":
+        return { statusText: "主控机", statusTone: "controller" };
+      default:
+        return { statusText: `指标未就绪 · ${suffix}`, statusTone: "warn" };
+    }
+  }
   const state = entry.elasticState;
   if (state === "paused") return { statusText: `已暂停接单 · ${suffix}`, statusTone: "warn" };
-  if (state === "backing_off") return { statusText: `上次任务异常退避中 · ${suffix}`, statusTone: "warn" };
-  if (state === "warming" || (state === "half_open" && entry.admitted !== true)) return { statusText: `警惕区冷却中 · ${suffix}`, statusTone: "cool" };
+  if (state === "backing_off") return { statusText: `退避中 · ${suffix}`, statusTone: "warn" };
+  if (state === "half_open") return { statusText: `试探中 · ${suffix}`, statusTone: "warn" };
+  if (state === "warming") return { statusText: `稍后再派 · ${suffix}`, statusTone: "cool" };
   if (entry.admitted === true) return { statusText: `可承接 · ${suffix}`, statusTone: "ok" };
   const reason = typeof entry.reason === "string" ? entry.reason : "";
   if (reason.startsWith("内存留底线")) {
@@ -318,7 +342,8 @@ export function deriveOrchestratorHostStatus(entry: HostLoadEntry, options: { is
     );
     return { statusText: `达内存安全线（留 ${reserveGB}G 保底）· ${suffix}`, statusTone: "busy" };
   }
-  if (state === "cruise" || state === "full") return { statusText: `CPU 偏高 · ${suffix}`, statusTone: "warn" };
+  if (state === "full") return { statusText: `不可承接 · ${suffix}`, statusTone: "busy" };
+  if (state === "cruise") return { statusText: `暂不可派单 · ${suffix}`, statusTone: "warn" };
   if (state === "dsh_busy") return { statusText: `有 DSH 在跑 · ${suffix}`, statusTone: "busy" };
   if (state === "truncated") return { statusText: `会话计数不完整 · ${suffix}`, statusTone: "warn" };
   if (state === "degraded") return { statusText: `指标未就绪 · ${suffix}`, statusTone: "warn" };

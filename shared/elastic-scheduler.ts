@@ -13,6 +13,11 @@ import {
 import { sanitizeErrorText } from "./sanitize.ts";
 import { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_CPU_CORES_BUFFER, TASK_MEMORY_BUFFER_MB } from "./scheduler-policy.ts";
 import type { CapacityLimitSignals } from "./capacity-verdict.ts";
+import {
+  judgeHostCapacity,
+  type CapacityCoreVerdictCode,
+  type CapacityMetricColor,
+} from "./capacity-judge.ts";
 
 export { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_CPU_CORES_BUFFER, TASK_MEMORY_BUFFER_MB };
 
@@ -287,6 +292,8 @@ export interface ElasticHostEvaluation {
   cpuCores?: number;
   cpuAvg60s?: number;
   availMemMB?: number;
+  /** R196: physical total memory MB (propagated from telemetry signal when present). */
+  totalMemMB?: number;
   baseReserveMB?: number;
   memHeadroomMB?: number;
   runningBufferMB?: number;
@@ -314,6 +321,14 @@ export interface ElasticHostEvaluation {
   inAlertZone?: boolean;
   /** R188 read-only: role lens used for this host (mirrors the validated signal role). */
   hostRole?: HostRole;
+  /** R196 single-source independent CPU remaining colour. */
+  cpuColor?: CapacityMetricColor;
+  /** R196 single-source independent physical memory remaining colour. */
+  memoryColor?: CapacityMetricColor;
+  /** R196 single-source core verdict code (ok / small_only / wait / red). */
+  verdictCode?: CapacityCoreVerdictCode;
+  /** R196 real remaining ms of active 20s dispatch insufficiency cooldown (0 when expired/retired). */
+  recentDispatchRemainingMs?: number;
   /** R188 read-only: which resource(s) actually limited this evaluation. Never affects verdicts. */
   capacityLimit?: CapacityLimitSignals;
   /** R178 Part 3: inAlertZone || feedback half_open (degraded keeps its own pacing guard). */
@@ -1767,6 +1782,7 @@ function evaluateHost(
       evaluation.cpuAvg60s = issueSignal.cpuAvg60s;
       evaluation.hostRole = issueSignal.role;
       evaluation.availMemMB = issueSignal.availMemMB;
+      if (issueSignal.totalMemMB !== undefined) evaluation.totalMemMB = issueSignal.totalMemMB;
       evaluation.baseReserveMB = issueSignal.baseReserveMB;
       evaluation.memHeadroomMB = issueSignal.availMemMB - issueSignal.baseReserveMB;
       evaluation.netFreeCores = issueSignal.netFreeCores;
@@ -1805,6 +1821,7 @@ function evaluateHost(
     evaluation.cpuAvg60s = signal.cpuAvg60s;
     evaluation.hostRole = signal.role;
     evaluation.availMemMB = signal.availMemMB;
+    if (signal.totalMemMB !== undefined) evaluation.totalMemMB = signal.totalMemMB;
     evaluation.baseReserveMB = signal.baseReserveMB;
     evaluation.memHeadroomMB = signal.availMemMB - signal.baseReserveMB;
     evaluation.runningBufferMB = runningBufferMB;
@@ -1897,20 +1914,38 @@ function evaluateHost(
     return evaluation;
   }
 
-  // R178 Part 3 — signal.state is open (or a legacy external cruise/full signal). evaluateHost is
-  // now the SINGLE judge: one projection drives hard admission, the alert cooldown gate and score.
-  const profile = getHostRoleProfile(signal.role);
+  // R196 — single authority (shared/capacity-judge.ts) drives colours, status, reasons,
+  // admission and doorbell/claim eligibility. 5s instantaneous spikes stay read-only diagnostics
+  // (accessibility only) and never colour metrics or block dispatch.
   const baseReserveMB = signal.baseReserveMB;
   const cpuAvg60s = signal.cpuAvg60s;
-  const cpuLabel = Math.round(cpuAvg60s * 100);
   const cpuShortRatio = typeof signal.cpuShortRatio === "number" && Number.isFinite(signal.cpuShortRatio) ? signal.cpuShortRatio : cpuAvg60s;
-  const virtualMemMB = runningVirtual.memMB + pendingReservationBufferMB + pendingTaskBufferMB;
-  const virtualCores = runningVirtual.cpuCores + pendingReservationCores + pendingTaskCores;
+  const activeReservedMemMB = runningVirtual.memMB + pendingReservationBufferMB;
+  const activeReservedCores = runningVirtual.cpuCores + pendingReservationCores;
+  const virtualMemMB = activeReservedMemMB + pendingTaskBufferMB;
+  const virtualCores = activeReservedCores + pendingTaskCores;
   const projectedMemAvailMB = signal.availMemMB - virtualMemMB;
   const projectedCpu60s = clamp01(cpuAvg60s + virtualCores / signal.cpuCores);
   const projectedCpuPeak = Math.max(cpuAvg60s, cpuShortRatio) + virtualCores / signal.cpuCores;
-  const inAlertZone = projectedCpuPeak >= profile.alertCpuThreshold || projectedMemAvailMB <= baseReserveMB + profile.alertMemBufferMB;
-  const needCooldown = inAlertZone || feedback.phase === "half_open";
+  const requiredMemMB = baseReserveMB + virtualMemMB;
+  const netFreeCores = Math.max(0, signal.cpuCores * (1 - projectedCpu60s));
+  const netFreeMemGB = Math.max(0, (projectedMemAvailMB - baseReserveMB) / 1024);
+  const score = roundScore(netFreeCores + netFreeMemGB);
+
+  const judgment = judgeHostCapacity({
+    cpuAvg60s,
+    cpuCores: signal.cpuCores,
+    availMemMB: signal.availMemMB,
+    totalMemMB: signal.totalMemMB ?? null,
+    reservedCores: activeReservedCores,
+    reservedMemMB: activeReservedMemMB,
+    // R196: strictly real remaining ms from dispatch/warmup window; never self-renewed to HOST_WARMUP_MS.
+    recentDispatchRemainingMs: pacingRemainingMs,
+    legacySignalState: signal.state,
+  });
+
+  const inAlertZone = judgment.recentDispatchActive;
+  const needCooldown = judgment.recentDispatchActive || feedback.phase === "half_open";
   evaluation.cpuShortRatio = cpuShortRatio;
   evaluation.virtualMemMB = virtualMemMB;
   evaluation.virtualCores = virtualCores;
@@ -1919,98 +1954,79 @@ function evaluateHost(
   evaluation.projectedCpuPeak = projectedCpuPeak;
   evaluation.inAlertZone = inAlertZone;
   evaluation.needCooldown = needCooldown;
-  const requiredMemMB = baseReserveMB + virtualMemMB;
   evaluation.requiredMemMB = requiredMemMB;
-  const netFreeCores = Math.max(0, signal.cpuCores * (1 - projectedCpu60s));
-  const netFreeMemGB = Math.max(0, (projectedMemAvailMB - baseReserveMB) / 1024);
-  const score = roundScore(netFreeCores + netFreeMemGB);
   evaluation.netFreeCores = netFreeCores;
   evaluation.netFreeMemGB = netFreeMemGB;
   evaluation.score = score;
-  // R188 read-only trigger record. These flags are derived beside the existing gates purely so
-  // the UI can colour the resource that actually limited this evaluation; they never feed back
-  // into admission, ranking, reservations, pacing or cooldown.
-  const hardMemoryBlocked = !(projectedMemAvailMB > baseReserveMB);
-  const hardCpuBlocked = signal.state === "full"
-    || signal.state === "cruise"
-    || cpuAvg60s >= profile.stopThreshold
-    || projectedCpu60s >= profile.admitThreshold;
-  const cpuAlertHit = projectedCpuPeak >= profile.alertCpuThreshold;
-  const memoryAlertHit = projectedMemAvailMB <= baseReserveMB + profile.alertMemBufferMB;
-  const sustainedLimit: CapacityLimitSignals = {
-    cpu: hardCpuBlocked,
-    memory: hardMemoryBlocked,
-    cpuSustained: hardCpuBlocked,
+  evaluation.cpuColor = judgment.cpuColor;
+  evaluation.memoryColor = judgment.memoryColor;
+  evaluation.verdictCode = judgment.verdictCode;
+  evaluation.recentDispatchRemainingMs = judgment.recentDispatchRemainingMs;
+  evaluation.capacityLimit = {
+    cpu: judgment.cpuColor !== "normal",
+    memory: judgment.memoryColor !== "normal",
+    cpuSustained: judgment.cpuColor !== "normal",
     cpuBurst: false,
-    memoryBottomLine: hardMemoryBlocked,
-    memoryAlert: false,
-  };
-  // R188 r2 R-05: a burst is only the trigger when the sustained 60s projection itself is still
-  // below the alert line and the short-window peak is what pushes the host into alert. If
-  // projectedCpu60s is already at/above alert, the limiter is sustained load even when the 5s
-  // sample is slightly higher (avg .60 / short .61 -> .6625 is NOT a sudden rise).
-  const burstLimited = !hardCpuBlocked && projectedCpu60s < profile.alertCpuThreshold && cpuAlertHit;
-  const alertLimit: CapacityLimitSignals = {
-    cpu: cpuAlertHit,
-    memory: memoryAlertHit,
-    cpuSustained: cpuAlertHit && !burstLimited,
-    cpuBurst: burstLimited,
-    memoryBottomLine: false,
-    memoryAlert: memoryAlertHit,
+    memoryBottomLine: judgment.memoryColor === "red",
+    memoryAlert: judgment.memoryColor === "yellow",
   };
 
-  // Hard admission: only real sustained 60s CPU/stop mark or a legacy external verdict can be full.
-  // projectedCpuPeak (which includes the 5s burst) is deliberately NEVER used for hard stop.
-  if (signal.state === "full" || cpuAvg60s >= profile.stopThreshold) {
-    evaluation.capacityLimit = sustainedLimit;
-    return notAdmitted(evaluation, "full", `饱和中(CPU ${cpuLabel}%)`);
-  }
-  if (signal.state === "cruise" || projectedCpu60s >= profile.admitThreshold) {
-    evaluation.capacityLimit = sustainedLimit;
-    return notAdmitted(evaluation, "cruise", `巡航中(CPU ${cpuLabel}%)`);
-  }
-  if (!(projectedMemAvailMB > baseReserveMB)) {
-    evaluation.capacityLimit = sustainedLimit;
-    return notAdmitted(
-      evaluation,
-      "full",
-      `内存留底线(可用${formatOneDecimal(signal.availMemMB / 1024)}GB/需要${formatOneDecimal(requiredMemMB / 1024)}GB，含基础保留${formatOneDecimal(baseReserveMB / 1024)}GB)`,
-    );
+  // Hard red: any red resource (or legacy external "full") blocks all weights immediately.
+  if (judgment.verdictCode === "red") {
+    return notAdmitted(evaluation, "full", judgment.reasonText ?? "不可承接", 4);
   }
 
   // Half-open probing is strictly single-flight: an observed in-flight probe or any unretired local
-  // probe reservation owns the one slot; abundant-zone zero-second admission can never bypass it.
+  // probe reservation owns the one slot; zero-second admission can never bypass it.
   if (feedback.phase === "half_open" && (feedback.probeInFlight || activeReservations.some((reservation) => reservation.probe === true))) {
-    evaluation.capacityLimit = undefined;
-    return notAdmitted(evaluation, "half_open", "半开试探中(等待反馈)", 1);
+    return notAdmitted(evaluation, "half_open", "半开试探中(等待反馈)", 2);
   }
 
-  // R178 Part 3 — the ONE cooldown sentence: only needCooldown AND remaining pacing can warm.
-  // Entering the alert zone arms a dynamic cooldown horizon (HOST_WARMUP_MS); it is re-evaluated
-  // from scratch every tick, so a 5s burst that falls back below the alert band releases at once.
-  // In the abundant zone (!needCooldown) residual pacing is ignored: zero-second direct admission.
-  const alertCooldownRemainingMs = inAlertZone ? HOST_WARMUP_MS : 0;
-  const effectiveCooldownRemainingMs = Math.max(pacingRemainingMs, alertCooldownRemainingMs);
-  if (needCooldown && effectiveCooldownRemainingMs > 0) {
-    evaluation.capacityLimit = inAlertZone ? alertLimit : undefined;
-    return notAdmitted(evaluation, "warming", warmupCooldownReason(effectiveCooldownRemainingMs));
+  // Wait: CPU [20%, 30%) OR active 20s temporary insufficiency after recent dispatch.
+  if (judgment.verdictCode === "wait") {
+    const state: ElasticState = judgment.recentDispatchActive ? "warming" : "cruise";
+    return notAdmitted(evaluation, state, judgment.reasonText ?? "稍后再派", 4);
   }
 
+  // Small-only: CPU [30%, 40%) OR yellow memory => ONLY light weight is admissible.
+  if (judgment.verdictCode === "small_only") {
+    if (context.taskWeight !== "light") {
+      return notAdmitted(evaluation, "cruise", judgment.reasonText ?? "仅小任务", 4);
+    }
+    if (feedback.phase === "half_open") {
+      evaluation.elasticState = "half_open";
+      if (feedback.backoffUntil !== null) evaluation.backoffUntil = feedback.backoffUntil;
+      evaluation.admitted = true;
+      evaluation.eligible = true;
+      evaluation.capacityAdmitted = true;
+      evaluation.rankClass = 2;
+      evaluation.halfOpenProbe = true;
+      evaluation.reason = `半开试探(净余${formatOneDecimal(netFreeCores)}核/${formatOneDecimal(netFreeMemGB)}GB)`;
+      return evaluation;
+    }
+    evaluation.elasticState = "open";
+    evaluation.admitted = true;
+    evaluation.eligible = true;
+    evaluation.capacityAdmitted = true;
+    evaluation.rankClass = 1;
+    evaluation.reason = `仅小任务(净余${formatOneDecimal(netFreeCores)}核/${formatOneDecimal(netFreeMemGB)}GB)`;
+    return evaluation;
+  }
+
+  // Healthy (ok): CPU normal AND memory normal AND no temporary dispatch insufficiency.
   if (feedback.phase === "half_open") {
-    evaluation.capacityLimit = undefined;
     evaluation.elasticState = "half_open";
     if (feedback.backoffUntil !== null) evaluation.backoffUntil = feedback.backoffUntil;
     evaluation.admitted = true;
     evaluation.eligible = true;
     evaluation.capacityAdmitted = true;
-    evaluation.rankClass = 1;
+    evaluation.rankClass = 2;
     evaluation.halfOpenProbe = true;
     evaluation.reason = `半开试探(净余${formatOneDecimal(netFreeCores)}核/${formatOneDecimal(netFreeMemGB)}GB)`;
     return evaluation;
   }
 
   evaluation.elasticState = "open";
-  evaluation.capacityLimit = undefined;
   evaluation.admitted = true;
   evaluation.eligible = true;
   evaluation.capacityAdmitted = true;
@@ -2021,7 +2037,7 @@ function evaluateHost(
 
 function compareGeneral(left: MutableEvaluation, right: MutableEvaluation): number {
   if (left.rankClass !== right.rankClass) return left.rankClass - right.rankClass;
-  if (left.rankClass <= 1) {
+  if (left.rankClass <= 2) {
     const scoreDelta = (right.score ?? Number.NEGATIVE_INFINITY) - (left.score ?? Number.NEGATIVE_INFINITY);
     if (scoreDelta !== 0 && Number.isFinite(scoreDelta)) return scoreDelta > 0 ? 1 : -1;
   }

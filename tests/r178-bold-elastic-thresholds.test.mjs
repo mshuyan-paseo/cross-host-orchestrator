@@ -199,19 +199,17 @@ test("R178/R178P3 memory gate: mature sessions charge zero, warming sessions cha
       sessions: [session("steady", "running", now - 30_000)],
       signal: { sampledAt: now, availMemMB },
     });
-  const steadyExact = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [matureHost(4096)] }).hosts[0];
-  assert.equal(steadyExact.runningBufferMB, 0);
-  assert.equal(steadyExact.pendingTaskBufferMB, 1024);
-  assert.equal(steadyExact.requiredMemMB, 4096);
-  assert.equal(steadyExact.projectedMemAvailMB, 3072);
-  assert.equal(steadyExact.admitted, false, "strict > still rejects equality at the 3GB interactive hard floor");
-  assert.equal(steadyExact.elasticState, "full");
-  assert.equal(steadyExact.reason, "内存留底线(可用4.0GB/需要4.0GB，含基础保留3.0GB)");
-  const steadyAlert = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [matureHost(4097)] }).hosts[0];
-  assert.equal(steadyAlert.projectedMemAvailMB, 3073);
-  assert.equal(steadyAlert.elasticState, "warming", "just above the hard floor is inside the 3GB+2GB alert band");
-  assert.equal(steadyAlert.inAlertZone, true);
-  assert.equal(steadyAlert.admitted, false);
+  const steadyRed = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [matureHost(3000)] }).hosts[0];
+  assert.equal(steadyRed.runningBufferMB, 0);
+  assert.equal(steadyRed.pendingTaskBufferMB, 1024);
+  assert.equal(steadyRed.requiredMemMB, 4096);
+  assert.equal(steadyRed.admitted, false, "physical available < 3GB is red");
+  assert.equal(steadyRed.elasticState, "full");
+  assert.equal(steadyRed.reason, "内存仅剩 2.9GB");
+  const steadyYellow = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [matureHost(4097)] }).hosts[0];
+  assert.equal(steadyYellow.elasticState, "cruise", "3GB..5GB without totalMemMB is yellow small_only for heavy");
+  assert.equal(steadyYellow.verdictCode, "small_only");
+  assert.equal(steadyYellow.admitted, false);
   const steadyAbove = evaluateElasticSchedule({ now, taskWeight: "heavy", hosts: [matureHost(3072 + 2048 + 1024 + 1)] }).hosts[0];
   assert.equal(steadyAbove.projectedMemAvailMB, 5121);
   assert.equal(steadyAbove.admitted, true);
@@ -231,10 +229,10 @@ test("R178/R178P3 memory gate: mature sessions charge zero, warming sessions cha
   assert.ok(Math.abs(warming.virtualMemMB - 704) < 1e-9);
   assert.equal(warming.requiredMemMB, 3072 + 192 + 512);
   assert.equal(warming.projectedMemAvailMB, 3841 - 704);
-  assert.equal(warming.elasticState, "warming", "projected memory below base+alert buffer = dynamic cooling");
+  assert.equal(warming.elasticState, "warming", "active warmup reservation drops projected memory below 5GB -> temporary wait");
   assert.equal(warming.inAlertZone, true);
   assert.equal(warming.admitted, false);
-  assert.match(warming.reason, /^警惕区冷却中/);
+  assert.match(warming.reason, /刚派出任务，约 15 秒后再看/);
 });
 
 test("R178/R178P3 observation memory: pacingServedMs drives continuous linear decay to zero at 20s; residual warmup never blocks the abundant zone", () => {
@@ -464,9 +462,7 @@ test("R178/R178P3 prompt and tool copy: 20s linear virtual ledger, core+memory b
     "20s",
     "线性衰减",
     "虚拟账本",
-    "警惕区冷却",
-    "充裕区",
-    "0秒",
+    "稍后再派",
     "1对1",
   ]) {
     assert.ok(tool.description.includes(needle), `tool description must include ${needle}`);
@@ -486,7 +482,6 @@ test("R178/R178P3 prompt and tool copy: 20s linear virtual ledger, core+memory b
   const loadSource = readFileSync(join(root, "server/host-load.ts"), "utf8");
   assert.equal(loadSource.includes("45s观察期"), false, "claim reason text must follow the calibrated 20s window");
   assert.equal(loadSource.includes("节拍锁"), false, "old pacing-lock claim copy is retired");
-  assert.match(loadSource, /充裕区0秒放行/);
   assert.match(loadSource, /已记虚拟扣账/);
 });
 
@@ -565,7 +560,7 @@ test("R178/R178P3 host-load end-to-end: real facts plus observed sessions decay 
 
     const claim = service.tryClaimDispatch(serverId, "heavy");
     assert.equal(claim.granted, true);
-    assert.equal(claim.reason, "已预约(充裕区0秒放行，已记虚拟扣账：内存+1024MB/CPU+1核，20s内核销按热身线性衰减或到期)");
+    assert.equal(claim.reason, "已预约(已记虚拟扣账：内存+1024MB/CPU+1核，20s内核销按热身线性衰减或到期)");
     assert.equal(claim.elasticState, "open");
     assert.equal(claim.claim.expiresAt - claim.claim.claimedAt, HOST_RESERVATION_TTL_MS);
     assert.equal(claim.claim.expiresAt - claim.claim.claimedAt, 20_000);

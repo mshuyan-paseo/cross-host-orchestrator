@@ -42,6 +42,8 @@ export const hostTelemetrySignalSchema = z
     /** R178 Part 3: optional 5s realtime short-window ratio for alert-zone burst slowdown only. */
     cpuShortRatio: z.number().finite().min(0).max(1).optional(),
     availMemMB: z.number().finite().min(0).max(1_000_000_000),
+    /** R196: optional physical total memory MB so percentage-based memory grading (>=40% normal) is single-source. */
+    totalMemMB: z.number().finite().min(0).max(1_000_000_000).optional(),
     baseReserveMB: z.number().finite().min(0).max(1_000_000),
     netFreeCores: z.number().finite().min(0).max(4096),
     netFreeMemBucketGB: z.number().finite().min(0).max(1_000_000),
@@ -198,6 +200,8 @@ export interface BuildHostTelemetrySignalInput {
   /** Optional 5s realtime ratio; legacy callers omit it and evaluation safely falls back to cpuAvg60s. */
   cpuShortRatio?: number;
   availMemMB: number;
+  /** Optional physical total memory MB; propagated by production facts and snapshot fallback. */
+  totalMemMB?: number;
   baseReserveMB?: number;
   sampledAt: number;
   ttlMs?: number;
@@ -209,12 +213,17 @@ export function buildHostTelemetrySignal(input: BuildHostTelemetrySignalInput): 
   const role: HostRole = input.role === "worker" ? "worker" : "interactive";
   const profile = getHostRoleProfile(role);
   const cpuCores = Math.max(1, Number.isFinite(input.cpuCores) ? Math.round(input.cpuCores) : 1);
-  const cpuAvg60s = roundCpuAvg60s(input.cpuAvg60s);
+  // R196: keep raw precision (do not round 0.604 -> 0.60) so judge and floor display never disagree.
+  const cpuAvg60s = clamp01(input.cpuAvg60s);
   const cpuShortRatio =
     typeof input.cpuShortRatio === "number" && Number.isFinite(input.cpuShortRatio)
       ? clamp01(input.cpuShortRatio)
       : undefined;
   const availMemMB = Math.max(0, Number.isFinite(input.availMemMB) ? Math.round(input.availMemMB) : 0);
+  const totalMemMB =
+    typeof input.totalMemMB === "number" && Number.isFinite(input.totalMemMB) && input.totalMemMB > 0
+      ? Math.round(input.totalMemMB)
+      : undefined;
   const baseReserveMB = Number.isFinite(input.baseReserveMB) ? Math.max(0, input.baseReserveMB as number) : profile.baseReserveMB;
   return hostTelemetrySignalSchema.parse({
     version: HOST_TELEMETRY_VERSION,
@@ -225,6 +234,7 @@ export function buildHostTelemetrySignal(input: BuildHostTelemetrySignalInput): 
     cpuAvg60s,
     ...(cpuShortRatio !== undefined ? { cpuShortRatio } : {}),
     availMemMB,
+    ...(totalMemMB !== undefined ? { totalMemMB } : {}),
     baseReserveMB,
     netFreeCores: computeNetFreeCores(cpuCores, cpuAvg60s),
     netFreeMemBucketGB: computeNetFreeMemBucketGB(availMemMB, baseReserveMB),

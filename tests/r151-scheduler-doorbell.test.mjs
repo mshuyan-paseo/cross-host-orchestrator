@@ -855,10 +855,9 @@ test("R151 view: server single source returns deterministic role, full physical 
     assert.equal(typeof company.availMemMB, "number");
     assert.equal(company.stale, false);
     assert.equal(company.error, null);
-    // R178P3: two conservative static heavy sessions + the pending heavy task project CPU peak
-    // 0.22 + 3/8 = 0.595 >= interactive alert mark 0.55, so the same engine reports alert cooling.
-    assert.equal(company.statusText, "警惕区冷却中 · 2 在跑");
-    assert.equal(company.statusTone, "cool");
+    // R196: CPU 78% remaining (>=40%) and ample memory => ok (可承接) directly from the single authority.
+    assert.equal(company.statusText, "可承接 · 2 在跑");
+    assert.equal(company.statusTone, "ok");
     assert.equal(home.statusText, "可承接 · 空闲");
     assert.equal(home.statusTone, "ok");
   } finally {
@@ -876,16 +875,16 @@ test("R151 view: server single source returns deterministic role, full physical 
 });
 
 test("R151 view status: cooling after claim, memory safety line, high CPU, RPC backoff, offline and pause summary are all deterministic server phrases without countdowns", async () => {
-  // Cooling: a fresh 20s claim is shown as cooling, never a ticking countdown.
+  // Cooling: once recent dispatches temporarily push projected remaining below 40%, status shows 稍后再派 without ticking countdown in statusText.
   const cool = await harness({ sendWake: capturedWake });
   try {
-    cool.mutate(COMPANY, { runningCount: 2 });
+    cool.mutate(COMPANY, { runningCount: 2, cpuAvg60s: 0.35, cpuPercent: 35, cpuUsageRatio: 0.35 });
     cool.mutate(HOME, { runningCount: 0 });
     const claimed = await cool.call({ claim: true, hostPolicy: { include: [COMPANY] } });
     assert.equal(claimed.structuredContent.claim.granted, true);
     const view = await cool.scheduler.buildView(cool.paseo);
     const company = view.hosts.find((host) => host.serverId === COMPANY);
-    assert.equal(company.statusText, "警惕区冷却中 · 2 在跑");
+    assert.equal(company.statusText, "稍后再派 · 2 在跑");
     assert.equal(company.statusTone, "cool");
     cool.clock.now += 1_234;
     const again = await cool.scheduler.buildView(cool.paseo);
@@ -895,26 +894,26 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
     cool.dispose();
   }
 
-  // High CPU average.
+  // High CPU average (72% used => 28% remaining => wait / 稍后再派).
   const cpu = await harness({ sendWake: capturedWake });
   try {
     cpu.mutate(COMPANY, { runningCount: 2, cpuAvg60s: 0.72, cpuPercent: 72, cpuUsageRatio: 0.72 });
     const view = await cpu.scheduler.buildView(cpu.paseo);
     const company = view.hosts.find((host) => host.serverId === COMPANY);
-    assert.equal(company.statusText, "CPU 偏高 · 2 在跑");
-    assert.equal(company.statusTone, "warn");
+    assert.equal(company.statusText, "稍后再派 · 2 在跑");
+    assert.equal(company.statusTone, "cool");
     assert.equal(company.cpuAvg60s, 0.72);
   } finally {
     cpu.dispose();
   }
 
-  // Memory floor (3G interactive reserve + running/pending buffers).
+  // Low physical memory (<10% or <3GB => red / 不可承接).
   const mem = await harness({ sendWake: capturedWake });
   try {
-    mem.mutate(COMPANY, { runningCount: 3, availMemMB: 7000, usedMemMB: 58536, memPercent: 89 });
+    mem.mutate(COMPANY, { runningCount: 3, availMemMB: 2800, usedMemMB: 62736, memPercent: 96 });
     const view = await mem.scheduler.buildView(mem.paseo);
     const company = view.hosts.find((host) => host.serverId === COMPANY);
-    assert.equal(company.statusText, "达内存安全线（留 3G 保底）· 3 在跑");
+    assert.equal(company.statusText, "不可承接 · 3 在跑");
     assert.equal(company.statusTone, "busy");
   } finally {
     mem.dispose();

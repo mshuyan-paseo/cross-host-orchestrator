@@ -192,103 +192,95 @@ test("R190-01 remainingCpuPercent is 100 minus the rounded 60s used percent whil
 });
 
 test("R190-02 remainingMemPercent is 100 minus rounded used memory percent; expanded net available GB stays remaining", () => {
+  // R196: remainingMemPercent is floor(availMemMB / totalMemMB * 100); displayAvailMemGB is floored physical GB (no 3GB pre-deduction).
   const mk = (overrides) => buildCapacityHostView({ facts: { role: "interactive", baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0.1, cpuShortRatio: 0.1, cpuAvg60sSpanMs: 60_000, totalMemMB: 32_768, availMemMB: 24_576, memPercent: 25, ...overrides } }).metrics;
   const m25 = mk({});
   assert.equal(m25.memPercent, 25, "legacy used memPercent stays used");
-  assert.equal(m25.remainingMemPercent, 75, "used 25% -> remaining 75");
+  assert.equal(m25.remainingMemPercent, 75, "24576/32768 -> remaining 75");
+  assert.equal(m25.displayAvailMemGB, 24);
   assert.equal(m25.availableAfterReserveMB, 21_504);
   assert.equal(m25.availableAfterReserveGB, 21);
-  assert.equal(m25.availableAfterReserveGB.toFixed(1), "21.0");
 
-  assert.equal(mk({ memPercent: 0 }).remainingMemPercent, 100);
-  assert.equal(mk({ memPercent: 100 }).remainingMemPercent, 0);
-  assert.equal(mk({ memPercent: 38 }).remainingMemPercent, 62);
-  assert.equal(mk({ memPercent: 99.6 }).remainingMemPercent, 0, "rounded used 100 leaves zero remaining");
-  assert.equal(mk({ memPercent: 37, availMemMB: 3_000 }).availableAfterReserveGB, 0, "net available GB is never negative and stays the expanded remaining number");
+  assert.equal(mk({ availMemMB: 32_768, memPercent: 0 }).remainingMemPercent, 100);
+  assert.equal(mk({ availMemMB: 0, memPercent: 100 }).remainingMemPercent, 0);
+  assert.equal(mk({ availMemMB: 20_317, memPercent: 38 }).remainingMemPercent, 62);
+  assert.equal(mk({ availMemMB: 131, memPercent: 99.6 }).remainingMemPercent, 0);
+  assert.equal(mk({ memPercent: 37, availMemMB: 3_000 }).availableAfterReserveGB, 0);
   const derivedMem = buildCapacityHostView({ facts: { role: "interactive", totalMemMB: 16_384, availMemMB: 9_728, baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0.1, cpuShortRatio: 0.1, cpuAvg60sSpanMs: 60_000 } }).metrics;
-  assert.equal(derivedMem.memPercent, 41, "when memPercent is absent it is derived from total/avail exactly as before");
-  assert.equal(derivedMem.remainingMemPercent, 59);
+  assert.equal(derivedMem.memPercent, 41);
+  assert.equal(derivedMem.remainingMemPercent, 59, "9728/16384 = 59.375% floors to 59");
   const unknown = buildCapacityHostView({ facts: {}, unknown: true }).metrics;
   assert.equal(unknown.memPercent, null);
   assert.equal(unknown.remainingMemPercent, null);
 });
 
 test("R190-03 cpuRemainingFraction is full at idle and empty at the role admit line; reserved segment sits adjacent to net remaining", async () => {
+  // R196: cpuRemainingFraction === true remaining (1 - cpuAvg60s); reserved sits inside total (solid + reserved === total).
   const base = { totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: 16, cpuShortRatio: 0.25, cpuAvg60sSpanMs: 60_000 };
   const mk = (overrides) => buildCapacityHostView({ facts: { ...base, ...overrides } }).metrics;
-  // Interactive admit line = 70% of CPU.
   const idle = mk({ role: "interactive", cpuAvg60s: 0 });
   assert.equal(idle.admitCpuThreshold, 0.7);
-  assert.equal(idle.cpuRemainingFraction, 1, "idle CPU is a full battery relative to the admit line");
-  const half = mk({ role: "interactive", cpuAvg60s: 0.35 });
-  close(half.cpuRemainingFraction, 0.5, 1e-9, "interactive used 35% leaves half of the admit-line headroom");
-  assert.equal(half.netCpuRemaining, half.cpuRemainingFraction);
-  assert.equal(half.reservedCpuSegment, 0);
-  const atAdmit = mk({ role: "interactive", cpuAvg60s: 0.70 });
-  assert.equal(atAdmit.cpuRemainingFraction, 0, "at the interactive admit line the battery is empty");
-  const above = mk({ role: "interactive", cpuAvg60s: 0.85 });
-  assert.equal(above.cpuRemainingFraction, 0, "above the admit line remaining is clamped to zero, never negative");
-  // Worker admit line = 80% of CPU.
-  const workerHalf = mk({ role: "worker", cpuAvg60s: 0.40 });
-  assert.equal(workerHalf.admitCpuThreshold, 0.8);
-  close(workerHalf.cpuRemainingFraction, 0.5, 1e-9, "worker used 40% leaves half of the 80% admit line");
-  const workerEmpty = mk({ role: "worker", cpuAvg60s: 0.80 });
-  assert.equal(workerEmpty.cpuRemainingFraction, 0);
+  assert.equal(idle.cpuRemainingFraction, 1);
+  const at35 = mk({ role: "interactive", cpuAvg60s: 0.35 });
+  close(at35.cpuRemainingFraction, 0.65, 1e-9);
+  assert.equal(at35.netCpuRemaining, at35.cpuRemainingFraction);
+  assert.equal(at35.reservedCpuSegment, 0);
+  const at70 = mk({ role: "interactive", cpuAvg60s: 0.70 });
+  close(at70.cpuRemainingFraction, 0.30, 1e-9);
+  const at85 = mk({ role: "interactive", cpuAvg60s: 0.85 });
+  close(at85.cpuRemainingFraction, 0.15, 1e-9);
+  const worker40 = mk({ role: "worker", cpuAvg60s: 0.40 });
+  assert.equal(worker40.admitCpuThreshold, 0.8);
+  close(worker40.cpuRemainingFraction, 0.60, 1e-9);
 
-  // Just-dispatched reservation: used 30% + 1 reserved core of 10 on interactive (admit 70%).
   const { reserved } = verdicts();
-  const withRes = mk({ role: "interactive", cpuCores: 10, cpuAvg60s: 0.30 });
   const reservedMetrics = (await import("../shared/capacity-verdict.ts")).buildCapacityMetrics(
     { role: "interactive", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: 10, cpuAvg60s: 0.30, cpuShortRatio: 0.30, cpuAvg60sSpanMs: 60_000 },
     reserved,
   );
-  close(reservedMetrics.cpuRemainingFraction, 1 - 0.30 / 0.70, 1e-9, "physical CPU remaining ignores reservations");
-  close(reservedMetrics.netCpuRemaining, 1 - (0.30 + 1 / 10) / 0.70, 1e-9, "solid net remaining subtracts the reserved cores");
-  close(reservedMetrics.reservedCpuSegment, reservedMetrics.cpuRemainingFraction - reservedMetrics.netCpuRemaining, 1e-9, "gray segment fills the gap between physical and net remaining");
-  assert.ok(reservedMetrics.reservedCpuSegment > 0);
-  close(reservedMetrics.cpuRemainingFraction, reservedMetrics.netCpuRemaining + reservedMetrics.reservedCpuSegment, 1e-12, "solid + gray = physical remaining");
-  close(withRes.cpuRemainingFraction, 1 - 0.30 / 0.70, 1e-9, "no reservation noise in the pure facts builder");
+  close(reservedMetrics.cpuRemainingFraction, 0.70, 1e-9);
+  close(reservedMetrics.reservedCpuSegment, 0.10, 1e-9);
+  close(reservedMetrics.netCpuRemaining, 0.60, 1e-9);
+  close(reservedMetrics.cpuRemainingFraction, reservedMetrics.netCpuRemaining + reservedMetrics.reservedCpuSegment, 1e-12);
 
-  // Reservation larger than the remaining headroom empties the solid segment and caps the gray at physical remaining.
+  // Reservation larger than remaining empties solid and caps gray at total true remaining.
   const nearEmpty = (await import("../shared/capacity-verdict.ts")).buildCapacityMetrics(
-    { role: "interactive", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: 10, cpuAvg60s: 0.68, cpuShortRatio: 0.68, cpuAvg60sSpanMs: 60_000 },
+    { role: "interactive", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: 10, cpuAvg60s: 0.95, cpuShortRatio: 0.95, cpuAvg60sSpanMs: 60_000 },
     reserved,
   );
-  close(nearEmpty.cpuRemainingFraction, 1 - 0.68 / 0.70, 1e-9);
+  close(nearEmpty.cpuRemainingFraction, 0.05, 1e-9);
   assert.equal(nearEmpty.netCpuRemaining, 0);
-  close(nearEmpty.reservedCpuSegment, nearEmpty.cpuRemainingFraction, 1e-12);
-  // Missing core count cannot apportion reserved cores onto the CPU bar.
+  close(nearEmpty.reservedCpuSegment, 0.05, 1e-12);
+
   const noCores = (await import("../shared/capacity-verdict.ts")).buildCapacityMetrics(
     { role: "interactive", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: null, cpuAvg60s: 0.30, cpuShortRatio: 0.30, cpuAvg60sSpanMs: 60_000 },
     reserved,
   );
-  close(noCores.cpuRemainingFraction, 1 - 0.30 / 0.70, 1e-9);
+  close(noCores.cpuRemainingFraction, 0.70, 1e-9);
   assert.equal(noCores.netCpuRemaining, noCores.cpuRemainingFraction);
   assert.equal(noCores.reservedCpuSegment, 0);
 });
 
 test("R190-04 memRemainingFraction equals net available over usable memory; reserved segment sits adjacent to net remaining", async () => {
+  // R196: memRemainingFraction === physical availMemMB / totalMemMB; reserved sits inside total.
   const { reserved } = verdicts();
   const shared = await import("../shared/capacity-verdict.ts");
   const base = { role: "interactive", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0.1, cpuShortRatio: 0.1, cpuAvg60sSpanMs: 60_000 };
   const full = shared.buildCapacityMetrics({ ...base, totalMemMB: 19_456, availMemMB: 16_384 }, reserved);
-  // usable = 19456 - 3072 = 16384; availableAfterReserve = 16384 - 3072 = 13312; reserved 1024MB.
-  close(full.memRemainingFraction, 13_312 / 16_384, 1e-9, "net available over usable memory");
-  close(full.netMemRemaining, (13_312 - 1024) / 16_384, 1e-9, "solid net remaining subtracts reserved memory");
-  close(full.reservedMemSegment, 1024 / 16_384, 1e-9, "gray segment is the reserved share of usable memory");
-  close(full.memRemainingFraction, full.netMemRemaining + full.reservedMemSegment, 1e-12, "solid + gray = physical memory remaining");
+  close(full.memRemainingFraction, 16_384 / 19_456, 1e-9);
+  close(full.reservedMemSegment, 1024 / 19_456, 1e-9);
+  close(full.netMemRemaining, (16_384 - 1024) / 19_456, 1e-9);
+  close(full.memRemainingFraction, full.netMemRemaining + full.reservedMemSegment, 1e-12);
 
   const half = shared.buildCapacityMetrics({ ...base, totalMemMB: 19_456, availMemMB: 9_728 }, { ...verdicts().green, reservedMemMB: 0 });
-  // usable = 16384; availableAfterReserve = 6656 -> remaining = 6656 / 16384.
-  close(half.memRemainingFraction, 6656 / 16_384, 1e-9);
-  close(half.memoryBarFraction, 1 - 6656 / 16_384, 1e-9, "legacy pressure fraction stays available for existing consumers");
+  close(half.memRemainingFraction, 0.5, 1e-9);
+  close(half.memoryBarFraction, 1 - 6656 / 16_384, 1e-9, "legacy pressure fraction stays available");
   assert.equal(half.availableAfterReserveGB, 6.5);
-  const empty = shared.buildCapacityMetrics({ ...base, totalMemMB: 16_384, availMemMB: 3_072 }, { ...verdicts().red, reservedMemMB: 0 });
-  assert.equal(empty.availableAfterReserveMB, 0);
-  assert.equal(empty.memRemainingFraction, 0, "zero net available is an empty battery");
-  const overReserved = shared.buildCapacityMetrics({ ...base, totalMemMB: 16_384, availMemMB: 3_584 }, reserved);
-  // usable 13312; availableAfterReserve 512MB < reserved 1024MB.
-  close(overReserved.memRemainingFraction, 512 / 13_312, 1e-9);
+  assert.equal(half.displayAvailMemGB, 9.5);
+  const empty = shared.buildCapacityMetrics({ ...base, totalMemMB: 16_384, availMemMB: 0 }, { ...verdicts().red, reservedMemMB: 0 });
+  assert.equal(empty.memRemainingFraction, 0);
+  const overReserved = shared.buildCapacityMetrics({ ...base, totalMemMB: 16_384, availMemMB: 512 }, reserved);
+  close(overReserved.memRemainingFraction, 512 / 16_384, 1e-9);
   assert.equal(overReserved.netMemRemaining, 0);
   close(overReserved.reservedMemSegment, overReserved.memRemainingFraction, 1e-12);
   const unknown = shared.buildCapacityMetrics({ ...base, totalMemMB: null, availMemMB: null }, { ...verdicts().green, reservedMemMB: 0 });
@@ -303,103 +295,55 @@ test("R190-05 expanded row model shows remaining CPU percent and net available G
   assert.equal(view.verdict.code, "ok");
   assert.equal(view.metrics.remainingCpuPercent, 75);
   assert.equal(view.metrics.remainingMemPercent, 75);
-  assert.equal(row.cpu.text, "75", "expanded CPU number is the remaining percent, without a percent sign in the number node");
+  assert.equal(row.cpu.text, "75");
   assert.equal(row.cpu.unit, "%");
-  assert.equal(row.memory.text, "21.0", "expanded memory number remains net available GB after reserve");
+  assert.equal(row.memory.text, "24.0", "R196 expanded memory is physical available GB (24.0GB, no 3GB pre-deduction)");
   assert.equal(row.memory.unit, "GB");
   assert.equal(row.cpu.star, false);
   assert.equal(row.cpu.arrow, false);
-  close(row.cpu.remainingFraction, 1 - 0.25 / 0.70, 1e-9, "row CPU physical remaining is admit-line scaled");
-  close(row.cpu.barFraction, 1 - 0.25 / 0.70, 1e-9, "no reservation: solid fill equals physical remaining");
+  close(row.cpu.remainingFraction, 0.75, 1e-9);
+  close(row.cpu.barFraction, 0.75, 1e-9);
   assert.equal(row.cpu.reservedFraction, 0);
-  close(row.memory.remainingFraction, 21_504 / 29_696, 1e-9, "row memory physical remaining = net available / usable");
-  close(row.memory.barFraction, 21_504 / 29_696, 1e-9);
+  close(row.memory.remainingFraction, 0.75, 1e-9);
+  close(row.memory.barFraction, 0.75, 1e-9);
   assert.equal(row.memory.reservedFraction, 0);
   for (const text of [row.accessibilityLabel, row.tooltipText, row.supplementalText ?? ""]) {
-    assert.ok(!/距承接上限还剩/.test(text), "no old used-pressure phrasing remains");
+    assert.ok(!/距承接上限还剩/.test(text));
+    assert.ok(!/已扣基础保留/.test(text));
   }
   assert.ok(row.accessibilityLabel.includes("CPU 剩余 75%"), row.accessibilityLabel);
   assert.ok(row.accessibilityLabel.includes("60 秒平均"));
-  assert.ok(row.accessibilityLabel.includes("内存剩余 21.0 GB"), row.accessibilityLabel);
-  assert.ok(row.accessibilityLabel.includes("剩余可派余量"));
-  assert.ok(row.accessibilityLabel.includes("瞬时 CPU 剩余 75%"), "instantaneous CPU is also spoken as remaining, never as used");
-  assert.ok(!row.accessibilityLabel.includes("可用内存 21.0 GB"), "old available-memory phrasing is unified to 内存剩余");
+  assert.ok(row.accessibilityLabel.includes("内存剩余 24.0 GB"), row.accessibilityLabel);
+  assert.ok(row.accessibilityLabel.includes("瞬时 CPU 剩余 75%"));
   assert.equal(row.tooltipText, row.accessibilityLabel);
-  // Triggered memory-only row keeps CPU neutral; both numbers stay remaining.
-  const memoryLimit = { cpu: false, memory: true, cpuSustained: false, cpuBurst: false, memoryBottomLine: false, memoryAlert: true };
-  const memOnly = selectCapacityVerdict({
-    evaluations: {
-      heavy: { admitted: false, elasticState: "cruise", reason: "巡航中", capacityLimit: memoryLimit },
-      normal: { admitted: false, elasticState: "cruise", reason: "巡航中" },
-      light: { admitted: false, elasticState: "cruise", reason: "巡航中" },
-    },
-  });
-  const memMetrics = (await import("../shared/capacity-verdict.ts")).buildCapacityMetrics(
-    { role: "interactive", totalMemMB: 32_768, availMemMB: 6_144, memPercent: 81, baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0.10, cpuShortRatio: 0.10, cpuAvg60sSpanMs: 60_000 },
-    memOnly,
-  );
-  assert.equal(memMetrics.remainingMemPercent, 19);
-  assert.equal(memMetrics.remainingCpuPercent, 90);
-  assert.equal(memMetrics.availableAfterReserveGB, 3);
 });
 
 test("R190-06 burst CPU shows downward arrow and remaining-drop wording; sustained shows remaining-low wording", () => {
+  // R196: 5s instantaneous spikes NEVER show ↓ arrows or block; sustained low CPU uses "CPU 仅剩 X%".
   const burstSnap = snapshot({ cpuCores: 16, cpuAvg60s: 0.31, cpuUsageRatio: 0.65, cpuPercent: 65, cpuShortRatio: 0.65, memPercent: 25 });
   const { row: burst } = rowFromSnapshot(burstSnap);
-  assert.equal(burst.verdict.code, "wait");
-  assert.equal(burst.verdict.burst, true);
-  assert.equal(burst.cpu.triggered, true);
-  assert.equal(burst.cpu.text, "69", "avg 31% -> remaining 69%");
-  assert.equal(burst.cpu.arrow, true);
-  assert.equal(burst.verdict.reasonText, "CPU 剩余骤降，当前剩 35%", "short-window 65% used is spoken as 35% remaining");
-  assert.ok(burst.supplementalText.includes("CPU 剩余骤降，当前剩 35%"));
-  assert.ok(burst.accessibilityLabel.includes("CPU 剩余 69%"));
-  assert.ok(burst.accessibilityLabel.includes("短时突发"));
-  assert.ok(burst.accessibilityLabel.includes("CPU 剩余骤降，当前剩 35%"));
-  assert.equal(burst.accessibilityLabel.includes("突然升高"), false, "old used-rise wording is gone");
-  assert.equal(burst.tooltipText.includes("突然升高"), false);
-  // Burst reason uses the short-window remaining, not the 60s average.
-  const synthetic = deriveCapacityReasonText({
-    attempted: true,
-    admitted: false,
-    elasticState: "warming",
-    reason: "raw",
-    capacityLimit: { cpu: true, memory: false, cpuSustained: false, cpuBurst: true, memoryBottomLine: false, memoryAlert: false },
-    cpuShortRatio: 0.65,
-    cpuAvg60s: 0.31,
-  });
-  assert.equal(synthetic, "CPU 剩余骤降，当前剩 35%");
-  const syntheticFallback = deriveCapacityReasonText({
-    admitted: false,
-    elasticState: "warming",
-    reason: "raw",
-    capacityLimit: { cpu: true, memory: false, cpuSustained: false, cpuBurst: true, memoryBottomLine: false, memoryAlert: false },
-    cpuAvg60s: 0.50,
-  });
-  assert.equal(syntheticFallback, "CPU 剩余骤降，当前剩 50%");
+  assert.equal(burst.verdict.code, "ok");
+  assert.equal(burst.verdict.burst, false);
+  assert.equal(burst.cpu.triggered, false);
+  assert.equal(burst.cpu.text, "69");
+  assert.equal(burst.cpu.arrow, false);
+  assert.equal(burst.verdict.reasonText, null);
+  assert.ok(burst.accessibilityLabel.includes("瞬时 CPU 剩余 35%"));
 
-  // Sustained alert load: no arrow, remaining-low wording.
-  const sustainedSnap = snapshot({ cpuCores: 16, cpuAvg60s: 0.60, cpuUsageRatio: 0.60, cpuPercent: 60, cpuShortRatio: 0.60, memPercent: 25 });
+  const sustainedSnap = snapshot({ cpuCores: 16, cpuAvg60s: 0.65, cpuUsageRatio: 0.65, cpuPercent: 65, cpuShortRatio: 0.65, memPercent: 25 });
   const { row: sustained } = rowFromSnapshot(sustainedSnap);
+  assert.equal(sustained.verdict.code, "small_only");
   assert.equal(sustained.verdict.cpuTriggered, true);
   assert.equal(sustained.verdict.burst, false);
-  assert.equal(sustained.cpu.text, "40");
+  assert.equal(sustained.cpu.text, "35");
   assert.equal(sustained.cpu.arrow, false);
-  assert.equal(sustained.verdict.reasonText, "CPU 剩余持续偏低");
-  assert.equal(sustained.verdict.reasonText.includes("持续偏高"), false);
-  // Small CPU burst (still warning) keeps yellow semantics and a downward arrow.
-  const smallBurstSnap = snapshot({ cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.50, cpuPercent: 50, cpuShortRatio: 0.50, memPercent: 25 });
-  const { row: smallBurst } = rowFromSnapshot(smallBurstSnap);
-  assert.equal(smallBurst.verdict.code, "small_only");
-  assert.equal(smallBurst.verdict.tone, "warning");
-  assert.equal(smallBurst.cpu.text, "90");
-  assert.equal(smallBurst.cpu.arrow, true);
-  assert.equal(smallBurst.verdict.reasonText, "CPU 剩余骤降，当前剩 50%");
-  assert.equal(smallBurst.cpu.colorRole, "warning");
+  assert.equal(sustained.verdict.reasonText, "CPU 仅剩 35%");
+  assert.equal(sustained.verdict.reasonText.includes("CPU 剩余持续偏低"), false);
+  void deriveCapacityReasonText;
 });
 
 test("R190-07 partial and legacy CPU keep the star with remaining-average wording", () => {
-  const partialSnap = snapshot({ cpuCores: 16, cpuAvg60s: 0.25, cpuUsageRatio: 0.25, cpuPercent: 25, cpuAvg60sSpanMs: 30_000, short: 0.25, memPercent: 38 });
+  const partialSnap = snapshot({ cpuCores: 16, cpuAvg60s: 0.25, cpuUsageRatio: 0.25, cpuPercent: 25, cpuAvg60sSpanMs: 30_000, totalMemMB: 32_768, availMemMB: 20_317, memPercent: 38 });
   const { row: partial, view: partialView } = rowFromSnapshot(partialSnap);
   assert.equal(partialView.metrics.cpuPartialWindow, true);
   assert.equal(partialView.metrics.cpuStar, true);
@@ -412,9 +356,9 @@ test("R190-07 partial and legacy CPU keep the star with remaining-average wordin
   const collapsedPartial = formatCollapsedMetric(partial);
   assert.equal(collapsedPartial.cpuRemainingPercentText, "75*", "collapsed remaining integer keeps the honest star");
   assert.equal(collapsedPartial.cpuPercentText, "75*");
-  assert.equal(collapsedPartial.memRemainingPercentText, "62", "collapsed memory is also remaining (100 - 38)");
+  assert.equal(collapsedPartial.memRemainingPercentText, "62");
 
-  const legacySnap = snapshot({ cpuReady: true, cpuAvg60s: undefined, cpuAvg60sSpanMs: undefined, cpuUsageRatio: 0.2, cpuPercent: 20, cpuUsedCores: 1.6, memPercent: 38 });
+  const legacySnap = snapshot({ cpuReady: true, cpuAvg60s: undefined, cpuAvg60sSpanMs: undefined, cpuUsageRatio: 0.2, cpuPercent: 20, cpuUsedCores: 1.6, totalMemMB: 32_768, availMemMB: 20_317, memPercent: 38 });
   const { row: legacy, view: legacyView } = rowFromSnapshot(legacySnap);
   assert.equal(legacyView.verdict.code, "unknown");
   assert.equal(legacyView.metrics.cpuSource, "fallback-short");
@@ -432,7 +376,7 @@ test("R190-07 partial and legacy CPU keep the star with remaining-average wordin
 });
 
 test("R190-08 collapsed formatter shows compact remaining integers (star kept), offline and unavailable stay dashes", () => {
-  const { row: normal } = rowFromSnapshot(snapshot({ cpuCores: 16, cpuAvg60s: 0.25, cpuUsageRatio: 0.25, cpuPercent: 25, memPercent: 38 }));
+  const { row: normal } = rowFromSnapshot(snapshot({ cpuCores: 16, cpuAvg60s: 0.25, cpuUsageRatio: 0.25, cpuPercent: 25, totalMemMB: 32_768, availMemMB: 20_317, memPercent: 38 }));
   const collapsed = formatCollapsedMetric(normal);
   assert.equal(collapsed.cpuRemainingPercentText, "75");
   assert.equal(collapsed.memRemainingPercentText, "62");
@@ -478,7 +422,7 @@ test("R190-08 collapsed formatter shows compact remaining integers (star kept), 
 
   const burstCollapsed = formatCollapsedMetric(rowFromSnapshot(snapshot({ cpuCores: 16, cpuAvg60s: 0.31, cpuUsageRatio: 0.65, cpuPercent: 65, cpuShortRatio: 0.65 })).row);
   assert.equal(burstCollapsed.cpuRemainingPercentText, "69");
-  assert.equal(burstCollapsed.cpuArrow, true);
+  assert.equal(burstCollapsed.cpuArrow, false);
 });
 
 test("R190-09 palette, contrast and triggered-only colours are unchanged by R190", async () => {
@@ -555,10 +499,10 @@ test("R190-10 list_host_load, orchestrator view and snapshot fallback share rema
     assert.equal(tm.memPercent, 25);
     close(tm.cpuBarFraction, 0.25 / 0.70, 1e-9, "legacy used-scale bar fraction preserved");
     close(tm.memoryBarFraction, 1 - 21_504 / 29_696, 1e-9, "legacy memory pressure fraction preserved");
-    close(tm.cpuRemainingFraction, 1 - 0.25 / 0.70, 1e-9);
+    close(tm.cpuRemainingFraction, 0.75, 1e-9);
     close(tm.netCpuRemaining, tm.cpuRemainingFraction, 1e-12);
     assert.equal(tm.reservedCpuSegment, 0);
-    close(tm.memRemainingFraction, 21_504 / 29_696, 1e-9);
+    close(tm.memRemainingFraction, 0.75, 1e-9);
     close(tm.netMemRemaining, tm.memRemainingFraction, 1e-12);
     assert.equal(tm.reservedMemSegment, 0);
     assert.equal(tm.instantaneousCpuPercent, 25);
@@ -575,9 +519,9 @@ test("R190-10 list_host_load, orchestrator view and snapshot fallback share rema
     const row = buildCapacityRowModel({ view: { serverId: "srv-r190-local", label: "测试主机", status: "ready" }, schedulerHost: viewHost, now: T0 });
     assert.equal(row.capacity, viewHost.capacity, "row model uses the authoritative capacity object without recomputation");
     assert.equal(row.cpu.text, "75");
-    assert.equal(row.memory.text, "21.0");
+    assert.equal(row.memory.text, "24.0");
     assert.ok(row.accessibilityLabel.includes("CPU 剩余 75%"));
-    assert.ok(row.accessibilityLabel.includes("内存剩余 21.0 GB"));
+    assert.ok(row.accessibilityLabel.includes("内存剩余 24.0 GB"));
     assert.equal(row.cpu.colorRole, "neutral");
     assert.equal(row.memory.colorRole, "neutral");
 
@@ -597,7 +541,7 @@ test("R190-10 list_host_load, orchestrator view and snapshot fallback share rema
     const fallbackRow = buildCapacityRowModel({ view: { serverId: "srv-r190-local", label: "测试主机", status: "ready", snapshot: snap }, schedulerHost: null, now: T0 });
     assert.equal(fallbackRow.fromSnapshotFallback, true);
     assert.equal(fallbackRow.cpu.text, "75");
-    assert.equal(fallbackRow.memory.text, "21.0");
+    assert.equal(fallbackRow.memory.text, "24.0");
     assert.equal(formatCollapsedMetric(fallbackRow).cpuRemainingPercentText, "75");
     assert.equal(formatCollapsedMetric(fallbackRow).memRemainingPercentText, "75");
   } finally {

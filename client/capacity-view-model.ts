@@ -38,6 +38,7 @@ export const CAPACITY_DOT_SHAPES: Readonly<Record<CapacityVerdictCode, CapacityD
   small_only: "half-circle",
   wait: "hollow-circle",
   red: "solid-square",
+  backing_off: "hollow-circle",
   probing: "ring-dot",
   paused: "pause-bars",
   controller: "hollow-circle-muted",
@@ -215,25 +216,48 @@ export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel
   const dotShape = CAPACITY_DOT_SHAPES[verdict.code];
   const tone = verdict.tone;
 
-  const cpuKnown = !offline && metrics.cpuPercent !== null;
-  const cpuTriggered = verdict.cpuTriggered && (tone === "warning" || tone === "danger");
+  const cpuKnown = !offline && metrics.remainingCpuPercent !== null;
+  // R196: CPU and memory colour independently from their own true remaining values (never from verdict tone),
+  // so CPU yellow + memory red never bleeds CPU into red, and paused/backing_off still colour by real remaining.
+  const cpuColorRole: "neutral" | "warning" | "danger" = !cpuKnown
+    ? "neutral"
+    : verdict.cpuColor === "red"
+      ? "danger"
+      : verdict.cpuColor === "yellow"
+        ? "warning"
+        : "neutral";
+  const cpuTriggered = cpuColorRole !== "neutral";
   const cpu: CapacityRowMetricModel = {
-    // R190: every displayed CPU number is remaining capacity (100 - used), never the used percent.
+    // R196: floored true 60s average remaining CPU percent; 5s spikes never trigger arrows.
     text: cpuKnown && metrics.remainingCpuPercent !== null ? String(metrics.remainingCpuPercent) : "—",
     unit: cpuKnown ? "%" : "",
     star: cpuKnown && metrics.cpuStar,
-    arrow: cpuTriggered && verdict.burst,
+    arrow: false,
     remainingFraction: cpuKnown && metrics.cpuRemainingFraction !== null ? clamp01(metrics.cpuRemainingFraction) : null,
     barFraction: cpuKnown && metrics.cpuRemainingFraction !== null ? clamp01(metrics.netCpuRemaining) : null,
     reservedFraction: cpuKnown && metrics.cpuRemainingFraction !== null ? clamp01(metrics.reservedCpuSegment) : 0,
     triggered: cpuTriggered,
-    colorRole: cpuTriggered ? (tone === "danger" ? "danger" : "warning") : "neutral",
+    colorRole: cpuColorRole,
   };
 
   const memKnown = !offline && metrics.totalMemMB !== null && metrics.availMemMB !== null;
-  const memoryTriggered = verdict.memoryTriggered && (tone === "warning" || tone === "danger");
+  const memColorRole: "neutral" | "warning" | "danger" = !memKnown
+    ? "neutral"
+    : verdict.memoryColor === "red"
+      ? "danger"
+      : verdict.memoryColor === "yellow"
+        ? "warning"
+        : "neutral";
+  const memoryTriggered = memColorRole !== "neutral";
+  const memoryDisplayGB =
+    typeof metrics.displayAvailMemGB === "number" && Number.isFinite(metrics.displayAvailMemGB)
+      ? metrics.displayAvailMemGB
+      : metrics.availMemMB !== null
+        ? Math.floor((metrics.availMemMB / 1024) * 10 + 1e-9) / 10
+        : 0;
   const memory: CapacityRowMetricModel = {
-    text: memKnown ? metrics.availableAfterReserveGB.toFixed(1) : "—",
+    // R196: physical available memory GB floored to 1 decimal place (no 3GB pre-deduction).
+    text: memKnown ? memoryDisplayGB.toFixed(1) : "—",
     unit: memKnown ? "GB" : "",
     star: false,
     arrow: false,
@@ -241,7 +265,7 @@ export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel
     barFraction: memKnown && metrics.memRemainingFraction !== null ? clamp01(metrics.netMemRemaining) : null,
     reservedFraction: memKnown && metrics.memRemainingFraction !== null ? clamp01(metrics.reservedMemSegment) : 0,
     triggered: memoryTriggered,
-    colorRole: memoryTriggered ? (tone === "danger" ? "danger" : "warning") : "neutral",
+    colorRole: memColorRole,
   };
 
   const running = typeof schedulerHost?.runningCount === "number" && Number.isFinite(schedulerHost.runningCount)
@@ -280,14 +304,13 @@ export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel
       : metrics.cpuPartialWindow && metrics.cpuSpanSeconds !== null
         ? `已统计 ${metrics.cpuSpanSeconds} 秒，不足 60 秒平均`
         : "60 秒平均";
-    const cpuRemainingPct = cpu.remainingFraction !== null ? Math.round(cpu.remainingFraction * 100) : null;
-    segments.push(`CPU 剩余 ${metrics.remainingCpuPercent}%${cpu.star ? "*" : ""}（${averageLabel}${cpu.arrow ? "，短时突发" : ""}）${cpuRemainingPct !== null ? `，剩余可派余量 ${cpuRemainingPct}%` : ""}`);
+    segments.push(`CPU 剩余 ${metrics.remainingCpuPercent}%${cpu.star ? "*" : ""}（${averageLabel}）`);
   }
   if (!memKnown) {
     segments.push("内存数据不可用");
   } else {
-    const memRemainingPct = memory.remainingFraction !== null ? Math.round(memory.remainingFraction * 100) : null;
-    segments.push(`内存剩余 ${metrics.availableAfterReserveGB.toFixed(1)} GB（已扣基础保留 ${(metrics.baseReserveMB / 1024).toFixed(1)} GB，不为负）${memRemainingPct !== null ? `，剩余可派余量 ${memRemainingPct}%` : ""}`);
+    const memPctPart = metrics.remainingMemPercent !== null ? `（物理可用占比 ${metrics.remainingMemPercent}%）` : "";
+    segments.push(`内存剩余 ${memory.text} GB${memPctPart}`);
   }
   if (reservedText) segments.push(reservedText);
   segments.push(sessionsAccessible);

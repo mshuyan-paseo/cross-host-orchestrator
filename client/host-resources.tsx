@@ -218,10 +218,10 @@ function collapsedMeterFromRow(row: CapacityRowModel, shortName: string, theme: 
     // or an old host only reported the short-window value; memory never carries the star.
     cpuText: collapsed.cpuRemainingPercentText === "—" ? formatMetricPercent(null) : collapsed.cpuRemainingPercentText,
     memText: formatMetricPercent(memRemainingPercent),
-    cpuColor: row.cpu.triggered ? capacityMetricColor(true, row.tone, isDark, colors) : neutralText,
-    memColor: row.memory.triggered ? capacityMetricColor(true, row.tone, isDark, colors) : neutralText,
-    cpuGraphicColor: row.cpu.triggered ? capacityBarColor(true, row.tone, isDark, colors) : palette.neutralBar,
-    memGraphicColor: row.memory.triggered ? capacityBarColor(true, row.tone, isDark, colors) : palette.neutralBar,
+    cpuColor: row.cpu.triggered ? capacityMetricColor(true, row.cpu.colorRole as any, isDark, colors) : neutralText,
+    memColor: row.memory.triggered ? capacityMetricColor(true, row.memory.colorRole as any, isDark, colors) : neutralText,
+    cpuGraphicColor: row.cpu.triggered ? capacityBarColor(true, row.cpu.colorRole as any, isDark, colors) : palette.neutralBar,
+    memGraphicColor: row.memory.triggered ? capacityBarColor(true, row.memory.colorRole as any, isDark, colors) : palette.neutralBar,
     dotColor: capacityDotColor(row.tone, isDark, colors),
     dotShape: row.dotShape,
     muted,
@@ -516,7 +516,7 @@ function MetricCell({
       {metric.barFraction !== null ? (
         <View
           testID={`host-capacity-${kind}-bar-${serverId}`}
-          accessibilityLabel={kind === "cpu" ? "CPU 剩余电量条，满为充裕、空为达到派单上限" : "内存剩余电量条，满为充裕、空为可承接内存耗尽"}
+          accessibilityLabel={kind === "cpu" ? "CPU 剩余电量条，总长表示最近 60 秒平均剩余百分比" : "内存剩余电量条，总长表示物理可用内存占总内存百分比"}
           style={{ height: 2, borderRadius: 1, marginTop: 5, backgroundColor: colors.surface2, overflow: "hidden", position: "relative", width: "100%" }}
         >
           <View testID={`host-capacity-${kind}-fill-${serverId}`} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${fillPct}%`, borderRadius: 1, backgroundColor: barColor }} />

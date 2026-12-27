@@ -49,12 +49,12 @@ function snapshot(serverId: string, cpuAvg: number, short: number, cores: number
   };
 }
 
-// Real judge conclusions: green20%, 8-core47% → 仅小任务, 8-core57% → 稍后再派, 8-core72% → 不可承接.
+// R196 real judge conclusions: 20% used (80% rem) → 可承接, 65% used (35% rem) → 仅小任务, 75% used (25% rem) → 稍后再派, 86% used (14% rem) → 不可承接.
 const SNAPSHOTS: Record<string, any> = {
   "srv-green": snapshot("srv-green", 0.20, 0.20, 16, 24576, 1),
-  "srv-small": snapshot("srv-small", 0.47, 0.47, 8, 22528, 0),
-  "srv-wait": snapshot("srv-wait", 0.57, 0.57, 8, 24576, 0),
-  "srv-red": snapshot("srv-red", 0.72, 0.72, 8, 22528, 0),
+  "srv-small": snapshot("srv-small", 0.65, 0.65, 8, 22528, 0),
+  "srv-wait": snapshot("srv-wait", 0.75, 0.75, 8, 24576, 0),
+  "srv-red": snapshot("srv-red", 0.86, 0.86, 8, 22528, 0),
 };
 
 function resetGlobals() {
@@ -150,16 +150,16 @@ test("R188 mobile slot: wide desktop renders null; compact strip shows shape-cod
     assert.equal(summary.props.title, aria, "hover title carries the same conclusion text");
     assertCleanStructure(renderer.toJSON());
 
-    // R190: CPU shows remaining percent from the real 60s average (used 20/47/57/72 -> 80/53/43/28);
-    // memory shows remaining percent (100 - used 25/31/25/31 -> 75/69/75/69).
+    // R196: CPU shows floored remaining percent from the real 60s average (used 20/65/75/86 -> 80/35/25/14);
+    // memory shows floored physical remaining percent (24576/32768=75, 22528/32768=68.75->68).
     assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-green")), "80");
     assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-green")), "75");
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-small")), "53");
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-small")), "69");
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-wait")), "43");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-small")), "35");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-small")), "68");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-wait")), "25");
     assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-wait")), "75");
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-red")), "28");
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-red")), "69");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-red")), "14");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-red")), "68");
 
     // Green dot is solid success; all numbers/meters stay neutral.
     const greenDot = flattenStyle(nodeByTestID(renderer, "host-resource-chip-dot-srv-green").props.style);
@@ -234,9 +234,9 @@ test("R188 mobile drawer: one tap opens the unified list, vector icon actions, s
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-mem-fill-srv-small").props.style).backgroundColor, "#a1a1aa");
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-bar-srv-small").props.style).height, 2);
     const smallCpuFill = parseFloat(String(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-fill-srv-small").props.style).width));
-    assert.ok(Math.abs(smallCpuFill - (1 - 0.47 / 0.70) * 100) < 0.01, `R190 CPU solid battery is remaining headroom (1 - used ÷ 70% admit line): ${smallCpuFill}%`);
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-small")), "53");
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-small")), ((22528 - 3072) / 1024).toFixed(1));
+    assert.ok(Math.abs(smallCpuFill - 35) < 0.01, `R196 CPU solid bar total equals true remaining (35%): ${smallCpuFill}%`);
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-small")), "35");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-small")), (22528 / 1024).toFixed(1));
     // Mobile header actions: vector icons, readable names/titles, 44px hit areas.
     for (const [key, label, icon] of [["refresh", "立即刷新", "RefreshCw"], ["pause-toggle", "暂停唤醒", "Pause"], ["settings-toggle", "设置", "Settings"]] as const) {
       const button = nodeByTestID(renderer, `host-resource-${key}`);
@@ -285,7 +285,7 @@ test("R188 mobile drawer: one tap opens the unified list, vector icon actions, s
     await act(async () => { nodeByTestID(renderer, "host-capacity-row-srv-small").props.onPress(); });
     await settle();
     const supp = nodeByTestID(renderer, "host-capacity-supplement-srv-small");
-    assert.ok(textOf(supp).includes("CPU 剩余持续偏低"));
+    assert.ok(textOf(supp).includes("CPU 仅剩 35%"));
     assert.equal(flattenStyle(supp.props.style).fontSize, 12);
     await act(async () => { nodeByTestID(renderer, "host-capacity-row-srv-wait").props.onPress(); });
     await settle();

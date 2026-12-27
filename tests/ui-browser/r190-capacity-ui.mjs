@@ -88,6 +88,7 @@ function buildRecord(spec, reservations = null) {
       cpuAvg60s: avg,
       cpuShortRatio: short,
       availMemMB: availMB,
+      totalMemMB: totalMB,
       sampledAt: T0,
       ttlMs: 90_000,
     });
@@ -150,9 +151,9 @@ const NORMAL_SPECS = [
   { serverId: "srv-cage", label: "公司-pc-cage", cores: 4, avg: 0.06, short: 0.06, totalMB: 15974, availMB: 9932, runningCount: 0, expect: "ok" },
 ];
 const MIXED_SPECS = [
-  { serverId: "srv-ben", label: "公司-笔记本", cores: 8, avg: 0.47, short: 0.47, totalMB: 32768, availMB: 22528, runningCount: 1, expect: "small_only" },
-  { serverId: "srv-jia", label: "家里-pc", cores: 8, avg: 0.57, short: 0.57, totalMB: 32768, availMB: 24576, runningCount: 2, expect: "wait" },
-  { serverId: "srv-cage", label: "公司-pc-cage", cores: 8, avg: 0.72, short: 0.72, totalMB: 32768, availMB: 22528, runningCount: 3, expect: "red" },
+  { serverId: "srv-ben", label: "公司-笔记本", cores: 8, avg: 0.65, short: 0.65, totalMB: 32768, availMB: 22528, runningCount: 1, expect: "small_only" },
+  { serverId: "srv-jia", label: "家里-pc", cores: 8, avg: 0.75, short: 0.75, totalMB: 32768, availMB: 24576, runningCount: 2, expect: "wait" },
+  { serverId: "srv-cage", label: "公司-pc-cage", cores: 8, avg: 0.86, short: 0.86, totalMB: 32768, availMB: 22528, runningCount: 3, expect: "red" },
   { serverId: "srv-home", label: "家里-备用机", offline: true, runningCount: 0, expect: "offline" },
 ];
 const MUTED_SPECS = [
@@ -161,10 +162,10 @@ const MUTED_SPECS = [
   { serverId: "srv-home", label: "家里-备用机", offline: true, runningCount: 0, expect: "offline" },
 ];
 const BURST_SPECS = [
-  { serverId: "srv-spike31", label: "突发69剩35", cores: 16, avg: 0.31, short: 0.65, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "wait" },
-  { serverId: "srv-burst", label: "突发90剩50", cores: 16, avg: 0.10, short: 0.50, totalMB: 32768, availMB: 24576, runningCount: 1, expect: "small_only" },
-  { serverId: "srv-alert60", label: "剩余持续偏低", cores: 16, avg: 0.60, short: 0.61, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "wait" },
-  { serverId: "srv-sustained", label: "持续剩余50", cores: 16, avg: 0.50, short: 0.50, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "small_only" },
+  { serverId: "srv-spike31", label: "瞬时冲高不误黄", cores: 16, avg: 0.31, short: 0.65, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "ok" },
+  { serverId: "srv-small35", label: "CPU仅剩35%", cores: 16, avg: 0.65, short: 0.65, totalMB: 32768, availMB: 24576, runningCount: 1, expect: "small_only" },
+  { serverId: "srv-wait25", label: "CPU仅剩25%", cores: 16, avg: 0.75, short: 0.75, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "wait" },
+  { serverId: "srv-mem48", label: "内存仅剩4.8GB", cores: 16, avg: 0.15, short: 0.15, totalMB: 32768, availMB: 4916, runningCount: 0, expect: "small_only" },
 ];
 const RING_SPECS = [
   { serverId: "srv-r75", label: "剩余75", cores: 16, avg: 0.25, short: 0.25, totalMB: 32768, availMB: 24576, memPercent: 25, runningCount: 0, expect: "ok" },
@@ -483,8 +484,12 @@ async function assertCollapsedRemaining(mobile, themeName, fixture, stateName) {
     assert.equal(chip.memText, expectedCollapsedMem(record), `${suffix}/${id} collapsed memory shows remaining percent`);
     const muted = v.code === "controller" || v.code === "offline";
     const neutralText = muted ? colors.muted : colors.foreground;
-    const cpuTextColor = v.code === "offline" ? colors.muted : (record.capacity.verdict.cpuTriggered ? cssColor(capacityMetricColor(true, v.tone, isDark, isDark ? { foreground: "#f4f4f5", foregroundMuted: "#a1a1aa" } : { foreground: "#1a1a1e", foregroundMuted: "#6a6a73" })) : neutralText);
-    const memTextColor = v.code === "offline" ? colors.muted : (v.memoryTriggered ? cssColor(capacityMetricColor(true, v.tone, isDark, isDark ? { foreground: "#f4f4f5", foregroundMuted: "#a1a1aa" } : { foreground: "#1a1a1e", foregroundMuted: "#6a6a73" })) : neutralText);
+    const metricRole = (c) => (c === "red" ? "danger" : c === "yellow" ? "warning" : "neutral");
+    const themeCtx = isDark ? { foreground: "#f4f4f5", foregroundMuted: "#a1a1aa" } : { foreground: "#1a1a1e", foregroundMuted: "#6a6a73" };
+    const cpuRole = metricRole(v.cpuColor);
+    const memRole = metricRole(v.memoryColor);
+    const cpuTextColor = v.code === "offline" ? colors.muted : (cpuRole !== "neutral" ? cssColor(capacityMetricColor(true, cpuRole, isDark, themeCtx)) : neutralText);
+    const memTextColor = v.code === "offline" ? colors.muted : (memRole !== "neutral" ? cssColor(capacityMetricColor(true, memRole, isDark, themeCtx)) : neutralText);
     assert.equal(chip.cpuColor, cpuTextColor, `${suffix}/${id} collapsed CPU colour`);
     assert.equal(chip.memColor, memTextColor, `${suffix}/${id} collapsed memory colour`);
     if (v.code === "offline") {
@@ -492,21 +497,21 @@ async function assertCollapsedRemaining(mobile, themeName, fixture, stateName) {
       assert.equal(chip.mem.track, null, `${suffix}/${id} offline draws no memory column`);
       continue;
     }
-    const expectBar = (kind, column, remainingPercent, triggered, label) => {
+    const expectBar = (kind, column, remainingPercent, role, label) => {
       assert.ok(column.track, `${suffix}/${id} ${label} track exists`);
       const expectedHeight = column.track.height * (remainingPercent / 100);
       if (remainingPercent > 0) {
         assert.ok(column.fill, `${suffix}/${id} ${label} fill exists for remaining ${remainingPercent}%`);
         expectApprox(column.fill.height, expectedHeight, 0.9, `${suffix}/${id} ${label} column height follows remaining ${remainingPercent}%`);
         expectApprox(column.fill.bottom, column.track.bottom, 0.75, `${suffix}/${id} ${label} battery fills from the bottom`);
-        const expectedFillColor = triggered ? cssColor(capacityBarColor(true, v.tone, isDark)) : colors.neutralBar;
+        const expectedFillColor = role !== "neutral" ? cssColor(capacityBarColor(true, role, isDark)) : colors.neutralBar;
         assert.equal(column.fillColor, expectedFillColor, `${suffix}/${id} ${label} fill colour neutral/triggered only`);
       } else {
         assert.equal(column.fill, null, `${suffix}/${id} ${label} empty battery draws no fill`);
       }
     };
-    expectBar("cpu", chip.cpu, m.remainingCpuPercent, v.cpuTriggered === true, "CPU");
-    expectBar("mem", chip.mem, m.remainingMemPercent, v.memoryTriggered === true, "memory");
+    expectBar("cpu", chip.cpu, m.remainingCpuPercent, cpuRole, "CPU");
+    expectBar("mem", chip.mem, m.remainingMemPercent, memRole, "memory");
   }
   return collapsed;
 }
@@ -562,28 +567,31 @@ async function assertExpandedRemaining(mobile, themeName, fixture, stateName) {
       assert.equal(row.mem.color, colors.muted);
       continue;
     }
-    assert.equal(row.cpu.value, String(m.remainingCpuPercent), `${suffix}/${id}: expanded CPU shows remaining percent`);
+    assert.equal(row.cpu.value, String(m.remainingCpuPercent), `${suffix}/${id}: expanded CPU shows floored remaining percent`);
     assert.equal(row.cpu.unit, "%", `${suffix}/${id}: CPU unit`);
-    assert.equal(row.mem.value, m.availableAfterReserveGB.toFixed(1), `${suffix}/${id}: expanded memory shows net available GB`);
+    const expectedMemText = m.displayAvailMemGB.toFixed(1);
+    assert.equal(row.mem.value, expectedMemText, `${suffix}/${id}: expanded memory shows floored physical available GB`);
     assert.equal(row.mem.unit, "GB", `${suffix}/${id}: memory unit`);
     if (v.code === "controller") assert.equal(row.sessions.text, "", `${suffix}/${id}: controller sessions blank`);
     else assert.equal(row.sessions.text, String(record.spec.runningCount ?? 0), `${suffix}/${id}: sessions count`);
     assert.ok(row.aria.includes(`CPU 剩余 ${m.remainingCpuPercent}%`), `${suffix}/${id}: aria speaks remaining CPU`);
-    assert.ok(row.aria.includes(`内存剩余 ${m.availableAfterReserveGB.toFixed(1)} GB`), `${suffix}/${id}: aria speaks remaining memory`);
-    assert.ok(row.aria.includes("剩余可派余量"), `${suffix}/${id}: aria explains remaining headroom`);
+    assert.ok(row.aria.includes(`内存剩余 ${expectedMemText} GB`), `${suffix}/${id}: aria speaks remaining memory`);
     assert.ok(row.aria.includes("60 秒平均"));
     assert.ok(row.aria.includes(`内存总量 ${(m.totalMemMB / 1024).toFixed(1)} GB`));
     if (m.cpuPartialWindow) assert.ok(row.aria.includes(`已统计 ${m.cpuSpanSeconds} 秒，不足 60 秒平均`));
     if (v.code !== "ok") assert.ok(row.aria.includes(v.reasonText), `${suffix}/${id}: aria includes structured remaining reason ${v.reasonText}`);
     const ctx = isDark ? { foreground: "#f4f4f5", foregroundMuted: "#a1a1aa" } : { foreground: "#1a1a1e", foregroundMuted: "#6a6a73" };
     const mutedRow = v.code === "controller";
-    const cpuExpected = v.cpuTriggered ? cssColor(capacityMetricColor(true, v.tone, isDark, ctx)) : (mutedRow ? colors.muted : colors.foreground);
-    const memExpected = v.memoryTriggered ? cssColor(capacityMetricColor(true, v.tone, isDark, ctx)) : (mutedRow ? colors.muted : colors.foreground);
-    assert.equal(row.cpu.color, cpuExpected, `${suffix}/${id}: CPU number colour neutral/triggered only`);
-    assert.equal(row.mem.color, memExpected, `${suffix}/${id}: memory number colour neutral/triggered only`);
+    const metricRole = (c) => (c === "red" ? "danger" : c === "yellow" ? "warning" : "neutral");
+    const cpuRole = metricRole(v.cpuColor);
+    const memRole = metricRole(v.memoryColor);
+    const cpuExpected = cpuRole !== "neutral" ? cssColor(capacityMetricColor(true, cpuRole, isDark, ctx)) : (mutedRow ? colors.muted : colors.foreground);
+    const memExpected = memRole !== "neutral" ? cssColor(capacityMetricColor(true, memRole, isDark, ctx)) : (mutedRow ? colors.muted : colors.foreground);
+    assert.equal(row.cpu.color, cpuExpected, `${suffix}/${id}: CPU number colour independent`);
+    assert.equal(row.mem.color, memExpected, `${suffix}/${id}: memory number colour independent`);
     const neutralFill = colors.neutralBar;
-    assert.equal(row.cpu.fillColor, v.cpuTriggered ? cssColor(capacityBarColor(true, v.tone, isDark)) : neutralFill, `${suffix}/${id}: CPU battery fill colour`);
-    assert.equal(row.mem.fillColor, v.memoryTriggered ? cssColor(capacityBarColor(true, v.tone, isDark)) : neutralFill, `${suffix}/${id}: memory battery fill colour`);
+    assert.equal(row.cpu.fillColor, cpuRole !== "neutral" ? cssColor(capacityBarColor(true, cpuRole, isDark)) : neutralFill, `${suffix}/${id}: CPU battery fill colour`);
+    assert.equal(row.mem.fillColor, memRole !== "neutral" ? cssColor(capacityBarColor(true, memRole, isDark)) : neutralFill, `${suffix}/${id}: memory battery fill colour`);
     const rowHeight = row.row.height;
     if (mobile) expectApprox(rowHeight, 56, 0.75, `${suffix}/${id}: mobile row height`);
     else expectApprox(rowHeight, 48, 0.6, `${suffix}/${id}: desktop row height`);
@@ -662,7 +670,7 @@ r190Test("R190 real Edge desktop light and dark normal+mixed: remaining integers
       await openExpanded(false);
       const data = await assertExpandedRemaining(false, themeName, fixture, stateName);
       assert.equal(data.rows[0].cpu.value, stateName === "normal" ? "93" : String(fixture.records[0].capacity.metrics.remainingCpuPercent));
-      assert.equal(data.rows[0].mem.value, fixture.records[0].capacity.metrics.availableAfterReserveGB.toFixed(1));
+      assert.equal(data.rows[0].mem.value, fixture.records[0].capacity.metrics.displayAvailMemGB.toFixed(1));
       await unmount();
       assert.deepEqual(pageErrors, [], `${themeName}-${stateName} page errors`);
       assert.deepEqual(consoleErrors, [], `${themeName}-${stateName} console errors`);
@@ -690,6 +698,7 @@ r190Test("R190 real Edge mobile 390 light and dark normal+mixed: single-line rem
 });
 
 r190Test("R190 real Edge burst and star: ↓ arrow on burst-limited rows, remaining-drop/remaining-low explanations, partial star wording collapsed and expanded", async () => {
+  // R196: 5s instantaneous spikes NEVER show ↓ arrows or colour metrics; reasons use "CPU 仅剩 X%" / "内存仅剩 YGB"; partial star remains.
   for (const [mobile, themeName] of [[true, "light"], [false, "dark"]]) {
     pageErrors.length = 0;
     consoleErrors.length = 0;
@@ -701,35 +710,28 @@ r190Test("R190 real Edge burst and star: ↓ arrow on burst-limited rows, remain
     const byId = new Map(data.rows.map((row) => [row.id, row]));
     const spike = byId.get("srv-spike31");
     assert.equal(spike.cpu.value, "69");
-    assert.equal(spike.cpu.arrow?.text, "↓", `${suffix}: avg31/short65 shows 69% ↓`);
-    assert.equal(spike.cpu.arrow?.color, RGB[themeName].warning);
-    assert.ok(spike.aria.includes("CPU 剩余骤降，当前剩 35%"), spike.aria);
-    assert.ok(spike.title.includes("CPU 剩余骤降，当前剩 35%"));
-    const smallBurst = byId.get("srv-burst");
-    assert.equal(smallBurst.cpu.value, "90");
-    assert.equal(smallBurst.cpu.arrow?.text, "↓");
-    assert.ok(smallBurst.aria.includes("CPU 剩余骤降，当前剩 50%"));
-    const alert60 = byId.get("srv-alert60");
-    assert.equal(alert60.cpu.value, "40");
-    assert.equal(alert60.cpu.arrow ?? null, null, `${suffix}: sustained load never shows the burst arrow`);
-    assert.ok(alert60.aria.includes("CPU 剩余持续偏低"));
-    assert.equal(/突然升高|↑/.test(alert60.aria), false);
-    const sustained = byId.get("srv-sustained");
-    assert.equal(sustained.cpu.value, "50");
-    assert.equal(sustained.cpu.arrow ?? null, null);
-    assert.ok(sustained.aria.includes("CPU 剩余持续偏低"));
-    assert.equal(data.arrowNodes, 2, `${suffix}: exactly two downward-arrow rows`);
-    assert.equal(/↑|突然升高|持续偏高/.test(data.panelText), false, `${suffix}: no upward or used-rise wording`);
+    assert.equal(spike.cpu.arrow ?? null, null, `${suffix}: R196 5s spike shows no ↓ arrow`);
+    assert.equal(spike.cpu.color, RGB[themeName].foreground);
+    assert.ok(spike.aria.includes("瞬时 CPU 剩余 35%"), spike.aria);
+    const small35 = byId.get("srv-small35");
+    assert.equal(small35.cpu.value, "35");
+    assert.equal(small35.cpu.arrow ?? null, null);
+    assert.ok(small35.aria.includes("CPU 仅剩 35%"));
+    const wait25 = byId.get("srv-wait25");
+    assert.equal(wait25.cpu.value, "25");
+    assert.equal(wait25.cpu.arrow ?? null, null);
+    assert.ok(wait25.aria.includes("CPU 仅剩 25%"));
+    assert.equal(data.arrowNodes, 0, `${suffix}: R196 never renders burst arrows`);
+    assert.equal(/↑|↓|突然升高|持续偏高|CPU 剩余持续偏低/.test(data.panelText), false, `${suffix}: no old wording`);
     if (mobile) {
-      await page.getByTestId("host-capacity-row-srv-spike31").click();
-      const supp = page.getByTestId("host-capacity-supplement-srv-spike31");
+      await page.getByTestId("host-capacity-row-srv-small35").click();
+      const supp = page.getByTestId("host-capacity-supplement-srv-small35");
       await supp.waitFor({ state: "visible" });
-      assert.match(await supp.textContent(), /CPU 剩余骤降，当前剩 35%/);
-      assert.equal(/↑|突然升高/.test(await supp.textContent()), false);
-      await page.getByTestId("host-capacity-row-srv-alert60").click();
-      await page.getByTestId("host-capacity-supplement-srv-alert60").waitFor({ state: "visible" });
-      assert.match(await page.getByTestId("host-capacity-supplement-srv-alert60").textContent(), /CPU 剩余持续偏低/);
-      assert.equal(await page.getByTestId("host-capacity-supplement-srv-spike31").count(), 0, "at most one supplemental row");
+      assert.equal(await supp.textContent(), "CPU 仅剩 35%");
+      await page.getByTestId("host-capacity-row-srv-wait25").click();
+      await page.getByTestId("host-capacity-supplement-srv-wait25").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("host-capacity-supplement-srv-wait25").textContent(), "CPU 仅剩 25%");
+      assert.equal(await page.getByTestId("host-capacity-supplement-srv-small35").count(), 0, "at most one supplemental row");
       assert.equal(await page.locator('[data-testid^="host-capacity-supplement-"]').count(), 1);
     }
     await unmount();
@@ -844,7 +846,7 @@ r190Test("R190 real Edge muted and offline: controller shows remaining numbers i
     assert.equal(offlineRow.mem.reserved, null);
     const ctrlRow = data.rows.find((row) => row.id === "srv-controller");
     assert.equal(ctrlRow.cpu.value, "88");
-    assert.equal(ctrlRow.mem.value, (24576 - 3072) / 1024 + ".0");
+    assert.equal(ctrlRow.mem.value, "24.0");
     // Title actions stay three borderless quiet icons; settings expands interval + top-bar style.
     for (const key of ["refresh", "pause-toggle", "settings-toggle"]) {
       const button = data.buttons[key];
@@ -896,8 +898,9 @@ r190Test("R190 real Edge rings: concentric ring arcs strictly follow remainingCp
       const m = record.capacity.metrics;
       for (const kind of ["cpu", "mem"]) {
         const remaining = kind === "cpu" ? m.remainingCpuPercent : m.remainingMemPercent;
-        const triggered = kind === "cpu" ? v.cpuTriggered : v.memoryTriggered;
-        const expectedColor = triggered ? cssColor(capacityBarColor(true, v.tone, isDark)) : RGB[themeName].neutralBar;
+        const color = kind === "cpu" ? v.cpuColor : v.memoryColor;
+        const role = color === "red" ? "danger" : color === "yellow" ? "warning" : "neutral";
+        const expectedColor = role !== "neutral" ? cssColor(capacityBarColor(true, role, isDark)) : RGB[themeName].neutralBar;
         const ring = chip.rings[kind];
         const theta = remaining === null ? 0 : Math.min(360, Math.max(0, remaining * 3.6));
         if (theta >= 360) {
@@ -1034,7 +1037,7 @@ r190Test("R190 real Edge screenshots: desktop and mobile-390 × light and dark �
         assert.equal(panel.columns.cpu.text, "剩余 CPU");
         assert.equal(panel.columns.mem.text, "剩余内存");
         if (stateName === "burst") {
-          assert.ok(panel.rows.some((row) => row.cpu.arrow?.text === "↓"), `${form}-${themeName}-burst: ↓ arrow visible`);
+          assert.equal(panel.rows.some((row) => row.cpu.arrow?.text === "↓"), false, `${form}-${themeName}-burst: R196 renders no ↓ arrow`);
         }
         if (EVIDENCE_DIR) {
           const locator = mobile ? page.getByTestId("host-resource-drawer") : page.getByTestId("host-resources-popover");

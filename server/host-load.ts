@@ -9,7 +9,7 @@ import {
 import { sanitizeErrorText } from "./sanitize.ts";
 import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
 import type { CapacityHostView } from "../shared/capacity-verdict.ts";
-import { buildHostTelemetrySignal, getHostRoleProfile, roundCpuAvg60s, type HostTelemetrySignal } from "./capacity-signal.ts";
+import { buildHostTelemetrySignal, getHostRoleProfile, type HostTelemetrySignal } from "./capacity-signal.ts";
 import { buildCapacityHostView, toCapacityEvaluationView } from "./capacity-build.ts";
 import { createHostFactsReader, type HostFactsReader } from "./host-facts-client.ts";
 import {
@@ -426,9 +426,7 @@ export function capacitySignalFromFacts(facts: HostResourcesSnapshot, serverId: 
   if (typeof avg !== "number" || !Number.isFinite(avg) || avg < 0 || avg > 1) return null;
   // R178: facts publish the local hostRole additively; legacy snapshots without it fall back to interactive.
   const role = getHostRoleProfile(facts.hostRole).role;
-  const profileAvg = roundCpuAvg60s(avg);
-  // R178 Part 3: no intermediate cruise/full thresholds. Only explicit DND is forwarded as paused;
-  // every other target is objectively open and evaluated solely by evaluateHost on the controller.
+  // R196: keep full raw 60s precision and forward totalMemMB so evaluateHost and display agree identically.
   const state: "open" | "paused" = facts.capacityState === "paused" ? "paused" : "open";
   try {
     return buildHostTelemetrySignal({
@@ -436,9 +434,12 @@ export function capacitySignalFromFacts(facts: HostResourcesSnapshot, serverId: 
       state,
       role,
       cpuCores: facts.cpuCores,
-      cpuAvg60s: profileAvg,
+      cpuAvg60s: avg,
       ...(typeof facts.cpuUsageRatio === "number" && Number.isFinite(facts.cpuUsageRatio) ? { cpuShortRatio: facts.cpuUsageRatio } : {}),
       availMemMB: facts.availMemMB,
+      ...(typeof facts.totalMemMB === "number" && Number.isFinite(facts.totalMemMB) && facts.totalMemMB > 0
+        ? { totalMemMB: facts.totalMemMB }
+        : {}),
       sampledAt: facts.sampledAt,
       ttlMs: FACTS_SIGNAL_TTL_MS,
     });
@@ -1367,13 +1368,12 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       const claimMemoryMB = TASK_MEMORY_BUFFER_MB[weight];
       const claimCores = TASK_CPU_CORES_BUFFER[weight];
       const claimWindowSeconds = reservationTtlMs / 1000;
-      // R178 Part 3: success copy reports the real ledger verdict — a half-open single-probe lock,
-      // an alert-zone cooldown entry, or a zero-second abundant-zone virtual charge.
+      // R196: success copy reports the real 20s virtual reservation ledger without old alert-zone jargon.
       const claimReason = probe
         ? `已预约半开试探(单路试探锁，已记虚拟账本：内存+${claimMemoryMB}MB/CPU+${claimCores}核，${claimWindowSeconds}s内核销衰减或到期)`
-        : check.needCooldown || check.inAlertZone === true
-          ? `已预约(投影进入警惕区冷却，已记虚拟扣账：内存+${claimMemoryMB}MB/CPU+${claimCores}核，${claimWindowSeconds}s内核销衰减或到期)`
-          : `已预约(充裕区0秒放行，已记虚拟扣账：内存+${claimMemoryMB}MB/CPU+${claimCores}核，${claimWindowSeconds}s内核销按热身线性衰减或到期)`;
+        : check.verdictCode === "small_only"
+          ? `已预约小任务(已记虚拟扣账：内存+${claimMemoryMB}MB/CPU+${claimCores}核，${claimWindowSeconds}s内核销按热身线性衰减或到期)`
+          : `已预约(已记虚拟扣账：内存+${claimMemoryMB}MB/CPU+${claimCores}核，${claimWindowSeconds}s内核销按热身线性衰减或到期)`;
       return {
         granted: true,
         serverId: input.serverId,

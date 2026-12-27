@@ -283,29 +283,29 @@ async function evaluateCpuCase(avg, short) {
 }
 
 test("R188-R2-05 R-05 sustained alert load avg=.60 short=.61 is projected CPU60s=.6625 >= 55%: sustained, no burst arrow", async () => {
-  const { heavy, selected } = await evaluateCpuCase(0.60, 0.61);
-  assert.ok(Math.abs(heavy.projectedCpu60s - 0.6625) < 1e-9, `projectedCpu60s=${heavy.projectedCpu60s}`);
-  assert.equal(heavy.elasticState, "warming");
+  // R196: avg=0.60 => 40% remaining => normal/ok; avg=0.65 => 35% remaining => small_only, no burst arrow, no old copy.
+  const { heavy, selected } = await evaluateCpuCase(0.65, 0.66);
+  assert.equal(heavy.verdictCode, "small_only");
   assert.equal(heavy.capacityLimit.cpu, true);
-  assert.equal(heavy.capacityLimit.cpuSustained, true, "60s projection already exceeds alert line");
-  assert.equal(heavy.capacityLimit.cpuBurst, false, "a small short-window difference is not a burst when the average itself is in alert");
-  assert.equal(selected.code, "wait");
+  assert.equal(heavy.capacityLimit.cpuSustained, true);
+  assert.equal(heavy.capacityLimit.cpuBurst, false);
+  assert.equal(selected.code, "small_only");
   assert.equal(selected.burst, false);
-  assert.equal(selected.reasonText, "CPU 剩余持续偏低");
+  assert.equal(selected.reasonText, "CPU 仅剩 35%");
   assert.equal(selected.reasonText.includes("突然升高"), false);
   assert.equal(selected.reasonText.includes("持续偏高"), false);
+  assert.equal(selected.reasonText.includes("CPU 剩余持续偏低"), false);
 });
 
 test("R188-R2-05b R-05 control avg=.31 short=.65: sustained projection .3725 < 55%, short spike drives peak .7125 into alert: genuine burst ↓", async () => {
+  // R196: 5s instantaneous spikes NEVER colour numbers, trigger arrows or block dispatch.
   const { heavy, selected } = await evaluateCpuCase(0.31, 0.65);
   assert.ok(Math.abs(heavy.projectedCpu60s - 0.3725) < 1e-9, `projectedCpu60s=${heavy.projectedCpu60s}`);
   assert.ok(Math.abs(heavy.projectedCpuPeak - 0.7125) < 1e-9, `projectedCpuPeak=${heavy.projectedCpuPeak}`);
-  assert.ok(heavy.projectedCpu60s < 0.55 && heavy.projectedCpuPeak >= 0.55);
-  assert.equal(heavy.capacityLimit.cpu, true);
-  assert.equal(heavy.capacityLimit.cpuSustained, false);
-  assert.equal(heavy.capacityLimit.cpuBurst, true);
-  assert.equal(selected.code, "wait");
-  assert.equal(selected.burst, true);
-  assert.equal(selected.reasonText, "CPU 剩余骤降，当前剩 35%");
-  assert.equal(selected.reasonText.includes("突然升高"), false);
+  assert.equal(heavy.admitted, true);
+  assert.equal(heavy.cpuColor, "normal");
+  assert.equal(heavy.capacityLimit.cpuBurst, false);
+  assert.equal(selected.code, "ok");
+  assert.equal(selected.burst, false);
+  assert.equal(selected.reasonText, null);
 });

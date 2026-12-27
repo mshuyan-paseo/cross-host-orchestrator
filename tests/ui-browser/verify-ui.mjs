@@ -967,8 +967,11 @@ const R164_VALUES = {
   'srv-jia': { cpu: 92, mem: 62 },
   'srv-long': { cpu: 74, mem: 38 },
 };
-/** R190 collapsed meters display the remaining integers (100 - used) for the same fixture. */
-const R164_REMAINING_VALUES = Object.fromEntries(Object.entries(R164_VALUES).map(([id, value]) => [id, { cpu: 100 - value.cpu, mem: 100 - value.mem }]));
+/** R196 collapsed meters display floored physical remaining percentages (cpu: floor((1-avg)*100), mem: floor(avail/total*100)). */
+const R164_REMAINING_VALUES = Object.fromEntries(Object.entries(R164_VALUES).map(([id, value]) => {
+  const availMemMB = Math.round(32768 * (1 - value.mem / 100));
+  return [id, { cpu: Math.floor((1 - value.cpu / 100) * 100 + 1e-9), mem: Math.floor((availMemMB / 32768) * 100 + 1e-9) }];
+}));
 function r164Snapshot(serverId, cpu, mem, overrides = {}) {
   return r148Snapshot(serverId, {
     cpuCores: 8, cpuUsageRatio: cpu / 100, cpuUsedCores: Number(((cpu / 100) * 8).toFixed(2)), cpuPercent: cpu, cpuReady: true,
@@ -1239,3 +1242,11 @@ test('R190 real Edge reservations: gray segment immediately follows net-remainin
 test('R190 real Edge mobile 390 stress: four hosts with 3-digit remaining 100*/100 stay single-line with zero overflow', R190_EDGE_CASES[6][1]);
 test('R190 real Edge screenshots: desktop and mobile-390 × light and dark × normal/mixed/burst/muted collapsed and expanded', R190_EDGE_CASES[7][1]);
 after(closeR190Browser);
+
+// R196 real Edge suite: H1~H12 scenarios, >=40% normal guarantee, true-remaining bar + gray inside total, non-bleeding independent colours, paused/backing_off real colours.
+process.env.CHO_R196_VERIFY_HOST = '1';
+const { R196_EDGE_CASES, closeR196Browser } = await import('./r196-capacity-ui.mjs');
+if (R196_EDGE_CASES.length !== 2) throw new Error('R196 real Edge callback count mismatch');
+test('R196 real Edge desktop+mobile light+dark: H1~H12 scenarios, >=40% never coloured, physical GB floor, true-remaining bars with reserved inside total, independent CPU/memory colours', R196_EDGE_CASES[0][1]);
+test('R196 real Edge 20s countdown & special states: H3 20s wait with neutral numbers, H9 paused & H11 backing_off with real-remaining colours, zero old copy', R196_EDGE_CASES[1][1]);
+after(closeR196Browser);

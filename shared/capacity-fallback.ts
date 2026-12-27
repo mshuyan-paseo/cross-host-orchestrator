@@ -2,7 +2,6 @@ import type { HostResourcesSnapshot } from "./host-resources.ts";
 import type { CapacityHostView, CapacityTaskWeight } from "./capacity-verdict.ts";
 import { buildCapacityHostView } from "./capacity-build.ts";
 import { evaluateElasticSchedule, buildHostTelemetrySignal } from "./elastic-scheduler.ts";
-import { roundCpuAvg60s } from "./capacity-signal.ts";
 
 /**
  * R188 — fallback used ONLY when no authoritative scheduler view is available (old controller or
@@ -32,9 +31,12 @@ export function deriveCapacityFromSnapshot(snapshot: HostResourcesSnapshot, opti
         state: paused ? "paused" : "open",
         role,
         cpuCores: snapshot.cpuCores,
-        cpuAvg60s: roundCpuAvg60s(avg),
+        cpuAvg60s: avg,
         ...(short !== null ? { cpuShortRatio: short } : {}),
         availMemMB: snapshot.availMemMB,
+        ...(typeof snapshot.totalMemMB === "number" && Number.isFinite(snapshot.totalMemMB) && snapshot.totalMemMB > 0
+          ? { totalMemMB: snapshot.totalMemMB }
+          : {}),
         sampledAt: snapshot.sampledAt,
         ttlMs: SNAPSHOT_FALLBACK_SIGNAL_TTL_MS,
       });
