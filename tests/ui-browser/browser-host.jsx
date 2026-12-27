@@ -183,7 +183,7 @@ export function Text({ children, style, numberOfLines, accessibilityRole, access
       style={{ boxSizing: 'border-box', margin: 0, padding: 0, whiteSpace: 'pre-wrap', overflowWrap: 'break-word', ...clamp, ...toCss(style) }} {...domExtras(rest)}>{children}</span>
   );
 }
-export function Pressable({ children, style, onPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID, hitSlop, ...rest }) {
+export function Pressable({ children, style, onPress, onHoverIn, onHoverOut, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID, hitSlop, ...rest }) {
   const state = accessibilityState ?? {};
   const isDisabled = Boolean(disabled || state.disabled);
   const assignRef = useDomLayout(rest.onLayout, null);
@@ -198,6 +198,8 @@ export function Pressable({ children, style, onPress, disabled, accessibilityLab
       aria-checked={accessibilityRole === 'checkbox' || accessibilityRole === 'radio' || accessibilityRole === 'switch' ? Boolean(state.checked) : undefined}
       data-hitslop={hitSlop ? JSON.stringify(hitSlop) : undefined}
       onClick={isDisabled ? undefined : onPress}
+      onMouseEnter={isDisabled ? undefined : onHoverIn}
+      onMouseLeave={isDisabled ? undefined : onHoverOut}
       style={{ ...VIEW_BASE, cursor: isDisabled ? 'default' : 'pointer', ...toCss(style) }} {...domExtras(rest)}>{children}</div>
   );
 }

@@ -160,6 +160,11 @@ const MIXED_SPECS = [
   { serverId: "srv-cage", label: "公司-pc-cage", cores: 8, avg: 0.72, short: 0.72, totalMB: 32768, availMB: 22528, runningCount: 3, expect: "red" },
   { serverId: "srv-home", label: "家里-备用机", offline: true, runningCount: 0, expect: "offline" },
 ];
+const MUTED_SPECS = [
+  { serverId: "srv-gong", label: "公司-pc", cores: 16, avg: 0.07, short: 0.08, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "ok" },
+  { serverId: "srv-controller", label: "公司-pc（主控）", controller: true, cores: 16, avg: 0.12, short: 0.12, totalMB: 32768, availMB: 24576, runningCount: 4, expect: "controller" },
+  { serverId: "srv-home", label: "家里-备用机", offline: true, runningCount: 0, expect: "offline" },
+];
 const STRESS_SPECS = [
   { serverId: "srv-long", label: "公司-华东区域-超长名称-高性能计算节点-0007-研发专用机", cores: 16, avg: 1.0, short: 1.0, totalMB: 262144, availMB: 134656, runningCount: 128, expect: "red" },
   { serverId: "srv-two", label: "公司-华北区域-二号超长命名工作站-0008", cores: 16, avg: 0.20, short: 0.21, totalMB: 262144, availMB: 200704, runningCount: 100, expect: "ok" },
@@ -187,8 +192,8 @@ function fixtureFor(specs) {
 }
 
 const RGB = {
-  light: { success: "rgb(32, 116, 74)", warning: "rgb(180, 83, 9)", danger: "rgb(176, 65, 56)", neutralBar: "rgb(161, 161, 170)", reservation: "rgb(212, 212, 216)", foreground: "rgb(26, 26, 30)", muted: "rgb(113, 113, 122)", surface: "rgb(255, 255, 255)" },
-  dark: { success: "rgb(74, 222, 128)", warning: "rgb(245, 158, 11)", danger: "rgb(255, 123, 114)", neutralBar: "rgb(113, 113, 122)", reservation: "rgb(82, 82, 91)", foreground: "rgb(244, 244, 245)", muted: "rgb(161, 161, 170)", surface: "rgb(11, 11, 14)" },
+  light: { success: "rgb(32, 116, 74)", warning: "rgb(180, 83, 9)", danger: "rgb(176, 65, 56)", neutralBar: "rgb(161, 161, 170)", reservation: "rgb(212, 212, 216)", foreground: "rgb(26, 26, 30)", muted: "rgb(113, 113, 122)", surface: "rgb(255, 255, 255)", surface2: "rgb(244, 244, 245)" },
+  dark: { success: "rgb(74, 222, 128)", warning: "rgb(245, 158, 11)", danger: "rgb(255, 123, 114)", neutralBar: "rgb(113, 113, 122)", reservation: "rgb(82, 82, 91)", foreground: "rgb(244, 244, 245)", muted: "rgb(161, 161, 170)", surface: "rgb(11, 11, 14)", surface2: "rgb(27, 27, 34)" },
 };
 const TRANSPARENT = "rgba(0, 0, 0, 0)";
 
@@ -264,6 +269,7 @@ async function readPanel(mobile) {
       return {
         id,
         row: rect(row),
+        opacity: style(row)?.opacity,
         rowOverflow: row.scrollWidth - row.clientWidth,
         title: row.getAttribute('title'),
         aria: row.getAttribute('aria-label'),
@@ -281,7 +287,14 @@ async function readPanel(mobile) {
       const prefix = mobileFlag ? 'host-resource' : 'host-resources';
       const button = panel.querySelector(`[data-testid="${prefix}-${key}"]`);
       if (!button) continue;
-      buttons[key] = { label: button.getAttribute('aria-label'), title: button.getAttribute('title'), ...rect(button), icons: colorOfIcon(button), expanded: button.getAttribute('aria-expanded'), inner: rect(button.firstElementChild) };
+      const bs = style(button);
+      const inner = button.firstElementChild;
+      const is = style(inner);
+      buttons[key] = {
+        label: button.getAttribute('aria-label'), title: button.getAttribute('title'), ...rect(button), icons: colorOfIcon(button), expanded: button.getAttribute('aria-expanded'), inner: rect(inner),
+        buttonStyle: { backgroundColor: bs?.backgroundColor, borderTopWidth: bs?.borderTopWidth, borderTopColor: bs?.borderTopColor, borderRadius: bs?.borderRadius, borderStyle: bs?.borderTopStyle, opacity: bs?.opacity },
+        innerStyle: { backgroundColor: is?.backgroundColor, borderTopWidth: is?.borderTopWidth, borderTopColor: is?.borderTopColor, borderRadius: is?.borderRadius, borderStyle: is?.borderTopStyle, opacity: is?.opacity },
+      };
     }
     const columns = {
       cpu: rect(q('host-capacity-col-cpu')), mem: rect(q('host-capacity-col-mem')), sessions: rect(q('host-capacity-col-sessions')),
@@ -297,7 +310,18 @@ async function readPanel(mobile) {
       if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none') continue;
       const fg = parseRgb(cs.color);
       if (!fg || !surface) continue;
-      textChecks.push({ text: own.slice(0, 40), fontSize: cs.fontSize, color: cs.color, contrast: contrast(fg, surface) });
+      // R188 r2 R-06: real composited contrast includes every ancestor opacity, not just the raw color token.
+      let effectiveOpacity = 1;
+      for (let ancestor = el; ancestor; ancestor = ancestor.parentElement) {
+        const value = Number.parseFloat(getComputedStyle(ancestor).opacity);
+        if (Number.isFinite(value)) effectiveOpacity *= value;
+        if (ancestor === panel) break;
+      }
+      const alpha = Math.max(0, Math.min(1, fg.a * effectiveOpacity));
+      const effective = { r: fg.r * alpha + surface.r * (1 - alpha), g: fg.g * alpha + surface.g * (1 - alpha), b: fg.b * alpha + surface.b * (1 - alpha) };
+      const owner = el.closest('[data-testid^="host-capacity-row-"]');
+      const rowId = owner ? owner.getAttribute('data-testid').slice('host-capacity-row-'.length) : null;
+      textChecks.push({ rowId, text: own.slice(0, 40), fontSize: cs.fontSize, color: cs.color, effectiveColor: `rgb(${Math.round(effective.r)}, ${Math.round(effective.g)}, ${Math.round(effective.b)})`, effectiveOpacity: Number(effectiveOpacity.toFixed(4)), contrast: contrast(effective, surface) });
     }
     return {
       panelText: panel.innerText,
@@ -379,6 +403,11 @@ async function assertScenario(mobile, themeName, stateName, specs, saveScreensho
       assert.equal(chip.memColor, colors.foreground);
     } else if (v.code === "offline") {
       assert.equal(chip.cpuText, "—"); assert.equal(chip.memText, "—");
+      assert.equal(chip.cpuColor, colors.muted, "offline collapsed CPU dash uses the muted row gray");
+      assert.equal(chip.memColor, colors.muted, "offline collapsed memory dash uses the muted row gray");
+    } else if (v.code === "controller") {
+      assert.equal(chip.cpuColor, colors.muted, "controller collapsed CPU value uses the muted row gray");
+      assert.equal(chip.memColor, colors.muted, "controller collapsed memory value uses the muted row gray");
     }
   }
 
@@ -418,6 +447,12 @@ async function assertScenario(mobile, themeName, stateName, specs, saveScreensho
     if (v.code === "offline") {
       assert.equal(row.cpu.value, "—"); assert.equal(row.mem.value, "—"); assert.equal(row.sessions.text, "—");
       assert.equal(row.cpu.fill, null, "offline draws no CPU bar"); assert.equal(row.mem.fill, null, "offline draws no memory bar");
+      assert.equal(row.opacity, "1", "offline row is weakened by a direct muted color, never by ancestor opacity");
+      assert.equal(row.name.css?.color, colors.muted, "offline hostname uses the same muted gray as controller rows");
+      assert.equal(row.verdict.color, colors.muted, "offline conclusion uses the muted gray");
+      assert.equal(row.cpu.color, colors.muted, "offline CPU dash uses the muted gray");
+      assert.equal(row.mem.color, colors.muted, "offline memory dash uses the muted gray");
+      assert.equal(row.sessions.color, colors.muted, "offline sessions dash uses the muted gray");
       assert.equal(row.rowOverflow <= 1, true);
       continue;
     }
@@ -472,6 +507,14 @@ async function assertScenario(mobile, themeName, stateName, specs, saveScreensho
   assert.equal(data.buttons.refresh.icons[0].icon, "RefreshCw");
   assert.equal(data.buttons["pause-toggle"].icons[0].icon, "Pause");
   assert.equal(data.buttons["settings-toggle"].icons[0].icon, "Settings");
+  for (const key of ["refresh", "pause-toggle", "settings-toggle"]) {
+    const button = data.buttons[key];
+    assert.equal(button.buttonStyle.borderTopWidth, "0px", `${suffix} ${key} outer hit area has no ring border`);
+    assert.equal(button.buttonStyle.backgroundColor, TRANSPARENT, `${suffix} ${key} rests on a transparent background`);
+    assert.equal(button.innerStyle.borderTopWidth, "0px", `${suffix} ${key} icon wrapper has no circular border`);
+    assert.equal(button.innerStyle.borderRadius, "0px", `${suffix} ${key} icon wrapper is not a bordered round chip`);
+    assert.equal(button.innerStyle.backgroundColor, TRANSPARENT, `${suffix} ${key} icon wrapper has no resting fill`);
+  }
   if (mobile) {
     for (const key of ["refresh", "pause-toggle", "settings-toggle"]) {
       assert.ok(data.buttons[key].width >= 44 && data.buttons[key].height >= 44, `${suffix} ${key} touch target >=44px`);
@@ -496,6 +539,102 @@ async function assertScenario(mobile, themeName, stateName, specs, saveScreensho
   if (saveScreenshots && EVIDENCE_DIR) {
     const locator = mobile ? page.getByTestId("host-resource-drawer") : page.getByTestId("host-resources-popover");
     await locator.screenshot({ path: join(EVIDENCE_DIR, `r188-${suffix}-expanded.png`) });
+  }
+  assert.deepEqual(pageErrors, [], `${suffix} page errors`);
+  assert.deepEqual(consoleErrors, [], `${suffix} console errors`);
+  await fx(() => window.fixture.r144Unmount());
+  return data;
+}
+
+/**
+ * R188 r2 R-06/R-07 — controller and offline rows are quiet but still readable: one direct muted
+ * color on every cell (no ancestor opacity), composited contrast >=4.5:1 in both themes, and the
+ * three title actions are borderless muted icons with a soft hover fill and enough hit area.
+ */
+async function assertMutedScenario(mobile, themeName) {
+  pageErrors.length = 0;
+  consoleErrors.length = 0;
+  const fixture = await mount(MUTED_SPECS, { mobile, themeName });
+  const colors = RGB[themeName];
+  const suffix = `${mobile ? "mobile-390" : "desktop"}-${themeName}-muted`;
+  if (EVIDENCE_DIR) {
+    mkdirSync(EVIDENCE_DIR, { recursive: true });
+    await page.screenshot({ path: join(EVIDENCE_DIR, `r188-${suffix}-collapsed.png`), fullPage: false });
+  }
+  await openExpanded(mobile);
+  const data = await readPanel(mobile);
+  assert.ok(data, "muted panel present");
+  const rowsById = new Map(data.rows.map((row) => [row.id, row]));
+  for (const record of fixture.records) {
+    const id = record.spec.serverId;
+    const row = rowsById.get(id);
+    assert.ok(row, `${suffix}/${id} row exists`);
+    const verdict = record.capacity.verdict;
+    assert.equal(row.opacity, "1", `${suffix}/${id} row has no ancestor opacity layer`);
+    if (verdict.code === "controller" || verdict.code === "offline") {
+      assert.equal(row.name.css?.color, colors.muted, `${suffix}/${id} hostname uses direct muted gray`);
+      assert.equal(row.verdict.color, colors.muted, `${suffix}/${id} conclusion uses direct muted gray`);
+      assert.equal(row.cpu.value.trim(), verdict.code === "controller" ? String(record.capacity.metrics.cpuPercent) : "—");
+      assert.equal(row.cpu.color, colors.muted, `${suffix}/${id} CPU cell uses direct muted gray`);
+      assert.equal(row.mem.color, colors.muted, `${suffix}/${id} memory cell uses direct muted gray`);
+      assert.equal(row.sessions.color, colors.muted, `${suffix}/${id} sessions cell uses direct muted gray`);
+      if (verdict.code === "controller") {
+        assert.equal(row.sessions.text, "", "controller session cell stays blank");
+        assert.equal(row.dot.borderColor, colors.muted, "controller hollow circle is muted");
+      } else {
+        assert.equal(row.dot.shapeChildren[0]?.background, colors.muted, "offline dash is muted");
+      }
+      const mutedChecks = data.textChecks.filter((entry) => entry.rowId === id);
+      assert.ok(mutedChecks.length >= 4, `${suffix}/${id} has visible muted cells covered by contrast checks`);
+      for (const check of mutedChecks) {
+        assert.equal(check.effectiveOpacity, 1, `${suffix}/${id} "${check.text}" effective opacity`);
+        assert.equal(check.effectiveColor, colors.muted, `${suffix}/${id} "${check.text}" composites to the approved muted gray`);
+        assert.ok(check.contrast >= 4.5, `${suffix}/${id} "${check.text}" muted contrast ${check.contrast.toFixed(2)} >= 4.5`);
+      }
+    } else {
+      // Control: an ordinary green row remains full-strength foreground, not muted.
+      assert.equal(row.name.css?.color, colors.foreground);
+      assert.equal(row.sessions.color, colors.foreground);
+      assert.equal(row.verdict.color, colors.foreground);
+    }
+  }
+  const min = Math.min(...data.textChecks.map((entry) => entry.contrast));
+  assert.ok(min >= 4.5, `${suffix}: composited minimum small-text contrast ${min.toFixed(2)}`);
+  if (EVIDENCE_DIR) {
+    const locator = mobile ? page.getByTestId("host-resource-drawer") : page.getByTestId("host-resources-popover");
+    await locator.screenshot({ path: join(EVIDENCE_DIR, `r188-${suffix}-expanded.png`) });
+  }
+
+  const prefix = mobile ? "host-resource" : "host-resources";
+  for (const key of ["refresh", "pause-toggle", "settings-toggle"]) {
+    const button = data.buttons[key];
+    assert.ok(button, `${suffix} ${key} exists`);
+    assert.equal(button.buttonStyle.borderTopWidth, "0px", `${suffix} ${key} has no circular outer border`);
+    assert.equal(button.buttonStyle.backgroundColor, TRANSPARENT, `${suffix} ${key} rests without fill`);
+    assert.equal(button.innerStyle.borderTopWidth, "0px", `${suffix} ${key} wrapper has no border`);
+    assert.equal(button.innerStyle.backgroundColor, TRANSPARENT, `${suffix} ${key} wrapper rests without fill`);
+    assert.equal(button.innerStyle.borderRadius, "0px", `${suffix} ${key} wrapper has no circular chip radius`);
+    assert.equal(button.icons[0].color, colors.muted, `${suffix} ${key} icon is muted at rest`);
+    const testId = `${prefix}-${key}`;
+    await page.getByTestId(testId).hover();
+    await page.waitForFunction(({ id, expected }) => {
+      const el = document.querySelector(`[data-testid="${id}"]`);
+      return Boolean(el) && getComputedStyle(el).backgroundColor === expected;
+    }, { id: testId, expected: colors.surface2 });
+    const hovered = await fx((id) => {
+      const el = document.querySelector(`[data-testid="${id}"]`);
+      const cs = getComputedStyle(el);
+      return { background: cs.backgroundColor, borderWidth: cs.borderTopWidth };
+    }, testId);
+    assert.equal(hovered.background, colors.surface2, `${suffix} ${key} has a soft hover fill`);
+    assert.equal(hovered.borderWidth, "0px", `${suffix} ${key} stays borderless on hover`);
+    await page.getByTestId("host-capacity-title").hover();
+    await page.waitForFunction((id) => {
+      const el = document.querySelector(`[data-testid="${id}"]`);
+      return Boolean(el) && getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)";
+    }, testId);
+    if (mobile) assert.ok(button.width >= 44 && button.height >= 44, `${suffix} ${key} touch target >=44px`);
+    else assert.ok(button.width >= 32 && button.height >= 32, `${suffix} ${key} desktop hit area >=32px`);
   }
   assert.deepEqual(pageErrors, [], `${suffix} page errors`);
   assert.deepEqual(consoleErrors, [], `${suffix} console errors`);
@@ -544,6 +683,11 @@ r188Test("R188 real Edge burst and worker scale: short-window burst shows colour
     { serverId: "srv-burst", label: "突发-仅小任务", cores: 16, avg: 0.10, short: 0.50, totalMB: 32768, availMB: 24576, runningCount: 1, expect: "small_only" },
     { serverId: "srv-worker", label: "后台算力机", role: "worker", cores: 16, avg: 0.40, short: 0.40, totalMB: 32768, availMB: 24576, runningCount: 2, expect: "ok" },
     { serverId: "srv-sustained", label: "持续负载机", cores: 16, avg: 0.50, short: 0.50, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "small_only" },
+    // R188 r2 R-05 review counterexamples: projectedCpu60s is already .6625 >= 55% alert, so the
+    // slightly higher 61% short sample is NOT a burst. Only when the sustained projection remains
+    // below alert (.3725 < 55%) does a short spike (.65 -> peak .7125) get the ↑ marker.
+    { serverId: "srv-alert60", label: "持续60%-警戒", cores: 16, avg: 0.60, short: 0.61, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "wait" },
+    { serverId: "srv-spike31", label: "短时冲高31→65", cores: 16, avg: 0.31, short: 0.65, totalMB: 32768, availMB: 24576, runningCount: 0, expect: "wait" },
   ];
   await mount(burstSpecs, { mobile: true, themeName: "light" });
   await openExpanded(true);
@@ -558,6 +702,20 @@ r188Test("R188 real Edge burst and worker scale: short-window burst shows colour
   // Worker admit line is 80% from scheduler-policy: 40 / 80 = 0.5, not 40/70.
   expectApprox(data.rows[1].cpu.fill.width / data.rows[1].cpu.bar.width, 0.5, 0.03, "worker CPU bar uses 80% admit line");
   assert.equal(data.rows[2].cpu.arrow ?? null, null, "sustained load is not marked as burst");
+  const alert60 = data.rows[3];
+  assert.equal(alert60.cpu.value, "60");
+  assert.equal(alert60.cpu.color, RGB.light.warning);
+  assert.equal(alert60.verdict.text, "稍后再派");
+  assert.equal(alert60.cpu.arrow ?? null, null, "avg=.60/short=.61 is sustained alert load, never ↑");
+  const spike31 = data.rows[4];
+  assert.equal(spike31.cpu.value, "31");
+  assert.equal(spike31.cpu.arrow?.text, "↑", "avg=.31/short=.65 is a genuine short spike into alert");
+  assert.equal(spike31.cpu.arrow?.color, RGB.light.warning);
+  assert.equal(spike31.verdict.text, "稍后再派");
+  if (EVIDENCE_DIR) {
+    mkdirSync(EVIDENCE_DIR, { recursive: true });
+    await page.getByTestId("host-resource-drawer").screenshot({ path: join(EVIDENCE_DIR, "r188-mobile-390-light-burst-expanded.png") });
+  }
   // Tap burst row: one 12px muted supplemental line with the structured burst sentence.
   await page.getByTestId("host-capacity-row-srv-burst").click();
   const supp = page.getByTestId("host-capacity-supplement-srv-burst");
@@ -572,12 +730,36 @@ r188Test("R188 real Edge burst and worker scale: short-window burst shows colour
   assert.equal(await page.getByTestId("host-capacity-supplement-srv-burst").count(), 0, "at most one row expanded");
   assert.match(await page.getByTestId("host-capacity-supplement-srv-sustained").textContent(), /CPU 持续偏高/);
   assert.equal(await page.locator('[data-testid^="host-capacity-supplement-"]').count(), 1);
-  // Tap the same row again: collapses.
-  await page.getByTestId("host-capacity-row-srv-sustained").click();
+  // Explicit review examples in the real DOM: 60% sustained is explained as sustained; 31% average
+  // with a 65% short spike is explained as a sudden rise and carries the arrow.
+  await page.getByTestId("host-capacity-row-srv-alert60").click();
+  await page.getByTestId("host-capacity-supplement-srv-alert60").waitFor({ state: "visible" });
+  const alert60Supp = await page.getByTestId("host-capacity-supplement-srv-alert60").textContent();
+  assert.match(alert60Supp, /CPU 持续偏高/);
+  assert.equal(/突然升高|↑/.test(alert60Supp), false);
+  assert.equal(await page.getByTestId("host-capacity-supplement-srv-sustained").count(), 0, "only one supplemental row");
+  await page.getByTestId("host-capacity-row-srv-spike31").click();
+  await page.getByTestId("host-capacity-supplement-srv-spike31").waitFor({ state: "visible" });
+  assert.match(await page.getByTestId("host-capacity-supplement-srv-spike31").textContent(), /CPU 突然升高，当前 65%/);
+  assert.equal(await page.getByTestId("host-capacity-supplement-srv-alert60").count(), 0);
+  if (EVIDENCE_DIR) await page.screenshot({ path: join(EVIDENCE_DIR, "r188-mobile-390-light-burst-supplement.png"), fullPage: false });
+  // Tap the currently open spike row again: collapses.
+  await page.getByTestId("host-capacity-row-srv-spike31").click();
   assert.equal(await page.locator('[data-testid^="host-capacity-supplement-"]').count(), 0);
   await fx(() => window.fixture.r144Unmount());
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
+});
+
+r188Test("R188 r2 real Edge muted rows and borderless title actions: controller/offline use one contrast-safe gray without opacity; refresh/pause/settings are quiet icons with soft hover feedback", async () => {
+  for (const mobile of [false, true]) {
+    for (const themeName of ["light", "dark"]) {
+      const data = await assertMutedScenario(mobile, themeName);
+      assert.equal(data.rows.length, 3);
+      assert.equal(data.rows.some((row) => row.verdict.text === "主控机"), true);
+      assert.equal(data.rows.some((row) => row.verdict.text === "离线"), true);
+    }
+  }
 });
 
 r188Test("R188 real Edge reservations and header actions: gray segments follow the real ledger; refresh/pause/settings work, pause icon turns accent", async () => {

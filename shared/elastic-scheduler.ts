@@ -1945,7 +1945,11 @@ function evaluateHost(
     memoryBottomLine: hardMemoryBlocked,
     memoryAlert: false,
   };
-  const burstLimited = !hardCpuBlocked && cpuAlertHit && cpuShortRatio > cpuAvg60s;
+  // R188 r2 R-05: a burst is only the trigger when the sustained 60s projection itself is still
+  // below the alert line and the short-window peak is what pushes the host into alert. If
+  // projectedCpu60s is already at/above alert, the limiter is sustained load even when the 5s
+  // sample is slightly higher (avg .60 / short .61 -> .6625 is NOT a sudden rise).
+  const burstLimited = !hardCpuBlocked && projectedCpu60s < profile.alertCpuThreshold && cpuAlertHit;
   const alertLimit: CapacityLimitSignals = {
     cpu: cpuAlertHit,
     memory: memoryAlertHit,

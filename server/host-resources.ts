@@ -754,6 +754,18 @@ interface CgroupCpuSample extends CgroupCpuCounters {
 }
 
 /**
+ * R188 r2 R-01 — completion-order guard for asynchronous CPU sampling. Background ticks and
+ * getSnapshot reads overlap; a ticket is allocated when the sample's logical time is captured.
+ * Once a newer ticket has been applied, an older ticket that resumes later is stale and must be
+ * discarded instead of comparing its old timestamp with the newer baseline (which looked like a
+ * negative elapsed / wall-clock rollback and wiped the warmed window).
+ */
+interface CpuSampleTicket {
+  sequence: number;
+  at: number;
+}
+
+/**
  * Read real container CPU accounting when available. cgroup v2 `cpu.stat` `usage_usec` is in
  * microseconds; cgroup v1 `cpuacct.usage` is in nanoseconds (common cpuacct and cpu,cpuacct mounts).
  * A missing/malformed file returns null so the caller can gracefully fall back to host scaling.
@@ -828,6 +840,15 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
   let previousCgroupCpu: CgroupCpuSample | null = null;
   let cachedCgroupRatio: number | null = null;
   let lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
+  let cpuSampleSequence = 0;
+  let latestAppliedCpuSampleSequence = 0;
+  let latestAppliedCpuSampleAt = Number.NEGATIVE_INFINITY;
+  const beginCpuSample = (at: number): CpuSampleTicket => ({ sequence: ++cpuSampleSequence, at });
+  const isStaleCpuSample = (ticket: CpuSampleTicket): boolean => ticket.sequence < latestAppliedCpuSampleSequence;
+  const markCpuSampleApplied = (ticket: CpuSampleTicket): void => {
+    latestAppliedCpuSampleSequence = ticket.sequence;
+    if (Number.isFinite(ticket.at)) latestAppliedCpuSampleAt = ticket.at;
+  };
   // R151: the one bounded in-memory tick-window ring. Every real measured delta (host ticks or
   // Linux cgroup accounting) is appended here exactly once; debounced calls never append.
   let cpuWindowRing: HostCpuWindowSample[] = [];
@@ -868,8 +889,11 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
     return hostname || "local-host";
   };
 
-  const nextCpuRatio = (sampledAt: number, effectiveCores: number, cpuCapped: boolean): number | null => {
+  const nextCpuRatio = (ticket: CpuSampleTicket, effectiveCores: number, cpuCapped: boolean): number | null => {
     if (disposed) return cachedRatio;
+    // R188 r2 R-01: out-of-order completion of an older read is not a clock discontinuity.
+    if (isStaleCpuSample(ticket)) return cachedRatio;
+    const sampledAt = ticket.at;
     let counters: CpuCounters | null = null;
     try {
       counters = normalizeCpuTimes(cpuSampler());
@@ -877,6 +901,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       counters = null;
     }
     if (!counters || !(counters.total > 0)) return cachedRatio;
+    markCpuSampleApplied(ticket);
     if (previousCpu === null) {
       previousCpu = counters;
       previousCpuAt = sampledAt;
@@ -929,8 +954,12 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
    * baseline (null -> cpuReady:false); a later sample with zero Δusage is a genuine ready 0% (idle
    * container). The same min-sample debounce applies to avoid high-frequency jitter.
    */
-  const nextCgroupCpuRatio = (current: CgroupCpuCounters, sampledAt: number, quotaCores: number): number | null => {
+  const nextCgroupCpuRatio = (current: CgroupCpuCounters, ticket: CpuSampleTicket, quotaCores: number): number | null => {
     if (disposed) return cachedCgroupRatio;
+    // R188 r2 R-01: discard a stale older read that lost the race to a newer sample.
+    if (isStaleCpuSample(ticket)) return cachedCgroupRatio;
+    markCpuSampleApplied(ticket);
+    const sampledAt = ticket.at;
     if (!previousCgroupCpu || previousCgroupCpu.source !== current.source) {
       previousCgroupCpu = { ...current, sampledAt };
       cachedCgroupRatio = null;
@@ -939,15 +968,16 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       return null;
     }
     const elapsedMs = sampledAt - previousCgroupCpu.sampledAt;
-    if (!(elapsedMs > 0)) return cachedCgroupRatio;
-    if (!Number.isFinite(elapsedMs) || elapsedMs > maxCpuSampleGapMs) {
-      // R188: sleep/gap discontinuity — re-baseline, never record one super-long container sample.
+    // R188 r2 R-02: the cgroup path shares the host-counter rules exactly. Wall-clock rollback
+    // (negative elapsed) and gaps above max are discontinuities: drop the warm ring and re-baseline.
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs > maxCpuSampleGapMs) {
       previousCgroupCpu = { ...current, sampledAt };
       cachedCgroupRatio = null;
       lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
       clearCpuWindow();
       return null;
     }
+    if (elapsedMs === 0) return cachedCgroupRatio;
     const withinDebounce = sampledAt - lastCgroupComputedAt < debounceMs;
     if (withinDebounce && lastCgroupComputedAt !== Number.NEGATIVE_INFINITY) return cachedCgroupRatio;
     const usageDelta = current.usageUnits - previousCgroupCpu.usageUnits;
@@ -1000,6 +1030,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       await primeCpuBaselinePromise;
       if (disposed) return;
       const sampledAt = now();
+      const ticket = beginCpuSample(sampledAt);
       if (platform === "linux") {
         const [quota, cgroupCpu] = await Promise.all([
           sampleCpuQuota(options, platform, hostCores),
@@ -1007,10 +1038,10 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
         ]);
         if (disposed) return;
         const effectiveCores = Math.max(0.1, Math.min(hostCores, quota.cores));
-        if (cgroupCpu) nextCgroupCpuRatio(cgroupCpu, sampledAt, effectiveCores);
-        else nextCpuRatio(sampledAt, effectiveCores, quota.capped);
+        if (cgroupCpu) nextCgroupCpuRatio(cgroupCpu, ticket, effectiveCores);
+        else nextCpuRatio(ticket, effectiveCores, quota.capped);
       } else {
-        nextCpuRatio(sampledAt, hostCores, false);
+        nextCpuRatio(ticket, hostCores, false);
       }
     } catch {
       // A failed background read never breaks snapshots; the next real delta re-baselines.
@@ -1036,6 +1067,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
     async getSnapshot(paseo?: HostResourcesPaseoLike | null): Promise<HostResourcesSnapshot> {
       await primeCpuBaselinePromise;
       const sampledAt = now();
+      const cpuTicket = beginCpuSample(sampledAt);
       const [memory, quota, cgroupCpu, localRunning] = await Promise.all([
         sampleMemory(options, platform),
         sampleCpuQuota(options, platform, hostCores),
@@ -1047,8 +1079,8 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       // Prefer real container CPU accounting on Linux when readable; only fall back to host-tick
       // scaling (possibly quota-scaled) when cgroup CPU statistics are unavailable/malformed.
       const ratio = cgroupCpu
-        ? nextCgroupCpuRatio(cgroupCpu, sampledAt, effectiveCores)
-        : nextCpuRatio(sampledAt, effectiveCores, quota.capped);
+        ? nextCgroupCpuRatio(cgroupCpu, cpuTicket, effectiveCores)
+        : nextCpuRatio(cpuTicket, effectiveCores, quota.capped);
       const cpuReady = ratio !== null;
       const cpuUsageRatio = cpuReady ? clamp01(ratio as number) : null;
       const cpuUsedCores = cpuUsageRatio !== null ? Math.min(cpuCores, Math.max(0, roundTo(cpuCores * cpuUsageRatio, 1))) : null;
@@ -1085,7 +1117,9 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
         hostRole,
         runningCount: localRunning.runningCount,
         dshRunningCount: localRunning.dshRunningCount,
-        sampledAt: Number.isFinite(sampledAt) && sampledAt >= 0 ? sampledAt : Date.now(),
+        sampledAt: Number.isFinite(sampledAt) && sampledAt >= 0
+          ? Math.max(sampledAt, Number.isFinite(latestAppliedCpuSampleAt) ? latestAppliedCpuSampleAt : sampledAt)
+          : Date.now(),
       };
       return snapshot;
     },

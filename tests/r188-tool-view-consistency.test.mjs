@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHostLoadService } from "../server/host-load.ts";
 import { createDoorbellScheduler } from "../server/doorbell-scheduler.ts";
 import { createListHostLoadTool } from "../server/host-load-tool.ts";
@@ -78,6 +83,11 @@ async function harness({ role = "worker", initialFacts = {}, agents = [], now = 
     setAgents: (next) => { currentAgents = next; },
     toolSnapshot: async (weight = "heavy") => {
       const result = await tool.execute({ weight }, ctx());
+      assert.notEqual(result.isError, true, result.text);
+      return result.structuredContent;
+    },
+    runTool: async (input) => {
+      const result = await tool.execute(input, ctx());
       assert.notEqual(result.isError, true, result.text);
       return result.structuredContent;
     },
@@ -188,6 +198,68 @@ test("R188-20 list_host_load tool and orchestrator view share one builder across
   }
 });
 
+test("R188-20b R-03 query filters requireLocal/requireZeroDsh/hostPolicy only gate admission and ordering, never pollute objective capacity", async () => {
+  const h = await harness({
+    role: "worker",
+    initialFacts: {
+      hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.10, cpuUsageRatio: 0.10, cpuPercent: 10,
+      availMemMB: 24_576, runningCount: 0, dshRunningCount: 1,
+    },
+  });
+  try {
+    const view = await h.view();
+    const objective = view.hosts[0].capacity;
+    assert.equal(objective.verdict.code, "ok");
+    assert.equal(objective.verdict.label, "可承接");
+    const baseline = await h.toolSnapshot("heavy");
+    assert.deepEqual(baseline.hosts[0].capacity, objective, "unfiltered tool and view share the objective capacity");
+    assert.equal(baseline.hosts[0].admitted, true);
+    assert.ok(baseline.recommendedOrder.some((entry) => entry.serverId === "srv-r188-local"));
+
+    // requireLocal: this host is excluded from this query only because no preferred local machine is configured.
+    const localOnly = await h.runTool({ weight: "heavy", requireLocal: true });
+    assert.equal(localOnly.elasticSchedule.requireLocal, true);
+    assert.equal(localOnly.elasticSchedule.hosts[0].admitted, false, "query admission is still gated by requireLocal");
+    assert.match(localOnly.elasticSchedule.hosts[0].reason, /本地限制/);
+    assert.equal(localOnly.elasticSchedule.hosts[0].localBlocked, true);
+    assert.equal(localOnly.elasticSchedule.recommendedOrder.length, 0);
+    assert.equal(localOnly.recommendedOrder.length, 0);
+    assert.equal(localOnly.hosts[0].admitted, false, "tool top-level admission reflects the query filter");
+    assert.deepEqual(localOnly.hosts[0].capacity, objective, "requireLocal must not turn an objectively green host red in capacity");
+    assert.equal(localOnly.hosts[0].capacity.verdict.code, "ok");
+    assert.equal(localOnly.hosts[0].capacity.verdict.label, "可承接");
+    for (const weight of ["heavy", "normal", "light"]) {
+      assert.equal(localOnly.hosts[0].capacity.evaluations[weight].admitted, true, `objective ${weight} evaluation stays admitted`);
+    }
+
+    // requireZeroDsh: DSH traffic only removes this host from this particular zero-DSH request.
+    const zeroDsh = await h.runTool({ weight: "heavy", requireZeroDsh: true });
+    assert.equal(zeroDsh.elasticSchedule.hosts[0].admitted, false, "query admission is still gated by requireZeroDsh");
+    assert.equal(zeroDsh.elasticSchedule.hosts[0].elasticState, "dsh_busy");
+    assert.equal(zeroDsh.elasticSchedule.hosts[0].reason, "有 DSH 在跑(1)");
+    assert.equal(zeroDsh.elasticSchedule.recommendedOrder.length, 0);
+    assert.equal(zeroDsh.hosts[0].admitted, false);
+    assert.deepEqual(zeroDsh.hosts[0].capacity, objective, "requireZeroDsh must not label the host's objective resource capacity red");
+    assert.equal(zeroDsh.hosts[0].capacity.verdict.code, "ok");
+    assert.equal(zeroDsh.hosts[0].capacity.verdict.label, "可承接");
+
+    // hostPolicy: query result scope still includes only matched hosts; each matched host keeps full objective capacity.
+    const policy = await h.runTool({ weight: "heavy", hostPolicy: { include: ["测试主机"] } });
+    assert.equal(policy.elasticSchedule.requireLocal, false);
+    assert.deepEqual(policy.hosts.map((host) => host.serverId), ["srv-r188-local"], "policy still scopes the query result");
+    assert.equal(policy.hosts[0].admitted, true);
+    assert.equal(policy.elasticSchedule.hosts[0].admitted, true);
+    assert.equal(policy.elasticSchedule.hosts[0].eligible, true);
+    assert.deepEqual(policy.hosts[0].capacity, objective, "hostPolicy-scoped host capacity equals the unfiltered view byte-for-byte");
+    assert.deepEqual(policy.recommendedOrder.map((entry) => entry.serverId), ["srv-r188-local"]);
+    const excluded = await h.runTool({ weight: "heavy", hostPolicy: { exclude: ["测试主机"] } });
+    assert.equal(excluded.hosts.length, 0, "excluded hosts do not leak into the filtered query result");
+    assert.equal(excluded.recommendedOrder.length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
 test("R188-21 unretired reservation flows through tool and view identically; green turns to 稍后再派, gray segments and numbers mirror the ledger", async () => {
   const h = await harness({ role: "worker", initialFacts: { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.48, cpuUsageRatio: 0.48, cpuPercent: 48, availMemMB: 24_576 } });
   try {
@@ -266,37 +338,73 @@ test("R188-22 half-open probe is 试探中 (yellow) in tool/view/UI even when ad
   }
 });
 
-test("R188-23 mutation sensitivity: changing either side's thresholds or values makes the consistency assertions fail", async () => {
-  // Guard rails for the consistency test itself: the exact raw values are load-bearing, and the
-  // UI selector must reject a view whose tool-side raw verdicts were produced with other thresholds.
-  const h = await harness({ role: "worker", initialFacts: { hostRole: "interactive", cpuCores: 16, cpuAvg60s: 0.50, cpuUsageRatio: 0.50, cpuPercent: 50, availMemMB: 24_576 } });
-  try {
-    const snap = await h.toolSnapshot("heavy");
-    const view = await h.view();
-    const toolEval = snap.elasticSchedule.hosts[0];
-    const viewEval = view.hosts[0].capacity.evaluations.heavy;
-    assert.equal(toolEval.admitted, false);
-    assert.equal(toolEval.elasticState, "warming");
-    // Simulated "tool side uses a different threshold": admitted becomes true with same facts.
-    const mutatedTool = { ...toolEval, admitted: true, elasticState: "open", reason: "可承接" };
-    assert.throws(() => assertRawEqualsView(mutatedTool, viewEval, "mutated tool admitted"), /admitted/);
-    // Simulated "UI side uses different numeric value": projected CPU differs by 0.01.
-    const mutatedView = { ...viewEval, projectedCpu60s: viewEval.projectedCpu60s + 0.01 };
-    assert.throws(() => assertRawEqualsView(toolEval, mutatedView, "mutated view number"), /projectedCpu60s/);
-    // Simulated "UI selector uses 65/85 instead of evaluateHost": heavy admitted raw but selector
-    // forced red would disagree with the reference first-match mapping used by the builder.
-    const forced = { ...viewEval, admitted: true, elasticState: "open", reason: "可承接" };
-    const rawBundle = { heavy: forced, normal: view.hosts[0].capacity.evaluations.normal, light: view.hosts[0].capacity.evaluations.light };
-    const selected = selectCapacityVerdict({ evaluations: rawBundle });
-    assert.equal(selected.code, "ok", "selector follows raw admitted instead of an independent 65/85 rule");
-    const wrongThresholdVerdict = { code: "red", label: "不可承接", tone: "danger", primaryWeight: "light", reasonText: "CPU 持续偏高", cpuTriggered: true, memoryTriggered: false, burst: false, reservedCores: 0, reservedMemMB: 0 };
-    assert.notEqual(selected.code, wrongThresholdVerdict.code, "a different threshold cannot pass as the same verdict");
-    assert.equal(deriveCapacityReasonText({ ...viewEval, capacityLimit: { cpu: true, memory: false, cpuSustained: true, cpuBurst: false, memoryBottomLine: false, memoryAlert: false } }), "CPU 持续偏高");
-  } finally {
-    h.dispose();
-  }
-});
+const MUTATION_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
+/**
+ * S-04: run the REAL R188 tests against temporary copies of the production tree whose source
+ * files were actually edited. No local-object simulation and no test-private assertion helper.
+ */
+function runMutation({ file, pattern, mutate }) {
+  const dir = mkdtempSync(join(tmpdir(), "cho-r188-r2-mut-"));
+  try {
+    for (const part of ["server", "shared", "client", "tests"]) {
+      cpSync(join(MUTATION_REPO_ROOT, part), join(dir, part), { recursive: true });
+    }
+    symlinkSync(join(MUTATION_REPO_ROOT, "node_modules"), join(dir, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+    mutate(dir);
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    delete env.NODE_OPTIONS;
+    const child = spawnSync(process.execPath, ["--test", `--test-name-pattern=${pattern}`, file], {
+      cwd: dir,
+      env,
+      encoding: "utf8",
+      timeout: 60_000,
+      windowsHide: true,
+    });
+    return { status: child.status, signal: child.signal, error: child.error, output: `${child.stdout ?? ""}\n${child.stderr ?? ""}` };
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+test("R188-23 mutation sensitivity: real edits to the production admit threshold or CPU bar denominator turn the real R188 suite red", () => {
+  // Control: the untouched temporary copy passes the targeted production test.
+  const clean = runMutation({ file: "tests/r188-tool-view-consistency.test.mjs", pattern: "^R188-20 ", mutate: () => {} });
+  assert.equal(clean.status, 0, `unmutated temp copy must stay green:\n${clean.output.slice(-3000)}`);
+
+  // Mutation A — production policy threshold: interactive admit 0.70 -> 0.60 in shared/scheduler-policy.ts.
+  // Tool and view both recompute from the edited policy; fixed boundary expectations in R188-20 must fail.
+  const policyMutation = runMutation({
+    file: "tests/r188-tool-view-consistency.test.mjs",
+    pattern: "^R188-20 ",
+    mutate(dir) {
+      const file = join(dir, "shared", "scheduler-policy.ts");
+      const source = readFileSync(file, "utf8");
+      const needle = "admitThreshold: 0.7,";
+      assert.equal(source.split(needle).length - 1, 1, "interactive admit threshold anchor exists exactly once");
+      writeFileSync(file, source.replace(needle, "admitThreshold: 0.6,"), "utf8");
+    },
+  });
+  assert.notEqual(policyMutation.status, 0, `edited production admit threshold must be caught by R188-20:\n${policyMutation.output.slice(-3000)}`);
+  assert.match(policyMutation.output, /AssertionError|not ok|failing tests/);
+
+  // Mutation B — production bar denominator: CPU gauge uses a fixed 0.80 instead of the role admit line.
+  // shared/capacity-verdict.ts feeds tool, view and UI; R188-14's real boundary expectations must fail.
+  const barMutation = runMutation({
+    file: "tests/r188-capacity-display.test.mjs",
+    pattern: "^R188-14",
+    mutate(dir) {
+      const file = join(dir, "shared", "capacity-verdict.ts");
+      const source = readFileSync(file, "utf8");
+      const needle = "clamp01(ratio / admit) : null";
+      assert.equal(source.split(needle).length - 1, 1, "CPU bar denominator anchor exists exactly once");
+      writeFileSync(file, source.replace(needle, "clamp01(ratio / 0.8) : null"), "utf8");
+    },
+  });
+  assert.notEqual(barMutation.status, 0, `edited production CPU bar denominator must be caught by R188-14:\n${barMutation.output.slice(-3000)}`);
+  assert.match(barMutation.output, /AssertionError|not ok|failing tests/);
+});
 /* --------------------------------------------------------------------------------------------- */
 /* Fallback / legacy / formatting contracts                                                     */
 /* --------------------------------------------------------------------------------------------- */

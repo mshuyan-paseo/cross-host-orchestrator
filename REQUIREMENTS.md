@@ -1018,7 +1018,6 @@
 - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178/R178P3 memory gate: mature sessions charge zero, warming sessions charge linearly, hard floor and alert band stay distinct`
 - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178/R178P3 observation memory: pacingServedMs drives continuous linear decay to zero at 20s; residual warmup never blocks the abundant zone`
   - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 pending buffers: active reservations and the pending task still stack with the new weights on mature hosts and expire at 20s`
-- `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 role thresholds live only in evaluateHost: R188 removed the duplicate local deriveCapacityState short-window judge`
 - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178/R178P3 role propagation: facts publish hostRole and short ratio; capacitySignalFromFacts forwards objective role facts as open (only paused stays paused)`
   - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 doorbell status: missing baseReserveMB falls back to HOST_ROLE_PROFILES.interactive.baseReserveMB`
   - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 settings copy: role labels are formatted dynamically from HOST_ROLE_PROFILES with zero hardcoded drift`
@@ -1096,6 +1095,7 @@
 ### REQ-27：R188 主机资源条与派单同源容量显示——固定 5 秒采样真 60 秒均值 + 三档 evaluateHost 唯一裁决 + 工具/视图同一构建 + 安静对齐的单一主机列表（派单 242-CHO-r188，基线 `origin/main` v0.12.2 `0533f31616514513361c9b687aaadef37b3d7ab1`，分支 `feat/r188-capacity-display`，版本保持 `0.12.2`）
 - 状态：`active`
 - 来源：用户 2026-12-27 派单 242-CHO-r188 及后续三条方案优化/冻结裁决（核心规则、显示精简、展开态定稿 v2）；原隔离克隆执行，只推送功能分支，不改版本、不发版、不部署、不重载 Paseo。
+- r2 统一修订：公司-pc 跨机独立终审 `8481c969` 检出 R-01 采样并发误清窗、R-02 cgroup 负 elapsed 未清窗、R-03 `requireLocal/requireZeroDsh` 过滤污染 `capacity`、R-05 持续警戒误标突发 ↑、R-06 主控行 opacity 致对比度不足、R-07 离线行未整行弱化且标题图标多余圆框，以及 S-04 `R188-23` 假变异断言；以普通提交 `git merge origin/main` 合入 `v0.12.3`（`58dbef69c5d740cd665904e02e3499157cec6c54`）保留 R141 母版/模板与版本基线，不改写已推送历史。R-04 旧版 `remote-workspaces-sidebar <= v0.13.2` strict 解析不要求兼容补丁。修订后冻结契约：每样本分配单调 ticket，仅当比已应用更新时才允许推进窗口，慢读乱序完成直接丢弃并回读最新缓存；Linux cgroup 与主机计数器共用墙钟负 elapsed / 间隔 >15s / 计数回退清窗重建基线；`capacity` 三档评估恒以 `requireLocal:false, requireZeroDsh:false` 客观计算，查询过滤只影响本次 `admitted/eligible/recommendedOrder`（`hostPolicy` 仍限定本次返回主机范围，返回主机自身 capacity 与未过滤视图逐字段相同）；仅当 `projectedCpu60s < alertCpuThreshold` 且突升使 `projectedCpuPeak >= alertCpuThreshold` 时 `cpuBurst=true`，持续投影已达警戒线归因 sustained；主控/离线行与收起条统一直接使用已验证 ≥4.5:1 的 `foregroundMuted`（浅 `#71717a`/深 `#a1a1aa`），禁止行级透明度叠加；标题刷新/暂停/设置改为无边框纯图标（保留桌面 32px/手机 44px 热区、移动视觉 30px 内、hover `surface2` 浅底反馈）；`R188-23` 在临时生产源码副本真实修改 `scheduler-policy` 准入门槛与 `capacity-verdict` 条分母并运行真实 R188 子测试，两处变异均须变红。
 - 原始需求：主机资源条须让用户一眼看出每台主机负载与能否再接任务：CPU 主数字改为真正的最近 60 秒时间加权滑动均值（固定 5 秒后台采样与界面刷新解耦，休眠/回退/异常间隔重建基线，不足 60 秒标已统计秒数），内存当前值不取平均；颜色与结论只表达能否接任务并与派单同源；CPU 突发立即变黄且不能仅因突发变红；离线/暂停/主控/半开沿用既有语义；旧主机缺 `cpuAvg60s` 回退短窗值并如实标注 `*`；收起态保持单行且不只靠颜色；展开态改为与派单同源的单一安静列表、进度条「满=不能再接」、只给真正触发限制的指标着色、预留仅用灰色段表示、无「优先派/推荐顺序/排名/还能接 N 个」。
 - 验收场景与真实宿主契约：
   1. **固定 5 秒采样与真滑动窗（`server/host-resources.ts`、`shared/host-resources.ts`）**：每台主机插件内存内唯一 5 秒 `unref` 定时器只读 CPU 计数（Linux 容器复用同一 cgroup usage/quota CPU 路径），不读内存/agents、不写磁盘/metadata、不发网络、不启动子进程；`getSnapshot` 不创建第二个定时器不另起平均逻辑；60 秒均值由同一 tick 环按真实经过毫秒加权并裁剪窗口边界，刷新间隔 5/10/15/30 秒结果一致；10 分钟无刷新后满载 50 秒约 83%（非旧 ~12%）、60 秒约 100%；CPU 计数回退、休眠恢复或间隔 >15 秒时清空旧窗并重建基线，首个新样本仅覆盖真实短窗；dispose 清除恰好一次、重复 dispose 安全、重载循环零泄漏；`cpuAvg60sSpanMs` 如实给出已统计毫秒，前端在不足 60 秒时标 `*` 并在补充说明写「CPU 平均已统计 N 秒，不足 60 秒」。
@@ -1124,7 +1124,7 @@
 - `tests/r188-tool-view-consistency.test.mjs` :: `R188-20 list_host_load tool and orchestrator view share one builder across all three task sizes and every boundary/state`
 - `tests/r188-tool-view-consistency.test.mjs` :: `R188-21 unretired reservation flows through tool and view identically; green turns to 稍后再派, gray segments and numbers mirror the ledger`
 - `tests/r188-tool-view-consistency.test.mjs` :: `R188-22 half-open probe is 试探中 (yellow) in tool/view/UI even when admitted=true, raw admitted preserved`
-- `tests/r188-tool-view-consistency.test.mjs` :: `R188-23 mutation sensitivity: changing either side's thresholds or values makes the consistency assertions fail`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-23 mutation sensitivity: real edits to the production admit threshold or CPU bar denominator turn the real R188 suite red`
 - `tests/r188-tool-view-consistency.test.mjs` :: `R188-24 no scheduler view: fall back to the same pure engine from the snapshot and mark reservations excluded`
 - `tests/r188-tool-view-consistency.test.mjs` :: `R188-25 legacy host without cpuAvg60s falls back to the short-window ratio with an honest star, never a fake 60s average`
 - `tests/r188-tool-view-consistency.test.mjs` :: `R188-26 under-60s average is marked with * and explains measured seconds; full window is unmarked`
@@ -1147,6 +1147,14 @@
 - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)`
 - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge burst and worker scale: short-window burst shows coloured ↑ with 当前 X% explanation; worker CPU bar divides by 80%; tap expands at most one supplemental row`
 - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge reservations and header actions: gray segments follow the real ledger; refresh/pause/settings work, pause icon turns accent`
+- `tests/r188-r2-regressions.test.mjs` :: `R188-R2-01a R-01 slow getSnapshot vs newer 5s background tick: stale read is discarded and never clears the warmed 60s window`
+- `tests/r188-r2-regressions.test.mjs` :: `R188-R2-01b R-01 two overlapping getSnapshots completing out of order: older read cannot roll back or wipe newer state`
+- `tests/r188-r2-regressions.test.mjs` :: `R188-R2-02 R-02 fake Linux cgroup wall-clock rollback clears the warmed window and rebuilds its baseline just like host counters`
+- `tests/r188-r2-regressions.test.mjs` :: `R188-R2-05 R-05 sustained alert load avg=.60 short=.61 is projected CPU60s=.6625 >= 55%: sustained, no burst arrow`
+- `tests/r188-r2-regressions.test.mjs` :: `R188-R2-05b R-05 control avg=.31 short=.65: sustained projection .3725 < 55%, short spike drives peak .7125 into alert: genuine burst ↑`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-20b R-03 query filters requireLocal/requireZeroDsh/hostPolicy only gate admission and ordering, never pollute objective capacity`
+- `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 role thresholds live only in evaluateHost: R188 removed the duplicate local deriveCapacityState short-window judge`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 r2 real Edge muted rows and borderless title actions: controller/offline use one contrast-safe gray without opacity; refresh/pause/settings are quiet icons with soft hover feedback`
 
 ## 非目标与显式取舍
 

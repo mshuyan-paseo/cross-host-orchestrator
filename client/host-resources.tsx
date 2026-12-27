@@ -199,7 +199,9 @@ function collapsedMeterFromRow(row: CapacityRowModel, shortName: string, theme: 
   const colors = theme.colors;
   const palette = capacityPalette(isDark, colors);
   const collapsed = formatCollapsedMetric(row);
-  const muted = row.verdict.code === "controller";
+  // R188 r2 R-06/R-07: controller and offline are both quiet rows using the same direct muted
+  // gray for alias and values; neither relies on ancestor opacity.
+  const muted = row.verdict.code === "controller" || row.verdict.code === "offline";
   const neutralText = muted ? palette.foregroundMuted : palette.foreground;
   const cpuPercent = row.verdict.code === "offline" || collapsed.cpuPercentText === "—" ? null : Number(collapsed.cpuPercentText);
   const memPercent = row.verdict.code === "offline" || collapsed.memPercentText === "—" ? null : Number(collapsed.memPercentText);
@@ -403,6 +405,7 @@ function IconAction({
 }) {
   const visual = variant === "mobile" ? 28 : 30;
   const hit = variant === "mobile" ? 44 : 32;
+  const [hovered, setHovered] = useState(false);
   const colors = theme.colors;
   const iconColor = accent ? colors.accent : colors.foregroundMuted;
   return (
@@ -413,10 +416,12 @@ function IconAction({
       {...webTitle(label)}
       {...(expanded !== undefined ? { accessibilityState: { expanded }, "aria-expanded": expanded } : {})}
       disabled={disabled}
+      onHoverIn={() => { if (!disabled) setHovered(true); }}
+      onHoverOut={() => { setHovered(false); }}
       onPress={onPress}
-      style={{ width: hit, height: hit, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
+      style={{ width: hit, height: hit, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: hovered && !disabled ? colors.surface2 : "transparent", opacity: disabled ? 0.5 : 1 }}
     >
-      <View style={{ width: visual, height: visual, borderRadius: visual / 2, borderWidth: 1, borderColor: accent ? colors.accent : colors.border, backgroundColor: colors.surface0, alignItems: "center", justifyContent: "center" }}>
+      <View style={{ width: visual, height: visual, alignItems: "center", justifyContent: "center" }}>
         <Icon name={icon} size={variant === "mobile" ? 14 : 15} color={iconColor} />
       </View>
     </Pressable>
@@ -548,8 +553,10 @@ function HostCapacityRow({
   const colors = theme.colors;
   const palette = capacityPalette(isDark, colors);
   const controller = row.verdict.code === "controller";
-  const nameColor = controller ? palette.foregroundMuted : colors.foreground;
-  const rowOpacity = controller ? 0.66 : 1;
+  const offline = row.verdict.code === "offline";
+  // R188 r2 R-06/R-07: one direct muted gray for the whole quiet row (no opacity multiplier).
+  const mutedRow = controller || offline;
+  const nameColor = mutedRow ? palette.foregroundMuted : colors.foreground;
   const supplemental = expanded && row.supplementalText ? (
     <Text testID={`host-capacity-supplement-${row.serverId}`} style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, paddingBottom: 8, paddingRight: 4 }}>{row.supplementalText}</Text>
   ) : null;
@@ -560,15 +567,15 @@ function HostCapacityRow({
           testID={`host-capacity-row-${row.serverId}`}
           accessibilityLabel={row.accessibilityLabel}
           {...webTitle(row.tooltipText)}
-          style={{ height: CAPACITY_DESKTOP_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: CAPACITY_DESKTOP_COLUMN_GAP, opacity: rowOpacity }}
+          style={{ height: CAPACITY_DESKTOP_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: CAPACITY_DESKTOP_COLUMN_GAP }}
         >
           <Text testID={`host-capacity-name-${row.serverId}`} numberOfLines={1} ellipsizeMode="tail" style={{ width: CAPACITY_DESKTOP_NAME_WIDTH, flexShrink: 0, fontSize: 13.5, lineHeight: 18, fontWeight: "500", color: nameColor, overflow: "hidden" }}>{row.label}</Text>
           <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 }}>
             <VerdictGroup row={row} theme={theme} isDark={isDark} size={CAPACITY_DESKTOP_DOT_SIZE} />
           </View>
-          <MetricCell kind="cpu" metric={row.cpu} width={CAPACITY_DESKTOP_CPU_WIDTH} theme={theme} isDark={isDark} muted={controller} serverId={row.serverId} />
-          <MetricCell kind="mem" metric={row.memory} width={CAPACITY_DESKTOP_MEM_WIDTH} theme={theme} isDark={isDark} muted={controller} serverId={row.serverId} />
-          <Text testID={`host-capacity-sessions-${row.serverId}`} numberOfLines={1} style={{ width: CAPACITY_DESKTOP_SESSION_WIDTH, flexShrink: 0, textAlign: "right", fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: controller ? palette.foregroundMuted : palette.foreground }}>{row.sessionsText}</Text>
+          <MetricCell kind="cpu" metric={row.cpu} width={CAPACITY_DESKTOP_CPU_WIDTH} theme={theme} isDark={isDark} muted={mutedRow} serverId={row.serverId} />
+          <MetricCell kind="mem" metric={row.memory} width={CAPACITY_DESKTOP_MEM_WIDTH} theme={theme} isDark={isDark} muted={mutedRow} serverId={row.serverId} />
+          <Text testID={`host-capacity-sessions-${row.serverId}`} numberOfLines={1} style={{ width: CAPACITY_DESKTOP_SESSION_WIDTH, flexShrink: 0, textAlign: "right", fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: mutedRow ? palette.foregroundMuted : palette.foreground }}>{row.sessionsText}</Text>
         </View>
         {supplemental}
       </View>
@@ -585,15 +592,15 @@ function HostCapacityRow({
         aria-expanded={row.supplementalText ? expanded : undefined}
         disabled={!row.supplementalText}
         onPress={() => { onToggle?.(); }}
-        style={{ minHeight: CAPACITY_MOBILE_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: CAPACITY_MOBILE_COLUMN_GAP, opacity: rowOpacity }}
+        style={{ minHeight: CAPACITY_MOBILE_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: CAPACITY_MOBILE_COLUMN_GAP }}
       >
         <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, justifyContent: "center", gap: 3 }}>
           <Text testID={`host-capacity-name-${row.serverId}`} numberOfLines={1} ellipsizeMode="tail" style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "500", color: nameColor, overflow: "hidden" }}>{row.label}</Text>
           <VerdictGroup row={row} theme={theme} isDark={isDark} size={CAPACITY_DESKTOP_DOT_SIZE} />
         </View>
-        <MetricCell kind="cpu" metric={row.cpu} width={CAPACITY_MOBILE_CPU_WIDTH} theme={theme} isDark={isDark} muted={controller} serverId={row.serverId} />
-        <MetricCell kind="mem" metric={row.memory} width={CAPACITY_MOBILE_MEM_WIDTH} theme={theme} isDark={isDark} muted={controller} serverId={row.serverId} />
-        <Text testID={`host-capacity-sessions-${row.serverId}`} numberOfLines={1} style={{ width: CAPACITY_MOBILE_SESSION_WIDTH, flexShrink: 0, textAlign: "right", fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: controller ? palette.foregroundMuted : palette.foreground }}>{row.sessionsText}</Text>
+        <MetricCell kind="cpu" metric={row.cpu} width={CAPACITY_MOBILE_CPU_WIDTH} theme={theme} isDark={isDark} muted={mutedRow} serverId={row.serverId} />
+        <MetricCell kind="mem" metric={row.memory} width={CAPACITY_MOBILE_MEM_WIDTH} theme={theme} isDark={isDark} muted={mutedRow} serverId={row.serverId} />
+        <Text testID={`host-capacity-sessions-${row.serverId}`} numberOfLines={1} style={{ width: CAPACITY_MOBILE_SESSION_WIDTH, flexShrink: 0, textAlign: "right", fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: mutedRow ? palette.foregroundMuted : palette.foreground }}>{row.sessionsText}</Text>
       </Pressable>
       {supplemental}
     </View>

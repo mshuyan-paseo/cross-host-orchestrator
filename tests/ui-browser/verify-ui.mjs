@@ -1212,7 +1212,7 @@ test('R164 real Edge top slot registration: mobile registers one generic slot an
 // Settings, DND, top-slot registration and all non-resource tests above remain unchanged.
 process.env.CHO_R188_VERIFY_HOST = '1';
 const { R188_EDGE_CASES, closeR188Browser } = await import('./r188-capacity-ui.mjs');
-if (R188_EDGE_CASES.length !== 7) throw new Error('R188 real Edge callback count mismatch');
+if (R188_EDGE_CASES.length !== 8) throw new Error('R188 real Edge callback count mismatch');
 test('R188 real Edge desktop light: quiet all-normal and mixed conclusions in one aligned list, screenshots', R188_EDGE_CASES[0][1]);
 test('R188 real Edge desktop dark: quiet all-normal and mixed conclusions in one aligned list, screenshots', R188_EDGE_CASES[1][1]);
 test('R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots', R188_EDGE_CASES[2][1]);
@@ -1220,4 +1220,5 @@ test('R188 real Edge mobile 390×844 dark: quiet all-normal and mixed conclusion
 test('R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)', R188_EDGE_CASES[4][1]);
 test('R188 real Edge burst and worker scale: short-window burst shows coloured ↑ with 当前 X% explanation; worker CPU bar divides by 80%; tap expands at most one supplemental row', R188_EDGE_CASES[5][1]);
 test('R188 real Edge reservations and header actions: gray segments follow the real ledger; refresh/pause/settings work, pause icon turns accent', R188_EDGE_CASES[6][1]);
+test('R188 r2 real Edge muted rows and borderless title actions: controller/offline use one contrast-safe gray without opacity; refresh/pause/settings are quiet icons with soft hover feedback', R188_EDGE_CASES[7][1]);
 after(closeR188Browser);

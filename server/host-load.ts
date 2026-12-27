@@ -918,26 +918,33 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
   // recommend a full/cruise/warming/backoff/paused host just because its session count is low.
   const nowMs = typeof meta.nowMs === "number" ? meta.nowMs : Date.parse(meta.generatedAt);
   const elasticInputs = toElasticHostInputs(raw);
-  const scheduleForWeight = (taskWeight: TaskWeight) => evaluateElasticSchedule({
+  const scheduleForWeight = (taskWeight: TaskWeight, objectiveCapacityOnly = false) => evaluateElasticSchedule({
     hosts: elasticInputs,
     now: nowMs,
     ...(meta.monotonicNow !== undefined ? { monotonicNow: meta.monotonicNow } : {}),
     preferredServerId: meta.preferredServerId,
     taskWeight,
-    requireLocal: meta.requireLocal === true,
+    // R188 r2 R-03: requireLocal / requireZeroDsh are per-query dispatch filters. They may gate
+    // this query's admitted/eligible/recommendedOrder, but must never reach the objective
+    // three-weight evaluations that build each host's capacity record.
+    requireLocal: objectiveCapacityOnly ? false : meta.requireLocal === true,
     reservations: meta.reservations ?? null,
     observationMemory: meta.observationMemory ?? null,
-    requireZeroDsh: meta.requireZeroDsh === true,
+    requireZeroDsh: objectiveCapacityOnly ? false : meta.requireZeroDsh === true,
   });
   const primaryWeight: TaskWeight = meta.taskWeight ?? "heavy";
   const schedule = scheduleForWeight(primaryWeight);
   // R188: evaluate the SAME facts and virtual ledger for every task size once. Pure, read-only,
   // never creates a reservation and never changes thresholds; the requested weight reuses the
-  // identical schedule object so list_host_load and the UI view share one result.
+  // identical schedule object so list_host_load and the UI view share one result. When the query
+  // carries a dispatch filter, the primary schedule above is filtered while these three capacity
+  // evaluations stay objective/unfiltered — exactly the evaluations get-orchestrator-view uses.
+  // hostPolicy scopes which hosts are visible; a returned host's own capacity is still objective.
+  const hasQueryDispatchFilter = meta.requireLocal === true || meta.requireZeroDsh === true;
   const capacitySchedules: Record<TaskWeight, ElasticScheduleResult> = {
-    heavy: primaryWeight === "heavy" ? schedule : scheduleForWeight("heavy"),
-    normal: primaryWeight === "normal" ? schedule : scheduleForWeight("normal"),
-    light: primaryWeight === "light" ? schedule : scheduleForWeight("light"),
+    heavy: primaryWeight === "heavy" && !hasQueryDispatchFilter ? schedule : scheduleForWeight("heavy", true),
+    normal: primaryWeight === "normal" && !hasQueryDispatchFilter ? schedule : scheduleForWeight("normal", true),
+    light: primaryWeight === "light" && !hasQueryDispatchFilter ? schedule : scheduleForWeight("light", true),
   };
   const capacityEvaluationMaps: Record<TaskWeight, Map<string, ElasticHostEvaluation>> = {
     heavy: new Map(capacitySchedules.heavy.hosts.map((evaluation) => [evaluation.serverId, evaluation])),
