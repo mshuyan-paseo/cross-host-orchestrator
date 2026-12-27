@@ -4,7 +4,6 @@ import os from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { HostResourcesSnapshot, HostResourceCapacityState } from "../shared/host-resources.ts";
-import { getHostRoleProfile } from "./capacity-signal.ts";
 
 /**
  * R144 — pure in-memory server resource collector.
@@ -41,6 +40,13 @@ export const DEFAULT_HOST_RESOURCES_CPU_DEBOUNCE_MS = 1_000;
 /** R151: one pure in-memory tick-window ring drives both cpuPercent and the 60s sliding mean. */
 export const DEFAULT_HOST_RESOURCES_CPU_WINDOW_MS = 60_000;
 export const HOST_RESOURCES_CPU_RING_CAPACITY = 256;
+/** R188: fixed in-memory CPU sampling cadence per host, completely decoupled from UI refresh. */
+export const HOST_RESOURCES_CPU_SAMPLE_INTERVAL_MS = 5_000;
+/**
+ * R188: a gap above this threshold (sleep/resume, process stall, timer suspension) is a
+ * discontinuity: the counters are re-baselined and no super-long sample enters the ring.
+ */
+export const HOST_RESOURCES_CPU_MAX_SAMPLE_GAP_MS = 15_000;
 export const DEFAULT_LOCAL_ACTIVITY_TIMEOUT_MS = 750;
 export const DEFAULT_WINDOWS_HOST_MEMORY_STARTUP_TIMEOUT_MS = 8_000;
 export const DEFAULT_WINDOWS_HOST_MEMORY_QUERY_TIMEOUT_MS = 1_000;
@@ -82,6 +88,15 @@ export interface HostResourcesServiceOptions {
   resolveServerId?: (paseo?: HostResourcesPaseoLike | null) => Promise<string | undefined> | string | undefined;
   /** R151: bounded in-memory agents.list read used only to count local running sessions. */
   localActivityTimeoutMs?: number;
+  /** R188: fixed CPU sampler interval (tests may shorten); defaults to 5s. */
+  sampleIntervalMs?: number;
+  /** R188: abnormal-gap threshold for re-baseline (tests may inject); defaults to 15s. */
+  maxCpuSampleGapMs?: number;
+  /** R188: injectable interval primitives for deterministic lifecycle tests. */
+  setIntervalFn?: (handler: () => void, ms: number) => unknown;
+  clearIntervalFn?: (handle: unknown) => void;
+  /** R188: false disables the fixed sampler (deterministic legacy tests only). */
+  autoSample?: boolean;
 }
 
 export interface HostResourcesService {
@@ -104,7 +119,7 @@ export function appendHostCpuWindowSample(
   ring: HostCpuWindowSample[],
   sample: HostCpuWindowSample,
   options: { windowMs?: number; capacity?: number } = {},
-): { ring: HostCpuWindowSample[]; average: number } {
+): { ring: HostCpuWindowSample[]; average: number; spanMs: number } {
   const windowMs = Math.max(1, options.windowMs ?? DEFAULT_HOST_RESOURCES_CPU_WINDOW_MS);
   const capacity = Math.max(1, Math.floor(options.capacity ?? HOST_RESOURCES_CPU_RING_CAPACITY));
   const at = Number.isFinite(sample.at) ? sample.at : 0;
@@ -116,11 +131,20 @@ export function appendHostCpuWindowSample(
   while (next.length > capacity) next.shift();
   let weighted = 0;
   let totalWeight = 0;
+  // R188: each sample describes the interval (at - weight, at]. The true recent-60s mean clips
+  // the oldest interval at the window edge instead of counting it whole or dropping it early.
   for (const entry of next) {
-    weighted += entry.ratio * entry.weight;
-    totalWeight += entry.weight;
+    const overlap = Math.min(entry.at, at) - Math.max(entry.at - entry.weight, cutoff);
+    if (overlap > 0) {
+      weighted += entry.ratio * overlap;
+      totalWeight += overlap;
+    }
   }
-  return { ring: next, average: totalWeight > 0 ? clamp01(weighted / totalWeight) : ratio };
+  return {
+    ring: next,
+    average: totalWeight > 0 ? clamp01(weighted / totalWeight) : ratio,
+    spanMs: totalWeight > 0 ? Math.min(windowMs, totalWeight) : 0,
+  };
 }
 
 /**
@@ -756,29 +780,16 @@ async function sampleCgroupCpuCounters(options: HostResourcesServiceOptions): Pr
 /* Scheduling label                                                                              */
 /* --------------------------------------------------------------------------------------------- */
 
-export interface DeriveCapacityStateInput {
-  scheduling: HostResourceSchedulingHint | null | undefined;
-  cpuReady: boolean;
-  cpuUsageRatio: number;
-  availMemMB: number;
-}
-
 /**
- * Read-only projection of the local role profile onto the current short-window metrics.
- * It never mutates publisher state and never waits for a 60s average.
+ * R188 — lifecycle-only label for the legacy `capacityState` snapshot field. The old local
+ * short-window cruise/full judgement was removed: evaluateHost is the only capacity judge, so a
+ * ready ordinary host is always published as "open" regardless of its instantaneous load.
  */
-export function deriveCapacityState(input: DeriveCapacityStateInput): HostResourceCapacityState {
-  const scheduling = input.scheduling;
+function deriveCapacityLifecycleState(scheduling: HostResourceSchedulingHint | null | undefined, cpuReady: boolean): HostResourceCapacityState {
   if (scheduling === null || scheduling === undefined) return "unknown";
   if (scheduling.paused === true) return "paused";
   if (scheduling.controller === true) return "controller";
-  if (!input.cpuReady) return "unknown";
-  const profile = getHostRoleProfile(scheduling.role);
-  const { admitThreshold: admit, stopThreshold: stop, baseReserveMB: reserveMB } = profile;
-  const cpu = Number.isFinite(input.cpuUsageRatio) ? clamp01(input.cpuUsageRatio) : 1;
-  const avail = Number.isFinite(input.availMemMB) ? input.availMemMB : 0;
-  if (cpu >= stop || avail <= reserveMB) return "full";
-  if (cpu >= admit) return "cruise";
+  if (!cpuReady) return "unknown";
   return "open";
 }
 
@@ -791,6 +802,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
   const platform = String(options.platform ?? process.platform);
   const hostname = (options.hostname?.trim() || String(os.hostname() || "unknown-host")).slice(0, 255);
   const debounceMs = Math.max(0, options.minCpuSampleIntervalMs ?? DEFAULT_HOST_RESOURCES_CPU_DEBOUNCE_MS);
+  const maxCpuSampleGapMs = Math.max(1, Number.isFinite(options.maxCpuSampleGapMs) ? Number(options.maxCpuSampleGapMs) : HOST_RESOURCES_CPU_MAX_SAMPLE_GAP_MS);
   const cpuSampler = options.cpuTimes ?? (() => os.cpus());
   let cachedServerId: string | undefined = options.serverId?.trim() || undefined;
   let disposed = false;
@@ -804,6 +816,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
   }
 
   let previousCpu: CpuCounters | null = null;
+  let previousCpuAt = now();
   try {
     previousCpu = normalizeCpuTimes(cpuSampler());
     if (!(previousCpu.total > 0)) previousCpu = null;
@@ -819,10 +832,17 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
   // Linux cgroup accounting) is appended here exactly once; debounced calls never append.
   let cpuWindowRing: HostCpuWindowSample[] = [];
   let slidingCpuAverage: number | null = null;
+  let slidingSpanMs = 0;
+  const clearCpuWindow = () => {
+    cpuWindowRing = [];
+    slidingCpuAverage = null;
+    slidingSpanMs = 0;
+  };
   const recordCpuWindow = (at: number, ratio: number, weight: number) => {
     const next = appendHostCpuWindowSample(cpuWindowRing, { at, ratio, weight });
     cpuWindowRing = next.ring;
     slidingCpuAverage = next.average;
+    slidingSpanMs = next.spanMs;
   };
   const localActivityTimeoutMs = Math.max(
     1,
@@ -849,28 +869,57 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
   };
 
   const nextCpuRatio = (sampledAt: number, effectiveCores: number, cpuCapped: boolean): number | null => {
+    if (disposed) return cachedRatio;
     let counters: CpuCounters | null = null;
     try {
       counters = normalizeCpuTimes(cpuSampler());
     } catch {
       counters = null;
     }
-    if (counters && previousCpu && counters.total > 0) {
+    if (!counters || !(counters.total > 0)) return cachedRatio;
+    if (previousCpu === null) {
+      previousCpu = counters;
+      previousCpuAt = sampledAt;
+      return cachedRatio;
+    }
+    const elapsedMs = sampledAt - previousCpuAt;
+    // R188: sleep/resume, timer suspension, wall-clock rollback or an abnormally long gap is a
+    // discontinuity. Re-baseline and drop the stale ring so no giant sample can dominate the mean.
+    if (!Number.isFinite(elapsedMs) || elapsedMs > maxCpuSampleGapMs || elapsedMs < 0) {
+      previousCpu = counters;
+      previousCpuAt = sampledAt;
+      cachedRatio = null;
+      lastCpuComputedAt = Number.NEGATIVE_INFINITY;
+      clearCpuWindow();
+      return null;
+    }
+    {
       const totalDelta = counters.total - previousCpu.total;
       const idleDelta = counters.idle - previousCpu.idle;
+      const busyDelta = totalDelta - idleDelta;
+      // Counter rollback/wrap (any cumulative component went backwards) is also a re-baseline.
+      if (totalDelta < 0 || idleDelta < 0 || busyDelta < 0) {
+        previousCpu = counters;
+        previousCpuAt = sampledAt;
+        cachedRatio = null;
+        lastCpuComputedAt = Number.NEGATIVE_INFINITY;
+        clearCpuWindow();
+        return null;
+      }
       if (totalDelta > 0 && idleDelta >= 0) {
         const withinDebounce = cachedRatio !== null && sampledAt - lastCpuComputedAt < debounceMs;
         if (!withinDebounce) {
           const hostBusyRatio = clamp01(1 - idleDelta / totalDelta);
           const scaled = cpuCapped ? (hostBusyRatio * hostCores) / Math.max(0.1, effectiveCores) : hostBusyRatio;
           cachedRatio = clamp01(scaled);
-          recordCpuWindow(sampledAt, cachedRatio, Math.max(1, totalDelta));
+          // R188: weight by real elapsed time. The tick-delta fallback only covers degenerate
+          // zero-elapsed synthetic calls (for example a test snapshot at the exact creation ms).
+          recordCpuWindow(sampledAt, cachedRatio, elapsedMs > 0 ? elapsedMs : Math.max(1, totalDelta));
           previousCpu = counters;
+          previousCpuAt = sampledAt;
           lastCpuComputedAt = sampledAt;
         }
       }
-    } else if (counters && counters.total > 0 && previousCpu === null) {
-      previousCpu = counters;
     }
     return cachedRatio;
   };
@@ -881,14 +930,24 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
    * container). The same min-sample debounce applies to avoid high-frequency jitter.
    */
   const nextCgroupCpuRatio = (current: CgroupCpuCounters, sampledAt: number, quotaCores: number): number | null => {
+    if (disposed) return cachedCgroupRatio;
     if (!previousCgroupCpu || previousCgroupCpu.source !== current.source) {
       previousCgroupCpu = { ...current, sampledAt };
       cachedCgroupRatio = null;
       lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
+      clearCpuWindow();
       return null;
     }
     const elapsedMs = sampledAt - previousCgroupCpu.sampledAt;
     if (!(elapsedMs > 0)) return cachedCgroupRatio;
+    if (!Number.isFinite(elapsedMs) || elapsedMs > maxCpuSampleGapMs) {
+      // R188: sleep/gap discontinuity — re-baseline, never record one super-long container sample.
+      previousCgroupCpu = { ...current, sampledAt };
+      cachedCgroupRatio = null;
+      lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
+      clearCpuWindow();
+      return null;
+    }
     const withinDebounce = sampledAt - lastCgroupComputedAt < debounceMs;
     if (withinDebounce && lastCgroupComputedAt !== Number.NEGATIVE_INFINITY) return cachedCgroupRatio;
     const usageDelta = current.usageUnits - previousCgroupCpu.usageUnits;
@@ -897,6 +956,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       previousCgroupCpu = { ...current, sampledAt };
       cachedCgroupRatio = null;
       lastCgroupComputedAt = Number.NEGATIVE_INFINITY;
+      clearCpuWindow();
       return null;
     }
     const capacityCoreSeconds = Math.max(0.1, quotaCores) * (elapsedMs / 1000);
@@ -908,8 +968,73 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
     return cachedCgroupRatio;
   };
 
+  // R188: Linux container accounting needs an async baseline read. Prime it once at creation
+  // (CPU counters/quota files only) so the very first fixed tick already yields a real sample.
+  let primeCpuBaselinePromise: Promise<void> = Promise.resolve();
+  if (platform === "linux") {
+    primeCpuBaselinePromise = (async () => {
+      try {
+        const sampledAt = now();
+        const [quota, cgroupCpu] = await Promise.all([
+          sampleCpuQuota(options, platform, hostCores),
+          sampleCgroupCpuCounters(options),
+        ]);
+        if (disposed || !cgroupCpu || previousCgroupCpu) return;
+        const effectiveCores = Math.max(0.1, Math.min(hostCores, quota.cores));
+        previousCgroupCpu = { ...cgroupCpu, sampledAt };
+        void effectiveCores;
+      } catch {
+        // Best effort: a later tick/getSnapshot sets the baseline when files become readable.
+      }
+    })();
+  }
+
+  // R188 fixed CPU-only sampler: every tick reads CPU counters (and on Linux container hosts the
+  // same cgroup usage/quota files getSnapshot uses). It never reads memory, lists agents, touches
+  // disk for writes, writes metadata, sends network requests or spawns child processes.
+  let backgroundSampling = false;
+  const runBackgroundCpuSample = async (): Promise<void> => {
+    if (disposed || backgroundSampling) return;
+    backgroundSampling = true;
+    try {
+      await primeCpuBaselinePromise;
+      if (disposed) return;
+      const sampledAt = now();
+      if (platform === "linux") {
+        const [quota, cgroupCpu] = await Promise.all([
+          sampleCpuQuota(options, platform, hostCores),
+          sampleCgroupCpuCounters(options),
+        ]);
+        if (disposed) return;
+        const effectiveCores = Math.max(0.1, Math.min(hostCores, quota.cores));
+        if (cgroupCpu) nextCgroupCpuRatio(cgroupCpu, sampledAt, effectiveCores);
+        else nextCpuRatio(sampledAt, effectiveCores, quota.capped);
+      } else {
+        nextCpuRatio(sampledAt, hostCores, false);
+      }
+    } catch {
+      // A failed background read never breaks snapshots; the next real delta re-baselines.
+    } finally {
+      backgroundSampling = false;
+    }
+  };
+
+  let samplerHandle: unknown = null;
+  if (options.autoSample !== false) {
+    const intervalMs = Math.max(1, Number.isFinite(options.sampleIntervalMs) ? Number(options.sampleIntervalMs) : HOST_RESOURCES_CPU_SAMPLE_INTERVAL_MS);
+    const schedule = options.setIntervalFn ?? ((handler: () => void, ms: number) => setInterval(handler, ms));
+    try {
+      samplerHandle = schedule(() => { void runBackgroundCpuSample(); }, intervalMs);
+      const handle = samplerHandle as { unref?: () => void } | null;
+      handle?.unref?.();
+    } catch {
+      samplerHandle = null;
+    }
+  }
+
   return {
     async getSnapshot(paseo?: HostResourcesPaseoLike | null): Promise<HostResourcesSnapshot> {
+      await primeCpuBaselinePromise;
       const sampledAt = now();
       const [memory, quota, cgroupCpu, localRunning] = await Promise.all([
         sampleMemory(options, platform),
@@ -929,13 +1054,14 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       const cpuUsedCores = cpuUsageRatio !== null ? Math.min(cpuCores, Math.max(0, roundTo(cpuCores * cpuUsageRatio, 1))) : null;
       const cpuPercent = cpuUsageRatio !== null ? Math.min(100, Math.max(0, Math.round(cpuUsageRatio * 100))) : null;
       const cpuAvg60s = cpuReady && slidingCpuAverage !== null ? roundTo(clamp01(slidingCpuAverage), 4) : null;
+      const cpuAvg60sSpanMs = cpuAvg60s !== null ? Math.min(DEFAULT_HOST_RESOURCES_CPU_WINDOW_MS, Math.max(0, Math.round(slidingSpanMs))) : null;
       const totalMemMB = Math.max(0, memory.totalMemMB);
       const usedMemMB = Math.min(totalMemMB, Math.max(0, memory.usedMemMB));
       const availMemMB = Math.min(totalMemMB, Math.max(0, totalMemMB - usedMemMB));
       const memUsageRatio = totalMemMB > 0 ? clamp01(usedMemMB / totalMemMB) : 0;
       const memPercent = Math.min(100, Math.max(0, Math.round(memUsageRatio * 100)));
       const scheduling = options.getScheduling ? options.getScheduling() : {};
-      const capacityState = deriveCapacityState({ scheduling, cpuReady, cpuUsageRatio: cpuUsageRatio ?? 0, availMemMB });
+      const capacityState = deriveCapacityLifecycleState(scheduling, cpuReady);
       const hostRole = scheduling?.role === "worker" ? "worker" : "interactive";
       const serverId = await resolveServerId(paseo);
       const snapshot: HostResourcesSnapshot = {
@@ -948,6 +1074,7 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
         cpuPercent,
         cpuReady,
         cpuAvg60s,
+        cpuAvg60sSpanMs,
         totalMemMB,
         availMemMB,
         usedMemMB,
@@ -965,6 +1092,16 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
     dispose() {
       if (disposed) return;
       disposed = true;
+      if (samplerHandle !== null && samplerHandle !== undefined) {
+        const handle = samplerHandle;
+        samplerHandle = null;
+        try {
+          const clear = options.clearIntervalFn ?? ((value: unknown) => clearInterval(value as ReturnType<typeof setInterval>));
+          clear(handle);
+        } catch {
+          // best-effort cleanup
+        }
+      }
       if (platform === "win32" && !options.runWindowsQuery) disposeWindowsHostResourcesWorker();
     },
   };

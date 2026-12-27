@@ -63,10 +63,11 @@ test("R148 format: short host names prefer 公/家/本/笼 aliases, adapt generi
   assert.deepEqual(format.shortHostNames([]), []);
 });
 
-test("R148 format: CPU/memory summary pairs use — for unready samples, keep genuine 0%, and severity thresholds follow normal/warning/danger tiers", async () => {
+test("R148 format (R188): CPU/memory pairs use — for unready samples, keep genuine 0%, and fixed 65/85 severity thresholds are removed", async () => {
   const format = await loadFormat();
-  assert.equal(format.HOST_RESOURCE_WARNING_THRESHOLD, 65);
-  assert.equal(format.HOST_RESOURCE_DANGER_THRESHOLD, 85);
+  assert.equal("HOST_RESOURCE_WARNING_THRESHOLD" in format, false, "R188 removed the fixed 65% warning threshold");
+  assert.equal("HOST_RESOURCE_DANGER_THRESHOLD" in format, false, "R188 removed the fixed 85% danger threshold");
+  assert.equal("metricSeverity" in format, false, "no second percent-only severity classifier remains");
   assert.equal(format.formatMetricPercent(null), "—");
   assert.equal(format.formatMetricPercent(undefined), "—");
   assert.equal(format.formatMetricPercent(Number.NaN), "—");
@@ -78,16 +79,6 @@ test("R148 format: CPU/memory summary pairs use — for unready samples, keep ge
   assert.equal(format.formatCpuMemPair(null, null), "—/—");
   assert.equal(format.formatCpuMemPair(0, 0), "0/0");
   assert.equal(format.formatCpuMemPair(undefined, 51), "—/51");
-
-  assert.equal(format.metricSeverity(null), "unavailable");
-  assert.equal(format.metricSeverity(0), "normal");
-  assert.equal(format.metricSeverity(44), "normal");
-  assert.equal(format.metricSeverity(64), "normal");
-  assert.equal(format.metricSeverity(65), "warning");
-  assert.equal(format.metricSeverity(72), "warning");
-  assert.equal(format.metricSeverity(84), "warning");
-  assert.equal(format.metricSeverity(85), "danger");
-  assert.equal(format.metricSeverity(100), "danger");
 
   // CPU readiness is honest: cpuReady:false/null renders —, while a ready sample of 0% shows 0.
   const notReady = { cpuReady: false, cpuPercent: null };

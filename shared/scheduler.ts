@@ -38,6 +38,120 @@ export type NormalizedHostPolicy = z.output<typeof normalizedHostPolicySchema>;
 export const hostStatusToneSchema = z.enum(["ok", "cool", "busy", "warn", "offline", "controller"]);
 export type HostStatusTone = z.output<typeof hostStatusToneSchema>;
 
+/* --------------------------------------------------------------------------------------------- */
+/* R188 — additive capacity verdict contract shared by get-orchestrator-view and fallback UI.     */
+/* Older controllers omit `capacity`; new clients then derive locally from the snapshot and mark */
+/* that reservations from freshly claimed tasks are not included.                                */
+/* --------------------------------------------------------------------------------------------- */
+
+const capacityLimitSignalsSchema = z
+  .object({
+    cpu: z.boolean(),
+    memory: z.boolean(),
+    cpuSustained: z.boolean(),
+    cpuBurst: z.boolean(),
+    memoryBottomLine: z.boolean(),
+    memoryAlert: z.boolean(),
+  })
+  .strict();
+
+export const capacityEvaluationViewSchema = z
+  .object({
+    taskWeight: z.enum(["heavy", "normal", "light"]).optional(),
+    admitted: z.boolean(),
+    elasticState: z.string().min(1).max(40),
+    telemetryStatus: z.string().min(1).max(40).optional(),
+    reason: z.string().min(1).max(2000),
+    cpuCores: z.number().finite().min(0).max(4096).optional(),
+    cpuAvg60s: z.number().finite().min(0).max(1).optional(),
+    cpuShortRatio: z.number().finite().min(0).max(1).optional(),
+    availMemMB: z.number().finite().min(0).max(1_000_000_000).optional(),
+    baseReserveMB: z.number().finite().min(0).max(1_000_000).optional(),
+    runningBufferMB: z.number().finite().min(0).max(1_000_000_000).optional(),
+    pendingBufferMB: z.number().finite().min(0).max(1_000_000_000).optional(),
+    pendingTaskBufferMB: z.number().finite().min(0).max(1_000_000_000).optional(),
+    pendingReservationCores: z.number().finite().min(0).max(4096).optional(),
+    requiredMemMB: z.number().finite().min(0).max(1_000_000_000).optional(),
+    virtualMemMB: z.number().finite().min(0).max(1_000_000_000).optional(),
+    virtualCores: z.number().finite().min(0).max(4096).optional(),
+    projectedMemAvailMB: z.number().finite().max(1_000_000_000).optional(),
+    projectedCpu60s: z.number().finite().min(0).max(1).optional(),
+    projectedCpuPeak: z.number().finite().min(0).max(4096).optional(),
+    inAlertZone: z.boolean().optional(),
+    needCooldown: z.boolean().optional(),
+    netFreeCores: z.number().finite().min(0).max(4096).optional(),
+    netFreeMemGB: z.number().finite().min(0).max(1_000_000).optional(),
+    score: z.number().finite().min(0).max(1_000_000).optional(),
+    hostRole: z.enum(["interactive", "worker"]).optional(),
+    capacityLimit: capacityLimitSignalsSchema.optional(),
+    localBlocked: z.boolean().optional(),
+  })
+  .strict();
+export type CapacityEvaluationView = z.output<typeof capacityEvaluationViewSchema>;
+
+export const capacityVerdictSchema = z
+  .object({
+    code: z.enum(["ok", "small_only", "wait", "red", "probing", "paused", "controller", "offline", "unknown"]),
+    label: z.string().min(1).max(40),
+    tone: z.enum(["ok", "warning", "danger", "muted"]),
+    primaryWeight: z.enum(["heavy", "normal", "light"]).nullable(),
+    reasonText: z.string().min(1).max(500).nullable(),
+    cpuTriggered: z.boolean(),
+    memoryTriggered: z.boolean(),
+    burst: z.boolean(),
+    reservedCores: z.number().finite().min(0).max(4096),
+    reservedMemMB: z.number().finite().min(0).max(1_000_000_000),
+  })
+  .strict();
+
+export const capacityMetricsSchema = z
+  .object({
+    cpuRatio: z.number().finite().min(0).max(1).nullable(),
+    cpuPercent: z.number().int().min(0).max(100).nullable(),
+    cpuSource: z.enum(["avg60s", "fallback-short", "unavailable"]),
+    cpuSpanMs: z.number().finite().min(0).max(60_000).nullable(),
+    cpuSpanSeconds: z.number().int().min(1).max(60).nullable(),
+    cpuPartialWindow: z.boolean(),
+    cpuStar: z.boolean(),
+    cpuStarReason: z.string().min(1).max(300).nullable(),
+    cpuShortRatio: z.number().finite().min(0).max(1).nullable(),
+    instantaneousCpuPercent: z.number().int().min(0).max(100).nullable(),
+    admitCpuThreshold: z.number().finite().min(0.01).max(1),
+    cpuCores: z.number().finite().positive().max(4096).nullable(),
+    cpuBarFraction: z.number().finite().min(0).max(1).nullable(),
+    reservedCpuBarFraction: z.number().finite().min(0).max(1),
+    totalMemMB: z.number().finite().min(0).max(1_000_000_000).nullable(),
+    availMemMB: z.number().finite().min(0).max(1_000_000_000).nullable(),
+    memPercent: z.number().int().min(0).max(100).nullable(),
+    baseReserveMB: z.number().finite().min(0).max(1_000_000),
+    usableMemMB: z.number().finite().min(0).max(1_000_000_000),
+    availableAfterReserveMB: z.number().finite().min(0).max(1_000_000_000),
+    availableAfterReserveGB: z.number().finite().min(0).max(1_000_000),
+    memoryBarFraction: z.number().finite().min(0).max(1).nullable(),
+    reservedMemBarFraction: z.number().finite().min(0).max(1),
+    reservedCores: z.number().finite().min(0).max(4096),
+    reservedMemMB: z.number().finite().min(0).max(1_000_000_000),
+  })
+  .strict();
+
+export const capacityHostViewSchema = z
+  .object({
+    source: z.enum(["scheduler", "snapshot-fallback"]),
+    reservationIncluded: z.boolean(),
+    verdict: capacityVerdictSchema,
+    metrics: capacityMetricsSchema,
+    evaluations: z
+      .object({
+        heavy: capacityEvaluationViewSchema,
+        normal: capacityEvaluationViewSchema,
+        light: capacityEvaluationViewSchema,
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type CapacityHostViewContract = z.output<typeof capacityHostViewSchema>;
+
 export const orchestratorHostViewSchema = z
   .object({
     serverId: z.string().trim().min(1).max(200),
@@ -60,6 +174,8 @@ export const orchestratorHostViewSchema = z
     error: z.string().nullable(),
     statusText: z.string().trim().min(1).max(120),
     statusTone: hostStatusToneSchema,
+    /** R188 additive same-source scheduler verdict/metrics; absent on older controllers. */
+    capacity: capacityHostViewSchema.optional(),
   })
   .strict();
 export type OrchestratorHostView = z.output<typeof orchestratorHostViewSchema>;

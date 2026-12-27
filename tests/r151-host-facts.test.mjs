@@ -115,19 +115,25 @@ test("R151 facts CPU: one ticks ring outputs short-window cpuPercent and 60s sli
   h.setSample(cpu(300, 1_500));
   const second = await h.service.getSnapshot();
   assert.equal(second.cpuPercent, 50);
-  assert.ok(Math.abs(second.cpuAvg60s - 0.375) < 0.003, `two-window avg=${second.cpuAvg60s}`);
+  // R188: samples are weighted by real elapsed time. First sample at creation ms uses the
+  // degenerate zero-elapsed fallback weight (400 ticks); second covers 1000ms.
+  assert.ok(Math.abs(second.cpuAvg60s - (0.25 * 400 + 0.5 * 1000) / 1400) < 0.003, `two-window avg=${second.cpuAvg60s}`);
 
   // t=3000: Δbusy 400 Δidle 100 = 80% short spike; the sliding average stays far below it.
   h.setNow(3_000);
   h.setSample(cpu(700, 1_600));
   const third = await h.service.getSnapshot();
   assert.equal(third.cpuPercent, 80);
-  assert.ok(third.cpuAvg60s > 0.5 && third.cpuAvg60s < 0.58, `smoothed avg=${third.cpuAvg60s}`);
+  assert.ok(Math.abs(third.cpuAvg60s - (0.25 * 400 + 0.5 * 1000 + 0.8 * 1000) / 2400) < 0.003, `smoothed avg=${third.cpuAvg60s}`);
   assert.ok(third.cpuAvg60s < third.cpuPercent / 100, "60s average smooths the single short spike");
 
-  // t=70000: the old windows fell out of the 60s ring; a genuine idle delta yields 0% for both.
-  h.setNow(70_000);
-  h.setSample(cpu(700, 2_600));
+  // R188: continue at a realistic 5s cadence (a 67s jump alone is now a sleep/gap discontinuity).
+  // By t=68s all elevated windows from t<=3s fell out of the 60s ring; genuine idle samples yield 0%.
+  for (let step = 1; step <= 13; step += 1) {
+    h.setNow(3_000 + step * 5_000);
+    h.setSample(cpu(700, 1_600 + step * 5_000));
+    await h.service.getSnapshot();
+  }
   const idle = await h.service.getSnapshot();
   assert.equal(idle.cpuPercent, 0);
   assert.equal(idle.cpuAvg60s, 0);

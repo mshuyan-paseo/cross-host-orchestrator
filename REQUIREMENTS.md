@@ -804,7 +804,7 @@
   - `tests/r144-r2-host-resources.test.mjs` :: `R144-r2 suggest-1: Linux cgroup v1 /sys/fs/cgroup/cpuacct/cpuacct.usage ns delta / (cfs quota cores * Δt) drives container CPU`
   - `tests/r144-r2-host-resources.test.mjs` :: `R144-r2 suggest-1: Linux cgroup v1 /sys/fs/cgroup/cpu,cpuacct/cpuacct.usage ns delta / (cfs quota cores * Δt) drives container CPU`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148 format: short host names prefer 公/家/本/笼 aliases, adapt generic hostnames to short first characters and stay unique`
-  - `tests/r148-integrated-resource-bar.test.mjs` :: `R148 format: CPU/memory summary pairs use — for unready samples, keep genuine 0%, and severity thresholds follow normal/warning/danger tiers`
+- `tests/r148-integrated-resource-bar.test.mjs` :: `R148 format (R188): CPU/memory pairs use — for unready samples, keep genuine 0%, and fixed 65/85 severity thresholds are removed`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148 format: wide-row exact used/total core and GB values keep their precision`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148 preferences: default collapsed on first run, explicit expanded preference persists across controllers and is shared across host instances`
   - `tests/ui-structure/host-resources.test.ts` :: `R144 hook wiring: AppState background stops polling and active resumes it; unmount clears listeners/timers`
@@ -814,7 +814,7 @@
   - `tests/ui-browser/verify-ui.mjs` :: `R148 mobile 390×844: addSidebarHeaderItem/addSidebarFooterItem are never registered on iOS/Android, no 插件 header row, while getHostResources executor stays registered and invocable`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148-r2 X-01: summary layout budget keeps four common chips fully visible and deterministically truncates 5/6/10 hosts to prefix + compact +K inside every measured width`
   - `tests/r148-integrated-resource-bar.test.mjs` :: `R148-r2 W-01: null cpuUsedCores never produces a fabricated 0.0/16核 exact value`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 real Edge hot-reload self-heal + 540px 2×2 dark popover: stale global singleton lacking refreshOrchestratorView is replaced in place with zero page errors; controls and screenshot verified`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)`
 ### REQ-19：R151 最终收敛极简架构——单一纯内存物理事实层 + 一次性空位门铃状态机 + 唯一原子调度工具 `list_host_load` + 单源权威视图/控制 RPC 与极简 PC 详情弹层（派单 242-CHO-r151，基线 `origin/main`=`origin/dev`=`v0.10.1^{commit}`=`c4663c80f43fdfe98d47f7d87153bc893f020b15`，分支 `feat/r151-minimal-doorbell-scheduler`，版本保持 `0.10.1`，后续发版 `v0.11.0`；退役旧项见 REQ-12..REQ-17）
 - 状态：`active`
 - 渲染面：`host-native`（理由：服务端 RPC/工具由宿主原生工具与消息渲染；`client/host-resources.tsx` 在严格保留 R148 Style A 顶栏/底栏与 4 行展开态全部视觉/ARIA/零溢出不变量的前提下，为已打开 PC 详情弹层增加极简单源状态条、每机 `statusText` 徽标与仅 `doorbells.length>0` 时的紧凑等待空位区块；手机条与设置屏原生组件保持）。
@@ -880,10 +880,10 @@
   - `tests/r151-r3-resilience.test.mjs` :: `R151 r3 F-02 silent routed peer: three consecutive per-host timeouts each leave activeRoutes zero, then normal facts recover with no residue`
   - `tests/r151-r3-resilience.test.mjs` :: `R151 r3 F-02 open-route hang: timeout during a silent hosts.route.open cancels scope and leaves activeRoutes zero`
   - `tests/r151-r3-resilience.test.mjs` :: `R151 r3 F-03 legacy snapshot over real WS: missing cpuAvg60s/counts is not admitted, recommendedOrder empty, claim denied and reason explains`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 r2 real Edge degraded/fallback: unavailable orchestrator view and cpuReady:false stay honest on new footer and 2×2 cards with no crash`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 r3 REV168-01 real Edge: viewport 420/421/460/500/540px is a genuine equal two-column grid and 419px is single column with zero horizontal overflow`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 r3 REV168-01 real Edge: 320px narrow desktop wraps footer controls safely with zero clipped buttons and all remain clickable`
-  - `tests/ui-browser/verify-ui.mjs` :: `R168 r3 REV168-02 real Edge: fixed header and footer with dedicated scrollable body keep every control visible and clickable for tall 12-host/6-host+4-doorbell/8-host panels and short 650–700px windows`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)`
 
 ### REQ-20：R159 P0 紧急修复——显式锁定官方 `@getpaseo/client@0.22.4` 运行时依赖与托管构建 + `loadHostClientSdk()` 解析路径确定性 + 本地 daemon 监听解析（逗号多监听/纯端口/IPv6/通配/wss(s)/tcp/Unix socket/Windows named pipe；r2 协议 URL 字面逗号不截断 + `tcp://` 保协议防 TLS 降级） + PC 暂停/恢复唤醒原生矢量图标（派单 242-CHO-r159，基线 `origin/main`=`origin/dev`=`v0.11.0^{commit}`=`fa9421dc5e621ec2322a843a050de15a1e78dd0f`，分支 `feat/r159-bundle-paseo-client-and-clean-pause-icon`，版本保持 `0.11.0`；取代 R151 r2 M-01 的运行时加载口径）
 - 状态：`active`
@@ -916,7 +916,7 @@
   - `tests/r159-r2-protocol-url.test.mjs` :: `R159 r2 B1: protocol URLs with literal commas are never split (ws/wss parse equivalently to the original URL; http→ws and https→wss keep full path/query; ssh/relay pass through)`
   - `tests/r159-r2-protocol-url.test.mjs` :: `R159 r2 B2: tcp:// URLs keep the tcp:// scheme so real parseHostTarget preserves TLS ssl=true→wss; wildcard hosts rewrite only the host while keeping ssl, path and comma-bearing password/query`
   - `tests/ui-structure/r159-pause-icon.test.ts` :: `R159 PC pause/resume control: native Pause/Play vector icons, clean text labels, and zero pause/play emoji glyphs in any button`
-- `tests/ui-browser/verify-ui.mjs` :: `R164/R178 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play, statusText badges, gradient bars, title-bar refresh and single-row style+interval toolbar`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
 
 ### REQ-21：R164 跨主机统筹主控 v0.12.0 手机端顶部资源条迁回 CHO 自有通用插槽契约 + 「主机资源与调度」抽屉快捷样式切换 + 设置页双向实时同步 + 混合由浅到深梯度配色（派单 242-CHO-r164，c-25 + c-26，基线 `origin/main`=`v0.11.1^{commit}`=`3ead595c75b744c1af640e9cbf37143e9a1e182f`，分支 `feat/r164-cho-mobile-resource-bar-and-gradient`，版本保持 `0.11.1`）
 - 状态：`active`
@@ -942,26 +942,26 @@
   - `tests/r164-sidebar-top-slot.test.mjs` :: `R164 sidebar top slot: register orders by order, snapshot is frozen and stable until a real change`
   - `tests/r164-sidebar-top-slot.test.mjs` :: `R164 sidebar top slot: same-id register overrides and cleanup only removes its own reference`
   - `tests/r164-sidebar-top-slot.test.mjs` :: `R164 sidebar top slot: a throwing listener never blocks other subscribers`
-  - `tests/r164-usage-gradient.test.mjs` :: `R164 gradient: missing, null and non-finite values return the theme muted token for every role and mode`
-  - `tests/r164-usage-gradient.test.mjs` :: `R164 gradient: normal 0–64% interpolates light-down and dark-up with exact endpoints and clamped inputs`
-  - `tests/r164-usage-gradient.test.mjs` :: `R164 gradient: light-mode numbers keep a readable contrast floor across the normal band`
-  - `tests/r164-usage-gradient.test.mjs` :: `R164 gradient: 65–84% warning and 85–100% danger use exact soft amber/red ramps for graphics and numbers`
-  - `tests/r164-usage-gradient.test.mjs` :: `R164 gradient: alias keeps theme foreground below 65% peak and follows peak warning/danger at or above 65%`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: neutral metric defaults, triggered-only warning/danger colours, approved light palette`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: dark palette keeps approved amber/red/green and neutral triggers`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: green conclusion text uses normal foreground while warning/danger colour dot and text`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: all small text colours reach 4.5:1 contrast on their light and dark surfaces`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: reservation segments are quiet grays and status dots use distinct shapes, never colour alone`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 progress bars: full CPU reaches the role admit line and means 不可承接; worker uses 80%; zero usable memory is full and red`
   - `tests/r164-mobile-style-preference.test.mjs` :: `R164 mobile style preference: defaults to bars, accepts rings, and sanitizes bad or missing values to bars`
   - `tests/r164-mobile-style-preference.test.mjs` :: `R164 mobile style preference: memory store emits only on real changes and works without any storage`
   - `tests/r164-mobile-style-preference.test.mjs` :: `R164 mobile style preference: persists rings to CHO's own key and survives a fresh runtime`
   - `tests/r164-mobile-style-preference.test.mjs` :: `R164 mobile style preference: reads legacy RWS storage once as read-only fallback and never writes back`
-  - `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R164 mobile slot: wide desktop returns null, compact/narrow renders surface2 bars with gradient fills, numbers and peak aliases`
-  - `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R164 mobile slot: more than four hosts keep the first four and fold the tail into +K`
-  - `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R164 mobile drawer: tapping the bar opens the drawer directly; vector Pause/Play, statusText badges, doorbell cancel, interval controls and gradient progress rows work`
-  - `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R164 sync: settings-page radios and drawer quick switch are two views of one live device preference (both directions)`
-  - `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R164 gradient dark: bars and numbers brighten against the dark surface while warning/danger follow the dark amber/red ramps`
+- `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R188 mobile slot: wide desktop renders null; compact strip shows shape-coded verdict dots, neutral/triggered numbers and accessible conclusions`
+- `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R188 mobile drawer: one tap opens the unified list, vector icon actions, settings expand/collapse, interval and style switch work live`
+- `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R188 dark: neutral numbers/rails follow the dark foreground, warning/danger only on triggers, reservation is a quiet gray segment`
+- `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R188 settings↔mobile preference: settings-page radio and drawer quick switch stay one live device preference`
   - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge top slot registration: mobile registers one generic slot and cleanup removes it; wide desktop slot renders null while PC footer remains`
-  - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge 390×844 light bars: surface2 frameless equal four columns, dual vertical columns and readable gradient numbers`
-  - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge 390×844 light rings: drawer quick switch updates the top bar to 24px/16px concentric rings with gradient arcs`
-  - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge 390×844 dark bars+rings: dark surfaces brighten normal numbers and use dark amber/red ramps`
-- `tests/ui-browser/verify-ui.mjs` :: `R164/R178 real Edge 390×844 drawer: one tap opens directly, vector Pause/Play, statusText badges, gradient bars, title-bar refresh and single-row style+interval toolbar`
-  - `tests/ui-browser/verify-ui.mjs` :: `R164 real Edge settings↔drawer live sync: settings radio switches the mounted top bar, drawer switch syncs settings back without remount`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 dark: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
 - `tests/r151-architecture-contract.test.mjs` :: `R151/R159/R164/R168 version lock: branch keeps released 0.12.1 and protected release/redaction gate files are untouched in content shape`
 
 ### REQ-22：R168 PC 端 CPU/内存底栏与 2×2 桌面调度详情面板统一设计 + 根治热重载 `runtime.refreshOrchestratorView is not a function`（派单 242-CHO-r168，用户确认卡片 `c-28`，基线 `a2d79bee73dc73664351d6c76d2a390d27d8a1e7`（`v0.12.0^{commit}`），分支 `feat/r168-pc-resource-bar-and-hot-reload-fix`，版本保持 `0.12.0`）
@@ -983,11 +983,9 @@
   - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 runtime self-heal: apiVersion 2 impostor missing a required method is still rejected`
   - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 style preference: generic PC/mobile aliases share one live store and persist rings`
   - `tests/r168-hot-reload-runtime.test.mjs` :: `R168 r3 runtime contract: REQUIRED_RUNTIME_METHODS enumerates all 17 actually invoked capabilities and rejects any apiVersion>=2 impostor missing exactly one`
-- `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168/R178 PC footer: bars default is exactly 28px high with 12px aliases, 4px×16px twin columns, 9.5/10.5px values, gradient colors, no dots and click opens popover directly`
-  - `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168 PC footer: shared rings switch is live and renders pure-RN 20px outer / 13px inner circles with 2.5px strokes; >4 hosts folds to +K`
-  - `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R168 hot reload + PC popover: stale Symbol.for singleton missing refreshOrchestratorView self-heals on mount (zero throw), 2×2 cards/footer controls render and switch/persist`
-- `tests/ui-browser/verify-ui.mjs` :: `R168/R178 real Edge footer bars dark: 260px and 318px sidebars keep exact28px official three-row rhythm, zero wrap/clip/overflow, bars default + real click opens desktop panel`
-- `tests/ui-browser/verify-ui.mjs` :: `R168/R178 real Edge footer rings dark: 20px outer / 13px inner pure-RN rings with 2.5px strokes; real click switch from popover updates mounted 28px footer and persists; screenshot`
+- `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R188 PC popover (replaces 2×2 cards): one unified list with fixed desktop columns/row height, quiet title actions and inline settings`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge desktop light: quiet all-normal and mixed conclusions in one aligned list, screenshots`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge desktop light: quiet all-normal and mixed conclusions in one aligned list, screenshots`
 ### REQ-23：已永久退役的 R148 旧 PC 可展开四行底栏/旧单弹层 DOM 契约（R168 r2 取代）
 - 状态：`retired`
 - 来源：用户 `c-28` 统一设计确认与 R168 r2 主控复核指令。
@@ -1019,7 +1017,7 @@
 - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178/R178P3 memory gate: mature sessions charge zero, warming sessions charge linearly, hard floor and alert band stay distinct`
 - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178/R178P3 observation memory: pacingServedMs drives continuous linear decay to zero at 20s; residual warmup never blocks the abundant zone`
   - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 pending buffers: active reservations and the pending task still stack with the new weights on mature hosts and expire at 20s`
-  - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 role hysteresis: deriveCapacityState follows interactive 70/82/3072 and worker 80/90/2048 at exact boundaries`
+- `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 role thresholds live only in evaluateHost: R188 removed the duplicate local deriveCapacityState short-window judge`
 - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178/R178P3 role propagation: facts publish hostRole and short ratio; capacitySignalFromFacts forwards objective role facts as open (only paused stays paused)`
   - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 doorbell status: missing baseReserveMB falls back to HOST_ROLE_PROFILES.interactive.baseReserveMB`
   - `tests/r178-bold-elastic-thresholds.test.mjs` :: `R178 settings copy: role labels are formatted dynamically from HOST_ROLE_PROFILES with zero hardcoded drift`
@@ -1042,10 +1040,10 @@
 - 验收边界：不修改 `package.json`/`package-lock.json`/`paseo-plugin.json` 版本（保持 `0.12.1`）、受保护 `scripts/**`、`shared/private-text-redaction.ts`、共享脱敏向量保持零 diff；不新增依赖；不发版/不重载线上插件/不重启 Paseo/不触碰正式仓；不提交 `artifacts/`；隔离兄弟 `scripts/templates/` 保持稳定 R98 `2f47f2a3` 一致且自检全绿；最终基于 `06d7d0bf` 追加单笔普通提交并 fast-forward 推送 `origin/feat/r178-bold-elastic-thresholds`。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/ui-browser/verify-ui.mjs` :: `R178 r2 real Edge PC footer: exact 28px trigger aligns first chip with official UsageSidebarItem content at 260/318/320/360`
-  - `tests/ui-browser/verify-ui.mjs` :: `R178 r2 real Edge mobile bar: 44px trigger left-aligns first chip with official touch UsageSidebarItem at 320/375/390`
-  - `tests/ui-browser/verify-ui.mjs` :: `R178 r2 real Edge mobile drawer: refresh moves into title bar and style + interval groups share one line at 390/375/320 with zero overflow`
-  - `tests/ui-browser/verify-ui.mjs` :: `R178 r2 real Edge PC popover: 顶栏样式 + 刷新间隔 share one row at 540/500/420 and wrap safely at 320 with zero overflow`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge desktop light: quiet all-normal and mixed conclusions in one aligned list, screenshots`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
+  - `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge desktop light: quiet all-normal and mixed conclusions in one aligned list, screenshots`
 
 ### REQ-26：R178 Part 3「4 公理 · 1 账本 · 1 参数表 · 1 句闸门」终极精密动态冷却——对称警戒带 + 连续线性衰减虚拟账本 + 严格 1-to-1 占位核销 + evaluateHost 唯一裁判（派单 242-CHO-r178 r3，父 `f3a6659fe60d22c8ab222f96229f814226fa299c`，分支 `feat/r178-bold-elastic-thresholds`，版本保持 `0.12.1`，仅面向 `v0.12.2`）
 - 状态：`active`
@@ -1093,6 +1091,61 @@
   - `tests/r178-p3-dynamic-cooling.test.mjs` :: `R178-P3 17 REV178-01-R4 positive +3000ms target clock skew: future-clamped sessions keep same-host rawCreatedAt order z-old-child(14.0s) before a-new-child(14.8s) in both weight directions`
   - `tests/r178-p3-dynamic-cooling.test.mjs` :: `R178-P3 18 REV178-01-BIT raw IEEE-754 bit-identical accumulation: heavy 9153ms / normal 14765ms / light 2617ms across all 6 running x 6 sessions permutations`
   - `tests/ui-browser/verify-ui.mjs` :: `R178/R178P3 real Edge settings: host role options render the HOST_ROLE_PROFILES alert/admit/stop CPU marks and base+alert memory copy`
+
+### REQ-27：R188 主机资源条与派单同源容量显示——固定 5 秒采样真 60 秒均值 + 三档 evaluateHost 唯一裁决 + 工具/视图同一构建 + 安静对齐的单一主机列表（派单 242-CHO-r188，基线 `origin/main` v0.12.2 `0533f31616514513361c9b687aaadef37b3d7ab1`，分支 `feat/r188-capacity-display`，版本保持 `0.12.2`）
+- 状态：`active`
+- 来源：用户 2026-12-27 派单 242-CHO-r188 及后续三条方案优化/冻结裁决（核心规则、显示精简、展开态定稿 v2）；原隔离克隆执行，只推送功能分支，不改版本、不发版、不部署、不重载 Paseo。
+- 原始需求：主机资源条须让用户一眼看出每台主机负载与能否再接任务：CPU 主数字改为真正的最近 60 秒时间加权滑动均值（固定 5 秒后台采样与界面刷新解耦，休眠/回退/异常间隔重建基线，不足 60 秒标已统计秒数），内存当前值不取平均；颜色与结论只表达能否接任务并与派单同源；CPU 突发立即变黄且不能仅因突发变红；离线/暂停/主控/半开沿用既有语义；旧主机缺 `cpuAvg60s` 回退短窗值并如实标注 `*`；收起态保持单行且不只靠颜色；展开态改为与派单同源的单一安静列表、进度条「满=不能再接」、只给真正触发限制的指标着色、预留仅用灰色段表示、无「优先派/推荐顺序/排名/还能接 N 个」。
+- 验收场景与真实宿主契约：
+  1. **固定 5 秒采样与真滑动窗（`server/host-resources.ts`、`shared/host-resources.ts`）**：每台主机插件内存内唯一 5 秒 `unref` 定时器只读 CPU 计数（Linux 容器复用同一 cgroup usage/quota CPU 路径），不读内存/agents、不写磁盘/metadata、不发网络、不启动子进程；`getSnapshot` 不创建第二个定时器不另起平均逻辑；60 秒均值由同一 tick 环按真实经过毫秒加权并裁剪窗口边界，刷新间隔 5/10/15/30 秒结果一致；10 分钟无刷新后满载 50 秒约 83%（非旧 ~12%）、60 秒约 100%；CPU 计数回退、休眠恢复或间隔 >15 秒时清空旧窗并重建基线，首个新样本仅覆盖真实短窗；dispose 清除恰好一次、重复 dispose 安全、重载循环零泄漏；`cpuAvg60sSpanMs` 如实给出已统计毫秒，前端在不足 60 秒时标 `*` 并在补充说明写「CPU 平均已统计 N 秒，不足 60 秒」。
+  2. **唯一裁决与结构化触发（`shared/capacity-verdict.ts`、`shared/elastic-scheduler.ts`）**：同一份事实与虚拟账本对 heavy/normal/light 各调用一次真实 `evaluateHost`，不重复采样、不占位、不改门槛；`selectCapacityVerdict` 自上而下取首个命中且互斥完备：①离线/未知或过期/暂停/本机/半开试探优先（半开即使 admitted=true 也显示黄色“试探中”）②heavy.admitted → 绿色“可承接”③normal 或 light admitted → 黄色“仅小任务”（原因/触发取 heavy 评估）④三档均不可承接且 light.elasticState===\"warming\" → 黄色“稍后再派”（取 light 评估，即使 heavy 为 full/cruise）⑤其余 → 红色“不可承接”（取 light 评估）。五个裁决场景依次为 仅小任务/仅小任务/仅小任务/稍后再派/稍后再派，纯组合穷举 12³=1728 全部唯一。`evaluateHost` 仅新增只读 `capacityLimit/cpuBurst/pendingReservationCores/hostRole`，不改变任何承接/排序/占位/冷却；原因文字由这些结构化字段生成（CPU 突然升高当前 X%/CPU 持续偏高/可用内存接近保留线/可用内存不足），不展示自续期“剩 20s”，工具原始 reason 文本不变；`deriveCapacityState` 短窗 65/85 颜色阈值与本地 cruise/full 预判删除，`capacityState` 仅生命周期标签，`evaluateHost` 是唯一容量裁判。
+  3. **同一构建函数与工具/视图一致性（`shared/capacity-build.ts`、`server/host-load.ts`、`server/doorbell-scheduler.ts`、`shared/scheduler.ts`）**：`buildCapacityHostView` 将真实评估、裁决、指标打进同一 `capacity` 记录；`list_host_load` structuredContent hosts[].capacity 与 `get-orchestrator-view` hosts[].capacity 逐字段相同，三档 admitted/reason/全部数值/触发标志与工具对应任务大小的原始评估逐项相等，覆盖三档、各门槛边界、有无占位、突发、半开、暂停、主控；突变测试证明任一侧换门槛或数值都会红。展开态数字直接消费视图记录：CPU=60 秒真实均值，可用内存=max(0,avail-baseReserve) GB；CPU 条=均值÷角色准入线（interactive 70%、worker 80% 取自 policy），内存条=1−可用÷(总内存−保留量)，均 0–100% 且 2px；占位浅灰段用同一比例且总长≤100%。无调度视图（旧控制器/视图失败）时才由同一 `evaluateHost` 纯引擎从快照推导并明确显示“未含刚派出任务的预留”；旧主机缺 `cpuAvg60s` 回退短窗并标 `*` 且结论保持未知不伪造准入。
+  4. **安静、对齐的单一列表 UI（`client/capacity-view-model.ts`、`client/host-resources.tsx`）**：桌面 popover 与手机抽屉共用同一纯视图模型；标题“主机”15/600，右侧弱化图标按钮仅立即刷新/暂停恢复唤醒/设置（可读名称+悬停 title，手机热区≥44px，暂停图标强调色），设置默认收起、就地展开刷新间隔 5/10/15/30 默认10秒与样式切换，取消底部操作栏与“N 台可承接”；列头仅一次 CPU/可用内存/会话；桌面行48px、名称96/结论组/CPU88/可用96/会话30/列距20，手机行56px、结论在名称下方、CPU76/可用84/会话26/列距14；固定主机顺序不按负载重排；行内不显示原因句/60秒平均/瞬时CPU/总内存/重复标签，这些进悬停 title 与无障碍文字，手机点按一行就地展开最多一行12px弱化补充说明再点收起；绿色“可承接”文字普通前景色仅状态点绿，黄/红结论点与文字同色，数字进度条默认中性，仅 evaluateHost 结构化触发项随结论变色，两项同时触发都变色；CPU 突发受限而均值不高时数字后同色 ↑；状态点形状可区分：可承接实心圆/仅小任务半实心圆/稍后再派空心圆/不可承接圆角实心方块/离线短横线/主控灰空心圆/试探中环点/暂停双竖条；离线仅“—”、不画进度条，主控行弱化且会话留空；预留只在两条进度条紧邻已有填充后显示浅灰段、不写文字；界面任何位置无“优先派/推荐顺序/排名”，内部 recommendedOrder 不变。
+- 验证级别：`auto`
+- 自动化验证：
+- `tests/r188-capacity-display.test.mjs` :: `R188-01 CPU sampling is decoupled from refresh: fixed 5s unref timer is created once and reads only CPU counters`
+- `tests/r188-capacity-display.test.mjs` :: `R188-02 refresh interval 5/10/15/30s all read the same true last-60s time-weighted average`
+- `tests/r188-capacity-display.test.mjs` :: `R188-03 ten idle minutes without any UI refresh, then sudden full load: true 60s window replaces old samples`
+- `tests/r188-capacity-display.test.mjs` :: `R188-04 sleep resume rebuilds the CPU baseline: no super-long sample, under-60s span is measured honestly`
+- `tests/r188-capacity-display.test.mjs` :: `R188-04b counter rollback rebuilds baseline and old samples cannot dominate the new window`
+- `tests/r188-capacity-display.test.mjs` :: `R188-04c abnormally long timer gap (above max gap, below sleep) is discarded and re-baselined`
+- `tests/r188-capacity-display.test.mjs` :: `R188-05 timer start/stop/reload: dispose clears exactly once, dead handlers do nothing, hot reloads never leak`
+- `tests/r188-capacity-display.test.mjs` :: `R188-06 under 60s: average uses only existing samples and reports measured span; full ring reports 60s`
+- `tests/r188-capacity-display.test.mjs` :: `R188-07 frozen labels and tone/color semantics for the four capacity conclusions`
+- `tests/r188-capacity-display.test.mjs` :: `R188-08 five reported scenarios follow the ruling: 仅小任务, 仅小任务, 仅小任务, 稍后再派, 稍后再派`
+- `tests/r188-capacity-display.test.mjs` :: `R188-09 green only when heavy is admitted and not in alert; red only when light is denied for a hard reason`
+- `tests/r188-capacity-display.test.mjs` :: `R188-10 hard memory bottom line for light is red with memory trigger only`
+- `tests/r188-capacity-display.test.mjs` :: `R188-11 CPU burst turns yellow immediately, never red by burst alone, and only burst-limited CPU gets the ↑ marker`
+- `tests/r188-capacity-display.test.mjs` :: `R188-12 both CPU and memory triggers colour both metrics; a single trigger colours only that metric`
+- `tests/r188-capacity-display.test.mjs` :: `R188-13 special states pre-empt task-size verdicts: probing yellow even if admitted, paused, controller, offline, unknown`
+- `tests/r188-capacity-display.test.mjs` :: `R188-14 display verdict agrees with evaluateHost at every alert/admit/stop and memory threshold boundary`
+- `tests/r188-capacity-display.test.mjs` :: `R188-15 exhaustive tri-state combination table: first-match priority is total, unique and complete`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-20 list_host_load tool and orchestrator view share one builder across all three task sizes and every boundary/state`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-21 unretired reservation flows through tool and view identically; green turns to 稍后再派, gray segments and numbers mirror the ledger`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-22 half-open probe is 试探中 (yellow) in tool/view/UI even when admitted=true, raw admitted preserved`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-23 mutation sensitivity: changing either side's thresholds or values makes the consistency assertions fail`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-24 no scheduler view: fall back to the same pure engine from the snapshot and mark reservations excluded`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-25 legacy host without cpuAvg60s falls back to the short-window ratio with an honest star, never a fake 60s average`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-26 under-60s average is marked with * and explains measured seconds; full window is unmarked`
+- `tests/r188-tool-view-consistency.test.mjs` :: `R188-27 offline rows show dashes only; controller rows are muted with blank sessions; order is fixed and never reordered by load`
+- `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R188 mobile slot: wide desktop renders null; compact strip shows shape-coded verdict dots, neutral/triggered numbers and accessible conclusions`
+- `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R188 mobile drawer: one tap opens the unified list, vector icon actions, settings expand/collapse, interval and style switch work live`
+- `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R188 dark: neutral numbers/rails follow the dark foreground, warning/danger only on triggers, reservation is a quiet gray segment`
+- `tests/ui-structure/r164-mobile-resource-bar.test.ts` :: `R188 settings↔mobile preference: settings-page radio and drawer quick switch stay one live device preference`
+- `tests/ui-structure/r168-pc-resource-bar.test.ts` :: `R188 PC popover (replaces 2×2 cards): one unified list with fixed desktop columns/row height, quiet title actions and inline settings`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: neutral metric defaults, triggered-only warning/danger colours, approved light palette`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: dark palette keeps approved amber/red/green and neutral triggers`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: green conclusion text uses normal foreground while warning/danger colour dot and text`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: all small text colours reach 4.5:1 contrast on their light and dark surfaces`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 colors: reservation segments are quiet grays and status dots use distinct shapes, never colour alone`
+- `tests/r164-usage-gradient.test.mjs` :: `R188 progress bars: full CPU reaches the role admit line and means 不可承接; worker uses 80%; zero usable memory is full and red`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge desktop light: quiet all-normal and mixed conclusions in one aligned list, screenshots`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge desktop dark: quiet all-normal and mixed conclusions in one aligned list, screenshots`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge mobile 390×844 dark: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge burst and worker scale: short-window burst shows coloured ↑ with 当前 X% explanation; worker CPU bar divides by 80%; tap expands at most one supplemental row`
+- `tests/ui-browser/verify-ui.mjs` :: `R188 real Edge reservations and header actions: gray segments follow the real ledger; refresh/pause/settings work, pause icon turns accent`
 
 ## 非目标与显式取舍
 

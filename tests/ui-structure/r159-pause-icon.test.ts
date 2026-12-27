@@ -98,8 +98,10 @@ test("R159 PC pause/resume control: native Pause/Play vector icons, clean text l
     let icons = iconsOf(button);
     assert.equal(icons.length, 1, "unpaused button renders exactly one native vector icon");
     assert.equal(icons[0].props.name, "Pause", "unpaused icon is Lucide Pause");
-    assert.equal(icons[0].props.color, theme.colors.foreground);
-    assert.equal(textOfButton(button), "暂停唤醒", "clean text label only, no emoji prefix");
+    assert.equal(icons[0].props.color, theme.colors.foregroundMuted, "R188: quiet icon-only title action");
+    assert.equal(textOfButton(button), "", "R188 final design: title actions are icon-only");
+    assert.equal(button.props.accessibilityLabel, "暂停唤醒");
+    assert.equal(button.props.title, "暂停唤醒");
     assert.equal(FORBIDDEN_PAUSE_PLAY_GLYPHS.test(textOf(button.children)), false);
 
     await act(async () => { pauseButton().props.onPress(); });
@@ -111,7 +113,9 @@ test("R159 PC pause/resume control: native Pause/Play vector icons, clean text l
     assert.equal(icons.length, 1, "paused button renders exactly one native vector icon");
     assert.equal(icons[0].props.name, "Play", "paused icon is Lucide Play");
     assert.equal(icons[0].props.color, theme.colors.accent);
-    assert.equal(textOfButton(button), "恢复唤醒", "clean text label only, no emoji prefix");
+    assert.equal(textOfButton(button), "", "icon-only title action");
+    assert.equal(button.props.accessibilityLabel, "恢复唤醒");
+    assert.equal(button.props.title, "恢复唤醒");
 
     await act(async () => { pauseButton().props.onPress(); });
     await settle();
@@ -120,7 +124,8 @@ test("R159 PC pause/resume control: native Pause/Play vector icons, clean text l
     icons = iconsOf(button);
     assert.equal(icons.length, 1);
     assert.equal(icons[0].props.name, "Pause");
-    assert.equal(textOfButton(button), "暂停唤醒");
+    assert.equal(textOfButton(button), "");
+    assert.equal(button.props.accessibilityLabel, "暂停唤醒");
 
     // No button anywhere in the popover may carry pause/play Unicode glyphs.
     const buttons = renderer.root.findAll((node: any) => typeof node.type === "string" && node.props?.accessibilityRole === "button");

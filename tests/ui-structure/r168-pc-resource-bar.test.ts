@@ -1,4 +1,7 @@
-/** R168/R178 — PC 28px dual-style footer aligned to official UsageSidebarItem and 2×2 scheduler popover. */
+/**
+ * R188 — desktop popover structure contract (supersedes the R168 2×2 bordered-card pane).
+ * One quiet list panel, title actions with readable names/titles, fixed columns and row order.
+ */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement as h } from "react";
@@ -6,190 +9,176 @@ import { act } from "react-test-renderer";
 import { renderStructure, assertCleanStructure, unmountStructure } from "../../scripts/ui-structure/structure-check.ts";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state.ts";
 import { AppState } from "../../scripts/ui-structure/rn-mock.tsx";
-import * as Cho from "../../client/host-resources.tsx";
+import { HostResourcesDetailPopover } from "../../client/host-resources.tsx";
 import { registerHostResourcesExecutor } from "../../client/host-resources-pool.ts";
-import { getSharedHostResourcesRuntime, resetSharedHostResourcesRuntime, HOST_RESOURCES_RUNTIME_KEY } from "../../client/host-resources-store.ts";
-import { resolveUsageIntensityColor } from "../../client/host-resources-format.ts";
+import { resetSharedHostResourcesRuntime, getSharedHostResourcesRuntime } from "../../client/host-resources-store.ts";
 
-const darkTheme: any = {
+const theme: any = {
   colors: {
-    surface0: "#0b0b0e", surface1: "#131318", surface2: "#1b1b22", surface3: "#2a2a33", border: "#27272a",
-    foreground: "#f4f4f5", foregroundMuted: "#a1a1aa", accent: "#60a5fa", accentForeground: "#0b0b0e",
-    statusSuccess: "#34d399", statusWarning: "#fbbf24", statusDanger: "#f87171",
+    surface0: "#ffffff", surface1: "#fafafa", surface2: "#f4f4f5", surface3: "#e4e4e7",
+    border: "#e4e4e7", foreground: "#1a1a1e", foregroundMuted: "#71717a", accent: "#20744A",
+    accentForeground: "#ffffff", statusSuccess: "#20744A", statusWarning: "#d4a44a", statusDanger: "#b04138",
   },
-  fontSize: { sm: 12, base: 14, lg: 16, xl: 18 },
+  fontSize: { sm: 12, base: 14, lg: 16, xl: 18, "2xl": 20, "3xl": 24, "4xl": 30, content: 14, code: 12 },
 };
+const layout = { compact: false, platform: "web" as const };
+const host = { id: "srv-green", label: "公司-pc" };
 const HOSTS = [
-  { serverId: "srv-gong", label: "公司-pc" }, { serverId: "srv-jia", label: "家里-pc" },
-  { serverId: "srv-ben", label: "公司-笔记本" }, { serverId: "srv-long", label: "公司-pc-cage" },
+  { serverId: "srv-green", label: "公司-pc" },
+  { serverId: "srv-small", label: "公司-笔记本" },
+  { serverId: "srv-wait", label: "家里-pc" },
+  { serverId: "srv-red", label: "公司-pc-cage" },
+  { serverId: "srv-long", label: "公司-华东区域-超长名称-高性能计算节点-0007" },
 ];
-const VALUES: Record<string, [number, number]> = { "srv-gong": [88, 62], "srv-jia": [12, 46], "srv-ben": [74, 54], "srv-long": [6, 38] };
-// Physically coherent fixture: usedMemMB + availMemMB === totalMemMB, and the orchestrator
-// view's GiB used + available === total. Net free can never exceed available or installed total.
-const PHYSICAL_MEM: Record<string, { totalMB: number; usedMB: number; availMB: number }> = {
-  "srv-gong": { totalMB: 65229, usedMB: 40448, availMB: 24781 }, // 63.7 / 39.5 / 24.2 GB
-  "srv-jia": { totalMB: 32256, usedMB: 14848, availMB: 17408 }, // 31.5 / 14.5 / 17.0 GB
-  "srv-ben": { totalMB: 32461, usedMB: 17510, availMB: 14951 }, // 31.7 / 17.1 / 14.6 GB
-  "srv-long": { totalMB: 15974, usedMB: 6042, availMB: 9932 }, // 15.6 / 5.9 / 9.7 GB
+
+function snapshot(serverId: string, cpuAvg: number, short: number, cores: number, availMB: number, runningCount: number, totalMemMB = 32768): any {
+  const usedMemMB = totalMemMB - availMB;
+  return {
+    serverId, hostname: `${serverId}-host`, platform: "win32", cpuCores: cores,
+    cpuUsageRatio: short, cpuUsedCores: Number((short * cores).toFixed(1)), cpuPercent: Math.round(short * 100), cpuReady: true,
+    cpuAvg60s: cpuAvg, cpuAvg60sSpanMs: 60_000,
+    totalMemMB, availMemMB: availMB, usedMemMB, memUsageRatio: usedMemMB / totalMemMB, memPercent: Math.round((usedMemMB / totalMemMB) * 100),
+    containerCapped: false, capacityState: "open", hostRole: "interactive", runningCount, dshRunningCount: 0, sampledAt: Date.now(),
+  };
+}
+const SNAPSHOTS: Record<string, any> = {
+  "srv-green": snapshot("srv-green", 0.20, 0.20, 16, 24576, 1),
+  "srv-small": snapshot("srv-small", 0.47, 0.47, 8, 22528, 0),
+  "srv-wait": snapshot("srv-wait", 0.57, 0.57, 8, 24576, 0),
+  "srv-red": snapshot("srv-red", 0.72, 0.72, 8, 22528, 0),
+  "srv-long": snapshot("srv-long", 1.0, 1.0, 16, 134656, 128, 262144),
 };
-function snapshot(id: string): any {
-  const [cpu, mem] = VALUES[id]!;
-  const physical = PHYSICAL_MEM[id]!;
-  return {
-    serverId: id, hostname: id, platform: "win32", cpuCores: 8, cpuUsageRatio: cpu / 100, cpuUsedCores: Number(((cpu / 100) * 8).toFixed(1)), cpuPercent: cpu, cpuReady: true,
-    totalMemMB: physical.totalMB, availMemMB: physical.availMB, usedMemMB: physical.usedMB, memUsageRatio: physical.usedMB / physical.totalMB, memPercent: mem,
-    containerCapped: false, capacityState: mem >= 85 ? "full" : mem >= 65 ? "cruise" : "open", sampledAt: 1_000,
-  };
+
+function flattenStyle(style: any): Record<string, any> {
+  if (Array.isArray(style)) return Object.assign({}, ...style.map(flattenStyle));
+  return style && typeof style === "object" ? style : {};
 }
-function controllerView(paused = false): any {
-  return {
-    version: 1, role: "controller", generatedAt: "2026-12-27T01:00:00.000Z", doorbellPaused: paused,
-    summaryLine: paused ? "自动唤醒已暂停 · 共 3 个会话在跑" : "当前无任务被主机资源卡住 · 3 个运行中会话",
-    hosts: [
-      { serverId: "srv-gong", label: "公司-pc", isLocal: true, isController: true, online: true, cpuReady: true, cpuPercent: 88, cpuAvg60s: 0.88, cpuCores: 8, cpuUsedCores: 7.0, memPercent: 62, memUsedGB: 39.5, memTotalGB: 63.7, availMemMB: PHYSICAL_MEM["srv-gong"]!.availMB, runningCount: 2, dshRunningCount: 2, stale: false, error: null, statusText: "高负载", statusTone: "busy" },
-      { serverId: "srv-jia", label: "家里-pc", isLocal: false, isController: false, online: true, cpuReady: true, cpuPercent: 12, cpuAvg60s: 0.12, cpuCores: 12, cpuUsedCores: 1.4, memPercent: 46, memUsedGB: 14.5, memTotalGB: 31.5, availMemMB: PHYSICAL_MEM["srv-jia"]!.availMB, runningCount: 0, dshRunningCount: 0, stale: false, error: null, statusText: "可承接", statusTone: "ok" },
-      { serverId: "srv-ben", label: "公司-笔记本", isLocal: false, isController: false, online: true, cpuReady: true, cpuPercent: 74, cpuAvg60s: 0.74, cpuCores: 8, cpuUsedCores: 5.9, memPercent: 54, memUsedGB: 17.1, memTotalGB: 31.7, availMemMB: PHYSICAL_MEM["srv-ben"]!.availMB, runningCount: 1, dshRunningCount: 1, stale: false, error: null, statusText: "巡航中", statusTone: "cool" },
-      { serverId: "srv-long", label: "公司-pc-cage", isLocal: false, isController: false, online: true, cpuReady: true, cpuPercent: 6, cpuAvg60s: 0.06, cpuCores: 4, cpuUsedCores: 0.2, memPercent: 38, memUsedGB: 5.9, memTotalGB: 15.6, availMemMB: PHYSICAL_MEM["srv-long"]!.availMB, runningCount: 0, dshRunningCount: 0, stale: false, error: null, statusText: "主控机", statusTone: "controller" },
-    ],
-    doorbells: [],
-  };
+function textOf(node: any): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (!node) return "";
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  if (Array.isArray(node.children)) return node.children.map(textOf).join("");
+  if (node.props && node.props.children !== undefined) return textOf(node.props.children);
+  return "";
 }
-function reset() {
+function nodesByTestID(renderer: any, testID: string) {
+  return renderer.root.findAll((node: any) => typeof node.type === "string" && node.props?.testID === testID);
+}
+function nodeByTestID(renderer: any, testID: string) {
+  const nodes = nodesByTestID(renderer, testID);
+  assert.equal(nodes.length, 1, `expected exactly one node with testID ${testID}, got ${nodes.length}`);
+  return nodes[0];
+}
+async function settle(rounds = 12) {
+  for (let i = 0; i < rounds; i += 1) await act(async () => { await new Promise((resolve) => setImmediate(resolve)); });
+}
+function controllerView(paused: boolean): any {
+  return { version: 1, role: "controller", generatedAt: new Date().toISOString(), doorbellPaused: paused, summaryLine: "当前无任务被主机资源卡住 · 1 个会话在跑", hosts: [], doorbells: [] };
+}
+
+test("R188 PC popover (replaces 2×2 cards): one unified list with fixed desktop columns/row height, quiet title actions and inline settings", async () => {
   resetSharedHostResourcesRuntime(globalThis as any);
   delete (globalThis as any)[Symbol.for("paseo.plugin.cross-host-orchestrator.host-resources-pool.v1")];
-  delete (globalThis as any)[Symbol.for("paseo.plugin.cross-host-orchestrator.mobile-resource-bar-style.runtime.v1")];
-  resetHarness(); AppState.__reset();
-}
-async function settle(rounds = 12) { for (let i = 0; i < rounds; i += 1) await act(async () => { await new Promise((r) => setImmediate(r)); }); }
-function styleOf(node: any): any { const s = node.props.style; return Array.isArray(s) ? Object.assign({}, ...s.map(styleOf({ props: { style: s } }))) : (s && typeof s === "object" ? s : {}); }
-function flat(style: any): any { if (Array.isArray(style)) return Object.assign({}, ...style.map(flat)); return style && typeof style === "object" ? style : {}; }
-function node(root: any, id: string): any { const a = root.findAll((n: any) => typeof n.type === "string" && n.props?.testID === id); assert.equal(a.length, 1, `expected one ${id}, got ${a.length}`); return a[0]; }
-function nodes(root: any, prefix: string): any[] { return root.findAll((n: any) => typeof n.type === "string" && typeof n.props?.testID === "string" && n.props.testID.startsWith(prefix)); }
-function text(n: any): string { if (typeof n === "string" || typeof n === "number") return String(n); if (Array.isArray(n)) return n.map(text).join(""); return n?.props ? text(n.props.children) : ""; }
-function gradient(percent: number, role: "graphic" | "number" | "alias") { return resolveUsageIntensityColor(percent, { isDark: true, role, colors: darkTheme.colors }); }
-
-test("R168/R178 PC footer: bars default is exactly 28px high with 12px aliases, 4px×16px twin columns, 9.5/10.5px values, gradient colors, no dots and click opens popover directly", async () => {
-  reset();
-  harness.hosts = HOSTS.map((x) => ({ ...x, status: "online" }));
-  for (const entry of HOSTS) registerHostResourcesExecutor(async () => snapshot(entry.serverId), globalThis, { invokeView: async () => controllerView() }).setServerId(entry.serverId);
-  const opened: any[] = [];
-  const r = await renderStructure(h((Cho as any).HostResourcesSidebarItem, { theme: darkTheme, openPopover: (component: any) => opened.push(component), layout: { compact: false, platform: "web" } }));
-  try {
-    await settle(); assertCleanStructure(r.toJSON());
-    const bar = node(r.root, "host-resources-bar"); const bs = flat(bar.props.style);
-    assert.equal(bs.height, 28); assert.equal(bs.minHeight, 28); assert.equal(bs.maxHeight, 28);
-    assert.equal(bs.paddingHorizontal, 0); assert.equal(bs.paddingVertical, 0); assert.equal(bs.margin, 0);
-    const summary = node(r.root, "host-resources-summary"); const ss = flat(summary.props.style);
-    assert.equal(ss.height, 28); assert.equal(ss.minHeight, 28); assert.equal(ss.maxHeight, 28);
-    assert.equal(ss.paddingHorizontal, 8, "R178: official trigger horizontal padding 8"); assert.equal(ss.paddingVertical, 4, "R178: official trigger vertical padding 4");
-    assert.equal(ss.flexDirection, "row"); assert.equal(ss.alignItems, "center"); assert.equal(ss.justifyContent, "space-between"); assert.equal(ss.margin, 0); assert.equal(ss.backgroundColor, "transparent");
-    assert.equal(summary.props.accessibilityRole, "button"); assert.match(String(summary.props.accessibilityLabel), /点击打开主机资源与调度面板/);
-    assert.equal(nodes(r.root, "host-resource-dot-").length, 0, "footer has no status dots");
-    assert.equal(nodes(r.root, "host-resources-detail-area").length, 0, "old expandable 4-row area is gone");
-    assert.equal(nodes(r.root, "host-resources-row-").length, 0);
-    const aliases: Record<string, string> = { "srv-gong": "公", "srv-jia": "家", "srv-ben": "本", "srv-long": "笼" };
-    for (const entry of HOSTS) {
-      const [cpu, mem] = VALUES[entry.serverId]!; const peak = Math.max(cpu, mem);
-      const chip = styleOf(node(r.root, `host-resources-pc-chip-${entry.serverId}`));
-      assert.equal(chip.flexGrow, 0); assert.equal(chip.flexShrink, 1); assert.equal(chip.flexBasis, undefined); assert.equal(chip.height, 28);
-      assert.equal(chip.justifyContent, "flex-start");
-      const name = node(r.root, `host-resources-pc-name-${entry.serverId}`); const ns = flat(name.props.style);
-      assert.equal(text(name.props.children), aliases[entry.serverId]); assert.equal(ns.fontSize, 12); assert.equal(ns.color, gradient(peak, "alias"));
-      for (const [kind, pct] of [["cpu", cpu], ["mem", mem]] as const) {
-        const track = flat(node(r.root, `host-resources-pc-meter-${kind}-track-${entry.serverId}`).props.style);
-        assert.equal(track.width, 4); assert.equal(track.height, 16); assert.equal(track.borderRadius, 2); assert.equal(track.backgroundColor, "#27272a80");
-        const fill = flat(node(r.root, `host-resources-pc-meter-${kind}-fill-${entry.serverId}`).props.style);
-        assert.equal(fill.height, `${pct}%`); assert.equal(fill.backgroundColor, gradient(pct, "graphic")); assert.equal(fill.bottom, 0);
-        const val = node(r.root, `host-resources-pc-value-${kind}-${entry.serverId}`); const vs = flat(val.props.style);
-        assert.equal(text(val.props.children), `${pct}`); assert.equal(vs.fontSize, 9.5); assert.equal(vs.lineHeight, 10.5); assert.equal(vs.fontWeight, "500"); assert.equal(vs.minWidth, 18); assert.deepEqual(vs.fontVariant, ["tabular-nums"]); assert.equal(vs.color, gradient(pct, "number"));
-      }
-    }
-    const bars = node(r.root, "host-resources-pc-bars-srv-gong"); assert.equal(flat(bars.props.style).height, 16); assert.equal(flat(bars.props.style).gap, 3);
-    await act(async () => { summary.props.onPress(); }); assert.equal(opened.length, 1); assert.equal(opened[0], (Cho as any).HostResourcesDetailPopover);
-  } finally { await unmountStructure(r); }
-});
-
-test("R168 PC footer: shared rings switch is live and renders pure-RN 20px outer / 13px inner circles with 2.5px strokes; >4 hosts folds to +K", async () => {
-  reset();
-  harness.hosts = [...HOSTS.map((x) => ({ ...x, status: "online" })), { serverId: "srv-extra", label: "备用机五号", status: "online" }];
-  for (const entry of harness.hosts) registerHostResourcesExecutor(async () => snapshot(entry.serverId), globalThis, { invokeView: async () => controllerView() }).setServerId(entry.serverId);
-  const store = await import("../../client/mobile-resource-bar-style.ts");
-  const r = await renderStructure(h((Cho as any).HostResourcesSidebarItem, { theme: darkTheme, openPopover: () => {}, layout: { compact: false, platform: "web" } }));
+  resetHarness();
+  AppState.__reset();
+  harness.hosts = HOSTS.map((entry) => ({ ...entry, status: "online" }));
+  let paused = false;
+  const controls: any[] = [];
+  for (const entry of HOSTS) {
+    registerHostResourcesExecutor(async () => SNAPSHOTS[entry.serverId], globalThis as any, {
+      invokeView: async () => controllerView(paused),
+      invokeControl: async (input: any) => { controls.push(input); if (input?.action === "set_paused") paused = input.paused === true; return controllerView(paused); },
+    }).setServerId(entry.serverId);
+  }
+  const renderer = await renderStructure(h(HostResourcesDetailPopover as any, { theme, host, layout, close: () => {}, openScreen: () => {} }));
   try {
     await settle();
-    assert.equal(text(node(r.root, "host-resources-pc-summary-overflow").props.children), "+1");
-    assert.equal(nodes(r.root, "host-resources-pc-chip-srv-extra").length, 0);
-    await act(async () => { store.setResourceBarStyle("rings", globalThis); }); await settle(3);
-    assert.equal(nodes(r.root, "host-resources-pc-bars-srv-gong").length, 0);
-    for (const entry of HOSTS) {
-      const wrap = flat(node(r.root, `host-resources-pc-rings-${entry.serverId}`).props.style); assert.equal(wrap.width, 20); assert.equal(wrap.height, 20);
-      const outer = flat(node(r.root, `host-resource-ring-cpu-track-pc-${entry.serverId}`).props.style); assert.equal(outer.width, 20); assert.equal(outer.height, 20); assert.equal(outer.borderWidth, 2.5); assert.equal(outer.borderRadius, 10);
-      const inner = flat(node(r.root, `host-resource-ring-mem-track-pc-${entry.serverId}`).props.style); assert.equal(inner.width, 13); assert.equal(inner.height, 13); assert.equal(inner.borderWidth, 2.5); assert.equal(inner.borderRadius, 6.5);
+    assertCleanStructure(renderer.toJSON());
+    assert.equal(nodesByTestID(renderer, "host-capacity-panel").length, 1, "one panel");
+    assert.equal(nodesByTestID(renderer, "host-resources-popover").length, 1);
+    // Old bordered-card / 2×2 grid DOM contracts are gone.
+    assert.equal(renderer.root.findAll((node: any) => typeof node.props?.testID === "string" && /^host-resources-pc-card-|^host-resources-detail-host-/.test(node.props.testID)).length, 0);
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-title")), "主机");
+    const panelText = textOf(nodeByTestID(renderer, "host-capacity-panel"));
+    for (const forbidden of ["优先派", "推荐顺序", "排名", "台可承接", "还能接"]) assert.equal(panelText.includes(forbidden), false, `forbidden copy ${forbidden}`);
+    // Title actions: icon-only vector buttons with readable names and hover titles.
+    for (const [key, label, icon] of [["refresh", "立即刷新", "RefreshCw"], ["pause-toggle", "暂停唤醒", "Pause"], ["settings-toggle", "设置", "Settings"]] as const) {
+      const button = nodeByTestID(renderer, `host-resources-${key}`);
+      assert.equal(button.props.accessibilityLabel, label);
+      assert.equal(button.props.title, label);
+      assert.equal(textOf(button), "", "icon-only button has no visible text");
+      assert.equal(button.findAll((node: any) => node.type === "Icon")[0].props.name, icon);
     }
-  } finally { await unmountStructure(r); }
-});
-
-test("R168 hot reload + PC popover: stale Symbol.for singleton missing refreshOrchestratorView self-heals on mount (zero throw), 2×2 cards/footer controls render and switch/persist", async () => {
-  reset(); harness.hosts = HOSTS.map((x) => ({ ...x, status: "online" }));
-  let paused = false; const controlCalls: any[] = []; let closed = 0;
-  for (const entry of HOSTS) registerHostResourcesExecutor(async () => snapshot(entry.serverId), globalThis, {
-    invokeView: async () => controllerView(paused),
-    invokeControl: async (input: any) => { controlCalls.push(input); if (input.action === "set_paused") paused = input.paused === true; return controllerView(paused); },
-  }).setServerId(entry.serverId);
-  let disposed = 0;
-  (globalThis as any)[HOST_RESOURCES_RUNTIME_KEY] = { intervalSec: 15, getState: () => ({ hosts: [] }), subscribe: () => () => {}, dispose() { disposed += 1; } };
-  const r = await renderStructure(h((Cho as any).HostResourcesDetailPopover, { theme: darkTheme, layout: { compact: false, platform: "web" }, onClose: () => { closed += 1; } }));
-  try {
-    await settle(); assertCleanStructure(r.toJSON());
-    const runtime = getSharedHostResourcesRuntime();
-    assert.equal(runtime.apiVersion, 2); assert.equal(typeof runtime.refreshOrchestratorView, "function"); assert.equal(typeof runtime.controlScheduler, "function"); assert.equal(disposed, 1);
-    assert.equal(text(node(r.root, "host-resources-popover-title").props.children), "主机资源与调度");
-    assert.equal(text(node(r.root, "host-resources-popover-subtitle").props.children), "每 15s 自动刷新 · 刚刚更新");
-    const rootStyle = flat(node(r.root, "host-resources-popover").props.style); assert.equal(rootStyle.maxWidth, 540); assert.equal(rootStyle.width, "100%"); assert.equal(rootStyle.flexDirection, "column"); assert.ok(typeof rootStyle.maxHeight === "number" && rootStyle.maxHeight > 0); assert.equal(flat(node(r.root, "host-resources-popover-scroll").props.style).flexShrink, 1);
-    assert.equal(text(node(r.root, "host-resources-orchestrator-summary").props.children), "当前无任务被主机资源卡住 · 3 个运行中会话");
-    assert.equal(text(node(r.root, "host-resources-scheduler-badge").props.children), "调度运行中");
-    // R168 r3: deterministic paired rows, each child flex:1/minWidth:0, give a true two-column layout.
-    const grid = flat(node(r.root, "host-resources-pc-grid").props.style); assert.equal(grid.flexDirection, "column"); assert.equal(grid.gap, 10);
-    for (let rowIndex = 0; rowIndex < 2; rowIndex += 1) {
-      const row = flat(node(r.root, `host-resources-pc-row-${rowIndex}`).props.style); assert.equal(row.flexDirection, "row"); assert.equal(row.gap, 10); assert.equal(row.minWidth, 0);
+    // Column header appears once with the three metric labels.
+    assert.equal(nodesByTestID(renderer, "host-capacity-columns").length, 1);
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-cpu")), "CPU");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-mem")), "可用内存");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-sessions")), "会话");
+    // Fixed row order (never sorted by load) and real-judge conclusions.
+    const rows = HOSTS.map((entry) => nodeByTestID(renderer, `host-capacity-row-${entry.serverId}`));
+    assert.deepEqual(rows.map((row) => row.props.testID), HOSTS.map((entry) => `host-capacity-row-${entry.serverId}`));
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-verdict-srv-green")), "可承接");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-verdict-srv-small")), "仅小任务");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-verdict-srv-wait")), "稍后再派");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-verdict-srv-red")), "不可承接");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-verdict-srv-long")), "不可承接");
+    // Desktop geometry: row 48px; name 96, CPU 88, memory 96, sessions 30, column gap 20.
+    const rowStyle = flattenStyle(rows[0].props.style);
+    assert.equal(rowStyle.height, 48);
+    assert.equal(rowStyle.gap, 20);
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-name-srv-green").props.style).width, 96);
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-col-srv-green").props.style).width, 88);
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-mem-col-srv-green").props.style).width, 96);
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-sessions-srv-green").props.style).width, 30);
+    // Extreme row values: 100% CPU, 128.5GB usable after reserve, 128 sessions, long name ellipsized.
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-long")), "100");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-long")), "128.5");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-sessions-srv-long")), "128");
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-name-srv-long").props.style).overflow, "hidden");
+    assert.equal(nodeByTestID(renderer, "host-capacity-name-srv-long").props.numberOfLines, 1);
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-fill-srv-long").props.style).width, "100%");
+    // Accessible hover text carries conclusion, real reason and secondary instantaneous/total values.
+    const longRow = nodeByTestID(renderer, "host-capacity-row-srv-long");
+    const aria = String(longRow.props.accessibilityLabel);
+    assert.ok(aria.includes("结论：不可承接"));
+    assert.ok(aria.includes("原因：CPU 持续偏高"));
+    assert.ok(aria.includes("已统计") === false && aria.includes("60 秒平均"));
+    assert.ok(aria.includes("距承接上限"));
+    assert.ok(aria.includes("128 个会话"));
+    assert.ok(aria.includes("瞬时 CPU"));
+    assert.ok(aria.includes("内存总量 256.0 GB"));
+    assert.equal(longRow.props.title, aria);
+    assert.equal(longRow.props["aria-expanded"], undefined, "desktop rows do not expand a supplemental line");
+    // Trigger colours: only CPU on 仅小任务/稍后再派/不可承接; memory stays neutral; green text ordinary foreground.
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-verdict-srv-green").props.style).color, theme.colors.foreground);
+    for (const id of ["srv-small", "srv-wait"]) {
+      assert.equal(flattenStyle(nodeByTestID(renderer, `host-capacity-cpu-value-${id}`).props.style).color, "#b45309");
+      assert.equal(flattenStyle(nodeByTestID(renderer, `host-capacity-mem-value-${id}`).props.style).color, theme.colors.foreground);
     }
-    for (const entry of HOSTS) {
-      const [cpu, mem] = VALUES[entry.serverId]!;
-      const card = node(r.root, `host-resources-pc-card-${entry.serverId}`); assert.match(String(flat(card.props.style).width), /%$/);
-      assert.equal(text(node(r.root, `host-resources-pc-percent-cpu-${entry.serverId}`).props.children), `${cpu}%`);
-      assert.equal(text(node(r.root, `host-resources-pc-percent-mem-${entry.serverId}`).props.children), `${mem}%`);
-      assert.equal(flat(node(r.root, `host-resources-pc-percent-cpu-${entry.serverId}`).props.style).color, gradient(cpu, "number"));
-      assert.equal(flat(node(r.root, `host-resources-pc-progress-cpu-${entry.serverId}`).props.style).height, 4);
-      assert.equal(flat(node(r.root, `host-resources-pc-progress-cpu-fill-${entry.serverId}`).props.style).backgroundColor, gradient(cpu, "graphic"));
-      assert.equal(flat(node(r.root, `host-resources-pc-progress-mem-fill-${entry.serverId}`).props.style).backgroundColor, gradient(mem, "graphic"));
-    }
-    assert.equal(text(node(r.root, "host-resources-pc-running-srv-gong").props.children), "统筹主控");
-    assert.equal(text(node(r.root, "host-resources-pc-running-srv-ben").props.children), "运行中 1 会话");
-    assert.equal(text(node(r.root, "host-resources-pc-remaining-srv-gong").props.children), "剩余 24.2 GB");
-    assert.equal(text(node(r.root, "host-resources-pc-remaining-srv-jia").props.children), "净余 10.6 核 / 17.0 GB");
-    assert.equal(text(node(r.root, "host-resources-pc-remaining-srv-ben").props.children), "净余 2.1 核 / 14.6 GB");
-    assert.equal(text(node(r.root, "host-resources-pc-remaining-srv-long").props.children), "净余 3.8 核 / 9.7 GB");
-    // R168 r2 physical invariant: displayed precision never exceeds installed totals or measured free memory.
-    for (const [id, p] of Object.entries(PHYSICAL_MEM)) {
-      assert.equal(p.usedMB + p.availMB, p.totalMB, `${id}: used+avail===total`);
-      const shown = text(node(r.root, `host-resources-pc-remaining-${id}`).props.children);
-      const shownGB = Number(/\/\s*([0-9.]+) GB$|^剩余\s*([0-9.]+) GB$/.exec(shown)?.at(1) ?? /^剩余\s*([0-9.]+) GB$/.exec(shown)?.at(1));
-      assert.ok(Number.isFinite(shownGB), `${id}: parsed remaining GB from ${shown}`);
-      assert.ok(shownGB <= p.availMB / 1024 + 0.05 && shownGB <= p.totalMB / 1024 + 0.05, `${id}: net ${shownGB} GB must be <= avail/total`);
-    }
-    assert.match(text(node(r.root, "host-resources-pc-sub-cpu-srv-gong").props.children), /7\.0 \/ 8 核/);
-    assert.match(text(node(r.root, "host-resources-pc-sub-mem-srv-gong").props.children), /39\.5 \/ 63\.7 GB/);
-    // One-line footer: style radiogroup + interval group + manual refresh.
-    const controls = flat(node(r.root, "host-resources-pc-controls").props.style); assert.equal(controls.flexDirection, "row"); assert.equal(controls.flexWrap, "wrap"); assert.equal(controls.minWidth, 0); assert.equal(controls.justifyContent, "space-between");
-    assert.equal(node(r.root, "host-resources-style-switch").props.accessibilityRole, "radiogroup");
-    assert.equal(node(r.root, "host-resources-style-bars").props.accessibilityRole, "radio"); assert.equal(node(r.root, "host-resources-style-bars").props.accessibilityState.checked, true);
-    await act(async () => { node(r.root, "host-resources-style-rings").props.onPress(); }); await settle(3);
-    assert.equal(node(r.root, "host-resources-style-rings").props.accessibilityState.checked, true);
-    assert.equal((await import("../../client/mobile-resource-bar-style.ts")).getResourceBarStyle(globalThis), "rings");
-    await act(async () => { node(r.root, "host-resources-interval-5").props.onPress(); }); await settle(2);
-    assert.match(text(node(r.root, "host-resources-popover-subtitle").props.children), /^每 5s 自动刷新/);
-    await act(async () => { node(r.root, "host-resources-pause-toggle").props.onPress(); }); await settle();
-    assert.deepEqual(controlCalls.at(-1), { action: "set_paused", paused: true }); assert.equal(text(node(r.root, "host-resources-scheduler-badge").props.children), "已暂停");
-    await act(async () => { node(r.root, "host-resources-close").props.onPress(); }); assert.equal(closed, 1);
-  } finally { await unmountStructure(r); }
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-value-srv-red").props.style).color, "#b04138");
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-mem-value-srv-red").props.style).color, theme.colors.foreground);
+    // High memory percentage never colours by an old 65/85 threshold: green all normal rows stay neutral.
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-value-srv-green").props.style).color, theme.colors.foreground);
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-mem-value-srv-green").props.style).color, theme.colors.foreground);
+    // Inline settings row default collapsed; opens below title with interval+style, default 10s, closes.
+    assert.equal(nodesByTestID(renderer, "host-resources-settings-row").length, 0);
+    await act(async () => { nodeByTestID(renderer, "host-resources-settings-toggle").props.onPress(); });
+    await settle();
+    const settings = nodeByTestID(renderer, "host-resources-settings-row");
+    assert.ok(textOf(settings).includes("刷新间隔"));
+    assert.equal(nodeByTestID(renderer, "host-resources-interval-10").props.accessibilityState.selected, true);
+    for (const seconds of [5, 10, 15, 30]) nodeByTestID(renderer, `host-resources-interval-${seconds}`);
+    nodeByTestID(renderer, "host-resources-style-bars");
+    nodeByTestID(renderer, "host-resources-style-rings");
+    await act(async () => { nodeByTestID(renderer, "host-resources-settings-toggle").props.onPress(); });
+    await settle();
+    assert.equal(nodesByTestID(renderer, "host-resources-settings-row").length, 0);
+    // Pause/resume updates runtime through the existing control RPC.
+    await act(async () => { nodeByTestID(renderer, "host-resources-pause-toggle").props.onPress(); });
+    await settle();
+    assert.deepEqual(controls.at(-1), { action: "set_paused", paused: true });
+    assert.equal(getSharedHostResourcesRuntime().getState().orchestratorView?.doorbellPaused, true);
+    assert.equal(nodeByTestID(renderer, "host-resources-pause-toggle").props.accessibilityLabel, "恢复唤醒");
+    assertCleanStructure(renderer.toJSON());
+  } finally { await unmountStructure(renderer); }
 });

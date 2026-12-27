@@ -35,6 +35,11 @@ export const hostResourcesSnapshotSchema = z
      * R144/R148/R149 readers; the scheduler treats a missing/null average as not ready.
      */
     cpuAvg60s: z.number().finite().min(0).max(1).nullable().optional(),
+    /**
+     * R188: real measured coverage (ms, capped at the 60s window) backing cpuAvg60s. Absent on
+     * older readers/hosts; the UI marks an average whose coverage is under 60s honestly.
+     */
+    cpuAvg60sSpanMs: z.number().finite().min(0).max(60_000).nullable().optional(),
     totalMemMB: z.number().finite().min(0).max(1_000_000_000),
     availMemMB: z.number().finite().min(0).max(1_000_000_000),
     usedMemMB: z.number().finite().min(0).max(1_000_000_000),

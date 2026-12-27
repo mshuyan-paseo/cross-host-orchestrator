@@ -56,14 +56,6 @@ export default function contribute(server: PluginServerContext) {
   // error backoff) for list_host_load, the one-shot doorbell state machine and the authoritative view.
   // M-01: remote reads use a real DaemonClient.invokePluginRpc-backed reader; createPaseoApi itself
   // exposes no such method in @getpaseo/client 0.22.4.
-  const hostFactsReader = createHostFactsReader();
-  const hostLoadService = createHostLoadService({
-    getSettings: () => (state.status === "ready" ? state.values : null),
-    readHostFacts: async ({ serverId, api, isSelf }) => {
-      if (isSelf) return await hostResourcesService.getSnapshot(api as unknown as HostResourcesPaseoLike);
-      return await hostFactsReader.read(serverId);
-    },
-  });
   const resolveRole = (): OrchestratorRole => {
     if (state.status !== "ready") return "worker";
     const values = state.values;
@@ -71,6 +63,15 @@ export default function contribute(server: PluginServerContext) {
     const hasControllerConfig = (values.controllerLabel ?? "").trim().length > 0;
     return values.enabled === true && (hasTargets || hasControllerConfig) ? "controller" : "worker";
   };
+  const hostFactsReader = createHostFactsReader();
+  const hostLoadService = createHostLoadService({
+    getSettings: () => (state.status === "ready" ? state.values : null),
+    getRole: resolveRole,
+    readHostFacts: async ({ serverId, api, isSelf }) => {
+      if (isSelf) return await hostResourcesService.getSnapshot(api as unknown as HostResourcesPaseoLike);
+      return await hostFactsReader.read(serverId);
+    },
+  });
   const doorbellScheduler = createDoorbellScheduler({
     service: hostLoadService,
     getRole: resolveRole,

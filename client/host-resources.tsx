@@ -3,23 +3,11 @@ import { Modal, Platform, Pressable, ScrollView as NativeScrollView, Text, View,
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginPopoverProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { HostResourceCapacityState, HostResourcesSnapshot } from "../shared/host-resources.ts";
 import type { SidebarTopSlotProps } from "../shared/sidebar-top-slot.ts";
-import type { HostStatusTone, OrchestratorDoorbellView, OrchestratorHostView } from "../shared/scheduler.ts";
-import type { HostResourcesHostStatus, HostResourcesView } from "./host-resources-store.ts";
+import type { OrchestratorHostView } from "../shared/scheduler.ts";
+import type { HostResourcesView } from "./host-resources-store.ts";
 import { useHostResources } from "./use-host-resources.ts";
-import {
-  clampPercentValue,
-  formatCoresTotal,
-  formatCpuUsedTotal,
-  formatMemUsedTotal,
-  formatMetricPercent,
-  readyCpuPercent,
-  readyMemPercent,
-  resolveUsageIntensityColor,
-  isDarkColor,
-  shortHostNames,
-} from "./host-resources-format.ts";
+import { formatMetricPercent, isDarkColor, shortHostNames } from "./host-resources-format.ts";
 import {
   MOBILE_RESOURCE_BAR_STYLE_OPTIONS,
   setResourceBarStyle,
@@ -28,123 +16,32 @@ import {
   useMobileResourceBarStyle,
   type MobileResourceBarStyle,
 } from "./mobile-resource-bar-style.ts";
+import {
+  buildCapacityRows,
+  buildCapacityRowModel,
+  capacityBarColor,
+  capacityDotColor,
+  capacityConclusionColor,
+  capacityMetricColor,
+  capacityPalette,
+  capacityReservationColor,
+  formatCollapsedMetric,
+  type CapacityRowInput,
+  type CapacityRowMetricModel,
+  type CapacityRowModel,
+} from "./capacity-view-model.ts";
 
 /**
-/**
- * R168/R178 — PC sidebar 28px dual-style resource footer aligned with official UsageSidebarItem
- * trigger geometry + desktop scheduler detail panel.
- * React Native cross-platform primitives only; all usage colors come from the single R164
- * usage-intensity gradient and all style preferences come from the single device store.
- *  - Footer: frameless transparent exact 28px single row (official row height, padding 8/4, no
- *    expandable legacy rows, no dots);
- *    up to four equal hosts with 12px aliases and tabular gradient values, +K for the fifth+.
- *    bars use twin rounded vertical columns; rings use pure-RN concentric arcs. Clicking the row
- *    opens the desktop detail popover directly.
- *  - Popover: fixed title/scheduler header + ScrollView body (overview, optional doorbell waiting
- *    list, 2-column host cards >=420px or single column <=419px) + fixed style/interval/refresh
- *    footer (one row at standard 540/500/420 widths, safe wrap at 320). The body scrolls so footer
- *    controls are never clipped in short or tall-content cases.
- *  - Values are honest: unready CPU/memory renders an em dash, never a fabricated zero; remaining
- *    cores/memory are bounded by authoritative totals.
+ * R188 — quiet, alignment-first host resource surfaces.
+ *
+ * Collapsed PC footer / mobile top strip keep the compact single-line meters (now preceded by a
+ * shape-coded verdict dot; numbers are neutral unless that resource actually triggered the
+ * scheduler limitation). The expanded PC popover and mobile drawer share ONE pure view model and
+ * ONE list panel: title "主机", icon-only title actions (refresh / pause-resume / settings inline),
+ * one column header, fixed-order rows with thin separators, 60s-average CPU and usable-memory
+ * gauges whose full scale means "cannot accept more", gray reservation segments, and a single
+ * tappable supplemental explanation line on mobile.
  */
-type FontScale = {
-  sm: number;
-  base: number;
-  lg: number;
-  xl: number;
-};
-
-function fontScale(theme: PluginTheme): FontScale {
-  return {
-    sm: theme.fontSize?.sm ?? 12,
-    base: theme.fontSize?.base ?? 14,
-    lg: theme.fontSize?.lg ?? 16,
-    xl: theme.fontSize?.xl ?? 18,
-  };
-}
-
-const NUMERIC = { fontVariant: ["tabular-nums"] as const };
-/** Before the first onLayout callback desktop assumes the default 320px sidebar (measured 304px). */
-const GPU_SAMPLING_TEXT = "采样中…";
-
-function clampPercent(value: number): number {
-  return clampPercentValue(value) ?? 0;
-}
-
-/** R164: a theme is dark when any of its surface tokens is a dark color. */
-/** W-01: cpuReady:true may still carry cpuUsedCores:null — only a finite non-negative number is usable exact data. */
-function hasCpuUsedCores(snapshot: Pick<HostResourcesSnapshot, "cpuUsedCores"> | null | undefined): boolean {
-  const used = snapshot?.cpuUsedCores;
-  return typeof used === "number" && Number.isFinite(used) && used >= 0;
-}
-
-interface BadgeInfo {
-  label: string;
-  color: string;
-}
-
-function notReadyLabel(status: HostResourcesHostStatus): string {
-  switch (status) {
-    case "offline":
-      return "离线";
-    case "unavailable":
-      return "未就绪";
-    case "timeout":
-    case "error":
-      return "暂不可用";
-    default:
-      return "采样中";
-  }
-}
-
-function capacityBadge(theme: PluginTheme, state: HostResourceCapacityState): BadgeInfo {
-  switch (state) {
-    case "open":
-      return { label: "可承接", color: theme.colors.statusSuccess };
-    case "cruise":
-      return { label: "巡航中", color: theme.colors.statusWarning };
-    case "full":
-      return { label: "饱和", color: theme.colors.statusDanger };
-    case "paused":
-      return { label: "暂不接单", color: theme.colors.statusWarning };
-    case "controller":
-      return { label: "本机", color: theme.colors.accent };
-    default:
-      return { label: "未知", color: theme.colors.foregroundMuted };
-  }
-}
-
-function notReadyInfo(theme: PluginTheme, status: HostResourcesHostStatus): BadgeInfo {
-  const label = notReadyLabel(status);
-  const color = status === "timeout" || status === "error" ? theme.colors.statusWarning : theme.colors.foregroundMuted;
-  return { label, color };
-}
-
-/**
- * Full Chinese host semantics used by accessibilityLabel everywhere (summary row and expanded
- * rows): exact percentages + used/total values for ready samples, honest sampling words for an
- * unready CPU, and the status label for offline/unavailable hosts.
- */
-function hostFullLabel(view: HostResourcesView): string {
-  const snapshot = view.status === "ready" && view.snapshot ? view.snapshot : null;
-  if (!snapshot) return `${view.label} ${notReadyLabel(view.status)}`;
-  const cpuPercent = readyCpuPercent(snapshot);
-  const memPercent = readyMemPercent(snapshot);
-  const cpuPart = cpuPercent === null
-    ? `CPU ${GPU_SAMPLING_TEXT}`
-    : hasCpuUsedCores(snapshot)
-      ? `CPU ${cpuPercent}%，${formatCpuUsedTotal(snapshot)}`
-      : `CPU ${cpuPercent}%`;
-  const memPart = memPercent === null
-    ? `内存 ${GPU_SAMPLING_TEXT}`
-    : `内存 ${memPercent}%，${formatMemUsedTotal(snapshot)}`;
-  return `${view.label} ${cpuPart}，${memPart}`;
-}
-
-/* ------------------------------------------------------------------------------------------- */
-/* R168/R178 — PC sidebar 28px dual-style resource footer + desktop 2×2 scheduler popover.      */
-/* Both surfaces consume the same device ResourceBarStyle store and usage gradient as mobile.   */
-/* ------------------------------------------------------------------------------------------- */
 
 export const PC_RESOURCE_BAR_HEIGHT = 28;
 export const PC_METER_ALIAS_FONT_SIZE = 12;
@@ -160,847 +57,56 @@ export const PC_RING_OUTER_DIAMETER = 20;
 export const PC_RING_INNER_DIAMETER = 13;
 export const PC_RING_STROKE_WIDTH = 2.5;
 export const PC_DETAIL_PANEL_MAX_WIDTH = 540;
-export const PC_DETAIL_TWO_COLUMN_MIN_VIEWPORT = 420;
+/** R188 frozen list geometry. */
+export const CAPACITY_DESKTOP_ROW_HEIGHT = 48;
+export const CAPACITY_DESKTOP_NAME_WIDTH = 96;
+export const CAPACITY_DESKTOP_CPU_WIDTH = 88;
+export const CAPACITY_DESKTOP_MEM_WIDTH = 96;
+export const CAPACITY_DESKTOP_SESSION_WIDTH = 30;
+export const CAPACITY_DESKTOP_COLUMN_GAP = 20;
+export const CAPACITY_DESKTOP_DOT_SIZE = 7;
+export const CAPACITY_MOBILE_ROW_HEIGHT = 56;
+export const CAPACITY_MOBILE_CPU_WIDTH = 76;
+export const CAPACITY_MOBILE_MEM_WIDTH = 84;
+export const CAPACITY_MOBILE_SESSION_WIDTH = 26;
+export const CAPACITY_MOBILE_COLUMN_GAP = 14;
 
-function pcUsageColor(theme: any, percent: number | null, role: "graphic" | "number" | "alias"): string {
-  return resolveUsageIntensityColor(percent, {
-    isDark: mobileIsDark(theme),
-    role,
-    colors: theme.colors,
-  });
-}
-
-function pcMeterModel(view: HostResourcesView, shortName: string): MobileMeterModel {
-  return mobileMeterModel(view, shortName);
-}
-
-function PcMeterValues({ meter, theme }: { meter: MobileMeterModel; theme: any }) {
-  const valueStyle = {
-    minWidth: PC_METER_VALUES_MIN_WIDTH,
-    fontSize: PC_METER_VALUES_FONT_SIZE,
-    lineHeight: PC_METER_VALUES_LINE_HEIGHT,
-    fontWeight: "500" as const,
-    fontVariant: ["tabular-nums"] as const,
-  };
-  return (
-    <View
-      testID={`host-resources-pc-values-${meter.serverId}`}
-      style={{ flexDirection: "column", alignItems: "flex-start", justifyContent: "center", flexShrink: 0 }}
-    >
-      <Text
-        testID={`host-resources-pc-value-cpu-${meter.serverId}`}
-        style={[valueStyle, { color: pcUsageColor(theme, meter.cpuPercent, "number") }]}
-      >
-        {meter.cpuText}
-      </Text>
-      <Text
-        testID={`host-resources-pc-value-mem-${meter.serverId}`}
-        style={[valueStyle, { color: pcUsageColor(theme, meter.memPercent, "number") }]}
-      >
-        {meter.memText}
-      </Text>
-    </View>
-  );
-}
-
-function PcDualColumnBars({ meter, theme }: { meter: MobileMeterModel; theme: any }) {
-  const trackColor = mobileTrackColor(theme);
-  const columns: readonly { kind: "cpu" | "mem"; percent: number | null }[] = [
-    { kind: "cpu", percent: meter.cpuPercent },
-    { kind: "mem", percent: meter.memPercent },
-  ];
-  return (
-    <View
-      testID={`host-resources-pc-bars-${meter.serverId}`}
-      style={{
-        flexDirection: "row",
-        alignItems: "flex-end",
-        gap: PC_BAR_COLUMN_GAP,
-        height: PC_BAR_COLUMN_HEIGHT,
-        flexShrink: 0,
-      }}
-    >
-      {columns.map((column) => {
-        const fillHeight = (column.percent === null ? "0%" : `${column.percent}%`) as `${number}%`;
-        const showFill = column.percent !== null && column.percent > 0;
-        return (
-          <View
-            key={column.kind}
-            testID={`host-resources-pc-meter-${column.kind}-track-${meter.serverId}`}
-            style={{
-              width: PC_BAR_COLUMN_WIDTH,
-              height: PC_BAR_COLUMN_HEIGHT,
-              borderRadius: PC_BAR_COLUMN_RADIUS,
-              backgroundColor: trackColor,
-              overflow: "hidden",
-              position: "relative",
-            }}
-          >
-            {showFill ? (
-              <View
-                testID={`host-resources-pc-meter-${column.kind}-fill-${meter.serverId}`}
-                style={{
-                  position: "absolute",
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  height: fillHeight,
-                  borderRadius: PC_BAR_COLUMN_RADIUS,
-                  backgroundColor: pcUsageColor(theme, column.percent, "graphic"),
-                }}
-              />
-            ) : null}
-          </View>
-        );
-      })}
-    </View>
-  );
-}
-
-function PcConcentricRings({ meter, theme }: { meter: MobileMeterModel; theme: any }) {
-  const trackColor = mobileTrackColor(theme);
-  const inset = (PC_RING_OUTER_DIAMETER - PC_RING_INNER_DIAMETER) / 2;
-  return (
-    <View
-      testID={`host-resources-pc-rings-${meter.serverId}`}
-      style={{ position: "relative", width: PC_RING_OUTER_DIAMETER, height: PC_RING_OUTER_DIAMETER, flexShrink: 0 }}
-    >
-      <MobileRingArc
-        sid={`pc-${meter.serverId}`}
-        kind="cpu"
-        diameter={PC_RING_OUTER_DIAMETER}
-        stroke={PC_RING_STROKE_WIDTH}
-        percent={meter.cpuPercent}
-        color={pcUsageColor(theme, meter.cpuPercent, "graphic")}
-        trackColor={trackColor}
-      />
-      <View style={{ position: "absolute", left: inset, top: inset, width: PC_RING_INNER_DIAMETER, height: PC_RING_INNER_DIAMETER }}>
-        <MobileRingArc
-          sid={`pc-${meter.serverId}`}
-          kind="mem"
-          diameter={PC_RING_INNER_DIAMETER}
-          stroke={PC_RING_STROKE_WIDTH}
-          percent={meter.memPercent}
-          color={pcUsageColor(theme, meter.memPercent, "graphic")}
-          trackColor={trackColor}
-        />
-      </View>
-    </View>
-  );
-}
-
-function PcMeterItem({
-  meter,
-  theme,
-  styleVariant,
-}: {
-  meter: MobileMeterModel;
-  theme: any;
-  styleVariant: MobileResourceBarStyle;
-}) {
-  return (
-    <View
-      testID={`host-resources-pc-chip-${meter.serverId}`}
-      style={{
-        flexGrow: 0,
-        flexShrink: 1,
-        minWidth: 0,
-        height: PC_RESOURCE_BAR_HEIGHT,
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "flex-start",
-        gap: styleVariant === "rings" ? 1.5 : 2.5,
-      }}
-    >
-      <Text
-        testID={`host-resources-pc-name-${meter.serverId}`}
-        numberOfLines={1}
-        style={{
-          flexShrink: 0,
-          fontSize: PC_METER_ALIAS_FONT_SIZE,
-          lineHeight: PC_METER_ALIAS_LINE_HEIGHT,
-          fontWeight: "400",
-          color: pcUsageColor(theme, meter.peakPercent, "alias"),
-        }}
-      >
-        {meter.shortName}
-      </Text>
-      {styleVariant === "rings"
-        ? <PcConcentricRings meter={meter} theme={theme} />
-        : <PcDualColumnBars meter={meter} theme={theme} />}
-      <PcMeterValues meter={meter} theme={theme} />
-    </View>
-  );
-}
-
-/**
- * R168/R178 PC sidebar footer. Fixed 28px trigger matching official UsageSidebarItem.trigger
- * (height/minHeight 28, paddingHorizontal 8, paddingVertical 4, space-between/center), left-edge
- * aligned with the native quota items above it. No status dots, no expansion. Click opens the
- * desktop scheduler popover.
- */
-export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarItemProps) {
-  const resources = useHostResources();
-  const styleVariant = useResourceBarStyle();
-  const shortNames = useMemo(() => shortHostNames(resources.hosts.map((host) => host.label)), [resources.hosts]);
-  const hosts = resources.hosts;
-  const shown = hosts.slice(0, 4);
-  const hiddenCount = Math.max(0, hosts.length - shown.length);
-  const meters = shown.map((view, index) => pcMeterModel(view, shortNames[index] ?? view.label.slice(0, 1)));
-  const intervalSec = resources.intervalSec;
-  const onlineCount = resources.onlineCount;
-  const hostSummarySemantics = hosts.map((view) => hostFullLabel(view)).join("；");
-  const summaryLabel = `多机资源，${onlineCount} 台在线，共 ${hosts.length} 台主机，每${intervalSec}秒刷新，${styleVariant === "rings" ? "双同心圆环" : "双竖立柱"}样式，点击打开主机资源与调度面板${hostSummarySemantics ? `；${hostSummarySemantics}` : ""}`;
-  return (
-    <View
-      testID="host-resources-bar"
-      style={{
-        width: "100%",
-        alignSelf: "stretch",
-        height: PC_RESOURCE_BAR_HEIGHT,
-        minHeight: PC_RESOURCE_BAR_HEIGHT,
-        maxHeight: PC_RESOURCE_BAR_HEIGHT,
-        backgroundColor: "transparent",
-        borderWidth: 0,
-        paddingHorizontal: 0,
-        paddingVertical: 0,
-        overflow: "hidden",
-        margin: 0,
-      }}
-    >
-      <Pressable
-        testID="host-resources-summary"
-        accessibilityRole="button"
-        accessibilityLabel={summaryLabel}
-        onPress={() => { openPopover(HostResourcesDetailPopover); }}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          width: "100%",
-          height: PC_RESOURCE_BAR_HEIGHT,
-          minHeight: PC_RESOURCE_BAR_HEIGHT,
-          maxHeight: PC_RESOURCE_BAR_HEIGHT,
-          paddingHorizontal: 8,
-          paddingVertical: 4,
-          margin: 0,
-          gap: 2,
-          backgroundColor: "transparent",
-        }}
-      >
-        {hosts.length === 0 ? (
-          <Text style={{ fontSize: PC_METER_ALIAS_FONT_SIZE, lineHeight: PC_METER_ALIAS_LINE_HEIGHT, color: theme.colors.foregroundMuted }}>—</Text>
-        ) : meters.map((meter) => (
-          <PcMeterItem key={meter.serverId} meter={meter} theme={theme} styleVariant={styleVariant} />
-        ))}
-        {hiddenCount > 0 ? (
-          <Text
-            testID="host-resources-pc-summary-overflow"
-            numberOfLines={1}
-            style={[{ flexShrink: 0, fontSize: 10, lineHeight: 16, fontWeight: "600", color: theme.colors.accent }, NUMERIC]}
-          >
-            {`+${hiddenCount}`}
-          </Text>
-        ) : null}
-      </Pressable>
-    </View>
-  );
-}
-
-function statusToneColor(theme: PluginTheme, tone: HostStatusTone): string {
-  switch (tone) {
-    case "ok":
-      return theme.colors.statusSuccess;
-    case "cool":
-      return theme.colors.accent;
-    case "busy":
-      return theme.colors.statusWarning;
-    case "warn":
-      return theme.colors.statusDanger;
-    case "offline":
-      return theme.colors.foregroundMuted;
-    case "controller":
-      return theme.colors.accent;
-    default:
-      return theme.colors.foregroundMuted;
-  }
-}
-
-function OrchestratorWaitingBlock({ resources, doorbells, theme, fonts }: { resources: ReturnType<typeof useHostResources>; doorbells: readonly OrchestratorDoorbellView[]; theme: PluginTheme; fonts: FontScale }) {
-  if (doorbells.length === 0) return null;
-  const pending = resources.orchestratorControlPending;
-  return (
-    <View
-      testID="host-resources-waiting"
-      style={{
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-      }}
-    >
-      <Text style={{ fontSize: fonts.sm, fontWeight: "700", color: theme.colors.foregroundMuted, marginBottom: 3 }}>等待空位</Text>
-      {doorbells.map((bell) => (
-        <View
-          key={`${bell.controllerAgentId}:${bell.waitKey}`}
-          testID={`host-resources-doorbell-${bell.waitKey}`}
-          style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 2 }}
-        >
-          <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, marginRight: 8 }}>
-            <Text numberOfLines={1} style={{ fontSize: fonts.sm, fontWeight: "600", color: theme.colors.foreground }}>{bell.label || bell.waitKey}</Text>
-            <Text numberOfLines={1} style={{ fontSize: fonts.sm - 0.5, color: theme.colors.foregroundMuted }}>{bell.filterSummary}{bell.controllerTitle ? ` · ${bell.controllerTitle}` : ""}</Text>
-          </View>
-          <Pressable
-            testID={`host-resources-doorbell-cancel-${bell.waitKey}`}
-            accessibilityRole="button"
-            accessibilityLabel={`取消等待 ${bell.label || bell.waitKey}`}
-            disabled={pending}
-            onPress={() => { void resources.cancelDoorbell(bell.controllerAgentId, bell.waitKey); }}
-            style={{
-              flexShrink: 0,
-              minHeight: 26,
-              paddingHorizontal: 9,
-              paddingVertical: 3,
-              borderRadius: 7,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: pending ? 0.6 : 1,
-            }}
-          >
-            <Text style={{ fontSize: fonts.sm - 0.5, fontWeight: "600", color: theme.colors.foreground }}>取消</Text>
-          </Pressable>
-        </View>
-      ))}
-    </View>
-  );
-}
-
-interface PcHostCardModel extends MobileDrawerCardModel {
-  readonly cpuPercentText: string;
-  readonly memPercentText: string;
-  readonly runningText: string;
-  readonly remainingText: string;
-}
-
-function pcRemainingText(host: OrchestratorHostView | undefined, snapshot: HostResourcesSnapshot | null): string {
-  let cores: number | null = null;
-  let memGB: number | null = null;
-  const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-  // R168 r2: physical remaining resources are bounded by the authoritative totals. The wire view
-  // carries available memory in MB alongside GiB used/total fields from different sampling paths;
-  // prefer measured availability, but never display more than total-used (or total) when those
-  // fields are jointly present and disagree. This also protects cards when a host is offline.
-  const boundedFreeGB = (totalGB: number | null, usedGB: number | null, availGB: number | null): number | null => {
-    const total = finite(totalGB) && totalGB >= 0 ? totalGB : null;
-    const used = finite(usedGB) && usedGB >= 0 ? usedGB : null;
-    const avail = finite(availGB) && availGB >= 0 ? availGB : null;
-    let free: number | null = avail;
-    if (total !== null) {
-      const totalBound = avail === null ? (used === null ? total : Math.max(0, total - used)) : Math.min(avail, total);
-      free = used === null ? totalBound : Math.min(totalBound, Math.max(0, total - used));
-    } else if (free === null && used !== null) {
-      free = null;
-    }
-    return free !== null && finite(free) ? Math.max(0, free) : null;
-  };
-  if (host) {
-    if (host.online && finite(host.cpuCores) && host.cpuCores >= 0 && finite(host.cpuUsedCores) && host.cpuUsedCores >= 0) {
-      cores = Math.min(host.cpuCores, Math.max(0, host.cpuCores - host.cpuUsedCores));
-    }
-    const availGB = finite(host.availMemMB) && host.availMemMB >= 0 ? host.availMemMB / 1024 : null;
-    const usedGB = finite(host.memUsedGB) && host.memUsedGB >= 0 ? host.memUsedGB : null;
-    const totalGB = finite(host.memTotalGB) && host.memTotalGB >= 0 ? host.memTotalGB : null;
-    if (host.online || availGB !== null) memGB = boundedFreeGB(totalGB, usedGB, availGB);
-  } else if (snapshot) {
-    if (finite(snapshot.cpuCores) && snapshot.cpuCores >= 0 && finite(snapshot.cpuUsedCores) && snapshot.cpuUsedCores >= 0) {
-      cores = Math.min(snapshot.cpuCores, Math.max(0, snapshot.cpuCores - snapshot.cpuUsedCores));
-    }
-    const totalGB = finite(snapshot.totalMemMB) && snapshot.totalMemMB >= 0 ? snapshot.totalMemMB / 1024 : null;
-    const usedGB = finite(snapshot.usedMemMB) && snapshot.usedMemMB >= 0 ? snapshot.usedMemMB / 1024 : null;
-    const availGB = finite(snapshot.availMemMB) && snapshot.availMemMB >= 0 ? snapshot.availMemMB / 1024 : null;
-    memGB = boundedFreeGB(totalGB, usedGB, availGB);
-  }
-  const coreText = cores !== null ? `${cores.toFixed(1)} 核` : null;
-  const memText = memGB !== null ? `${memGB.toFixed(1)} GB` : null;
-  if (host?.isController) return memText !== null ? `剩余 ${memText}` : coreText !== null ? `净余 ${coreText}` : "剩余 —";
-  if (coreText !== null && memText !== null) return `净余 ${coreText} / ${memText}`;
-  if (coreText !== null) return `净余 ${coreText}`;
-  if (memText !== null) return `净余 ${memText}`;
-  return "净余 —";
-}
-
-function pcCardModel(view: HostResourcesView, schedulerHost: OrchestratorHostView | undefined, theme: PluginTheme): PcHostCardModel {
-  const snapshot = view.status === "ready" && view.snapshot ? view.snapshot : null;
-  const base = schedulerHost ? mobileCardFromSchedulerHost(schedulerHost, theme) : mobileCardFromResourceView(view, undefined, theme);
-  let runningText: string;
-  if (schedulerHost) {
-    if (schedulerHost.isController) runningText = "统筹主控";
-    else if (typeof schedulerHost.runningCount === "number" && Number.isFinite(schedulerHost.runningCount) && schedulerHost.runningCount >= 0) runningText = `运行中 ${schedulerHost.runningCount} 会话`;
-    else runningText = "运行中 —";
-  } else {
-    runningText = snapshot ? "会话数未提供" : notReadyLabel(view.status);
-  }
-  return {
-    ...base,
-    cpuPercentText: base.cpuPercent === null ? "—" : `${base.cpuPercent}%`,
-    memPercentText: base.memPercent === null ? "—" : `${base.memPercent}%`,
-    runningText,
-    remainingText: pcRemainingText(schedulerHost, snapshot),
-  };
-}
-
-function pcCardFromSchedulerOnly(host: OrchestratorHostView, theme: PluginTheme): PcHostCardModel {
-  const base = mobileCardFromSchedulerHost(host, theme);
-  return {
-    ...base,
-    cpuPercentText: base.cpuPercent === null ? "—" : `${base.cpuPercent}%`,
-    memPercentText: base.memPercent === null ? "—" : `${base.memPercent}%`,
-    runningText: host.isController ? "统筹主控" : typeof host.runningCount === "number" && Number.isFinite(host.runningCount) ? `运行中 ${host.runningCount} 会话` : "运行中 —",
-    remainingText: pcRemainingText(host, null),
-  };
-}
-
-function PcDetailMetricColumn({
-  kind,
-  serverId,
-  percent,
-  percentText,
-  subText,
-  theme,
-}: {
-  kind: "cpu" | "mem";
-  serverId: string;
-  percent: number | null;
-  percentText: string;
-  subText: string;
-  theme: PluginTheme;
-}) {
-  const colors = theme.colors;
-  const fillWidth = (percent === null ? "0%" : `${percent}%`) as `${number}%`;
-  return (
-    <View testID={`host-resources-pc-metric-${kind}-${serverId}`} style={{ flex: 1, minWidth: 0, gap: 4 }}>
-      <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 4 }}>
-        <Text style={{ fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>{kind === "cpu" ? "CPU" : "内存"}</Text>
-        <Text
-          testID={`host-resources-pc-percent-${kind}-${serverId}`}
-          style={{ fontSize: 12.5, lineHeight: 17, fontWeight: "600", fontVariant: ["tabular-nums"], color: pcUsageColor(theme, percent, "number") }}
-        >
-          {percentText}
-        </Text>
-      </View>
-      <View testID={`host-resources-pc-progress-${kind}-${serverId}`} style={{ height: 4, borderRadius: 999, backgroundColor: colors.surface2, overflow: "hidden" }}>
-        <View
-          testID={`host-resources-pc-progress-${kind}-fill-${serverId}`}
-          style={{ width: fillWidth, height: 4, borderRadius: 999, backgroundColor: pcUsageColor(theme, percent, "graphic") }}
-        />
-      </View>
-      <Text
-        testID={`host-resources-pc-sub-${kind}-${serverId}`}
-        numberOfLines={1}
-        style={{ fontSize: 10.5, lineHeight: 15, color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}
-      >
-        {subText}
-      </Text>
-    </View>
-  );
-}
-
-function PcSchedulerHostCard({ model, theme, widthStyle }: { model: PcHostCardModel; theme: PluginTheme; widthStyle: any }) {
-  const colors = theme.colors;
-  return (
-    <View testID={`host-resources-pc-card-${model.serverId}`} style={[widthStyle, { minWidth: 0 }]}>
-      <View
-        testID={`host-resources-detail-host-${model.serverId}`}
-        style={{
-          width: "100%",
-          backgroundColor: colors.surface1,
-          borderWidth: 1,
-          borderColor: colors.border,
-          borderRadius: 12,
-          paddingHorizontal: 12,
-          paddingVertical: 10,
-          gap: 8,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 }}>
-            <View
-              testID={`host-resource-dot-${model.serverId}`}
-              style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: model.dotColor, flexShrink: 0 }}
-            />
-            <Text
-              testID={`host-resource-detail-name-${model.serverId}`}
-              numberOfLines={1}
-              ellipsizeMode="tail"
-              style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, fontSize: 13, lineHeight: 18, fontWeight: "600", color: colors.foreground }}
-            >
-              {model.label}
-            </Text>
-          </View>
-          {model.badge ? (
-            <View
-              testID={`host-resource-status-badge-${model.serverId}`}
-              style={{
-                flexShrink: 0,
-                maxWidth: "58%",
-                paddingHorizontal: 7,
-                paddingVertical: 2,
-                borderRadius: 999,
-                backgroundColor: model.badge.backgroundColor,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text
-                testID={`host-resources-status-${model.serverId}`}
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={{ fontSize: 10.5, lineHeight: 15, fontWeight: "500", color: model.badge.color }}
-              >
-                {model.badge.text}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-        <View testID={`host-resource-cols-${model.serverId}`} style={{ flexDirection: "row", gap: 12 }}>
-          <PcDetailMetricColumn kind="cpu" serverId={model.serverId} percent={model.cpuPercent} percentText={model.cpuPercentText} subText={model.cpuSubText} theme={theme} />
-          <PcDetailMetricColumn kind="mem" serverId={model.serverId} percent={model.memPercent} percentText={model.memPercentText} subText={model.memSubText} theme={theme} />
-        </View>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <Text
-            testID={`host-resources-pc-running-${model.serverId}`}
-            numberOfLines={1}
-            style={{ flexShrink: 1, minWidth: 0, fontSize: 10.5, lineHeight: 15, color: colors.foregroundMuted }}
-          >
-            {model.runningText}
-          </Text>
-          <Text
-            testID={`host-resources-pc-remaining-${model.serverId}`}
-            numberOfLines={1}
-            style={{ flexShrink: 0, fontSize: 10.5, lineHeight: 15, color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}
-          >
-            {model.remainingText}
-          </Text>
-        </View>
-      </View>
-    </View>
-  );
-}
-
-/**
- * R168/R178 desktop popover: 540px (shrinks with viewport), one-screen 2×2 host grid, style
- * radio + interval + refresh controls in one footer row at standard desktop widths (safe wrap at
- * 320px). Reads only the authoritative orchestrator view/snapshots.
- */
-export function HostResourcesDetailPopover(props: PluginPopoverProps) {
-  const { theme, layout } = props;
-  const onClose = (props as unknown as { onClose?: () => void }).onClose;
-  const closePopover = (props as unknown as { close?: () => void }).close;
-  const resources = useHostResources();
-  const fonts = useMemo(() => fontScale(theme), [theme]);
-  const compact = Boolean(layout?.compact);
-  const windowDimensions = useWindowDimensions();
-  const viewportWidth = Number.isFinite(windowDimensions?.width) && windowDimensions.width > 0 ? windowDimensions.width : PC_DETAIL_PANEL_MAX_WIDTH;
-  const viewportHeight = Number.isFinite(windowDimensions?.height) && windowDimensions.height > 0 ? windowDimensions.height : 850;
-  // Explicit pixel cap (matched to the host popover safe inset) makes the flex column height
-  // definite so the middle ScrollView shrinks/scrolls while header and controls never clip.
-  const panelMaxHeight = Math.max(220, viewportHeight - 140);
-  const twoColumns = viewportWidth >= PC_DETAIL_TWO_COLUMN_MIN_VIEWPORT;
-  const styleVariant = useResourceBarStyle();
-  const updatedText = resources.lastUpdatedAt !== null ? "刚刚更新" : "等待首次更新";
-  const subtitle = `每 ${resources.intervalSec}s 自动刷新 · ${updatedText}`;
-  const view = resources.orchestratorView;
-  const paused = view?.doorbellPaused === true;
-  const controlPending = resources.orchestratorControlPending;
-  const pauseLabel = paused ? "恢复唤醒" : "暂停唤醒";
-  useEffect(() => {
-    void resources.refreshOrchestratorView();
-  }, [resources.lastUpdatedAt]);
-
-  const schedulerHosts = useMemo(() => {
-    const map = new Map<string, OrchestratorHostView>();
-    for (const host of view?.hosts ?? []) map.set(host.serverId, host);
-    return map;
-  }, [view]);
-  const cards: PcHostCardModel[] = resources.hosts.length > 0
-    ? resources.hosts.map((hostView) => pcCardModel(hostView, schedulerHosts.get(hostView.serverId), theme))
-    : (view?.hosts ?? []).map((host) => pcCardFromSchedulerOnly(host, theme));
-  // R168 r3: deterministic paired rows give a true 2-column grid at every viewport >=420px;
-  // only <=419px collapses to one column. No percentage + gap rounding overflow is possible.
-  const cardRows: PcHostCardModel[][] = [];
-  if (twoColumns) {
-    for (let index = 0; index < cards.length; index += 2) cardRows.push(cards.slice(index, index + 2));
-  } else {
-    for (const card of cards) cardRows.push([card]);
-  }
-  const cardColumnStyle = { width: "100%" as const, minWidth: 0 };
-  const footerTextColor = theme.colors.foregroundMuted;
-  const refresh = () => { void resources.refreshNow(); void resources.refreshOrchestratorView(); };
-
-  return (
-    <View
-      testID="host-resources-popover"
-      style={{
-        width: "100%",
-        maxWidth: PC_DETAIL_PANEL_MAX_WIDTH,
-        alignSelf: "center",
-        minHeight: 0,
-        maxHeight: panelMaxHeight,
-        flexDirection: "column",
-        backgroundColor: theme.colors.surface0,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        borderRadius: 16,
-        overflow: "hidden",
-      }}
-    >
-      <View testID="host-resources-popover-header" style={{ flexShrink: 0, paddingHorizontal: compact ? 12 : 16, paddingTop: compact ? 10 : 14, paddingBottom: 10 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
-            <Text testID="host-resources-popover-title" style={{ fontSize: fonts.lg, lineHeight: 22, fontWeight: "700", color: theme.colors.foreground }}>主机资源与调度</Text>
-            <Text testID="host-resources-popover-subtitle" numberOfLines={1} style={[{ fontSize: fonts.sm - 0.5, lineHeight: 16, color: theme.colors.foregroundMuted, marginTop: 2 }, NUMERIC]}>{subtitle}</Text>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            <Pressable
-              testID="host-resources-pause-toggle"
-              accessibilityRole="button"
-              accessibilityLabel={pauseLabel}
-              disabled={!view || controlPending}
-              accessibilityState={{ disabled: !view || controlPending }}
-              onPress={() => { if (view && !controlPending) void resources.setSchedulerPaused(!paused); }}
-              style={{
-                height: 30,
-                paddingHorizontal: 10,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: paused ? theme.colors.accent : theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 5,
-                opacity: !view || controlPending ? 0.55 : 1,
-              }}
-            >
-              <Icon name={paused ? "Play" : "Pause"} size={12} color={paused ? theme.colors.accent : theme.colors.foreground} />
-              <Text style={{ fontSize: 11.5, lineHeight: 16, fontWeight: "600", color: paused ? theme.colors.accent : theme.colors.foreground }}>{pauseLabel}</Text>
-            </Pressable>
-            <Pressable
-              testID="host-resources-close"
-              accessibilityRole="button"
-              accessibilityLabel="关闭主机资源与调度面板"
-              onPress={() => {
-                if (typeof onClose === "function") onClose();
-                else if (typeof closePopover === "function") closePopover();
-              }}
-              style={{
-                width: 30,
-                height: 30,
-                borderRadius: 15,
-                backgroundColor: theme.colors.surface2,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        </View>
-      </View>
-
-      <NativeScrollView
-        testID="host-resources-popover-scroll"
-        style={{ flexShrink: 1, minHeight: 0 }}
-        contentContainerStyle={{ paddingHorizontal: compact ? 12 : 16, paddingBottom: 10, gap: 10 }}
-      >
-        <View
-          testID="host-resources-orchestrator-bar"
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            backgroundColor: theme.colors.surface1,
-            borderRadius: 10,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            paddingHorizontal: 10,
-            paddingVertical: 8,
-          }}
-        >
-          <Text
-            testID="host-resources-orchestrator-summary"
-            numberOfLines={1}
-            style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, fontSize: fonts.sm, lineHeight: 17, fontWeight: "500", color: theme.colors.foreground }}
-          >
-            {view?.summaryLine ?? `调度视图暂不可用 · ${resources.onlineCount}/${resources.hosts.length} 台主机在线`}
-          </Text>
-          <View
-            testID="host-resources-scheduler-badge"
-            style={{
-              flexShrink: 0,
-              borderRadius: 999,
-              paddingHorizontal: 8,
-              paddingVertical: 2,
-              backgroundColor: withSoftAlpha(paused ? theme.colors.statusWarning : theme.colors.accent, "22") ?? theme.colors.surface2,
-            }}
-          >
-            <Text style={{ fontSize: 10.5, lineHeight: 15, fontWeight: "600", color: view ? (paused ? theme.colors.statusWarning : theme.colors.accent) : theme.colors.foregroundMuted }}>
-              {view ? (paused ? "已暂停" : "调度运行中") : "调度视图不可用"}
-            </Text>
-          </View>
-        </View>
-
-        {view && view.doorbells.length > 0 ? (
-          <OrchestratorWaitingBlock resources={resources} doorbells={view.doorbells} theme={theme} fonts={fonts} />
-        ) : null}
-
-        {cards.length === 0 ? (
-          <Text style={{ fontSize: fonts.sm, color: theme.colors.foregroundMuted, paddingVertical: 10 }}>暂无已配置主机</Text>
-        ) : (
-          <View testID="host-resources-pc-grid" style={{ width: "100%", minWidth: 0, flexDirection: "column", gap: 10 }}>
-            {cardRows.map((row, rowIndex) => (
-              <View key={row[0]?.serverId ?? rowIndex} testID={`host-resources-pc-row-${rowIndex}`} style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "stretch", gap: 10 }}>
-                {row.map((card) => (
-                  <View key={card.serverId} style={{ flex: 1, minWidth: 0 }}>
-                    <PcSchedulerHostCard model={card} theme={theme} widthStyle={cardColumnStyle} />
-                  </View>
-                ))}
-                {twoColumns && row.length === 1 ? <View style={{ flex: 1, minWidth: 0 }} /> : null}
-              </View>
-            ))}
-          </View>
-        )}
-      </NativeScrollView>
-
-      <View
-        testID="host-resources-pc-controls"
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          rowGap: 8,
-          minWidth: 0,
-          flexShrink: 0,
-          borderTopWidth: 1,
-          borderTopColor: theme.colors.border,
-          paddingHorizontal: compact ? 10 : 16,
-          paddingVertical: 10,
-          backgroundColor: theme.colors.surface1,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0, minWidth: 0 }}>
-          <Text style={{ fontSize: 11, lineHeight: 16, color: footerTextColor }}>顶栏样式</Text>
-          <View
-            testID="host-resources-style-switch"
-            accessibilityRole="radiogroup"
-            accessibilityLabel="资源条样式（PC 与移动端同步）"
-            style={{ flexDirection: "row", alignItems: "center", padding: 2, borderRadius: 7, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }}
-          >
-            {([{ value: "bars", label: "竖柱" }, { value: "rings", label: "圆环" }] as const).map((option) => {
-              const selected = styleVariant === option.value;
-              return (
-                <Pressable
-                  key={option.value}
-                  testID={`host-resources-style-${option.value}`}
-                  accessibilityRole="radio"
-                  accessibilityLabel={option.value === "bars" ? "竖柱" : "圆环"}
-                  accessibilityState={{ checked: selected }}
-                  aria-checked={selected}
-                  onPress={() => { setResourceBarStyle(option.value); }}
-                  style={{
-                    height: 26,
-                    minWidth: 36,
-                    paddingHorizontal: 8,
-                    borderRadius: 5,
-                    borderWidth: 1,
-                    borderColor: selected ? theme.colors.foregroundMuted : "transparent",
-                    backgroundColor: selected ? theme.colors.surface2 : "transparent",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text style={{ fontSize: 11.5, lineHeight: 16, fontWeight: selected ? "600" : "400", color: selected ? theme.colors.foreground : footerTextColor }}>{option.label}</Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 5, rowGap: 6, flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
-          <View
-            testID="host-resources-interval-switch"
-            accessibilityLabel="刷新间隔"
-            style={{ flexDirection: "row", alignItems: "center", padding: 2, borderRadius: 7, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }}
-          >
-            {resources.intervalOptions.map((seconds) => {
-              const active = resources.intervalSec === seconds;
-              return (
-                <Pressable
-                  key={seconds}
-                  testID={`host-resources-interval-${seconds}`}
-                  accessibilityRole="button"
-                  accessibilityLabel={`刷新间隔 ${seconds}s`}
-                  accessibilityState={{ selected: active === true }}
-                  aria-selected={active === true}
-                  onPress={() => { resources.setIntervalSec(seconds); }}
-                  style={{
-                    height: 26,
-                    minWidth: 28,
-                    paddingHorizontal: 5,
-                    borderRadius: 5,
-                    borderWidth: 1,
-                    borderColor: active ? theme.colors.foregroundMuted : "transparent",
-                    backgroundColor: active ? theme.colors.surface2 : "transparent",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text style={[{ fontSize: 11, lineHeight: 15, fontWeight: active ? "600" : "400", color: active ? theme.colors.foreground : footerTextColor }, NUMERIC]}>{`${seconds}s`}</Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <Pressable
-            testID="host-resources-refresh"
-            accessibilityRole="button"
-            accessibilityLabel="手动刷新"
-            onPress={refresh}
-            style={{
-              height: 30,
-              paddingHorizontal: 9,
-              borderRadius: 7,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface0,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: resources.refreshing ? 0.65 : 1,
-            }}
-          >
-            <Text style={{ fontSize: 11, lineHeight: 16, fontWeight: "600", color: theme.colors.foreground }}>手动刷新</Text>
-          </Pressable>
-        </View>
-      </View>
-    </View>
-  );
-}
-
-/* ------------------------------------------------------------------------------------------- */
-/* R164 — CHO-owned mobile top resource slot + "主机资源与调度" drawer (c-25 / c-26)            */
-/* ------------------------------------------------------------------------------------------- */
-
-/** RWS v0.13.2 display boundary parity: native iOS/Android, compact layout or <=640px viewport. */
 export const MOBILE_HOST_RESOURCE_BAR_MAX_WIDTH = 640;
-/** R178: polished official touch-target row metrics (Paseo 0.22.4 mobile trigger minHeight 44, padding 8/4). */
 export const MOBILE_RESOURCE_BAR_HEIGHT = 44;
 export const MOBILE_RESOURCE_BAR_PADDING_HORIZONTAL = 8;
+const MOBILE_METER_ALIAS_FONT_SIZE = 14;
+const MOBILE_METER_VALUES_FONT_SIZE = 11;
+const MOBILE_METER_VALUES_LINE_HEIGHT = 12;
+export const MOBILE_METER_VALUE_MIN_WIDTH = 22;
+export const MOBILE_METER_TRACK_LIGHT = "#dedee3";
+export const MOBILE_BAR_COLUMN_WIDTH = 5;
+export const MOBILE_BAR_COLUMN_HEIGHT = 18;
+export const MOBILE_BAR_COLUMN_RADIUS = 2.5;
+export const MOBILE_BAR_COLUMN_GAP = 4;
+export const MOBILE_RING_OUTER_DIAMETER = 24;
+export const MOBILE_RING_INNER_DIAMETER = 16;
+export const MOBILE_RING_STROKE_WIDTH = 3;
+
+const NUMERIC = { fontVariant: ["tabular-nums"] as const };
+
+function webTitle(text: string): Record<string, unknown> {
+  // Native hover is a no-op, but web/desktop forwards this as the real HTML title tooltip.
+  return { title: text };
+}
+
+function themeIsDark(theme: any): boolean {
+  return isDarkColor(theme?.colors?.surface0) || isDarkColor(theme?.colors?.surface1) || isDarkColor(theme?.colors?.surface2);
+}
+
+function withSoftAlpha(color: string, alphaHex: string): string | null {
+  return /^#[0-9a-fA-F]{6}$/.test(color) ? `${color}${alphaHex}` : null;
+}
+
+function mobileTrackColor(theme: any): string {
+  if (!themeIsDark(theme)) return MOBILE_METER_TRACK_LIGHT;
+  const border = String(theme?.colors?.border ?? "");
+  return withSoftAlpha(border, "80") ?? border;
+}
 
 export function shouldRenderMobileHostResourceBar(input: {
   readonly platformOS?: string | null;
@@ -1017,149 +123,140 @@ export function shouldRenderMobileHostResourceBar(input: {
   return typeof width === "number" && Number.isFinite(width) && width > 0 && width <= MOBILE_HOST_RESOURCE_BAR_MAX_WIDTH;
 }
 
-const MOBILE_METER_ALIAS_FONT_SIZE = 14;
-const MOBILE_METER_VALUES_FONT_SIZE = 11;
-const MOBILE_METER_VALUES_LINE_HEIGHT = 12;
-/** Fixed floor fits three tabular digits ("100") so mixed 100 / two-digit rows never drift. */
-export const MOBILE_METER_VALUE_MIN_WIDTH = 22;
-export const MOBILE_METER_TRACK_LIGHT = "#dedee3";
-export const MOBILE_BAR_COLUMN_WIDTH = 5;
-export const MOBILE_BAR_COLUMN_HEIGHT = 18;
-export const MOBILE_BAR_COLUMN_RADIUS = 2.5;
-export const MOBILE_BAR_COLUMN_GAP = 4;
-export const MOBILE_RING_OUTER_DIAMETER = 24;
-export const MOBILE_RING_INNER_DIAMETER = 16;
-export const MOBILE_RING_STROKE_WIDTH = 3;
+/* --------------------------------------------------------------------------------------------- */
+/* Shared cells: status glyph, metric gauge, icon button                                        */
+/* --------------------------------------------------------------------------------------------- */
 
-function withSoftAlpha(color: string, alphaHex: string): string | null {
-  return /^#[0-9a-fA-F]{6}$/.test(color) ? `${color}${alphaHex}` : null;
+export function HostVerdictGlyph({ shape, color, size = CAPACITY_DESKTOP_DOT_SIZE, testID }: { shape: CapacityRowModel["dotShape"]; color: string; size?: number; testID?: string }) {
+  const styleBase = { width: size, height: size, flexShrink: 0, alignItems: "center" as const, justifyContent: "center" as const };
+  switch (shape) {
+    case "solid-circle":
+      return <View testID={testID} style={[styleBase, { borderRadius: size / 2, backgroundColor: color }]} />;
+    case "solid-square":
+      return <View testID={testID} style={[styleBase, { borderRadius: 1.5, backgroundColor: color }]} />;
+    case "dash":
+      return (
+        <View testID={testID} style={styleBase}>
+          <View style={{ width: size, height: 2, borderRadius: 1, backgroundColor: color }} />
+        </View>
+      );
+    case "hollow-circle":
+      return <View testID={testID} style={[styleBase, { borderRadius: size / 2, borderWidth: 1.4, borderColor: color, backgroundColor: "transparent" }]} />;
+    case "hollow-circle-muted":
+      return <View testID={testID} style={[styleBase, { borderRadius: size / 2, borderWidth: 1.4, borderColor: color, backgroundColor: "transparent" }]} />;
+    case "half-circle":
+      return (
+        <View testID={testID} style={[styleBase, { borderRadius: size / 2, borderWidth: 1.2, borderColor: color, overflow: "hidden", backgroundColor: "transparent" }]}>
+          <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: size / 2, backgroundColor: color }} />
+        </View>
+      );
+    case "ring-dot":
+      return (
+        <View testID={testID} style={[styleBase, { borderRadius: size / 2, borderWidth: 1.3, borderColor: color, backgroundColor: "transparent" }]}>
+          <View style={{ width: size / 2.8, height: size / 2.8, borderRadius: size / 5.6, backgroundColor: color }} />
+        </View>
+      );
+    case "pause-bars":
+      return (
+        <View testID={testID} style={[styleBase, { flexDirection: "row", gap: 1.2 }]}>
+          <View style={{ width: 1.7, height: size, borderRadius: 0.8, backgroundColor: color }} />
+          <View style={{ width: 1.7, height: size, borderRadius: 0.8, backgroundColor: color }} />
+        </View>
+      );
+    case "hollow-diamond":
+    default:
+      return (
+        <View testID={testID} style={styleBase}>
+          <View style={{ width: size - 2.5, height: size - 2.5, borderWidth: 1.2, borderColor: color, transform: [{ rotate: "45deg" }], backgroundColor: "transparent" }} />
+        </View>
+      );
+  }
 }
 
-function mobileIsDark(theme: any): boolean {
-  return isDarkColor(theme?.colors?.surface0) || isDarkColor(theme?.colors?.surface1) || isDarkColor(theme?.colors?.surface2);
-}
+/* --------------------------------------------------------------------------------------------- */
+/* Collapsed meters (PC footer + mobile strip)                                                  */
+/* --------------------------------------------------------------------------------------------- */
 
-function mobileUsageColor(theme: any, percent: number | null, role: "graphic" | "number" | "alias"): string {
-  return resolveUsageIntensityColor(percent, {
-    isDark: mobileIsDark(theme),
-    role,
-    colors: theme.colors,
-  });
-}
-
-function mobileTrackColor(theme: any): string {
-  if (!mobileIsDark(theme)) return MOBILE_METER_TRACK_LIGHT;
-  const border = String(theme?.colors?.border ?? "");
-  return withSoftAlpha(border, "80") ?? border;
-}
-
-function mobileToneBackground(theme: any, tone: HostStatusTone): string {
-  if (tone === "offline" || tone === "controller") return theme.colors.surface2;
-  return withSoftAlpha(statusToneColor(theme, tone), "26") ?? theme.colors.surface2;
-}
-
-interface MobileMeterModel {
+interface CollapsedMeterModel {
+  readonly row: CapacityRowModel;
   readonly serverId: string;
   readonly shortName: string;
   readonly cpuPercent: number | null;
   readonly memPercent: number | null;
   readonly cpuText: string;
   readonly memText: string;
-  readonly peakPercent: number | null;
+  readonly cpuColor: string;
+  readonly memColor: string;
+  readonly cpuGraphicColor: string;
+  readonly memGraphicColor: string;
+  readonly dotColor: string;
+  readonly dotShape: CapacityRowModel["dotShape"];
+  readonly muted: boolean;
 }
 
-function mobileMeterModel(view: HostResourcesView, shortName: string): MobileMeterModel {
-  const snapshot = view.status === "ready" && view.snapshot ? view.snapshot : null;
-  const cpuPercent = snapshot ? readyCpuPercent(snapshot) : null;
-  const memPercent = snapshot ? readyMemPercent(snapshot) : null;
-  const available = [cpuPercent, memPercent].filter((value): value is number => value !== null);
+function collapsedMeterFromRow(row: CapacityRowModel, shortName: string, theme: any): CollapsedMeterModel {
+  const isDark = themeIsDark(theme);
+  const colors = theme.colors;
+  const palette = capacityPalette(isDark, colors);
+  const collapsed = formatCollapsedMetric(row);
+  const muted = row.verdict.code === "controller";
+  const neutralText = muted ? palette.foregroundMuted : palette.foreground;
+  const cpuPercent = row.verdict.code === "offline" || collapsed.cpuPercentText === "—" ? null : Number(collapsed.cpuPercentText);
+  const memPercent = row.verdict.code === "offline" || collapsed.memPercentText === "—" ? null : Number(collapsed.memPercentText);
   return {
-    serverId: view.serverId,
+    row,
+    serverId: row.serverId,
     shortName,
-    cpuPercent,
-    memPercent,
+    cpuPercent: Number.isFinite(cpuPercent as number) ? cpuPercent : null,
+    memPercent: Number.isFinite(memPercent as number) ? memPercent : null,
     cpuText: formatMetricPercent(cpuPercent),
     memText: formatMetricPercent(memPercent),
-    peakPercent: available.length > 0 ? Math.max(...available) : null,
+    cpuColor: row.cpu.triggered ? capacityMetricColor(true, row.tone, isDark, colors) : neutralText,
+    memColor: row.memory.triggered ? capacityMetricColor(true, row.tone, isDark, colors) : neutralText,
+    cpuGraphicColor: row.cpu.triggered ? capacityBarColor(true, row.tone, isDark, colors) : palette.neutralBar,
+    memGraphicColor: row.memory.triggered ? capacityBarColor(true, row.tone, isDark, colors) : palette.neutralBar,
+    dotColor: capacityDotColor(row.tone, isDark, colors),
+    dotShape: row.dotShape,
+    muted,
   };
 }
 
-function MobileMeterValues({ meter, theme }: { meter: MobileMeterModel; theme: any }) {
-  return (
-    <View
-      testID={`host-resource-values-${meter.serverId}`}
-      style={{ flexDirection: "column", alignItems: "flex-start", justifyContent: "center", flexShrink: 0 }}
-    >
-      <Text
-        testID={`host-resource-value-cpu-${meter.serverId}`}
-        style={{
-          minWidth: MOBILE_METER_VALUE_MIN_WIDTH,
-          fontSize: MOBILE_METER_VALUES_FONT_SIZE,
-          lineHeight: MOBILE_METER_VALUES_LINE_HEIGHT,
-          fontWeight: "500",
-          fontVariant: ["tabular-nums"],
-          color: mobileUsageColor(theme, meter.cpuPercent, "number"),
-        }}
-      >
-        {meter.cpuText}
-      </Text>
-      <Text
-        testID={`host-resource-value-mem-${meter.serverId}`}
-        style={{
-          minWidth: MOBILE_METER_VALUE_MIN_WIDTH,
-          fontSize: MOBILE_METER_VALUES_FONT_SIZE,
-          lineHeight: MOBILE_METER_VALUES_LINE_HEIGHT,
-          fontWeight: "500",
-          fontVariant: ["tabular-nums"],
-          color: mobileUsageColor(theme, meter.memPercent, "number"),
-        }}
-      >
-        {meter.memText}
-      </Text>
-    </View>
-  );
+function schedulerHostMap(view: ReturnType<typeof useHostResources>["orchestratorView"]): Map<string, OrchestratorHostView> {
+  const map = new Map<string, OrchestratorHostView>();
+  for (const host of view?.hosts ?? []) map.set(host.serverId, host);
+  return map;
 }
 
-function MobileDualColumnBars({ meter, theme }: { meter: MobileMeterModel; theme: any }) {
+function capacityInputsFor(resources: ReturnType<typeof useHostResources>): CapacityRowInput[] {
+  const scheduler = schedulerHostMap(resources.orchestratorView);
+  if (resources.hosts.length > 0) {
+    return resources.hosts.map((view) => ({ view, schedulerHost: scheduler.get(view.serverId) ?? null }));
+  }
+  return (resources.orchestratorView?.hosts ?? []).map((host) => ({
+    view: { serverId: host.serverId, label: host.label, status: host.online ? "ready" : "offline" } satisfies HostResourcesView,
+    schedulerHost: host,
+  }));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* PC collapsed 28px footer                                                                     */
+/* --------------------------------------------------------------------------------------------- */
+
+function PcDualColumnBars({ meter, theme }: { meter: CollapsedMeterModel; theme: any }) {
   const trackColor = mobileTrackColor(theme);
-  const columns: readonly { kind: "cpu" | "mem"; percent: number | null }[] = [
-    { kind: "cpu", percent: meter.cpuPercent },
-    { kind: "mem", percent: meter.memPercent },
+  const columns: readonly { kind: "cpu" | "mem"; percent: number | null; color: string }[] = [
+    { kind: "cpu", percent: meter.cpuPercent, color: meter.cpuGraphicColor },
+    { kind: "mem", percent: meter.memPercent, color: meter.memGraphicColor },
   ];
   return (
-    <View
-      testID={`host-resource-bars-${meter.serverId}`}
-      style={{ flexDirection: "row", alignItems: "flex-end", gap: MOBILE_BAR_COLUMN_GAP, height: MOBILE_BAR_COLUMN_HEIGHT, flexShrink: 0 }}
-    >
+    <View testID={`host-resources-pc-bars-${meter.serverId}`} style={{ flexDirection: "row", alignItems: "flex-end", gap: PC_BAR_COLUMN_GAP, height: PC_BAR_COLUMN_HEIGHT, flexShrink: 0 }}>
       {columns.map((column) => {
         const fillHeight = (column.percent === null ? "0%" : `${column.percent}%`) as `${number}%`;
         const showFill = column.percent !== null && column.percent > 0;
         return (
-          <View
-            key={column.kind}
-            testID={`host-resource-meter-${column.kind}-track-${meter.serverId}`}
-            style={{
-              width: MOBILE_BAR_COLUMN_WIDTH,
-              height: MOBILE_BAR_COLUMN_HEIGHT,
-              borderRadius: MOBILE_BAR_COLUMN_RADIUS,
-              backgroundColor: trackColor,
-              overflow: "hidden",
-              position: "relative",
-            }}
-          >
+          <View key={column.kind} testID={`host-resources-pc-meter-${column.kind}-track-${meter.serverId}`} style={{ width: PC_BAR_COLUMN_WIDTH, height: PC_BAR_COLUMN_HEIGHT, borderRadius: PC_BAR_COLUMN_RADIUS, backgroundColor: trackColor, overflow: "hidden", position: "relative" }}>
             {showFill ? (
-              <View
-                testID={`host-resource-meter-${column.kind}-fill-${meter.serverId}`}
-                style={{
-                  position: "absolute",
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  height: fillHeight,
-                  borderRadius: MOBILE_BAR_COLUMN_RADIUS,
-                  backgroundColor: mobileUsageColor(theme, column.percent, "graphic"),
-                }}
-              />
+              <View testID={`host-resources-pc-meter-${column.kind}-fill-${meter.serverId}`} style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: fillHeight, borderRadius: PC_BAR_COLUMN_RADIUS, backgroundColor: column.color }} />
             ) : null}
           </View>
         );
@@ -1168,39 +265,10 @@ function MobileDualColumnBars({ meter, theme }: { meter: MobileMeterModel; theme
   );
 }
 
-/**
- * Pure react-native View concentric ring arc (geometry延续 RWS v0.13.2):
- * circular track + up to two rotated/clipped half rings, round caps positioned by real
- * trigonometry, clockwise from 12 o'clock. Zero SVG, zero DOM, zero new dependency.
- */
-function MobileRingArc({
-  sid,
-  kind,
-  diameter,
-  stroke,
-  percent,
-  color,
-  trackColor,
-}: {
-  sid: string;
-  kind: "cpu" | "mem";
-  diameter: number;
-  stroke: number;
-  percent: number | null;
-  color: string;
-  trackColor: string;
-}) {
+function MobileRingArc({ sid, kind, diameter, stroke, percent, color, trackColor }: { sid: string; kind: "cpu" | "mem"; diameter: number; stroke: number; percent: number | null; color: string; trackColor: string }) {
   const radius = (diameter - stroke) / 2;
   const center = diameter / 2;
-  const ringStyle = {
-    position: "absolute" as const,
-    width: diameter,
-    height: diameter,
-    borderRadius: center,
-    borderWidth: stroke,
-    borderStyle: "solid" as const,
-    borderColor: color,
-  };
+  const ringStyle = { position: "absolute" as const, width: diameter, height: diameter, borderRadius: center, borderWidth: stroke, borderStyle: "solid" as const, borderColor: color };
   const theta = percent === null ? 0 : Math.min(360, Math.max(0, percent * 3.6));
   const partial = percent !== null && theta > 0 && theta < 360;
   const rightDeg = partial ? Math.min(theta, 180) : 0;
@@ -1209,60 +277,15 @@ function MobileRingArc({
     const angle = (angleDeg * Math.PI) / 180;
     const x = center + radius * Math.sin(angle) - stroke / 2;
     const y = center - radius * Math.cos(angle) - stroke / 2;
-    return (
-      <View
-        key={suffix}
-        testID={`host-resource-ring-${kind}-cap-${suffix}-${sid}`}
-        style={{
-          position: "absolute",
-          left: x,
-          top: y,
-          width: stroke,
-          height: stroke,
-          borderRadius: stroke / 2,
-          backgroundColor: color,
-        }}
-      />
-    );
+    return <View key={suffix} testID={`host-resource-ring-${kind}-cap-${suffix}-${sid}`} style={{ position: "absolute", left: x, top: y, width: stroke, height: stroke, borderRadius: stroke / 2, backgroundColor: color }} />;
   };
   return (
-    <View
-      testID={`host-resource-ring-${kind}-${sid}`}
-      style={{ position: "relative", width: diameter, height: diameter, flexShrink: 0 }}
-    >
-      <View
-        testID={`host-resource-ring-${kind}-track-${sid}`}
-        style={{
-          position: "absolute",
-          left: 0,
-          top: 0,
-          width: diameter,
-          height: diameter,
-          borderRadius: center,
-          borderWidth: stroke,
-          borderStyle: "solid",
-          borderColor: trackColor,
-        }}
-      />
-      {percent !== null && theta >= 360 ? (
-        <View testID={`host-resource-ring-${kind}-full-${sid}`} style={ringStyle} />
-      ) : null}
+    <View testID={`host-resource-ring-${kind}-${sid}`} style={{ position: "relative", width: diameter, height: diameter, flexShrink: 0 }}>
+      <View testID={`host-resource-ring-${kind}-track-${sid}`} style={{ position: "absolute", left: 0, top: 0, width: diameter, height: diameter, borderRadius: center, borderWidth: stroke, borderStyle: "solid", borderColor: trackColor }} />
+      {percent !== null && theta >= 360 ? <View testID={`host-resource-ring-${kind}-full-${sid}`} style={ringStyle} /> : null}
       {partial && rightDeg > 0 ? (
-        <View
-          testID={`host-resource-ring-${kind}-right-clip-${sid}`}
-          style={{ position: "absolute", left: center, top: 0, width: center, height: diameter, overflow: "hidden" }}
-        >
-          <View
-            testID={`host-resource-ring-${kind}-right-rot-${sid}`}
-            style={{
-              position: "absolute",
-              left: -center,
-              top: 0,
-              width: diameter,
-              height: diameter,
-              transform: [{ rotate: `${-(180 - rightDeg)}deg` }],
-            }}
-          >
+        <View testID={`host-resource-ring-${kind}-right-clip-${sid}`} style={{ position: "absolute", left: center, top: 0, width: center, height: diameter, overflow: "hidden" }}>
+          <View testID={`host-resource-ring-${kind}-right-rot-${sid}`} style={{ position: "absolute", left: -center, top: 0, width: diameter, height: diameter, transform: [{ rotate: `${-(180 - rightDeg)}deg` }] }}>
             <View style={{ position: "absolute", left: center, top: 0, width: center, height: diameter, overflow: "hidden" }}>
               <View testID={`host-resource-ring-${kind}-right-arc-${sid}`} style={[ringStyle, { left: -center }]} />
             </View>
@@ -1270,21 +293,8 @@ function MobileRingArc({
         </View>
       ) : null}
       {partial && leftDeg > 0 ? (
-        <View
-          testID={`host-resource-ring-${kind}-left-clip-${sid}`}
-          style={{ position: "absolute", left: 0, top: 0, width: center, height: diameter, overflow: "hidden" }}
-        >
-          <View
-            testID={`host-resource-ring-${kind}-left-rot-${sid}`}
-            style={{
-              position: "absolute",
-              left: 0,
-              top: 0,
-              width: diameter,
-              height: diameter,
-              transform: [{ rotate: `${-(180 - leftDeg)}deg` }],
-            }}
-          >
+        <View testID={`host-resource-ring-${kind}-left-clip-${sid}`} style={{ position: "absolute", left: 0, top: 0, width: center, height: diameter, overflow: "hidden" }}>
+          <View testID={`host-resource-ring-${kind}-left-rot-${sid}`} style={{ position: "absolute", left: 0, top: 0, width: diameter, height: diameter, transform: [{ rotate: `${-(180 - leftDeg)}deg` }] }}>
             <View style={{ position: "absolute", left: 0, top: 0, width: center, height: diameter, overflow: "hidden" }}>
               <View testID={`host-resource-ring-${kind}-left-arc-${sid}`} style={ringStyle} />
             </View>
@@ -1297,616 +307,479 @@ function MobileRingArc({
   );
 }
 
-function MobileConcentricRings({ meter, theme }: { meter: MobileMeterModel; theme: any }) {
+function PcConcentricRings({ meter, theme }: { meter: CollapsedMeterModel; theme: any }) {
   const trackColor = mobileTrackColor(theme);
-  const outerInset = (MOBILE_RING_OUTER_DIAMETER - MOBILE_RING_INNER_DIAMETER) / 2;
+  const inset = (PC_RING_OUTER_DIAMETER - PC_RING_INNER_DIAMETER) / 2;
   return (
-    <View
-      testID={`host-resource-rings-${meter.serverId}`}
-      style={{ position: "relative", width: MOBILE_RING_OUTER_DIAMETER, height: MOBILE_RING_OUTER_DIAMETER, flexShrink: 0 }}
-    >
-      <MobileRingArc
-        sid={meter.serverId}
-        kind="cpu"
-        diameter={MOBILE_RING_OUTER_DIAMETER}
-        stroke={MOBILE_RING_STROKE_WIDTH}
-        percent={meter.cpuPercent}
-        color={mobileUsageColor(theme, meter.cpuPercent, "graphic")}
-        trackColor={trackColor}
-      />
-      <View style={{ position: "absolute", left: outerInset, top: outerInset, width: MOBILE_RING_INNER_DIAMETER, height: MOBILE_RING_INNER_DIAMETER }}>
-        <MobileRingArc
-          sid={meter.serverId}
-          kind="mem"
-          diameter={MOBILE_RING_INNER_DIAMETER}
-          stroke={MOBILE_RING_STROKE_WIDTH}
-          percent={meter.memPercent}
-          color={mobileUsageColor(theme, meter.memPercent, "graphic")}
-          trackColor={trackColor}
-        />
+    <View testID={`host-resources-pc-rings-${meter.serverId}`} style={{ position: "relative", width: PC_RING_OUTER_DIAMETER, height: PC_RING_OUTER_DIAMETER, flexShrink: 0 }}>
+      <MobileRingArc sid={`pc-${meter.serverId}`} kind="cpu" diameter={PC_RING_OUTER_DIAMETER} stroke={PC_RING_STROKE_WIDTH} percent={meter.cpuPercent} color={meter.cpuGraphicColor} trackColor={trackColor} />
+      <View style={{ position: "absolute", left: inset, top: inset, width: PC_RING_INNER_DIAMETER, height: PC_RING_INNER_DIAMETER }}>
+        <MobileRingArc sid={`pc-${meter.serverId}`} kind="mem" diameter={PC_RING_INNER_DIAMETER} stroke={PC_RING_STROKE_WIDTH} percent={meter.memPercent} color={meter.memGraphicColor} trackColor={trackColor} />
       </View>
     </View>
   );
 }
 
-function MobileMeterItem({ meter, theme, styleVariant }: { meter: MobileMeterModel; theme: any; styleVariant: MobileResourceBarStyle }) {
+function PcMeterValues({ meter }: { meter: CollapsedMeterModel }) {
+  const valueStyle = { minWidth: PC_METER_VALUES_MIN_WIDTH, fontSize: PC_METER_VALUES_FONT_SIZE, lineHeight: PC_METER_VALUES_LINE_HEIGHT, fontWeight: "500" as const, fontVariant: ["tabular-nums"] as const };
   return (
-    <View
-      testID={`host-resource-chip-${meter.serverId}`}
-      style={{
-        flexGrow: 0,
-        flexShrink: 1,
-        minWidth: 0,
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "flex-start",
-        gap: 5,
-      }}
-    >
-      <Text
-        testID={`host-resource-chip-name-${meter.serverId}`}
-        numberOfLines={1}
-        style={{
-          flexShrink: 0,
-          fontSize: MOBILE_METER_ALIAS_FONT_SIZE,
-          lineHeight: 18,
-          fontWeight: "400",
-          color: mobileUsageColor(theme, meter.peakPercent, "alias"),
-        }}
-      >
-        {meter.shortName}
-      </Text>
-      {styleVariant === "rings"
-        ? <MobileConcentricRings meter={meter} theme={theme} />
-        : <MobileDualColumnBars meter={meter} theme={theme} />}
-      <MobileMeterValues meter={meter} theme={theme} />
+    <View testID={`host-resources-pc-values-${meter.serverId}`} style={{ flexDirection: "column", alignItems: "flex-start", justifyContent: "center", flexShrink: 0 }}>
+      <Text testID={`host-resources-pc-value-cpu-${meter.serverId}`} style={[valueStyle, { color: meter.cpuColor }]}>{meter.cpuText}</Text>
+      <Text testID={`host-resources-pc-value-mem-${meter.serverId}`} style={[valueStyle, { color: meter.memColor }]}>{meter.memText}</Text>
     </View>
   );
 }
 
-interface MobileDrawerBadge {
-  readonly text: string;
-  readonly color: string;
-  readonly backgroundColor: string;
-}
-
-interface MobileDrawerCardModel {
-  readonly serverId: string;
-  readonly label: string;
-  readonly cpuPercent: number | null;
-  readonly memPercent: number | null;
-  readonly cpuSubText: string;
-  readonly memSubText: string;
-  readonly dotColor: string;
-  readonly badge: MobileDrawerBadge | null;
-}
-
-function mobileCpuCardSubText(snapshot: HostResourcesSnapshot): string {
-  if (snapshot.cpuReady !== true) return GPU_SAMPLING_TEXT;
-  const total = formatCoresTotal(snapshot.cpuCores);
-  if (!hasCpuUsedCores(snapshot)) return `已用 — / 共 ${total} 核`;
-  return `${Math.max(0, snapshot.cpuUsedCores as number).toFixed(1)} / ${total} 核`;
-}
-
-function mobileMemCardSubText(snapshot: HostResourcesSnapshot): string {
-  const used = Number.isFinite(snapshot.usedMemMB) ? (Math.max(0, snapshot.usedMemMB) / 1024).toFixed(1) : "—";
-  const total = Number.isFinite(snapshot.totalMemMB) ? (Math.max(0, snapshot.totalMemMB) / 1024).toFixed(1) : "—";
-  return `${used} / ${total} GB`;
-}
-
-function mobileCardFromResourceView(view: HostResourcesView, schedulerHost: OrchestratorHostView | undefined, theme: any): MobileDrawerCardModel {
-  const colors = theme.colors;
-  const snapshot = view.status === "ready" && view.snapshot ? view.snapshot : null;
-  const cpuPercent = snapshot ? readyCpuPercent(snapshot) : null;
-  const memPercent = snapshot ? readyMemPercent(snapshot) : null;
-  let badge: MobileDrawerBadge | null = null;
-  if (schedulerHost) {
-    badge = {
-      text: schedulerHost.statusText,
-      color: statusToneColor(theme, schedulerHost.statusTone),
-      backgroundColor: mobileToneBackground(theme, schedulerHost.statusTone),
-    };
-  } else if (snapshot) {
-    const capacity = capacityBadge(theme, snapshot.capacityState);
-    badge = { text: capacity.label, color: capacity.color, backgroundColor: colors.surface2 };
-  } else {
-    const info = notReadyInfo(theme, view.status);
-    badge = { text: info.label, color: info.color, backgroundColor: colors.surface2 };
-  }
-  const dotColor = schedulerHost
-    ? statusToneColor(theme, schedulerHost.statusTone)
-    : snapshot
-      ? badge.color
-      : colors.foregroundMuted;
-  return {
-    serverId: view.serverId,
-    label: view.label,
-    cpuPercent,
-    memPercent,
-    cpuSubText: snapshot ? mobileCpuCardSubText(snapshot) : notReadyLabel(view.status),
-    memSubText: snapshot ? mobileMemCardSubText(snapshot) : notReadyLabel(view.status),
-    dotColor,
-    badge,
-  };
-}
-
-function mobileCardFromSchedulerHost(host: OrchestratorHostView, theme: any): MobileDrawerCardModel {
-  const cpuKnown = host.online && host.cpuReady && typeof host.cpuPercent === "number";
-  const cpuPercent = cpuKnown ? clampPercent(host.cpuPercent as number) : null;
-  const memKnown = host.online && typeof host.memPercent === "number";
-  const memPercent = memKnown ? clampPercent(host.memPercent as number) : null;
-  const cpuUsedKnown = typeof host.cpuUsedCores === "number" && Number.isFinite(host.cpuUsedCores) && host.cpuUsedCores >= 0;
-  const memUsed = typeof host.memUsedGB === "number" && Number.isFinite(host.memUsedGB) ? host.memUsedGB : null;
-  const memTotal = typeof host.memTotalGB === "number" && Number.isFinite(host.memTotalGB) ? host.memTotalGB : null;
-  const cpuSubText = !host.online
-    ? host.statusText
-    : !cpuKnown
-      ? GPU_SAMPLING_TEXT
-      : cpuUsedKnown
-        ? `${(host.cpuUsedCores as number).toFixed(1)} / ${formatCoresTotal(typeof host.cpuCores === "number" ? host.cpuCores : 0)} 核`
-        : `已用 — / 共 ${formatCoresTotal(typeof host.cpuCores === "number" ? host.cpuCores : 0)} 核`;
-  return {
-    serverId: host.serverId,
-    label: host.label,
-    cpuPercent,
-    memPercent,
-    cpuSubText,
-    memSubText: !host.online ? host.statusText : memKnown ? `${memUsed !== null ? memUsed.toFixed(1) : "—"} / ${memTotal !== null ? memTotal.toFixed(1) : "—"} GB` : GPU_SAMPLING_TEXT,
-    dotColor: statusToneColor(theme, host.statusTone),
-    badge: {
-      text: host.statusText,
-      color: statusToneColor(theme, host.statusTone),
-      backgroundColor: mobileToneBackground(theme, host.statusTone),
-    },
-  };
-}
-
-function MobileDrawerMetricColumn({
-  kind,
-  serverId,
-  percent,
-  subText,
-  theme,
-}: {
-  kind: "cpu" | "mem";
-  serverId: string;
-  percent: number | null;
-  subText: string;
-  theme: any;
-}) {
-  const colors = theme.colors;
-  const prefix = kind === "cpu" ? "cpu" : "mem";
-  const fillWidth = (percent === null ? "0%" : `${percent}%`) as `${number}%`;
+function PcMeterItem({ meter, theme, styleVariant }: { meter: CollapsedMeterModel; theme: any; styleVariant: MobileResourceBarStyle }) {
   return (
-    <View testID={`host-resource-${prefix}-col-${serverId}`} style={{ flex: 1, minWidth: 0, gap: 4 }}>
-      <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between" }}>
-        <Text style={{ fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>{kind === "cpu" ? "CPU" : "内存"}</Text>
-        <Text
-          testID={`host-resource-${prefix}-percent-${serverId}`}
-          style={{
-            fontSize: 12.5,
-            lineHeight: 17,
-            fontWeight: "600",
-            fontVariant: ["tabular-nums"],
-            color: mobileUsageColor(theme, percent, "number"),
-          }}
-        >
-          {percent === null ? "—" : `${percent}%`}
-        </Text>
-      </View>
-      <View
-        testID={`host-resource-${prefix}-bar-${serverId}`}
-        style={{ height: 4, borderRadius: 999, backgroundColor: colors.surface2, overflow: "hidden" }}
-      >
-        <View
-          testID={`host-resource-${prefix}-fill-${serverId}`}
-          style={{
-            width: fillWidth,
-            height: 4,
-            borderRadius: 999,
-            backgroundColor: mobileUsageColor(theme, percent, "graphic"),
-          }}
-        />
-      </View>
-      <Text
-        testID={`host-resource-${prefix}-sub-${serverId}`}
-        numberOfLines={1}
-        ellipsizeMode="tail"
-        style={{ fontSize: 10.5, lineHeight: 15, color: colors.foregroundMuted }}
-      >
-        {subText}
-      </Text>
+    <View testID={`host-resources-pc-chip-${meter.serverId}`} style={{ flexGrow: 0, flexShrink: 1, minWidth: 0, height: PC_RESOURCE_BAR_HEIGHT, flexDirection: "row", alignItems: "center", justifyContent: "flex-start", gap: styleVariant === "rings" ? 1.5 : 2.5 }}>
+      <HostVerdictGlyph testID={`host-resources-pc-dot-${meter.serverId}`} shape={meter.dotShape} color={meter.dotColor} size={5} />
+      <Text testID={`host-resources-pc-name-${meter.serverId}`} numberOfLines={1} style={{ flexShrink: 0, fontSize: PC_METER_ALIAS_FONT_SIZE, lineHeight: PC_METER_ALIAS_LINE_HEIGHT, fontWeight: "400", color: meter.muted ? capacityPalette(themeIsDark(theme), theme.colors).foregroundMuted : theme.colors.foreground }}>{meter.shortName}</Text>
+      {meter.row.verdict.code === "offline" ? null : styleVariant === "rings" ? <PcConcentricRings meter={meter} theme={theme} /> : <PcDualColumnBars meter={meter} theme={theme} />}
+      <PcMeterValues meter={meter} />
     </View>
   );
 }
 
-function MobileDrawerHostCard({ model, theme }: { model: MobileDrawerCardModel; theme: any }) {
-  const colors = theme.colors;
+export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarItemProps) {
+  const resources = useHostResources();
+  const styleVariant = useResourceBarStyle();
+  // R188: collapsed meters colour the item that actually limited evaluateHost, so the
+  // authoritative view is refreshed even before the popover is opened (fallback still works).
+  useEffect(() => {
+    void resources.refreshOrchestratorView();
+  }, [resources.lastUpdatedAt]);
+  const shortNames = useMemo(() => shortHostNames(resources.hosts.map((host) => host.label)), [resources.hosts]);
+  const rows = useMemo(() => buildCapacityRows(capacityInputsFor(resources)), [resources.hosts, resources.orchestratorView]);
+  const hosts = resources.hosts;
+  const shownRows = rows.slice(0, 4);
+  const hiddenCount = Math.max(0, rows.length - shownRows.length);
+  const meters = shownRows.map((row, index) => collapsedMeterFromRow(row, shortNames[index] ?? row.label.slice(0, 1), theme));
+  const intervalSec = resources.intervalSec;
+  const onlineCount = resources.onlineCount;
+  const hostSummarySemantics = rows.map((row) => row.accessibilityLabel).join("；");
+  const summaryLabel = `多机资源，${onlineCount} 台在线，共 ${rows.length} 台主机，每${intervalSec}秒刷新，${styleVariant === "rings" ? "双同心圆环" : "双竖立柱"}样式，点击打开主机资源与调度面板${hostSummarySemantics ? `；${hostSummarySemantics}` : ""}`;
   return (
-    <View
-      testID={`host-resource-detail-${model.serverId}`}
-      style={{
-        backgroundColor: colors.surface0,
-        borderWidth: 1,
-        borderColor: colors.border,
-        borderRadius: 12,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        gap: 8,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 }}>
-          <View
-            testID={`host-resource-dot-${model.serverId}`}
-            style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: model.dotColor, flexShrink: 0 }}
-          />
-          <Text
-            testID={`host-resource-detail-name-${model.serverId}`}
-            numberOfLines={1}
-            ellipsizeMode="tail"
-            style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, fontSize: 13, lineHeight: 18, fontWeight: "600", color: colors.foreground }}
-          >
-            {model.label}
-          </Text>
-        </View>
-        {model.badge ? (
-          <View
-            testID={`host-resource-status-badge-${model.serverId}`}
-            style={{
-              flexShrink: 0,
-              maxWidth: "64%",
-              paddingHorizontal: 8,
-              paddingVertical: 2,
-              borderRadius: 999,
-              backgroundColor: model.badge.backgroundColor,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Text numberOfLines={1} ellipsizeMode="tail" style={{ fontSize: 11, lineHeight: 15, fontWeight: "500", color: model.badge.color }}>
-              {model.badge.text}
-            </Text>
-          </View>
+    <View testID="host-resources-bar" style={{ width: "100%", alignSelf: "stretch", height: PC_RESOURCE_BAR_HEIGHT, minHeight: PC_RESOURCE_BAR_HEIGHT, maxHeight: PC_RESOURCE_BAR_HEIGHT, backgroundColor: "transparent", borderWidth: 0, paddingHorizontal: 0, paddingVertical: 0, overflow: "hidden", margin: 0 }}>
+      <Pressable testID="host-resources-summary" accessibilityRole="button" accessibilityLabel={summaryLabel} {...webTitle(summaryLabel)} onPress={() => { openPopover(HostResourcesDetailPopover); }} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", width: "100%", height: PC_RESOURCE_BAR_HEIGHT, minHeight: PC_RESOURCE_BAR_HEIGHT, maxHeight: PC_RESOURCE_BAR_HEIGHT, paddingHorizontal: 8, paddingVertical: 4, margin: 0, gap: 2, backgroundColor: "transparent" }}>
+        {rows.length === 0 ? (
+          <Text style={{ fontSize: PC_METER_ALIAS_FONT_SIZE, lineHeight: PC_METER_ALIAS_LINE_HEIGHT, color: theme.colors.foregroundMuted }}>—</Text>
+        ) : meters.map((meter) => <PcMeterItem key={meter.serverId} meter={meter} theme={theme} styleVariant={styleVariant} />)}
+        {hiddenCount > 0 ? (
+          <Text testID="host-resources-pc-summary-overflow" numberOfLines={1} style={[{ flexShrink: 0, fontSize: 10, lineHeight: 16, fontWeight: "600", color: theme.colors.foregroundMuted }, NUMERIC]}>{`+${hiddenCount}`}</Text>
         ) : null}
-      </View>
-      <View testID={`host-resource-cols-${model.serverId}`} style={{ flexDirection: "row", gap: 12 }}>
-        <MobileDrawerMetricColumn kind="cpu" serverId={model.serverId} percent={model.cpuPercent} subText={model.cpuSubText} theme={theme} />
-        <MobileDrawerMetricColumn kind="mem" serverId={model.serverId} percent={model.memPercent} subText={model.memSubText} theme={theme} />
-      </View>
-    </View>
-  );
-}
-
-function MobileDrawerDoorbellRow({
-  bell,
-  theme,
-  pending,
-  onCancel,
-}: {
-  bell: OrchestratorDoorbellView;
-  theme: any;
-  pending: boolean;
-  onCancel: (controllerAgentId: string, waitKey: string) => void;
-}) {
-  const colors = theme.colors;
-  const title = bell.label || bell.waitKey;
-  return (
-    <View
-      testID={`host-resource-doorbell-${bell.waitKey}`}
-      style={{
-        backgroundColor: colors.surface0,
-        borderWidth: 1,
-        borderColor: colors.border,
-        borderRadius: 10,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: 8,
-      }}
-    >
-      <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, gap: 2 }}>
-        <Text numberOfLines={1} ellipsizeMode="tail" style={{ fontSize: 12, lineHeight: 16, fontWeight: "600", color: colors.foreground }}>{title}</Text>
-        <Text numberOfLines={1} ellipsizeMode="tail" style={{ fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>
-          {`${bell.filterSummary}${bell.controllerTitle ? ` · ${bell.controllerTitle}` : ""}`}
-        </Text>
-      </View>
-      <Pressable
-        testID={`host-resource-doorbell-cancel-${bell.waitKey}`}
-        accessibilityRole="button"
-        accessibilityLabel={`取消等待 ${title}`}
-        disabled={pending}
-        accessibilityState={{ disabled: pending }}
-        hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
-        onPress={() => { if (!pending) onCancel(bell.controllerAgentId, bell.waitKey); }}
-        style={{
-          flexShrink: 0,
-          height: 24,
-          paddingHorizontal: 9,
-          borderRadius: 6,
-          borderWidth: 1,
-          borderColor: colors.border,
-          backgroundColor: colors.surface1,
-          alignItems: "center",
-          justifyContent: "center",
-          opacity: pending ? 0.6 : 1,
-        }}
-      >
-        <Text style={{ fontSize: 11, lineHeight: 15, color: colors.foreground }}>取消</Text>
       </Pressable>
     </View>
   );
 }
 
-function MobileHostResourceDrawer({
-  resources,
+/* --------------------------------------------------------------------------------------------- */
+/* Expanded unified list panel (desktop popover + mobile drawer)                                */
+/* --------------------------------------------------------------------------------------------- */
+
+type PanelVariant = "desktop" | "mobile";
+type HostResourcesHook = ReturnType<typeof useHostResources>;
+
+function IconAction({
+  icon,
+  label,
+  onPress,
+  testID,
   theme,
-  styleVariant,
-  onClose,
+  variant,
+  accent = false,
+  expanded,
+  disabled = false,
 }: {
-  resources: ReturnType<typeof useHostResources>;
+  icon: "RefreshCw" | "Pause" | "Play" | "Settings";
+  label: string;
+  onPress: () => void;
+  testID: string;
   theme: any;
-  styleVariant: MobileResourceBarStyle;
-  onClose: () => void;
+  variant: PanelVariant;
+  accent?: boolean;
+  expanded?: boolean;
+  disabled?: boolean;
+}) {
+  const visual = variant === "mobile" ? 28 : 30;
+  const hit = variant === "mobile" ? 44 : 32;
+  const colors = theme.colors;
+  const iconColor = accent ? colors.accent : colors.foregroundMuted;
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      {...webTitle(label)}
+      {...(expanded !== undefined ? { accessibilityState: { expanded }, "aria-expanded": expanded } : {})}
+      disabled={disabled}
+      onPress={onPress}
+      style={{ width: hit, height: hit, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
+    >
+      <View style={{ width: visual, height: visual, borderRadius: visual / 2, borderWidth: 1, borderColor: accent ? colors.accent : colors.border, backgroundColor: colors.surface0, alignItems: "center", justifyContent: "center" }}>
+        <Icon name={icon} size={variant === "mobile" ? 14 : 15} color={iconColor} />
+      </View>
+    </Pressable>
+  );
+}
+
+function PanelSegmented<T extends string | number>({
+  options,
+  value,
+  onChange,
+  theme,
+  testID,
+  ariaLabel,
+  optionTestID,
+  optionLabel,
+  selectedLabel,
+}: {
+  options: readonly T[];
+  value: T;
+  onChange: (next: T) => void;
+  theme: any;
+  testID: string;
+  ariaLabel: string;
+  optionTestID: (option: T) => string;
+  optionLabel: (option: T) => string;
+  selectedLabel: (option: T) => string;
 }) {
   const colors = theme.colors;
+  return (
+    <View testID={testID} accessibilityLabel={ariaLabel} style={{ flexDirection: "row", alignItems: "center", padding: 2, borderRadius: 7, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+      {options.map((option) => {
+        const active = option === value;
+        const label = optionLabel(option);
+        return (
+          <Pressable
+            key={String(option)}
+            testID={optionTestID(option)}
+            accessibilityRole="button"
+            accessibilityLabel={selectedLabel(option)}
+            accessibilityState={{ selected: active }}
+            aria-selected={active}
+            onPress={() => { onChange(option); }}
+            style={{ height: 28, minWidth: 34, paddingHorizontal: 8, borderRadius: 5, borderWidth: 1, borderColor: active ? colors.foregroundMuted : "transparent", backgroundColor: active ? colors.surface2 : "transparent", alignItems: "center", justifyContent: "center" }}
+          >
+            <Text style={[{ fontSize: 11.5, lineHeight: 16, fontWeight: active ? "600" : "400", color: active ? colors.foreground : colors.foregroundMuted }, NUMERIC]}>{label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function MetricCell({
+  kind,
+  metric,
+  width,
+  theme,
+  isDark,
+  muted,
+  serverId,
+}: {
+  kind: "cpu" | "mem";
+  metric: CapacityRowMetricModel;
+  width: number;
+  theme: any;
+  isDark: boolean;
+  muted: boolean;
+  serverId: string;
+}) {
+  const colors = theme.colors;
+  const palette = capacityPalette(isDark, colors);
+  const numberColor = metric.triggered
+    ? capacityMetricColor(true, metric.colorRole as any, isDark, colors)
+    : muted ? palette.foregroundMuted : palette.foreground;
+  const barColor = capacityBarColor(metric.triggered, metric.colorRole as any, isDark, colors);
+  const fillPct = metric.barFraction === null ? 0 : Math.max(0, Math.min(100, metric.barFraction * 100));
+  const reservedPct = Math.max(0, Math.min(100 - fillPct, metric.reservedFraction * 100));
+  return (
+    <View testID={`host-capacity-${kind}-col-${serverId}`} style={{ width, flexShrink: 0, minWidth: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "baseline", height: 18 }}>
+        <Text testID={`host-capacity-${kind}-value-${serverId}`} numberOfLines={1} style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: numberColor }}>{metric.text}</Text>
+        {metric.unit ? <Text testID={`host-capacity-${kind}-unit-${serverId}`} numberOfLines={1} style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 1.5, color: colors.foregroundMuted }}>{metric.unit}</Text> : null}
+        {metric.arrow ? <Text testID={`host-capacity-cpu-arrow-${serverId}`} numberOfLines={1} style={{ fontSize: 12.5, lineHeight: 18, fontWeight: "600", marginLeft: 1.5, color: numberColor }}>↑</Text> : null}
+        {metric.star ? <Text testID={`host-capacity-cpu-star-${serverId}`} numberOfLines={1} style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 1.5, color: colors.foregroundMuted }}>*</Text> : null}
+      </View>
+      {metric.barFraction !== null ? (
+        <View
+          testID={`host-capacity-${kind}-bar-${serverId}`}
+          accessibilityLabel={kind === "cpu" ? "CPU 距承接上限进度条" : "可用内存距承接上限进度条"}
+          style={{ height: 2, borderRadius: 1, marginTop: 5, backgroundColor: colors.surface2, overflow: "hidden", position: "relative", width: "100%" }}
+        >
+          <View testID={`host-capacity-${kind}-fill-${serverId}`} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${fillPct}%`, borderRadius: 1, backgroundColor: barColor }} />
+          {reservedPct > 0 ? (
+            <View testID={`host-capacity-${kind}-reserved-${serverId}`} style={{ position: "absolute", left: `${fillPct}%`, top: 0, bottom: 0, width: `${reservedPct}%`, backgroundColor: capacityReservationColor(isDark) }} />
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function VerdictGroup({ row, theme, isDark, size }: { row: CapacityRowModel; theme: any; isDark: boolean; size: number }) {
+  const colors = theme.colors;
+  const dotColor = capacityDotColor(row.tone, isDark, colors);
+  const textColor = capacityConclusionColor(row.tone, isDark, colors);
+  return (
+    <View testID={`host-capacity-verdict-group-${row.serverId}`} style={{ flexDirection: "row", alignItems: "center", gap: 4, minWidth: 0 }}>
+      <HostVerdictGlyph testID={`host-capacity-dot-${row.serverId}`} shape={row.dotShape} color={dotColor} size={size} />
+      <Text testID={`host-capacity-verdict-${row.serverId}`} numberOfLines={1} style={{ fontSize: 12, lineHeight: 16, fontWeight: "500", color: textColor }}>{row.verdict.label}</Text>
+    </View>
+  );
+}
+
+function HostCapacityRow({
+  row,
+  theme,
+  isDark,
+  variant,
+  expanded,
+  onToggle,
+}: {
+  row: CapacityRowModel;
+  theme: any;
+  isDark: boolean;
+  variant: PanelVariant;
+  expanded: boolean;
+  onToggle?: () => void;
+}) {
+  const colors = theme.colors;
+  const palette = capacityPalette(isDark, colors);
+  const controller = row.verdict.code === "controller";
+  const nameColor = controller ? palette.foregroundMuted : colors.foreground;
+  const rowOpacity = controller ? 0.66 : 1;
+  const supplemental = expanded && row.supplementalText ? (
+    <Text testID={`host-capacity-supplement-${row.serverId}`} style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, paddingBottom: 8, paddingRight: 4 }}>{row.supplementalText}</Text>
+  ) : null;
+  if (variant === "desktop") {
+    return (
+      <View testID={`host-capacity-item-${row.serverId}`}>
+        <View
+          testID={`host-capacity-row-${row.serverId}`}
+          accessibilityLabel={row.accessibilityLabel}
+          {...webTitle(row.tooltipText)}
+          style={{ height: CAPACITY_DESKTOP_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: CAPACITY_DESKTOP_COLUMN_GAP, opacity: rowOpacity }}
+        >
+          <Text testID={`host-capacity-name-${row.serverId}`} numberOfLines={1} ellipsizeMode="tail" style={{ width: CAPACITY_DESKTOP_NAME_WIDTH, flexShrink: 0, fontSize: 13.5, lineHeight: 18, fontWeight: "500", color: nameColor, overflow: "hidden" }}>{row.label}</Text>
+          <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 }}>
+            <VerdictGroup row={row} theme={theme} isDark={isDark} size={CAPACITY_DESKTOP_DOT_SIZE} />
+          </View>
+          <MetricCell kind="cpu" metric={row.cpu} width={CAPACITY_DESKTOP_CPU_WIDTH} theme={theme} isDark={isDark} muted={controller} serverId={row.serverId} />
+          <MetricCell kind="mem" metric={row.memory} width={CAPACITY_DESKTOP_MEM_WIDTH} theme={theme} isDark={isDark} muted={controller} serverId={row.serverId} />
+          <Text testID={`host-capacity-sessions-${row.serverId}`} numberOfLines={1} style={{ width: CAPACITY_DESKTOP_SESSION_WIDTH, flexShrink: 0, textAlign: "right", fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: controller ? palette.foregroundMuted : palette.foreground }}>{row.sessionsText}</Text>
+        </View>
+        {supplemental}
+      </View>
+    );
+  }
+  return (
+    <View testID={`host-capacity-item-${row.serverId}`}>
+      <Pressable
+        testID={`host-capacity-row-${row.serverId}`}
+        accessibilityRole="button"
+        accessibilityLabel={row.accessibilityLabel}
+        {...webTitle(row.tooltipText)}
+        accessibilityState={{ expanded: row.supplementalText ? expanded : undefined }}
+        aria-expanded={row.supplementalText ? expanded : undefined}
+        disabled={!row.supplementalText}
+        onPress={() => { onToggle?.(); }}
+        style={{ minHeight: CAPACITY_MOBILE_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: CAPACITY_MOBILE_COLUMN_GAP, opacity: rowOpacity }}
+      >
+        <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, justifyContent: "center", gap: 3 }}>
+          <Text testID={`host-capacity-name-${row.serverId}`} numberOfLines={1} ellipsizeMode="tail" style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "500", color: nameColor, overflow: "hidden" }}>{row.label}</Text>
+          <VerdictGroup row={row} theme={theme} isDark={isDark} size={CAPACITY_DESKTOP_DOT_SIZE} />
+        </View>
+        <MetricCell kind="cpu" metric={row.cpu} width={CAPACITY_MOBILE_CPU_WIDTH} theme={theme} isDark={isDark} muted={controller} serverId={row.serverId} />
+        <MetricCell kind="mem" metric={row.memory} width={CAPACITY_MOBILE_MEM_WIDTH} theme={theme} isDark={isDark} muted={controller} serverId={row.serverId} />
+        <Text testID={`host-capacity-sessions-${row.serverId}`} numberOfLines={1} style={{ width: CAPACITY_MOBILE_SESSION_WIDTH, flexShrink: 0, textAlign: "right", fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: controller ? palette.foregroundMuted : palette.foreground }}>{row.sessionsText}</Text>
+      </Pressable>
+      {supplemental}
+    </View>
+  );
+}
+
+function HostCapacityList({ resources, theme, variant }: { resources: HostResourcesHook; theme: any; variant: PanelVariant }) {
+  const isDark = themeIsDark(theme);
+  const colors = theme.colors;
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const desktopStyle = useResourceBarStyle();
+  const mobileStyle = useMobileResourceBarStyle();
+  const styleVariant = variant === "mobile" ? mobileStyle : desktopStyle;
+  const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const view = resources.orchestratorView;
   const paused = view?.doorbellPaused === true;
-  const pauseLabel = paused ? "恢复唤醒" : "暂停唤醒";
-  const pending = resources.orchestratorControlPending;
-  const schedulerHosts = useMemo(() => {
-    const map = new Map<string, OrchestratorHostView>();
-    for (const host of view?.hosts ?? []) map.set(host.serverId, host);
-    return map;
-  }, [view]);
-  const doorbells = view?.doorbells ?? [];
-  // Single-source refresh: opening the drawer or a completed resource poll refreshes the one
-  // authoritative get-orchestrator-view; old/erroring endpoints simply keep view null (fallback cards).
+  const controlPending = resources.orchestratorControlPending;
+  const rows = useMemo(() => buildCapacityRows(capacityInputsFor(resources)), [resources.hosts, resources.orchestratorView]);
+  const notice = rows.some((row) => row.fromSnapshotFallback) ? "未含刚派出任务的预留" : null;
   useEffect(() => {
     void resources.refreshOrchestratorView();
   }, [resources.lastUpdatedAt]);
+  useEffect(() => {
+    if (expandedRow && !rows.some((row) => row.serverId === expandedRow && row.supplementalText)) setExpandedRow(null);
+  }, [rows, expandedRow]);
 
-  const cards: MobileDrawerCardModel[] = resources.hosts.length > 0
-    ? resources.hosts.map((hostView) => mobileCardFromResourceView(hostView, schedulerHosts.get(hostView.serverId), theme))
-    : (view?.hosts ?? []).map((host) => mobileCardFromSchedulerHost(host, theme));
+  const refresh = () => { void resources.refreshNow(); void resources.refreshOrchestratorView(); };
+  const togglePause = () => { if (view && !controlPending) void resources.setSchedulerPaused(!paused); };
+  const prefix = variant === "mobile" ? "host-resource" : "host-resources";
+  const pauseLabel = paused ? "恢复唤醒" : "暂停唤醒";
+  const settingsLabel = settingsOpen ? "收起设置" : "设置";
+  const intervalLabel = (seconds: number) => variant === "mobile" ? `刷新周期 ${seconds} 秒` : `刷新间隔 ${seconds}s`;
+  const styleLabel = (value: string) => value === "bars" ? "竖柱" : "圆环";
+  const setStyle = (value: MobileResourceBarStyle) => {
+    if (variant === "mobile") setMobileResourceBarStyle(value);
+    else setResourceBarStyle(value);
+  };
 
   return (
+    <View testID="host-capacity-panel" style={{ width: "100%", minWidth: 0, minHeight: 0, flexShrink: 1, backgroundColor: colors.surface0, overflow: "hidden" }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: variant === "mobile" ? 12 : 20, paddingTop: variant === "mobile" ? 8 : 16, paddingBottom: 6, gap: 8 }}>
+        <Text testID="host-capacity-title" style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: colors.foreground }}>主机</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: variant === "mobile" ? 0 : 2, flexShrink: 0 }}>
+          <IconAction testID={`${prefix}-refresh`} icon="RefreshCw" label="立即刷新" onPress={refresh} theme={theme} variant={variant} disabled={resources.refreshing} />
+          {view ? (
+            <IconAction testID={`${prefix}-pause-toggle`} icon={paused ? "Play" : "Pause"} label={pauseLabel} onPress={togglePause} theme={theme} variant={variant} accent={paused} disabled={controlPending} />
+          ) : null}
+          <IconAction testID={`${prefix}-settings-toggle`} icon="Settings" label={settingsLabel} onPress={() => { setSettingsOpen((open) => !open); }} theme={theme} variant={variant} expanded={settingsOpen} />
+        </View>
+      </View>
+
+      {settingsOpen ? (
+        <View testID={`${prefix}-settings-row`} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, rowGap: 6, paddingHorizontal: variant === "mobile" ? 12 : 20, paddingBottom: 10 }}>
+          <Text style={{ fontSize: 11, lineHeight: 16, color: colors.foregroundMuted }}>刷新间隔</Text>
+          <PanelSegmented options={resources.intervalOptions} value={resources.intervalSec} onChange={(seconds) => { resources.setIntervalSec(seconds); }} theme={theme} testID={`${prefix}-interval-switch`} ariaLabel="刷新间隔" optionTestID={(seconds) => `${prefix}-interval-${seconds}`} optionLabel={(seconds) => `${seconds}s`} selectedLabel={intervalLabel} />
+          <Text style={{ fontSize: 11, lineHeight: 16, color: colors.foregroundMuted, marginLeft: 2 }}>顶栏样式</Text>
+          <PanelSegmented options={MOBILE_RESOURCE_BAR_STYLE_OPTIONS.map((option) => option.value)} value={styleVariant} onChange={setStyle} theme={theme} testID={`${prefix}-style-switch`} ariaLabel="顶栏样式" optionTestID={(value) => `${prefix}-style-${value}`} optionLabel={styleLabel} selectedLabel={(value) => `${styleLabel(value)}样式`} />
+        </View>
+      ) : null}
+
+      {notice ? (
+        <Text testID="host-capacity-reservation-notice" style={{ fontSize: 11, lineHeight: 16, color: colors.foregroundMuted, paddingHorizontal: variant === "mobile" ? 12 : 20, paddingBottom: 6 }}>{notice}</Text>
+      ) : null}
+
+      <NativeScrollView testID="host-capacity-scroll" style={{ flexGrow: 0, flexShrink: 1, minHeight: 0 }} contentContainerStyle={{ paddingHorizontal: variant === "mobile" ? 12 : 20, paddingBottom: variant === "mobile" ? 14 : 16 }}>
+        {rows.length === 0 ? (
+          <Text style={{ fontSize: 12, lineHeight: 18, color: colors.foregroundMuted, paddingVertical: 14 }}>暂无已配置主机</Text>
+        ) : (
+          <>
+            {variant === "desktop" ? (
+              <View testID="host-capacity-columns" style={{ height: 24, flexDirection: "row", alignItems: "center", gap: CAPACITY_DESKTOP_COLUMN_GAP, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+                <View style={{ width: CAPACITY_DESKTOP_NAME_WIDTH, flexShrink: 0 }} />
+                <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0 }} />
+                <Text testID="host-capacity-col-cpu" style={{ width: CAPACITY_DESKTOP_CPU_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>CPU</Text>
+                <Text testID="host-capacity-col-mem" style={{ width: CAPACITY_DESKTOP_MEM_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>可用内存</Text>
+                <Text testID="host-capacity-col-sessions" style={{ width: CAPACITY_DESKTOP_SESSION_WIDTH, textAlign: "right", fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>会话</Text>
+              </View>
+            ) : (
+              <View testID="host-capacity-columns" style={{ height: 24, flexDirection: "row", alignItems: "center", gap: CAPACITY_MOBILE_COLUMN_GAP, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+                <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0 }} />
+                <Text testID="host-capacity-col-cpu" style={{ width: CAPACITY_MOBILE_CPU_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>CPU</Text>
+                <Text testID="host-capacity-col-mem" style={{ width: CAPACITY_MOBILE_MEM_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>可用内存</Text>
+                <Text testID="host-capacity-col-sessions" style={{ width: CAPACITY_MOBILE_SESSION_WIDTH, textAlign: "right", fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>会话</Text>
+              </View>
+            )}
+            {rows.map((row, index) => (
+              <View key={row.serverId}>
+                <HostCapacityRow row={row} theme={theme} isDark={isDark} variant={variant} expanded={expandedRow === row.serverId} onToggle={() => { setExpandedRow((current) => current === row.serverId ? null : row.serverId); }} />
+                {index < rows.length - 1 ? <View testID={`host-capacity-separator-${index}`} style={{ height: 1, backgroundColor: colors.border }} /> : null}
+              </View>
+            ))}
+          </>
+        )}
+      </NativeScrollView>
+    </View>
+  );
+}
+
+/**
+ * Desktop popover: a single quiet panel (540px max, host-controlled max height) with the shared
+ * list. No cards, no grid, no bottom action bar.
+ */
+export function HostResourcesDetailPopover(props: PluginPopoverProps) {
+  const { theme, layout } = props;
+  const resources = useHostResources();
+  const compact = Boolean(layout?.compact);
+  const windowDimensions = useWindowDimensions();
+  const viewportHeight = Number.isFinite(windowDimensions?.height) && windowDimensions.height > 0 ? windowDimensions.height : 850;
+  const panelMaxHeight = Math.max(220, viewportHeight - 140);
+  return (
+    <View
+      testID="host-resources-popover"
+      style={{ width: "100%", maxWidth: PC_DETAIL_PANEL_MAX_WIDTH, alignSelf: "center", minHeight: 0, maxHeight: panelMaxHeight, flexDirection: "column", backgroundColor: theme.colors.surface0, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 16, overflow: "hidden", paddingTop: compact ? 0 : 2 }}
+    >
+      <HostCapacityList resources={resources} theme={theme} variant="desktop" />
+    </View>
+  );
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* Mobile collapsed strip + drawer sharing the same list panel                                  */
+/* --------------------------------------------------------------------------------------------- */
+
+function MobileMeterValues({ meter }: { meter: CollapsedMeterModel }) {
+  return (
+    <View testID={`host-resource-values-${meter.serverId}`} style={{ flexDirection: "column", alignItems: "flex-start", justifyContent: "center", flexShrink: 0 }}>
+      <Text testID={`host-resource-value-cpu-${meter.serverId}`} style={{ minWidth: MOBILE_METER_VALUE_MIN_WIDTH, fontSize: MOBILE_METER_VALUES_FONT_SIZE, lineHeight: MOBILE_METER_VALUES_LINE_HEIGHT, fontWeight: "500", fontVariant: ["tabular-nums"], color: meter.cpuColor }}>{meter.cpuText}</Text>
+      <Text testID={`host-resource-value-mem-${meter.serverId}`} style={{ minWidth: MOBILE_METER_VALUE_MIN_WIDTH, fontSize: MOBILE_METER_VALUES_FONT_SIZE, lineHeight: MOBILE_METER_VALUES_LINE_HEIGHT, fontWeight: "500", fontVariant: ["tabular-nums"], color: meter.memColor }}>{meter.memText}</Text>
+    </View>
+  );
+}
+
+function MobileDualColumnBars({ meter, theme }: { meter: CollapsedMeterModel; theme: any }) {
+  const trackColor = mobileTrackColor(theme);
+  const columns: readonly { kind: "cpu" | "mem"; percent: number | null; color: string }[] = [
+    { kind: "cpu", percent: meter.cpuPercent, color: meter.cpuGraphicColor },
+    { kind: "mem", percent: meter.memPercent, color: meter.memGraphicColor },
+  ];
+  return (
+    <View testID={`host-resource-bars-${meter.serverId}`} style={{ flexDirection: "row", alignItems: "flex-end", gap: MOBILE_BAR_COLUMN_GAP, height: MOBILE_BAR_COLUMN_HEIGHT, flexShrink: 0 }}>
+      {columns.map((column) => {
+        const fillHeight = (column.percent === null ? "0%" : `${column.percent}%`) as `${number}%`;
+        const showFill = column.percent !== null && column.percent > 0;
+        return (
+          <View key={column.kind} testID={`host-resource-meter-${column.kind}-track-${meter.serverId}`} style={{ width: MOBILE_BAR_COLUMN_WIDTH, height: MOBILE_BAR_COLUMN_HEIGHT, borderRadius: MOBILE_BAR_COLUMN_RADIUS, backgroundColor: trackColor, overflow: "hidden", position: "relative" }}>
+            {showFill ? <View testID={`host-resource-meter-${column.kind}-fill-${meter.serverId}`} style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: fillHeight, borderRadius: MOBILE_BAR_COLUMN_RADIUS, backgroundColor: column.color }} /> : null}
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+function MobileConcentricRings({ meter, theme }: { meter: CollapsedMeterModel; theme: any }) {
+  const trackColor = mobileTrackColor(theme);
+  const outerInset = (MOBILE_RING_OUTER_DIAMETER - MOBILE_RING_INNER_DIAMETER) / 2;
+  return (
+    <View testID={`host-resource-rings-${meter.serverId}`} style={{ position: "relative", width: MOBILE_RING_OUTER_DIAMETER, height: MOBILE_RING_OUTER_DIAMETER, flexShrink: 0 }}>
+      <MobileRingArc sid={meter.serverId} kind="cpu" diameter={MOBILE_RING_OUTER_DIAMETER} stroke={MOBILE_RING_STROKE_WIDTH} percent={meter.cpuPercent} color={meter.cpuGraphicColor} trackColor={trackColor} />
+      <View style={{ position: "absolute", left: outerInset, top: outerInset, width: MOBILE_RING_INNER_DIAMETER, height: MOBILE_RING_INNER_DIAMETER }}>
+        <MobileRingArc sid={meter.serverId} kind="mem" diameter={MOBILE_RING_INNER_DIAMETER} stroke={MOBILE_RING_STROKE_WIDTH} percent={meter.memPercent} color={meter.memGraphicColor} trackColor={trackColor} />
+      </View>
+    </View>
+  );
+}
+
+function MobileMeterItem({ meter, theme, styleVariant }: { meter: CollapsedMeterModel; theme: any; styleVariant: MobileResourceBarStyle }) {
+  return (
+    <View testID={`host-resource-chip-${meter.serverId}`} style={{ flexGrow: 0, flexShrink: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-start", gap: 5 }}>
+      <HostVerdictGlyph testID={`host-resource-chip-dot-${meter.serverId}`} shape={meter.dotShape} color={meter.dotColor} size={6} />
+      <Text testID={`host-resource-chip-name-${meter.serverId}`} numberOfLines={1} style={{ flexShrink: 0, fontSize: MOBILE_METER_ALIAS_FONT_SIZE, lineHeight: 18, fontWeight: "400", color: meter.muted ? capacityPalette(themeIsDark(theme), theme.colors).foregroundMuted : theme.colors.foreground }}>{meter.shortName}</Text>
+      {meter.row.verdict.code === "offline" ? null : styleVariant === "rings" ? <MobileConcentricRings meter={meter} theme={theme} /> : <MobileDualColumnBars meter={meter} theme={theme} />}
+      <MobileMeterValues meter={meter} />
+    </View>
+  );
+}
+
+function MobileHostResourceDrawer({ resources, theme, onClose }: { resources: HostResourcesHook; theme: any; onClose: () => void }) {
+  const colors = theme.colors;
+  return (
     <Modal visible transparent animationType="none" onRequestClose={onClose}>
-      <View
-        style={{
-          position: "absolute",
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          backgroundColor: "rgba(15, 23, 42, 0.42)",
-          justifyContent: "flex-end",
-        }}
-      >
-        <Pressable
-          testID="host-resource-backdrop"
-          accessibilityRole="button"
-          accessibilityLabel="关闭资源面板"
-          onPress={onClose}
-          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 0 }}
-        />
-        <View
-          testID="host-resource-drawer"
-          style={{
-            width: "100%",
-            maxHeight: "88%",
-            zIndex: 1,
-            backgroundColor: colors.surface1,
-            borderTopLeftRadius: 20,
-            borderTopRightRadius: 20,
-            borderTopWidth: 1,
-            borderTopColor: colors.border,
-            paddingHorizontal: 14,
-            paddingTop: 10,
-            paddingBottom: 20,
-            gap: 10,
-          }}
-        >
-          <View
-            testID="host-resource-grabber"
-            style={{ alignSelf: "center", width: 36, height: 4, borderRadius: 999, backgroundColor: colors.border, marginBottom: 2 }}
-          />
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text
-              testID="host-resource-drawer-title"
-              style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, fontSize: 15, lineHeight: 20, fontWeight: "700", color: colors.foreground }}
-            >
-              主机资源与调度
-            </Text>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-              {view ? (
-                <Pressable
-                  testID="host-resource-pause-toggle"
-                  accessibilityRole="button"
-                  accessibilityLabel={pauseLabel}
-                  disabled={pending}
-                  accessibilityState={{ disabled: pending }}
-                  hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
-                  onPress={() => { if (!pending) void resources.setSchedulerPaused(!paused); }}
-                  style={{
-                    height: 28,
-                    paddingHorizontal: 10,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: colors.surface0,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 5,
-                    opacity: pending ? 0.6 : 1,
-                  }}
-                >
-                  <Icon name={paused ? "Play" : "Pause"} size={14} color={colors.foreground} />
-                  <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: "500", color: colors.foreground }}>{pauseLabel}</Text>
-                </Pressable>
-              ) : null}
-              <Pressable
-                testID="host-resource-refresh"
-                accessibilityRole="button"
-                accessibilityLabel="手动刷新"
-                hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
-                onPress={() => { void resources.refreshNow(); void resources.refreshOrchestratorView(); }}
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface0,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  opacity: resources.refreshing ? 0.6 : 1,
-                }}
-              >
-                <Icon name="RefreshCw" size={14} color={colors.foreground} />
-              </Pressable>
-              <Pressable
-                testID="host-resource-close"
-                accessibilityRole="button"
-                accessibilityLabel="关闭"
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                onPress={onClose}
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 999,
-                  backgroundColor: colors.surface2,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: colors.foregroundMuted }}>✕</Text>
-              </Pressable>
-            </View>
-          </View>
-
-          <NativeScrollView
-            testID="host-resource-drawer-scroll"
-            style={{ flexGrow: 0, flexShrink: 1 }}
-            contentContainerStyle={{ gap: 10 }}
-          >
-            {view ? (
-              <View
-                testID="host-resource-scheduler-banner"
-                style={{ backgroundColor: colors.surface2, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8 }}
-              >
-                <Text testID="host-resource-scheduler-summary" style={{ fontSize: 12, lineHeight: 17, fontWeight: "600", color: colors.foreground }}>
-                  {view.summaryLine}
-                </Text>
-              </View>
-            ) : null}
-            {view && doorbells.length > 0 ? (
-              <View testID="host-resource-doorbells" style={{ gap: 6 }}>
-                {doorbells.map((bell) => (
-                  <MobileDrawerDoorbellRow
-                    key={`${bell.controllerAgentId}\u0000${bell.waitKey}`}
-                    bell={bell}
-                    theme={theme}
-                    pending={pending}
-                    onCancel={(controllerAgentId, waitKey) => { void resources.cancelDoorbell(controllerAgentId, waitKey); }}
-                  />
-                ))}
-              </View>
-            ) : null}
-            <View testID="host-resource-cards" style={{ gap: 8 }}>
-              {cards.length === 0 ? (
-                <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>暂无已配置主机</Text>
-              ) : cards.map((model) => <MobileDrawerHostCard key={model.serverId} model={model} theme={theme} />)}
-            </View>
-          </NativeScrollView>
-
-          <View
-            testID="host-resource-footer"
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              paddingTop: 2,
-              minWidth: 0,
-            }}
-          >
-            <View
-              testID="host-resource-style-group"
-              accessibilityRole="radiogroup"
-              accessibilityLabel="顶栏样式"
-              style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 2, padding: 2, borderRadius: 8, backgroundColor: colors.surface2 }}
-            >
-              {MOBILE_RESOURCE_BAR_STYLE_OPTIONS.map((option) => {
-                const selected = option.value === styleVariant;
-                return (
-                  <Pressable
-                    key={option.value}
-                    testID={`host-resource-style-${option.value}`}
-                    accessibilityRole="radio"
-                    accessibilityLabel={option.label}
-                    accessibilityState={{ checked: selected }}
-                    aria-checked={selected}
-                    onPress={() => { setMobileResourceBarStyle(option.value); }}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      height: 36,
-                      minHeight: 36,
-                      paddingHorizontal: 4,
-                      borderRadius: 6,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: selected ? colors.surface0 : "transparent",
-                    }}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={{ fontSize: 12, lineHeight: 16, fontWeight: selected ? "600" : "500", color: selected ? colors.foreground : colors.foregroundMuted }}
-                    >
-                      {option.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-            <View
-              testID="host-resource-interval-group"
-              accessibilityLabel="刷新间隔"
-              style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", backgroundColor: colors.surface2, borderRadius: 8, padding: 2 }}
-            >
-              {resources.intervalOptions.map((seconds) => {
-                const selected = resources.intervalSec === seconds;
-                return (
-                  <Pressable
-                    key={seconds}
-                    testID={`host-resource-interval-${seconds}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={`刷新周期 ${seconds} 秒`}
-                    accessibilityState={{ selected }}
-                    aria-selected={selected}
-                    onPress={() => { resources.setIntervalSec(seconds); }}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      height: 36,
-                      borderRadius: 6,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: selected ? colors.surface0 : "transparent",
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: selected ? "600" : "500", color: selected ? colors.foreground : colors.foregroundMuted }}>
-                      {`${seconds}s`}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
+      <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(15, 23, 42, 0.42)", justifyContent: "flex-end" }}>
+        <Pressable testID="host-resource-backdrop" accessibilityRole="button" accessibilityLabel="关闭资源面板" onPress={onClose} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 0 }} />
+        <View testID="host-resource-drawer" style={{ width: "100%", maxHeight: "88%", zIndex: 1, backgroundColor: colors.surface0, borderTopLeftRadius: 20, borderTopRightRadius: 20, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 6, paddingBottom: 14, overflow: "hidden" }}>
+          <View testID="host-resource-grabber" style={{ alignSelf: "center", width: 36, height: 4, borderRadius: 999, backgroundColor: colors.border, marginBottom: 2 }} />
+          <HostCapacityList resources={resources} theme={theme} variant="mobile" />
         </View>
       </View>
     </Modal>
@@ -1917,101 +790,44 @@ function MobileHostResourceBarConnected({ theme }: { theme: any }) {
   const resources = useHostResources();
   const styleVariant = useMobileResourceBarStyle();
   const [drawerOpen, setDrawerOpen] = useState(false);
-
   useEffect(() => {
-    if (resources.hosts.length === 0) setDrawerOpen(false);
-  }, [resources.hosts.length]);
-
-  if (resources.hosts.length === 0) return null;
+    void resources.refreshOrchestratorView();
+  }, [resources.lastUpdatedAt]);
+  useEffect(() => {
+    if (resources.hosts.length === 0 && (resources.orchestratorView?.hosts.length ?? 0) === 0) setDrawerOpen(false);
+  }, [resources.hosts.length, resources.orchestratorView]);
+  const shortNames = useMemo(() => shortHostNames(resources.hosts.map((host) => host.label)), [resources.hosts]);
+  const rows = useMemo(() => buildCapacityRows(capacityInputsFor(resources)), [resources.hosts, resources.orchestratorView]);
+  if (rows.length === 0) return null;
   const colors = theme.colors;
-  const shortNames = shortHostNames(resources.hosts.map((host) => host.label));
-  const meters = resources.hosts.map((view, index) => mobileMeterModel(view, shortNames[index] ?? "?"));
-  // R178: up to four host chips flow from the same left inscription line as the native mobile
-  // usage trigger (outer strip padding 8 + trigger padding 8), distributed by space-between;
-  // a fifth+ host never squeezes the row — the tail folds into one compact +K badge.
+  const meters = rows.map((row, index) => collapsedMeterFromRow(row, shortNames[index] ?? row.label.slice(0, 1), theme));
   const visibleMeters = meters.slice(0, 4);
   const hiddenCount = Math.max(0, meters.length - visibleMeters.length);
-  const hostSummarySemantics = resources.hosts.map((view) => hostFullLabel(view)).join("；");
-  const summaryLabel = `主机资源用量，${resources.onlineCount} 台在线，共 ${resources.hosts.length} 台主机，点击查看详情${hostSummarySemantics ? `；${hostSummarySemantics}` : ""}`;
-
+  const hostSummarySemantics = rows.map((row) => row.accessibilityLabel).join("；");
+  const summaryLabel = `主机资源用量，${resources.onlineCount} 台在线，共 ${rows.length} 台主机，点击查看详情${hostSummarySemantics ? `；${hostSummarySemantics}` : ""}`;
   return (
-    <View
-      testID="host-resource-bar"
-      style={{
-        backgroundColor: colors.surface2,
-        borderBottomWidth: 1,
-        borderBottomColor: colors.border,
-        paddingHorizontal: MOBILE_RESOURCE_BAR_PADDING_HORIZONTAL,
-      }}
-    >
-      <Pressable
-        testID="host-resource-summary"
-        accessibilityRole="button"
-        accessibilityLabel={summaryLabel}
-        hitSlop={{ top: 4, bottom: 4, left: 0, right: 0 }}
-        onPress={() => { setDrawerOpen(true); }}
-        style={{
-          minHeight: MOBILE_RESOURCE_BAR_HEIGHT,
-          paddingHorizontal: MOBILE_RESOURCE_BAR_PADDING_HORIZONTAL,
-          paddingVertical: 4,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-        }}
-      >
-        <View
-          testID="host-resource-summary-row"
-          style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 2 }}
-        >
-          {visibleMeters.map((meter) => (
-            <MobileMeterItem key={meter.serverId} meter={meter} theme={theme} styleVariant={styleVariant} />
-          ))}
+    <View testID="host-resource-bar" style={{ backgroundColor: colors.surface2, borderBottomWidth: 1, borderBottomColor: colors.border, paddingHorizontal: MOBILE_RESOURCE_BAR_PADDING_HORIZONTAL }}>
+      <Pressable testID="host-resource-summary" accessibilityRole="button" accessibilityLabel={summaryLabel} {...webTitle(summaryLabel)} hitSlop={{ top: 4, bottom: 4, left: 0, right: 0 }} onPress={() => { setDrawerOpen(true); }} style={{ minHeight: MOBILE_RESOURCE_BAR_HEIGHT, paddingHorizontal: MOBILE_RESOURCE_BAR_PADDING_HORIZONTAL, paddingVertical: 4, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <View testID="host-resource-summary-row" style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 2 }}>
+          {visibleMeters.map((meter) => <MobileMeterItem key={meter.serverId} meter={meter} theme={theme} styleVariant={styleVariant} />)}
           {hiddenCount > 0 ? (
-            <View
-              testID="host-resource-overflow-badge"
-              style={{
-                height: 18,
-                paddingHorizontal: 5,
-                borderWidth: 1,
-                borderColor: colors.border,
-                borderRadius: 999,
-                backgroundColor: colors.surface1,
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
+            <View testID="host-resource-overflow-badge" style={{ height: 18, paddingHorizontal: 5, borderWidth: 1, borderColor: colors.border, borderRadius: 999, backgroundColor: colors.surface1, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
               <Text style={{ fontSize: 10, lineHeight: 14, fontWeight: "600", color: colors.foregroundMuted }}>{`+${hiddenCount}`}</Text>
             </View>
           ) : null}
         </View>
       </Pressable>
-      {drawerOpen ? (
-        <MobileHostResourceDrawer
-          resources={resources}
-          theme={theme}
-          styleVariant={styleVariant}
-          onClose={() => { setDrawerOpen(false); }}
-        />
-      ) : null}
+      {drawerOpen ? <MobileHostResourceDrawer resources={resources} theme={theme} onClose={() => { setDrawerOpen(false); }} /> : null}
     </View>
   );
 }
 
-/**
- * Generic sidebar top slot contribution (id cross-host-orchestrator:mobile-resource-bar, order 10).
- * Self-gates to mobile/narrow layouts; wide PC returns null so the PC addSidebarFooterItem bar is
- * never duplicated. All data comes from CHO's existing single host-resources runtime/RPC pool.
- */
 export function MobileHostResourceBarSlot({ theme, layout }: SidebarTopSlotProps) {
   const dimensions = useWindowDimensions();
   const viewportWidth = typeof dimensions?.width === "number" ? dimensions.width : null;
-  const visible = shouldRenderMobileHostResourceBar({
-    platformOS: Platform.OS,
-    layoutPlatform: layout?.platform ?? null,
-    compact: layout?.compact ?? false,
-    viewportWidth,
-  });
+  const visible = shouldRenderMobileHostResourceBar({ platformOS: Platform.OS, layoutPlatform: layout?.platform ?? null, compact: layout?.compact ?? false, viewportWidth });
   if (!visible) return null;
   return <MobileHostResourceBarConnected theme={theme} />;
 }
+
+export { buildCapacityRowModel };

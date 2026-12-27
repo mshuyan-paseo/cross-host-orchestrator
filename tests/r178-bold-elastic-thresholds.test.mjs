@@ -26,7 +26,7 @@ import {
 } from "../server/elastic-scheduler.ts";
 import { deriveOrchestratorHostStatus } from "../server/doorbell-scheduler.ts";
 import { capacitySignalFromFacts, createHostLoadService } from "../server/host-load.ts";
-import { createHostResourcesService, deriveCapacityState } from "../server/host-resources.ts";
+import { createHostResourcesService } from "../server/host-resources.ts";
 import { hostResourcesSnapshotSchema } from "../shared/host-resources.ts";
 import { ORCHESTRATOR_CORE_RULES } from "../shared/prompt.ts";
 import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
@@ -314,22 +314,23 @@ test("R178 pending buffers: active reservations and the pending task still stack
   assert.equal(expired.requiredMemMB, 3072 + 512);
 });
 
-test("R178 role hysteresis: deriveCapacityState follows interactive 70/82/3072 and worker 80/90/2048 at exact boundaries", () => {
-  const state = (role, cpuUsageRatio, availMemMB) =>
-    deriveCapacityState({ scheduling: { paused: false, role, controller: false }, cpuReady: true, cpuUsageRatio, availMemMB });
-  assert.equal(state("interactive", 0.70 - 0.0001, 32_768), "open");
-  assert.equal(state("interactive", 0.70, 32_768), "cruise");
-  assert.equal(state("interactive", 0.82 - 0.0001, 32_768), "cruise");
-  assert.equal(state("interactive", 0.82, 32_768), "full");
-  assert.equal(state("interactive", 0.1, 3072), "full");
-  assert.equal(state("interactive", 0.1, 3073), "open");
-
-  assert.equal(state("worker", 0.80 - 0.0001, 32_768), "open");
-  assert.equal(state("worker", 0.80, 32_768), "cruise");
-  assert.equal(state("worker", 0.90 - 0.0001, 32_768), "cruise");
-  assert.equal(state("worker", 0.90, 32_768), "full");
-  assert.equal(state("worker", 0.1, 2048), "full");
-  assert.equal(state("worker", 0.1, 2049), "open");
+test("R178 role thresholds live only in evaluateHost: R188 removed the duplicate local deriveCapacityState short-window judge", async () => {
+  const module = await import("../server/host-resources.ts");
+  assert.equal("deriveCapacityState" in module, false, "no second short-window cruise/full judge remains in the collector");
+  // The collector's legacy capacityState field is lifecycle-only: paused / controller / unknown
+  // or open for every ready ordinary host, independent of instantaneous CPU or available memory.
+  let now = 1_000;
+  let sample = [{ times: { user: 0, nice: 0, sys: 0, irq: 0, idle: 1_000 } }];
+  const service = createHostResourcesService({
+    serverId: "srv-r188-lifecycle", hostname: "lifecycle", platform: "test", cpuCount: 8,
+    cpuTimes: () => sample, now: () => now, totalmemBytes: () => 32 * 1024 ** 3, freememBytes: () => 2 * 1024 ** 3,
+    getScheduling: () => ({ paused: false, role: "interactive", controller: false }),
+  });
+  sample = [{ times: { user: 950, nice: 0, sys: 0, irq: 0, idle: 1_050 } }];
+  const hot = await service.getSnapshot();
+  assert.equal(hot.cpuPercent, 95);
+  assert.equal(hot.capacityState, "open", "high short-window CPU no longer creates a local full/cruise badge");
+  service.dispose();
 });
 
 test("R178/R178P3 role propagation: facts publish hostRole and short ratio; capacitySignalFromFacts forwards objective role facts as open (only paused stays paused)", async () => {

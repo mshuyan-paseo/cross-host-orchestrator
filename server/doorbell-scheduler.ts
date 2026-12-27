@@ -1311,6 +1311,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       error: typeof entry.error === "string" && entry.error.length > 0 ? sanitizeErrorText(entry.error) : null,
       statusText: status.statusText,
       statusTone: status.statusTone,
+      ...(entry.capacity ? { capacity: entry.capacity } : {}),
     };
   }
 

@@ -8,7 +8,9 @@ import {
 } from "./target-host-client.ts";
 import { sanitizeErrorText } from "./sanitize.ts";
 import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
+import type { CapacityHostView } from "../shared/capacity-verdict.ts";
 import { buildHostTelemetrySignal, getHostRoleProfile, roundCpuAvg60s, type HostTelemetrySignal } from "./capacity-signal.ts";
+import { buildCapacityHostView, toCapacityEvaluationView } from "./capacity-build.ts";
 import { createHostFactsReader, type HostFactsReader } from "./host-facts-client.ts";
 import {
   advanceObservationMemory,
@@ -118,6 +120,8 @@ export interface HostLoadEntry {
   backoff?: boolean;
   /** True when the facts snapshot could not be trusted as fresh. */
   factsStale?: boolean;
+  /** R188: same-source capacity verdict + metrics + raw three-weight evaluations. */
+  capacity?: CapacityHostView;
 }
 
 export interface RecommendedTarget {
@@ -202,6 +206,8 @@ export interface HostLoadServiceOptions {
   factsBackoffScheduleMs?: readonly number[];
   /** R123 r2: local reservation TTL (defaults to 20s = HOST_RESERVATION_TTL_MS; tests may shorten). */
   reservationTtlMs?: number;
+  /** R188: orchestration role of this installation; decides whether the local row is 主控机. */
+  getRole?: () => "controller" | "worker" | string | null | undefined;
 }
 
 export interface HostLoadSnapshotOptions {
@@ -794,6 +800,8 @@ export interface HostLoadDerivationMeta {
   observationMemory?: HostObservationMemory | null;
   /** R151 top-level zero-DSH gate applied inside the pure scheduler. */
   requireZeroDsh?: boolean;
+  /** R188: when true this installation is the controller and its local row is the 主控机 row. */
+  isControllerLocal?: boolean;
 }
 
 /** Map raw controller-independent scan facts to the pure scheduler input (public fields only). */
@@ -910,17 +918,62 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
   // recommend a full/cruise/warming/backoff/paused host just because its session count is low.
   const nowMs = typeof meta.nowMs === "number" ? meta.nowMs : Date.parse(meta.generatedAt);
   const elasticInputs = toElasticHostInputs(raw);
-  const schedule = evaluateElasticSchedule({
+  const scheduleForWeight = (taskWeight: TaskWeight) => evaluateElasticSchedule({
     hosts: elasticInputs,
     now: nowMs,
     ...(meta.monotonicNow !== undefined ? { monotonicNow: meta.monotonicNow } : {}),
     preferredServerId: meta.preferredServerId,
-    taskWeight: meta.taskWeight ?? "heavy",
+    taskWeight,
     requireLocal: meta.requireLocal === true,
     reservations: meta.reservations ?? null,
     observationMemory: meta.observationMemory ?? null,
     requireZeroDsh: meta.requireZeroDsh === true,
   });
+  const primaryWeight: TaskWeight = meta.taskWeight ?? "heavy";
+  const schedule = scheduleForWeight(primaryWeight);
+  // R188: evaluate the SAME facts and virtual ledger for every task size once. Pure, read-only,
+  // never creates a reservation and never changes thresholds; the requested weight reuses the
+  // identical schedule object so list_host_load and the UI view share one result.
+  const capacitySchedules: Record<TaskWeight, ElasticScheduleResult> = {
+    heavy: primaryWeight === "heavy" ? schedule : scheduleForWeight("heavy"),
+    normal: primaryWeight === "normal" ? schedule : scheduleForWeight("normal"),
+    light: primaryWeight === "light" ? schedule : scheduleForWeight("light"),
+  };
+  const capacityEvaluationMaps: Record<TaskWeight, Map<string, ElasticHostEvaluation>> = {
+    heavy: new Map(capacitySchedules.heavy.hosts.map((evaluation) => [evaluation.serverId, evaluation])),
+    normal: new Map(capacitySchedules.normal.hosts.map((evaluation) => [evaluation.serverId, evaluation])),
+    light: new Map(capacitySchedules.light.hosts.map((evaluation) => [evaluation.serverId, evaluation])),
+  };
+  const capacityForEntry = (entry: RawScan["hosts"][number]): CapacityHostView => {
+    if (entry.status !== "ok" || !entry.facts) {
+      return buildCapacityHostView({
+        offline: entry.status === "offline",
+        unknown: entry.status !== "offline",
+        facts: {},
+      });
+    }
+    const heavy = capacityEvaluationMaps.heavy.get(entry.serverId) ?? null;
+    const normal = capacityEvaluationMaps.normal.get(entry.serverId) ?? null;
+    const light = capacityEvaluationMaps.light.get(entry.serverId) ?? null;
+    const facts = entry.facts;
+    const role = (heavy as { hostRole?: "interactive" | "worker" } | null)?.hostRole ?? facts.hostRole ?? "interactive";
+    return buildCapacityHostView({
+      evaluations: { heavy, normal, light },
+      isController: meta.isControllerLocal === true && entry.isLocal === true,
+      facts: {
+        role,
+        totalMemMB: facts.totalMemMB,
+        availMemMB: heavy?.availMemMB ?? facts.availMemMB,
+        memPercent: facts.memPercent,
+        baseReserveMB: heavy?.baseReserveMB ?? getHostRoleProfile(role).baseReserveMB,
+        cpuCores: heavy?.cpuCores ?? facts.cpuCores,
+        cpuAvg60s: heavy?.cpuAvg60s ?? facts.cpuAvg60s ?? null,
+        cpuUsageRatio: facts.cpuUsageRatio ?? null,
+        cpuShortRatio: heavy?.cpuShortRatio ?? facts.cpuUsageRatio ?? null,
+        cpuAvg60sSpanMs: facts.cpuAvg60sSpanMs ?? null,
+      },
+    });
+  };
   const admittedTargets: RecommendedTarget[] = schedule.recommendedOrder.map((evaluation) => ({
     label: evaluation.label,
     serverId: evaluation.serverId,
@@ -940,9 +993,12 @@ export function deriveHostLoadSnapshot(raw: RawScan, controllerAgentId: string |
   const imbalanced = idleVsBusy || spread;
   const imbalanceKind: ImbalanceKind = idleVsBusy ? "idle_vs_busy" : spread ? "load_spread" : null;
   const evaluationByServerId = new Map(schedule.hosts.map((evaluation) => [evaluation.serverId, evaluation]));
+  const rawEntryByServerId = new Map(raw.hosts.map((entry) => [entry.serverId, entry]));
   const controllerSignatures: Record<string, string> = {};
   for (const [parentId, list] of signatureLists) controllerSignatures[parentId] = list.sort().join("|");
   for (const host of hosts) {
+    const rawEntry = rawEntryByServerId.get(host.serverId);
+    if (rawEntry) host.capacity = capacityForEntry(rawEntry);
     const evaluation = evaluationByServerId.get(host.serverId);
     if (!evaluation) continue;
     host.elasticState = evaluation.elasticState;
@@ -1170,6 +1226,7 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         reservations: activeReservationsAt(nowMs, monoMs),
         observationMemory,
         requireZeroDsh: snapshotOptions.requireZeroDsh === true,
+        isControllerLocal: options.getRole?.() === "controller",
       });
       if (targets.length === 0) {
         const raw: RawScan = { hosts: [], warnings: [] };

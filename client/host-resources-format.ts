@@ -1,107 +1,12 @@
 import type { HostResourcesSnapshot } from "../shared/host-resources.ts";
 
 /**
- * R148 — pure formatting helpers for the integrated Style A resource bar.
+ * R188 — pure formatting helpers for the compact collapsed meters.
  *
- * Kept free of React / React Native imports so plain Node unit tests can exercise the host short
- * names, honest sampling placeholders (`—`, never a fabricated `0%`), three-tier severity
- * thresholds and exact wide-row used/total values directly.
+ * The old fixed 65/85 colour thresholds and the short-window severity classifier were removed:
+ * colours now come exclusively from the scheduler verdict/trigger model in capacity-view-model.
+ * Helpers here stay free of React / React Native imports so Node tests can exercise them.
  */
-export const HOST_RESOURCE_WARNING_THRESHOLD = 65;
-export const HOST_RESOURCE_DANGER_THRESHOLD = 85;
-
-export type HostMetricSeverity = "unavailable" | "normal" | "warning" | "danger";
-
-/* --------------------------------------------------------------------------------------------- */
-/* R164 — single authoritative mixed usage-intensity gradient (c-26)                             */
-/* --------------------------------------------------------------------------------------------- */
-
-export type UsageIntensityRole = "graphic" | "number" | "alias";
-
-export interface UsageIntensityColorOptions {
-  readonly isDark: boolean;
-  readonly role: UsageIntensityRole;
-  readonly colors: { readonly foreground?: string; readonly foregroundMuted: string; readonly [key: string]: unknown };
-}
-
-/**
- * Exact palette endpoints approved for R164. Normal 0–64% is a neutral gray ramp (light mode
- * darkens as usage grows; dark mode brightens for contrast). 65–84% is a soft amber reminder and
- * 85–100% a soft red overload alarm, each deepening toward the busiest end. `number` uses the
- * darker readable neutral floor in light mode and the brighter floor in dark mode.
- */
-export const USAGE_INTENSITY_PALETTE = Object.freeze({
-  light: Object.freeze({
-    graphic: Object.freeze({ from: "#9ca3af", to: "#18181b" }),
-    number: Object.freeze({ from: "#71717a", to: "#18181b" }),
-    warning: Object.freeze({ from: "#d97706", to: "#9a3412" }),
-    danger: Object.freeze({ from: "#dc2626", to: "#991b1b" }),
-  }),
-  dark: Object.freeze({
-    graphic: Object.freeze({ from: "#6b7280", to: "#f4f4f5" }),
-    number: Object.freeze({ from: "#9ca3af", to: "#f4f4f5" }),
-    warning: Object.freeze({ from: "#f59e0b", to: "#fb923c" }),
-    danger: Object.freeze({ from: "#ef4444", to: "#ff6b6b" }),
-  }),
-});
-
-function hexChannels(hex: string): [number, number, number] {
-  return [
-    Number.parseInt(hex.slice(1, 3), 16),
-    Number.parseInt(hex.slice(3, 5), 16),
-    Number.parseInt(hex.slice(5, 7), 16),
-  ];
-}
-
-function hexByte(value: number): string {
-  return Math.max(0, Math.min(255, Math.round(value))).toString(16).padStart(2, "0");
-}
-
-function mixHex(from: string, to: string, t: number): string {
-  const clamped = Math.max(0, Math.min(1, t));
-  if (clamped <= 0) return from;
-  if (clamped >= 1) return to;
-  const a = hexChannels(from);
-  const b = hexChannels(to);
-  return `#${hexByte(a[0] + (b[0] - a[0]) * clamped)}${hexByte(a[1] + (b[1] - a[1]) * clamped)}${hexByte(a[2] + (b[2] - a[2]) * clamped)}`;
-}
-
-function rampColor(isDark: boolean, band: "graphic" | "number" | "warning" | "danger", t: number): string {
-  const ramp = (isDark ? USAGE_INTENSITY_PALETTE.dark : USAGE_INTENSITY_PALETTE.light)[band];
-  return mixHex(ramp.from, ramp.to, t);
-}
-
-/**
- * R164 pure gradient resolver.
- *
- *  - unavailable / null / non-finite → the live `colors.foregroundMuted` token;
- *  - percent clamped to [0, 100], three monotonic bands: 0–64% neutral gray, 65–84% soft amber,
- *    85–100% soft red (exact endpoint colors above);
- *  - `alias` (host short name) receives the peak CPU/memory percentage: below 65% it keeps
- *    `colors.foreground`; at/above 65% it follows the same warning/danger peak ramp.
- */
-export function resolveUsageIntensityColor(percent: number | null | undefined, options: UsageIntensityColorOptions): string {
-  const muted = options?.colors?.foregroundMuted ?? "#71717a";
-  if (typeof percent !== "number" || !Number.isFinite(percent)) return muted;
-  const clamped = Math.max(0, Math.min(100, percent));
-  const isDark = Boolean(options?.isDark);
-  const role = options?.role ?? "graphic";
-  if (role === "alias") {
-    if (clamped < HOST_RESOURCE_WARNING_THRESHOLD) return options?.colors?.foreground ?? muted;
-    if (clamped < HOST_RESOURCE_DANGER_THRESHOLD) {
-      return rampColor(isDark, "warning", (clamped - HOST_RESOURCE_WARNING_THRESHOLD) / (HOST_RESOURCE_DANGER_THRESHOLD - 1 - HOST_RESOURCE_WARNING_THRESHOLD));
-    }
-    return rampColor(isDark, "danger", (clamped - HOST_RESOURCE_DANGER_THRESHOLD) / (100 - HOST_RESOURCE_DANGER_THRESHOLD));
-  }
-  if (clamped < HOST_RESOURCE_WARNING_THRESHOLD) {
-    const band = role === "number" ? "number" : "graphic";
-    return rampColor(isDark, band, clamped / (HOST_RESOURCE_WARNING_THRESHOLD - 1));
-  }
-  if (clamped < HOST_RESOURCE_DANGER_THRESHOLD) {
-    return rampColor(isDark, "warning", (clamped - HOST_RESOURCE_WARNING_THRESHOLD) / (HOST_RESOURCE_DANGER_THRESHOLD - 1 - HOST_RESOURCE_WARNING_THRESHOLD));
-  }
-  return rampColor(isDark, "danger", (clamped - HOST_RESOURCE_DANGER_THRESHOLD) / (100 - HOST_RESOURCE_DANGER_THRESHOLD));
-}
 
 function parseColorRgb(color: unknown): [number, number, number] | null {
   if (typeof color !== "string") return null;
@@ -142,14 +47,6 @@ export function formatCpuMemPair(cpuPercent: number | null | undefined, memPerce
   return `${formatMetricPercent(cpuPercent)}/${formatMetricPercent(memPercent)}`;
 }
 
-export function metricSeverity(percent: number | null | undefined): HostMetricSeverity {
-  const clamped = clampPercentValue(percent);
-  if (clamped === null) return "unavailable";
-  if (clamped >= HOST_RESOURCE_DANGER_THRESHOLD) return "danger";
-  if (clamped >= HOST_RESOURCE_WARNING_THRESHOLD) return "warning";
-  return "normal";
-}
-
 /** CPU is only ready when the daemon explicitly says so and carries a real numeric percentage. */
 export function readyCpuPercent(
   snapshot: { cpuReady?: boolean; cpuPercent?: number | null } | null | undefined,
@@ -181,8 +78,6 @@ export function formatUsedG(usedMemMB: number): string {
 
 /** Exact wide-row CPU used/total, e.g. `2.6/8核` or `16.0/16核`. */
 export function formatCpuUsedTotal(snapshot: Pick<HostResourcesSnapshot, "cpuCores" | "cpuUsedCores">): string {
-  // R148-r2 W-01: cpuReady:true can still carry cpuUsedCores:null while the percentage is known.
-  // Never coerce that absence into a fabricated 0.0 exact value — degrade to an honest placeholder.
   const used = snapshot.cpuUsedCores;
   if (typeof used !== "number" || !Number.isFinite(used) || used < 0) return "—";
   return `${used.toFixed(1)}/${formatCoresTotal(snapshot.cpuCores)}核`;
@@ -221,7 +116,6 @@ function shortNameCandidates(label: string): string[] {
   };
   const segments = trimmed.split(/[\s\-_./·|:：()（）\[\]{}]+/u).filter((segment) => segment.length > 0);
   const meaningfulChars = (segment: string): string[] => [...segment].filter((ch) => /[\p{L}\p{N}]/u.test(ch));
-  // Distinctive trailing tokens first: `公司-运维` -> 运, `host-32` -> 3/32.
   for (const segment of [...segments].reverse()) {
     const chars = meaningfulChars(segment);
     push(chars[0] ?? "");
@@ -238,12 +132,8 @@ function shortNameCandidates(label: string): string[] {
 }
 
 /**
- * R148 Style A ultra-short names for the four-host one-line bar.
- *
- * Fleet aliases: 公司-笔记本 -> 本, 公司-pc -> 公, 家里-pc -> 家, 公司-pc-cage -> 笼. Arbitrary
- * hostnames fall back to their first CJK/alphanumeric character (upper-cased for Latin); colliding
- * prefixes escalate to a distinctive short token and duplicates append a numeric suffix so every
- * chip stays unambiguous and compact.
+ * R188 keeps the R148 ultra-short names for the one-line collapsed bar.
+ * Fleet aliases: 公司-笔记本 -> 本, 公司-pc -> 公, 家里-pc -> 家, 公司-pc-cage -> 笼.
  */
 export function shortHostNames(labels: readonly string[]): string[] {
   const list = Array.isArray(labels) ? labels.map((label) => String(label ?? "")) : [];
