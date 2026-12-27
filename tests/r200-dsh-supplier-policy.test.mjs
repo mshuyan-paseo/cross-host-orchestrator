@@ -747,11 +747,14 @@ test("R200-13 cross-host sync: worker records/queues failure without broadcastin
   const dir = await tempDir(t);
   let now = 1_860_000_000_000;
   const pushes = [];
+  const factsByWorker = new Map();
+  let controllerTargets = ["srv-worker"];
   const controller = server.createDshSupplierPolicyService({
     dataDir: join(dir, "controller"),
     now: () => now,
     isController: () => true,
-    getTargetHosts: () => ["srv-worker"],
+    getTargetHosts: () => controllerTargets,
+    fetchRemoteFacts: async (serverId) => factsByWorker.get(serverId),
     invokeRemote: async (serverId, doc) => {
       pushes.push({ serverId, revision: doc.revision, document: JSON.parse(JSON.stringify(doc)) });
       return { accepted: true, revision: doc.revision };
@@ -779,7 +782,8 @@ test("R200-13 cross-host sync: worker records/queues failure without broadcastin
   assert.equal(workerFields.dshRecentFailures[0].eventId, "worker-turn-1");
   assert.equal(pushes.length, 0);
 
-  const ingested = await controller.observeHostFacts("srv-worker", workerFields);
+  factsByWorker.set("srv-worker", workerFields);
+  const ingested = await controller.syncDshFactsFromTargets();
   assert.equal(ingested.changed, true);
   assert.equal(controller.getRevision(), 1);
   assert.equal(controller.getSupplierViews()[0].supplier, "OpenRouter");
@@ -814,16 +818,19 @@ test("R200-13 cross-host sync: worker records/queues failure without broadcastin
 
   // Controller picks up a lagging target revision from facts and pushes the current authoritative document.
   const pushedBefore = pushes.length;
-  const backfill = await controller.observeHostFacts("srv-worker", { dshPolicyRevision: 1, dshRecentFailures: [], dshRecentAgChildren: [] });
-  assert.deepEqual(backfill.pushed, ["srv-worker"]);
+  factsByWorker.set("srv-worker", { dshPolicyRevision: 1, dshRecentFailures: [], dshRecentAgChildren: [] });
+  const backfill = await controller.syncDshFactsFromTargets();
+  assert.equal(backfill.changed, false);
+  assert.equal(backfill.revision, 2);
   assert.equal(controller.getRevision(), 2);
   assert.equal(pushes.length, pushedBefore + 1);
   assert.equal(pushes.at(-1).revision, 2);
   assert.equal(pushes.at(-1).serverId, "srv-worker");
 
   // Equal revision does not spam another push.
-  const noop = await controller.observeHostFacts("srv-worker", { dshPolicyRevision: 2, dshRecentFailures: [], dshRecentAgChildren: [] });
-  assert.deepEqual(noop.pushed, []);
+  factsByWorker.set("srv-worker", { dshPolicyRevision: 2, dshRecentFailures: [], dshRecentAgChildren: [] });
+  const noop = await controller.syncDshFactsFromTargets();
+  assert.equal(noop.changed, false);
   assert.equal(pushes.length, pushedBefore + 1);
 
   // AG fallback observed on a worker also propagates through facts and cools on the controller.
@@ -839,7 +846,9 @@ test("R200-13 cross-host sync: worker records/queues failure without broadcastin
   const worker2Fields = worker2.getSnapshotFields();
   assert.equal(worker2Fields.dshPolicyRevision, 0);
   const beforePush = pushes.length;
-  const cooled = await controller.observeHostFacts("srv-worker-2", worker2Fields);
+  controllerTargets = ["srv-worker", "srv-worker-2"];
+  factsByWorker.set("srv-worker-2", worker2Fields);
+  const cooled = await controller.syncDshFactsFromTargets();
   assert.equal(cooled.changed, true);
   assert.equal(controller.getRevision(), 3);
   const qwen = controller.getSupplierViews().find((view) => view.supplier === "Qwen Cloud");

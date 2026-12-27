@@ -400,7 +400,7 @@ test("R200-R2-04 B-04 cross-host A failure + B AG child: controller root turn.af
     assert.equal(cooling.length, 1);
     assert.equal(cooling[0].supplier, "OpenRouter");
     assert.equal(cooling[0].state, "cooldown");
-    assert.equal(cooling[0].cooldownUntil, now + 300_000);
+    assert.equal(cooling[0].cooldownUntil, now + 299_000);
     assert.deepEqual(pushes.map((p) => [p.serverId, p.revision]).sort(), [["workerA", 1], ["workerB", 1]]);
     assert.equal(intervals.length, 1);
     assert.equal(intervals[0].ms, 10_000);

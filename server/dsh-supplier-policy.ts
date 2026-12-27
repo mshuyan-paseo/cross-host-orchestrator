@@ -6,11 +6,13 @@ import type { PluginHookAgent, PluginHookContext, PluginServerContext, PluginTur
 import { sanitizeErrorText } from "./sanitize.ts";
 import {
   DSH_SUPPLIER_FAILURE_RETENTION_MS,
+  DSH_SUPPLIER_LOCAL_OPTIMISTIC_LIMIT,
   DSH_SUPPLIER_METADATA_KEY,
   DSH_SUPPLIER_POLICY_FILE,
   DSH_SUPPLIER_POLICY_VERSION,
   DSH_SUPPLIER_RECENT_AG_LIMIT,
   DSH_SUPPLIER_RECENT_FAILURE_LIMIT,
+  DSH_SUPPLIER_RESTORED_AT_RETENTION_MS,
   DSH_SUPPLIER_SEEN_CACHE_LIMIT,
   DSH_SUPPLIER_SYNC_INTERVAL_MS,
   applyDshSupplierPolicyEvent,
@@ -20,11 +22,13 @@ import {
   dshSupplierFactsSchema,
   dshSupplierFailureEventSchema,
   dshSupplierPolicyDocumentSchema,
+  dshSupplierPolicyPersistedFileSchema,
   dshSupplierViewSchema,
   dshSupplierBlockMessage,
   isExplicitDshNonQuotaFailure,
   listDshSupplierViews,
   parseDshSupplier,
+  pruneDshSupplierRestoredAtBySupplier,
   syncDshSupplierPolicyOutputSchema,
   type DshRecentAgChild,
   type DshSupplierEffectiveState,
@@ -47,10 +51,12 @@ import {
  * The controller owns the authoritative monotonically increasing revision. Every host persists
  * its local document atomically under `${PASEO_HOME || ~/.paseo}/plugin-data/cross-host-orchestrator/`
  * (`dsh-supplier-policy.json`). Workers may optimistically block locally on their own observations
- * without inventing a controller revision; their bounded sanitized observation queues travel to the
- * controller through the existing get-host-resources snapshot (additive optional fields), and the
- * controller applies the authoritative transition then broadcasts the whole document to all
- * online registered target hosts through the existing DaemonClient.invokePluginRpc channel.
+ * without inventing a controller revision; their optimistic overlay (plus bounded sanitized pending
+ * failure/AG observation queues) is stored in separate local fields of that same file so it survives
+ * restart until authoritative sync converges it. The controller actively pulls bounded facts from
+ * online targets through the dedicated get-dsh-supplier-facts RPC, applies authoritative transitions
+ * (cooldowns anchored at the real child.createdAt takeover time), targeted-backfills stale revisions,
+ * and broadcasts the whole document over the existing DaemonClient.invokePluginRpc channel.
  */
 
 export interface DshSupplierPolicyTarget {
@@ -106,14 +112,6 @@ export interface DshSupplierHostFactsInput {
   dshPolicyRevision?: number;
   dshRecentFailures?: readonly unknown[];
   dshRecentAgChildren?: readonly unknown[];
-}
-
-export interface DshSupplierHostFactsObserveResult {
-  changed: boolean;
-  revision: number;
-  pushed: string[];
-  broadcast?: DshSupplierPolicyBroadcastReport;
-  views: DshSupplierView[];
 }
 
 export interface DshSupplierTurnFailureObservation {
@@ -191,11 +189,6 @@ export interface DshSupplierPolicyService {
   restoreSupplier(supplier: string): Promise<DshSupplierEventOutcome>;
   observeTurnFailure(input: DshSupplierTurnFailureObservation): Promise<DshSupplierObservationOutcome>;
   observeAgentCreated(input: DshSupplierAgentCreatedObservation): Promise<DshSupplierObservationOutcome>;
-  observeHostFacts(
-    serverId: string,
-    facts: DshSupplierHostFactsInput | null | undefined,
-    options?: { isLocal?: boolean },
-  ): Promise<DshSupplierHostFactsObserveResult>;
   applySyncedPolicy(input: unknown): SyncDshSupplierPolicyOutput;
   broadcastPolicy(): Promise<DshSupplierPolicyBroadcastReport>;
   syncDshFactsFromTargets(): Promise<DshSupplierSyncPullResult>;
@@ -231,11 +224,13 @@ export function resolveDshSupplierPolicyFilePath(
 }
 
 function cloneDocument(document: DshSupplierPolicyDocument): DshSupplierPolicyDocument {
+  const restoredAt = document.restoredAtBySupplier ? { ...document.restoredAtBySupplier } : undefined;
   return {
     version: DSH_SUPPLIER_POLICY_VERSION,
     revision: document.revision,
     entries: document.entries.map((entry) => ({ ...entry })),
     updatedAt: document.updatedAt,
+    ...(restoredAt && Object.keys(restoredAt).length > 0 ? { restoredAtBySupplier: restoredAt } : {}),
   };
 }
 
@@ -435,6 +430,15 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       return Date.now();
     }
   };
+  const boundedDocumentClone = (source: DshSupplierPolicyDocument, at: number = currentTime()): DshSupplierPolicyDocument => {
+    const copy = cloneDocument(source);
+    if (source.restoredAtBySupplier !== undefined) {
+      const pruned = pruneDshSupplierRestoredAtBySupplier(source.restoredAtBySupplier, at);
+      if (Object.keys(pruned).length > 0) copy.restoredAtBySupplier = pruned;
+      else delete copy.restoredAtBySupplier;
+    }
+    return copy;
+  };
 
   let disposed = false;
   let writeSequence = 0;
@@ -455,11 +459,42 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
   let inFlightSync: Promise<DshSupplierSyncPullResult> | null = null;
 
   // Load persisted policy synchronously; corrupt/unknown files fail safe to an empty policy.
+  // S2-02: worker files may carry separate local optimistic/pending fields alongside the baseline doc.
   if (filePath) {
     try {
       const raw = readFileSync(filePath, "utf8");
-      const parsed = dshSupplierPolicyDocumentSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) document = cloneDocument(parsed.data);
+      const parsed = dshSupplierPolicyPersistedFileSchema.safeParse(JSON.parse(raw));
+      if (parsed.success) {
+        const loadedAt = currentTime();
+        const cutoff = loadedAt - DSH_SUPPLIER_FAILURE_RETENTION_MS;
+        const loadedRestoredAt = parsed.data.restoredAtBySupplier
+          ? pruneDshSupplierRestoredAtBySupplier(parsed.data.restoredAtBySupplier, loadedAt)
+          : undefined;
+        document = {
+          version: parsed.data.version,
+          revision: parsed.data.revision,
+          entries: parsed.data.entries.map((entry) => ({ ...entry })),
+          updatedAt: parsed.data.updatedAt,
+          ...(loadedRestoredAt && Object.keys(loadedRestoredAt).length > 0 ? { restoredAtBySupplier: loadedRestoredAt } : {}),
+        };
+        if (!isController()) {
+          optimisticEntries = (parsed.data.optimisticEntries ?? [])
+            .filter((entry) => entry.status === "retired"
+              || (entry.status === "cooldown" && typeof entry.cooldownUntil === "number" && entry.cooldownUntil > loadedAt))
+            .slice(-DSH_SUPPLIER_LOCAL_OPTIMISTIC_LIMIT)
+            .map((entry) => ({ ...entry }));
+          recentFailures = (parsed.data.recentFailures ?? [])
+            .filter((event) => event.failedAt >= cutoff)
+            .slice(-DSH_SUPPLIER_RECENT_FAILURE_LIMIT)
+            .map((event) => ({ ...event }));
+          recentAgChildren = (parsed.data.recentAgChildren ?? [])
+            .filter((child) => child.createdAt >= cutoff)
+            .slice(-DSH_SUPPLIER_RECENT_AG_LIMIT)
+            .map((child) => ({ ...child }));
+          for (const event of recentFailures) seenFailureIds.set(event.eventId, event.failedAt + DSH_SUPPLIER_FAILURE_RETENTION_MS);
+          for (const child of recentAgChildren) seenAgIds.set(child.eventId, child.createdAt + DSH_SUPPLIER_FAILURE_RETENTION_MS);
+        }
+      }
       else logError("[dsh-policy] 忽略格式无效的持久化策略文件");
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
@@ -472,7 +507,15 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     const tempPath = join(dataDir, `.${DSH_SUPPLIER_POLICY_FILE}.${process.pid}.${++writeSequence}.tmp`);
     try {
       mkdirSync(dataDir, { recursive: true });
-      writeFileSync(tempPath, `${JSON.stringify(document, null, 2)}\n`, "utf8");
+      const payload = isController()
+        ? boundedDocumentClone(document)
+        : {
+            ...boundedDocumentClone(document),
+            optimisticEntries: optimisticEntries.slice(-DSH_SUPPLIER_LOCAL_OPTIMISTIC_LIMIT).map((entry) => ({ ...entry })),
+            recentFailures: recentFailures.slice(-DSH_SUPPLIER_RECENT_FAILURE_LIMIT).map((event) => ({ ...event })),
+            recentAgChildren: recentAgChildren.slice(-DSH_SUPPLIER_RECENT_AG_LIMIT).map((child) => ({ ...child })),
+          };
+      writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
       renameSync(tempPath, filePath);
     } catch (error) {
       try { unlinkSync(tempPath); } catch { /* temp may not exist */ }
@@ -588,7 +631,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
   };
 
   const applyPolicyActions = async (
-    actions: ReadonlyArray<{ action: "record_fallback" | "retire"; supplier: string; reason?: string; classification?: DshSupplierFailureClassification }>,
+    actions: ReadonlyArray<{ action: "record_fallback" | "retire"; supplier: string; reason?: string; classification?: DshSupplierFailureClassification; eventAt?: number }>,
     at: number,
   ): Promise<{ changed: boolean; broadcast: DshSupplierPolicyBroadcastReport }> => {
     if (!isController()) {
@@ -606,6 +649,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
           supplier: action.supplier,
           ...(action.reason ? { reason: action.reason } : {}),
           ...(action.classification ? { classification: action.classification } : {}),
+          ...(typeof action.eventAt === "number" ? { eventAt: action.eventAt } : {}),
           now: at,
         });
         if (result.changed) {
@@ -632,7 +676,12 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
             optimisticEntries = optimisticEntries.filter((entry) => entry.key !== key);
           }
         }
-        // Worker optimistic state is deliberately kept out of the authoritative base document; no broadcast.
+        if (optimisticEntries.length > DSH_SUPPLIER_LOCAL_OPTIMISTIC_LIMIT) {
+          optimisticEntries = optimisticEntries.slice(-DSH_SUPPLIER_LOCAL_OPTIMISTIC_LIMIT);
+        }
+        // Worker optimistic state is deliberately kept out of authoritative entries; persist it in the
+        // separate local fields of the atomic file so a restart can restore it; still never broadcast.
+        persist();
         return { changed: true, broadcast: zeroReport(document.revision) };
       }
       return { changed: false, broadcast: zeroReport(document.revision) };
@@ -644,6 +693,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
         supplier: action.supplier,
         ...(action.reason ? { reason: action.reason } : {}),
         ...(action.classification ? { classification: action.classification } : {}),
+        ...(typeof action.eventAt === "number" ? { eventAt: action.eventAt } : {}),
         now: at,
       });
       if (result.changed) {
@@ -757,7 +807,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
 
   const broadcastPolicy = async (): Promise<DshSupplierPolicyBroadcastReport> => {
     if (!isController()) return zeroReport(document.revision);
-    const snapshot = cloneDocument(document);
+    const snapshot = boundedDocumentClone(document);
     const targets = await resolveOnlineTargets();
     return await pushToTargets(targets, snapshot);
   };
@@ -799,6 +849,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
         if (hadActiveOptimistic) {
           optimisticEntries = optimisticEntries.filter((entry) => entry.key !== parsedSupplier.key);
           applied.changed = true;
+          persist();
         }
       } else {
         applied = await applyPolicyActions([{
@@ -902,17 +953,18 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
         views: getSupplierViews(at),
       };
     }
-    const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }> = [];
+    const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string; eventAt?: number }> = [];
     if (failure.kind === "quota_exhausted") {
       actions.push({ action: "retire", supplier: failure.supplier, reason: "额度耗尽" });
     } else {
       for (const child of recentAgChildren) {
         if (isAssociated(failure, child) && markPair(failure, child, at)) {
-          actions.push({ action: "record_fallback", supplier: failure.supplier });
+          actions.push({ action: "record_fallback", supplier: failure.supplier, eventAt: Math.min(child.createdAt, at) });
         }
       }
     }
     const applied = await applyPolicyActions(actions, at);
+    if (!isController() && !applied.changed) persist();
     const views = getSupplierViews(at);
     const mine = views.find((view) => view.key === parsed!.key);
     return {
@@ -950,13 +1002,14 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     if (!child) {
       return { duplicate: true, changed: false, revision: document.revision, views: getSupplierViews(at) };
     }
-    const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }> = [];
+    const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string; eventAt?: number }> = [];
     for (const failure of recentFailures) {
       if (isAssociated(failure, child) && markPair(failure, child, at)) {
-        actions.push({ action: "record_fallback", supplier: failure.supplier });
+        actions.push({ action: "record_fallback", supplier: failure.supplier, eventAt: Math.min(child.createdAt, at) });
       }
     }
     const applied = await applyPolicyActions(actions, at);
+    if (!isController() && !applied.changed) persist();
     return {
       changed: applied.changed,
       revision: document.revision,
@@ -969,7 +1022,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     serverId: string,
     raw: DshSupplierHostFactsInput,
     at: number,
-  ): Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }> => {
+  ): Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string; eventAt?: number }> => {
     const targetServerId = typeof serverId === "string" ? serverId.trim() : "";
     if (targetServerId) knownHostIds.add(targetServerId);
     const newFailures: DshSupplierFailureEvent[] = [];
@@ -982,74 +1035,39 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       const ingested = ingestAgChild(item, at);
       if (ingested) newChildren.push(ingested);
     }
-    const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }> = [];
+    const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string; eventAt?: number }> = [];
     for (const failure of newFailures) {
       if (failure.kind !== "quota_exhausted") continue;
       actions.push({ action: "retire", supplier: failure.supplier, reason: "额度耗尽" });
     }
+    // B2-01: pair actions carry the real AG takeover time (child.createdAt clamped to controller now),
+    // never the later controller pull/apply time. Multiple AG children for one supplier keep the earliest.
+    const earliestFallback = new Map<string, { supplier: string; eventAt: number }>();
+    const noteFallback = (failure: DshSupplierFailureEvent, child: DshRecentAgChild) => {
+      const key = parseDshSupplier(failure.supplier)?.key ?? failure.supplier.trim().toLowerCase();
+      const eventAt = Math.min(child.createdAt, at);
+      const previous = earliestFallback.get(key);
+      if (!previous || eventAt < previous.eventAt) earliestFallback.set(key, { supplier: failure.supplier, eventAt });
+    };
     for (const failure of newFailures) {
       if (failure.kind !== "non_quota") continue;
       for (const child of recentAgChildren) {
         if (isAssociated(failure, child) && markPair(failure, child, at)) {
-          actions.push({ action: "record_fallback", supplier: failure.supplier });
+          noteFallback(failure, child);
         }
       }
     }
     for (const child of newChildren) {
       for (const failure of recentFailures) {
         if (isAssociated(failure, child) && markPair(failure, child, at)) {
-          actions.push({ action: "record_fallback", supplier: failure.supplier });
+          noteFallback(failure, child);
         }
       }
+    }
+    for (const fallback of earliestFallback.values()) {
+      actions.push({ action: "record_fallback", supplier: fallback.supplier, eventAt: fallback.eventAt });
     }
     return actions;
-  };
-
-  const observeHostFacts = async (
-    serverId: string,
-    facts: DshSupplierHostFactsInput | null | undefined,
-    observeOptions: { isLocal?: boolean } = {},
-  ): Promise<DshSupplierHostFactsObserveResult> => {
-    const at = currentTime();
-    if (!isController()) return { changed: false, revision: document.revision, pushed: [], views: getSupplierViews(at) };
-    const targetServerId = typeof serverId === "string" ? serverId.trim() : "";
-    const raw = facts && typeof facts === "object" ? facts : {};
-    const actions = collectFactsActions(targetServerId, raw, at);
-    const applied = await applyPolicyActions(actions, at);
-    const pushed: string[] = [];
-    let broadcast: DshSupplierPolicyBroadcastReport | undefined = applied.broadcast;
-    if (applied.changed) {
-      for (const result of applied.broadcast.results) {
-        if (result.ok) pushed.push(result.serverId);
-      }
-    }
-    const reportedRevision = finiteNonNegative(raw.dshPolicyRevision);
-    const isLocal = observeOptions.isLocal === true;
-    if (!isLocal && targetServerId && targetServerId !== selfServerId && reportedRevision !== null && reportedRevision < document.revision) {
-      const alreadyDelivered = applied.changed && applied.broadcast.results.some((result) => result.serverId === targetServerId && result.ok);
-      if (!alreadyDelivered) {
-        const targeted = await pushToTargets([targetServerId], cloneDocument(document));
-        if (targeted.results.some((result) => result.serverId === targetServerId && result.ok)) pushed.push(targetServerId);
-        if (broadcast) {
-          broadcast = {
-            ...broadcast,
-            attempted: broadcast.attempted + targeted.attempted,
-            delivered: broadcast.delivered + targeted.delivered,
-            failed: broadcast.failed + targeted.failed,
-            results: [...broadcast.results, ...targeted.results],
-          };
-        } else {
-          broadcast = targeted;
-        }
-      }
-    }
-    return {
-      changed: applied.changed,
-      revision: document.revision,
-      pushed,
-      ...(broadcast ? { broadcast } : {}),
-      views: getSupplierViews(at),
-    };
   };
 
   const syncDshFactsFromTargets = (): Promise<DshSupplierSyncPullResult> => {
@@ -1103,19 +1121,50 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       if (fetchedCount === 0) {
         return { changed: false, revision: document.revision, fetched: 0, failed, views: getSupplierViews(at) };
       }
-      const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }> = [];
+      const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string; eventAt?: number }> = [];
       for (let index = 0; index < targets.length; index += 1) {
         const facts = results[index];
         if (!facts) continue;
         actions.push(...collectFactsActions(targets[index], facts, at));
       }
       const applied = await applyPolicyActions(actions, at);
+      // B2-R1: a target that missed an earlier authoritative broadcast reports an older revision in
+      // facts. After collecting all facts (and applying any new actions), targeted-backfill every
+      // stale target that has not already received the latest revision in this sync's broadcast.
+      const deliveredLatest = new Set<string>();
+      if (applied.changed) {
+        for (const result of applied.broadcast.results) {
+          if (result.ok && result.revision === document.revision) deliveredLatest.add(result.serverId);
+        }
+      }
+      const staleTargets: string[] = [];
+      for (let index = 0; index < targets.length; index += 1) {
+        const facts = results[index];
+        if (!facts) continue;
+        const serverId = targets[index];
+        if (facts.dshPolicyRevision < document.revision && !deliveredLatest.has(serverId)) staleTargets.push(serverId);
+      }
+      let broadcast: DshSupplierPolicyBroadcastReport | undefined = applied.changed ? applied.broadcast : undefined;
+      if (staleTargets.length > 0) {
+        const targeted = await pushToTargets(staleTargets, boundedDocumentClone(document));
+        if (broadcast) {
+          broadcast = {
+            ...broadcast,
+            attempted: broadcast.attempted + targeted.attempted,
+            delivered: broadcast.delivered + targeted.delivered,
+            failed: broadcast.failed + targeted.failed,
+            results: [...broadcast.results, ...targeted.results],
+          };
+        } else {
+          broadcast = targeted;
+        }
+      }
       return {
         changed: applied.changed,
         revision: document.revision,
         fetched: fetchedCount,
         failed,
-        ...(applied.changed ? { broadcast: applied.broadcast } : {}),
+        ...(broadcast ? { broadcast } : {}),
         views: getSupplierViews(at),
       };
     };
@@ -1131,7 +1180,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     const parsed = dshSupplierPolicyDocumentSchema.safeParse(input);
     if (!parsed.success) return { accepted: false, revision: document.revision };
     if (parsed.data.revision < document.revision) return { accepted: false, revision: document.revision };
-    const next = cloneDocument(parsed.data);
+    const next = boundedDocumentClone(parsed.data);
     if (!isController()) {
       // S-02: controller broadcast for supplier X only clears optimistic entries for suppliers whose
       // authoritative state actually changed; unrelated local optimistic suppliers survive.
@@ -1141,9 +1190,15 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       for (const key of new Set([...oldByKey.keys(), ...newByKey.keys()])) {
         if (JSON.stringify(oldByKey.get(key) ?? null) !== JSON.stringify(newByKey.get(key) ?? null)) changedKeys.add(key);
       }
-      if (changedKeys.size > 0) {
-        optimisticEntries = optimisticEntries.filter((entry) => !changedKeys.has(entry.key));
-      }
+      // S2-01: controller restore timestamps in the higher authoritative document also invalidate
+      // stale local optimistic entries not newer than the recorded restore event.
+      const restoredAtMap = next.restoredAtBySupplier ?? {};
+      optimisticEntries = optimisticEntries.filter((entry) => {
+        if (changedKeys.has(entry.key)) return false;
+        const restoredAt = restoredAtMap[entry.key];
+        if (typeof restoredAt === "number" && Number.isFinite(restoredAt) && entry.updatedAt <= restoredAt) return false;
+        return true;
+      });
     }
     document = next;
     persist();
@@ -1431,9 +1486,9 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       if (paseo && typeof paseo === "object") attachedPaseo = paseo;
     },
     getDocument() {
-      if (isController()) return cloneDocument(document);
+      if (isController()) return boundedDocumentClone(document);
       const merged = mergedEntriesAt(currentTime());
-      return { ...cloneDocument(document), entries: merged.map((entry) => ({ ...entry })) };
+      return { ...boundedDocumentClone(document), entries: merged.map((entry) => ({ ...entry })) };
     },
     getRevision() {
       return document.revision;
@@ -1448,7 +1503,6 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     restoreSupplier: (supplier) => withPending(applySupplierEvent({ action: "restore", supplier })),
     observeTurnFailure: (input) => withPending(observeTurnFailure(input)),
     observeAgentCreated: (input) => withPending(observeAgentCreated(input)),
-    observeHostFacts: (serverId, facts, observeOptions) => withPending(observeHostFacts(serverId, facts, observeOptions)),
     applySyncedPolicy,
     broadcastPolicy: () => withPending(broadcastPolicy()),
     syncDshFactsFromTargets,

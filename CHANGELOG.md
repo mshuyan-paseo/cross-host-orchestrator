@@ -17,6 +17,13 @@
   - **S-01/S-02/S-03** seen failure/AG/correlation 缓存改为 TTL+容量上限（512）随 prune 清理；工作机 unsynced optimistic 条目与主控权威文档分开存放并按 supplier 合并，针对 X 的高 revision 广播不抹掉本地 Y 局部冷却，主控收敛后吸收对应 overlay；自然过期 cooldown 残留 restore 静默裁剪返回 `changed:false`、不递增 revision/不写盘/不广播。
   - **证据**：在未改生产代码 `2cdaa89` 上新增 `tests/r200-r2-review.test.mjs` 10 项真实形状测试全部失败（红基线 `artifacts/work-cho-r200/logs/r2-red-baseline.log`），修复后 10/10 绿；旧 R200/hook/runtime/UI fixture 同步新契约，提示词按 R2 实测精确长度重钉；全套门禁见 `REQUIREMENTS.md::REQ-30` 与仓外 `artifacts/work-cho-r200/report-r200.md`。
 
+- **R200 r3 第二轮独立复审最终收口（公司-pc 复审 `8ae8ff01` 对 `96e7f19` 仅剩 2 阻断 + 2 建议；基于 `96e7f19` 普通追加提交，版本保持 `0.12.6`、仅推 `feat/dsh-supplier-policy`、5 个兼容基线零 diff）**：
+  - **B2-01** 跨机配对的非额度冷却动作携带真实 `eventAt = Math.min(child.createdAt, at)`，纯状态机新增 `eventAt` 支持并计算 `cooldownUntil = min(eventAt, now)+300000`；若应用时窗口已自然到期则 `changed:false`、不创建活跃冷却、不递增 revision、不写盘/不广播；目标机时钟超前钳到主控 now。
+  - **B2-R1** 生产入口 `syncDshFactsFromTargets()` 收齐 facts 后，无论本次是否产生新动作，对 `dshPolicyRevision < document.revision` 且本次未成功收到最新广播的目标定向补推最新权威快照；删除无调用死路径 `observeHostFacts` 及接口，旧同步回归改走生产同步入口；恢复在线的离线目标自动收到 `rev1` 退役并由其真实 `agent.open.before` 拦截派发，相等 revision 不刷推送。
+  - **S2-01** 权威文档新增可选 `restoredAtBySupplier`（仅归一化 supplier key → epoch ms，24h 保留、上限 128，随同步文档/持久化快照下发，旧文档兼容）；每次真实 restore 记录；工作机收到更高权威同步时按 `optimistic.updatedAt <= restoredAtBySupplier[key]` 清理陈旧 optimistic retired/cooldown，同时保留严格晚于权威恢复时间的本地新观测。
+  - **S2-02** 工作机将未同步 optimistic overlay（上限 64）与待上送脱敏故障/AG 观察队列（上限 20/20）作为 `optimisticEntries`/`recentFailures`/`recentAgChildren` 独立顶层字段，与权威基线分字段原子落盘到同一 `dsh-supplier-policy.json`；旧 R2 文件缺省这些字段仍 100% 兼容；重启后恢复 overlay/队列并保留 eventId 去重，权威更高 revision 同步收敛对应 supplier 后原子写回。
+  - **证据**：未改生产代码 `96e7f19` 上新增 `tests/r200-r3-review.test.mjs` 5/5 真实失败（`artifacts/work-cho-r200/logs/r3-red-baseline.log`），修复后 5/5 绿；全套门禁见 `REQUIREMENTS.md::REQ-30` 与 `artifacts/work-cho-r200/report-r200.md`。
+
 ## v0.12.6（2026-12-27）
 
 - **R196 CPU/内存剩余显示颜色与派单判断一体化（确认卡 `c-73`，基线 `origin/main` v0.12.5 `d62e4ac369c774b8d0c1c75b09d0288020b93b28`，分支 `feat/r190-verdict-align`，版本保持 `0.12.5`，仅推送功能分支，不发版/不打 tag/不合入 main/dev/不安装或重载插件/不改受保护文件与 `shared/prompt.ts`）**：

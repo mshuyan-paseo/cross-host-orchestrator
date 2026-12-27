@@ -28,6 +28,11 @@ export const DSH_SUPPLIER_RESTORE_RPC_NAME = "cross-host-orchestrator.restore-ds
 export const DSH_SUPPLIER_METADATA_KEY = "cross-host-orchestrator.dshSupplier";
 export const DSH_SUPPLIER_SYNC_INTERVAL_MS = 10_000;
 export const DSH_SUPPLIER_SEEN_CACHE_LIMIT = 512;
+/** S2-01: restore timestamps are recent-only bounded metadata (normalized supplier key -> epoch ms). */
+export const DSH_SUPPLIER_RESTORED_AT_RETENTION_MS = 24 * 60 * 60_000;
+export const DSH_SUPPLIER_RESTORED_AT_LIMIT = 128;
+/** S2-02: bounded tiny local optimistic overlay persisted only on worker hosts. */
+export const DSH_SUPPLIER_LOCAL_OPTIMISTIC_LIMIT = 64;
 
 export type DshSupplierFailureClassification = "quota_exhausted" | "non_quota" | "none";
 export type DshSupplierStoredStatus = "cooldown" | "retired";
@@ -71,6 +76,7 @@ export const dshSupplierPolicyDocumentSchema = z
     revision: z.number().int().min(0),
     entries: z.array(dshSupplierPolicyEntrySchema).max(500),
     updatedAt: z.number().finite().min(0),
+    restoredAtBySupplier: z.record(z.string().trim().min(1).max(200), z.number().finite().min(0)).optional(),
   })
   .strict();
 export type DshSupplierPolicyDocument = z.output<typeof dshSupplierPolicyDocumentSchema>;
@@ -112,6 +118,20 @@ export const dshRecentAgChildSchema = z
   })
   .strict();
 export type DshRecentAgChild = z.output<typeof dshRecentAgChildSchema>;
+
+/**
+ * S2-02 local persisted envelope: the authoritative baseline document stays intact in its own fields
+ * while a worker may also store its unsynced optimistic overlay and bounded pending observation queues.
+ * Legacy R2 files without the three optional local fields remain 100% valid.
+ */
+export const dshSupplierPolicyPersistedFileSchema = dshSupplierPolicyDocumentSchema
+  .extend({
+    optimisticEntries: z.array(dshSupplierPolicyEntrySchema).max(DSH_SUPPLIER_LOCAL_OPTIMISTIC_LIMIT).optional(),
+    recentFailures: z.array(dshSupplierFailureEventSchema).max(DSH_SUPPLIER_RECENT_FAILURE_LIMIT).optional(),
+    recentAgChildren: z.array(dshRecentAgChildSchema).max(DSH_SUPPLIER_RECENT_AG_LIMIT).optional(),
+  })
+  .strict();
+export type DshSupplierPolicyPersistedFile = z.output<typeof dshSupplierPolicyPersistedFileSchema>;
 
 export const syncDshSupplierPolicyOutputSchema = z
   .object({
@@ -498,6 +518,31 @@ export function effectiveDshSupplierState(
   return effectiveStateFromEntries(document.entries, key, finiteTimestamp(now));
 }
 
+/** S2-01: keep only recent, normalized-key numeric restore timestamps within the capacity cap. */
+export function pruneDshSupplierRestoredAtBySupplier(
+  raw: unknown,
+  now: number,
+): Record<string, number> {
+  const at = finiteTimestamp(now);
+  const cutoff = at - DSH_SUPPLIER_RESTORED_AT_RETENTION_MS;
+  const best = new Map<string, number>();
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [rawKey, rawValue] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof rawValue !== "number" || !Number.isFinite(rawValue) || rawValue < 0) continue;
+      const key = normalizeDshSupplierKey(rawKey);
+      if (!key || key.length > 200 || rawValue < cutoff) continue;
+      const previous = best.get(key);
+      if (previous === undefined || rawValue > previous) best.set(key, rawValue);
+    }
+  }
+  const sorted = [...best.entries()]
+    .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+    .slice(0, DSH_SUPPLIER_RESTORED_AT_LIMIT);
+  const out: Record<string, number> = {};
+  for (const [key, value] of sorted) out[key] = value;
+  return out;
+}
+
 export interface ApplyDshSupplierEventInput {
   action: DshSupplierPolicyAction;
   supplier: string;
@@ -506,6 +551,8 @@ export interface ApplyDshSupplierEventInput {
   /** Optional precomputed classification (server classifies the raw full error text before redaction). */
   classification?: DshSupplierFailureClassification;
   now: number;
+  /** B2-01 real event/takeover timestamp used to anchor a cooldown deadline (never later than now). */
+  eventAt?: number;
 }
 
 export interface ApplyDshSupplierEventResult {
@@ -527,11 +574,13 @@ export function applyDshSupplierPolicyEvent(
 ): ApplyDshSupplierEventResult {
   const at = finiteTimestamp(event.now);
   const parsed = parseDshSupplier(event.supplier);
+  const restoredAtBySupplier = pruneDshSupplierRestoredAtBySupplier(document.restoredAtBySupplier, at);
   const clone: DshSupplierPolicyDocument = {
     version: DSH_SUPPLIER_POLICY_VERSION,
     revision: document.revision,
     entries: document.entries.map((entry) => ({ ...entry })),
     updatedAt: document.updatedAt,
+    ...(Object.keys(restoredAtBySupplier).length > 0 ? { restoredAtBySupplier } : {}),
   };
   if (!parsed) {
     return { document: clone, changed: false, classification: "none", supplier: "", key: "", state: "available" };
@@ -562,6 +611,10 @@ export function applyDshSupplierPolicyEvent(
     clone.entries.splice(entryIndex, 1);
     if (current === "retired" || current === "cooldown") {
       clone.revision += 1;
+      clone.restoredAtBySupplier = pruneDshSupplierRestoredAtBySupplier({
+        ...(clone.restoredAtBySupplier ?? {}),
+        [key]: at,
+      }, at);
       return finish(true, "available");
     }
     // S-03: a naturally expired cooldown residue is pruned silently without revision/write/broadcast.
@@ -594,12 +647,17 @@ export function applyDshSupplierPolicyEvent(
   // Non-quota fallback: retired is terminal; active cooldown is never extended.
   if (current === "retired") return finish(false, "retired");
   if (current === "cooldown") return finish(false, "cooldown");
+  const eventAt = Math.min(finiteTimestamp(event.eventAt, at), at);
+  const cooldownUntil = eventAt + DSH_SUPPLIER_COOLDOWN_MS;
+  // B2-01: if the real takeover window already elapsed before this observation was applied, do not
+  // resurrect an active cooldown (and therefore no revision bump, write or broadcast).
+  if (at >= cooldownUntil) return finish(false, "available");
   const reason = boundedReason(event.reason) || boundedReason(errorText) || "非额度故障，由 Antigravity 接替后进入 5 分钟冷却";
   const nextEntry: DshSupplierPolicyEntry = {
     supplier: displayName,
     key,
     status: "cooldown",
-    cooldownUntil: at + DSH_SUPPLIER_COOLDOWN_MS,
+    cooldownUntil,
     retiredAt: null,
     reason,
     updatedAt: at,
