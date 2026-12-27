@@ -444,10 +444,10 @@ test("R188-07 frozen labels and tone/color semantics for the four capacity concl
 
 test("R188-08 five reported scenarios follow the ruling: 仅小任务, 仅小任务, 仅小任务, 稍后再派, 稍后再派", async () => {
   const cases = [
-    { name: "A 16c avg/short 50%", overrides: { cores: 16, avg: 0.50, short: 0.50, availMB: 16_384 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "CPU 持续偏高", cpu: true, memory: false, burst: false },
+    { name: "A 16c avg/short 50%", overrides: { cores: 16, avg: 0.50, short: 0.50, availMB: 16_384 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "CPU 剩余持续偏低", cpu: true, memory: false, burst: false },
     { name: "G 16c avg 10% avail 6GB", overrides: { cores: 16, avg: 0.10, short: 0.10, availMB: 6_144 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "可用内存接近保留线", cpu: false, memory: true, burst: false },
-    { name: "D 16c avg 10% burst 50%", overrides: { cores: 16, avg: 0.10, short: 0.50, availMB: 16_384 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "CPU 突然升高，当前 50%", cpu: true, memory: false, burst: true },
-    { name: "B 8c avg/short 65%", overrides: { cores: 8, avg: 0.65, short: 0.65, availMB: 16_384 }, code: "wait", label: "稍后再派", primary: "light", reason: "CPU 持续偏高", cpu: true, memory: false, burst: false },
+    { name: "D 16c avg 10% burst 50%", overrides: { cores: 16, avg: 0.10, short: 0.50, availMB: 16_384 }, code: "small_only", label: "仅小任务", primary: "heavy", reason: "CPU 剩余骤降，当前剩 50%", cpu: true, memory: false, burst: true },
+    { name: "B 8c avg/short 65%", overrides: { cores: 8, avg: 0.65, short: 0.65, availMB: 16_384 }, code: "wait", label: "稍后再派", primary: "light", reason: "CPU 剩余持续偏低", cpu: true, memory: false, burst: false },
     { name: "H 16c avg 10% avail 4GB", overrides: { cores: 16, avg: 0.10, short: 0.10, availMB: 4_096 }, code: "wait", label: "稍后再派", primary: "light", reason: "可用内存接近保留线", cpu: false, memory: true, burst: false },
   ];
   for (const item of cases) {
@@ -479,7 +479,7 @@ test("R188-09 green only when heavy is admitted and not in alert; red only when 
   assert.equal(redCpu.verdict.label, "不可承接");
   assert.equal(redCpu.verdict.tone, "danger");
   assert.equal(redCpu.verdict.primaryWeight, "light");
-  assert.equal(redCpu.verdict.reasonText, "CPU 持续偏高");
+  assert.equal(redCpu.verdict.reasonText, "CPU 剩余持续偏低");
   assert.equal(redCpu.verdict.cpuTriggered, true);
   assert.equal(redCpu.verdict.memoryTriggered, false);
   assert.equal(redCpu.evaluations.light.admitted, false);
@@ -503,24 +503,24 @@ test("R188-10 hard memory bottom line for light is red with memory trigger only"
   assert.equal(verdict.reasonText, "可用内存不足");
 });
 
-test("R188-11 CPU burst turns yellow immediately, never red by burst alone, and only burst-limited CPU gets the ↑ marker", async () => {
+test("R188-11 CPU burst turns yellow immediately, never red by burst alone, and only burst-limited CPU gets the R190 ↓ marker", async () => {
   const small = await verdictFor({ cores: 16, avg: 0.10, short: 0.50, availMB: 16_384 });
   assert.equal(small.verdict.code, "small_only");
   assert.equal(small.verdict.tone, "warning");
   assert.equal(small.verdict.burst, true);
-  assert.equal(small.verdict.reasonText, "CPU 突然升高，当前 50%");
+  assert.equal(small.verdict.reasonText, "CPU 剩余骤降，当前剩 50%");
 
   const allCooling = await verdictFor({ cores: 16, avg: 0.20, short: 0.90, availMB: 16_384 });
   assert.equal(allCooling.evaluations.light.elasticState, "warming");
   assert.equal(allCooling.verdict.code, "wait");
   assert.equal(allCooling.verdict.tone, "warning", "burst alone never makes the verdict red");
   assert.equal(allCooling.verdict.burst, true);
-  assert.equal(allCooling.verdict.reasonText, "CPU 突然升高，当前 90%");
+  assert.equal(allCooling.verdict.reasonText, "CPU 剩余骤降，当前剩 10%");
 
   // Sustained load (short == avg) is yellow/red for sustained reasons, never marked as burst.
   const sustained = await verdictFor({ cores: 16, avg: 0.50, short: 0.50, availMB: 16_384 });
   assert.equal(sustained.verdict.burst, false);
-  assert.equal(sustained.verdict.reasonText, "CPU 持续偏高");
+  assert.equal(sustained.verdict.reasonText, "CPU 剩余持续偏低");
 
   // Short-window spike while the projected sustained CPU is already over the admit line:
   // the real trigger is sustained projected CPU, so no burst arrow.
@@ -528,7 +528,7 @@ test("R188-11 CPU burst turns yellow immediately, never red by burst alone, and 
   assert.equal(hardCpu.evaluations.light.elasticState, "cruise");
   assert.equal(hardCpu.verdict.code, "red");
   assert.equal(hardCpu.verdict.burst, false, `state=${hardCpu.evaluations.light.elasticState}`);
-  assert.equal(hardCpu.verdict.reasonText, "CPU 持续偏高");
+  assert.equal(hardCpu.verdict.reasonText, "CPU 剩余持续偏低");
 });
 
 test("R188-12 both CPU and memory triggers colour both metrics; a single trigger colours only that metric", async () => {
@@ -538,7 +538,7 @@ test("R188-12 both CPU and memory triggers colour both metrics; a single trigger
   assert.equal(both.verdict.code, "small_only");
   assert.equal(both.verdict.cpuTriggered, true);
   assert.equal(both.verdict.memoryTriggered, true);
-  assert.equal(both.verdict.reasonText, "CPU 持续偏高；可用内存接近保留线");
+  assert.equal(both.verdict.reasonText, "CPU 剩余持续偏低；可用内存接近保留线");
 
   const cpuOnly = await verdictFor({ cores: 16, avg: 0.50, short: 0.50, availMB: 16_384 });
   assert.equal(cpuOnly.verdict.cpuTriggered, true);
@@ -657,6 +657,9 @@ test("R188-14 display verdict agrees with evaluateHost at every alert/admit/stop
           assert.equal(verdict.code, "red", `${role} ${cores}c avg ${avg} at/above admit line must be 不可承接`);
           const metrics = shared.buildCapacityMetrics({ role, totalMemMB: 65_536, availMemMB: 32_768, baseReserveMB: profile.baseReserveMB, cpuCores: cores, cpuAvg60s: avg, cpuShortRatio: avg, cpuAvg60sSpanMs: 60_000 }, verdict);
           assert.equal(metrics.cpuBarFraction, 1, "CPU bar is full at/above admit line");
+          assert.equal(metrics.cpuRemainingFraction, 0, "R190 CPU remaining battery is empty at/above admit line");
+          assert.equal(metrics.netCpuRemaining, 0);
+          assert.equal(metrics.reservedCpuSegment, 0);
         }
       }
       const profile2 = profile;
@@ -689,8 +692,13 @@ test("R188-14 display verdict agrees with evaluateHost at every alert/admit/stop
         if (availableAfter === 0) {
           assert.equal(verdict.code, "red", "zero available memory after reserve must be 不可承接");
           assert.equal(metrics.memoryBarFraction, 1, "memory bar full when available memory after reserve reaches zero");
+          assert.equal(metrics.memRemainingFraction, 0, "R190 memory remaining battery is empty when net available reaches zero");
+          assert.equal(metrics.netMemRemaining, 0);
         }
-        if (verdict.code === "ok") assert.ok(metrics.cpuBarFraction < 1 && metrics.memoryBarFraction < 1);
+        if (verdict.code === "ok") {
+          assert.ok(metrics.cpuBarFraction < 1 && metrics.memoryBarFraction < 1);
+          assert.ok(metrics.cpuRemainingFraction > 0 && metrics.memRemainingFraction > 0, "an admitted host has remaining battery on both resources");
+        }
       }
     }
   }

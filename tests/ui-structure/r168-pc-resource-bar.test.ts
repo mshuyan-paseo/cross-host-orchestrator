@@ -111,8 +111,8 @@ test("R188 PC popover (replaces 2×2 cards): one unified list with fixed desktop
     }
     // Column header appears once with the three metric labels.
     assert.equal(nodesByTestID(renderer, "host-capacity-columns").length, 1);
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-cpu")), "CPU");
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-mem")), "可用内存");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-cpu")), "剩余 CPU");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-mem")), "剩余内存");
     assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-sessions")), "会话");
     // Fixed row order (never sorted by load) and real-judge conclusions.
     const rows = HOSTS.map((entry) => nodeByTestID(renderer, `host-capacity-row-${entry.serverId}`));
@@ -130,20 +130,25 @@ test("R188 PC popover (replaces 2×2 cards): one unified list with fixed desktop
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-col-srv-green").props.style).width, 88);
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-mem-col-srv-green").props.style).width, 96);
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-sessions-srv-green").props.style).width, 30);
-    // Extreme row values: 100% CPU, 128.5GB usable after reserve, 128 sessions, long name ellipsized.
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-long")), "100");
+    // R190 extreme row values: used 100% CPU -> 0% remaining (empty battery), 128.5GB net available
+    // memory remaining, 128 sessions, long name ellipsized.
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-long")), "0");
     assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-long")), "128.5");
     assert.equal(textOf(nodeByTestID(renderer, "host-capacity-sessions-srv-long")), "128");
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-name-srv-long").props.style).overflow, "hidden");
     assert.equal(nodeByTestID(renderer, "host-capacity-name-srv-long").props.numberOfLines, 1);
-    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-fill-srv-long").props.style).width, "100%");
+    assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-fill-srv-long").props.style).width, "0%");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-green")), "80");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-green")), "21.0");
     // Accessible hover text carries conclusion, real reason and secondary instantaneous/total values.
     const longRow = nodeByTestID(renderer, "host-capacity-row-srv-long");
     const aria = String(longRow.props.accessibilityLabel);
     assert.ok(aria.includes("结论：不可承接"));
-    assert.ok(aria.includes("原因：CPU 持续偏高"));
+    assert.ok(aria.includes("原因：CPU 剩余持续偏低"));
     assert.ok(aria.includes("已统计") === false && aria.includes("60 秒平均"));
-    assert.ok(aria.includes("距承接上限"));
+    assert.ok(aria.includes("剩余可派余量"));
+    assert.ok(aria.includes("CPU 剩余 0%"));
+    assert.ok(aria.includes("内存剩余 128.5 GB"));
     assert.ok(aria.includes("128 个会话"));
     assert.ok(aria.includes("瞬时 CPU"));
     assert.ok(aria.includes("内存总量 256.0 GB"));

@@ -389,8 +389,9 @@ async function assertScenario(mobile, themeName, stateName, specs, saveScreensho
     assert.ok(collapsed.aria.includes(`${record.spec.label}，结论：${v.label}`), `${suffix} collapsed aria includes ${record.spec.label} ${v.label}; actual=${collapsed.aria.slice(0, 800)}`);
     const chip = collapsed.chips[fixture.records.indexOf(record)];
     if (!chip) continue;
-    const collapsedCpu = v.code === "offline" || record.capacity.metrics.cpuPercent === null ? "—" : String(record.capacity.metrics.cpuPercent);
-    const collapsedMem = v.code === "offline" ? "—" : String(record.capacity.metrics.memPercent);
+    // R190: collapsed single-line meters show remaining percentages (CPU keeps * for partial/legacy).
+    const collapsedCpu = v.code === "offline" || record.capacity.metrics.remainingCpuPercent === null ? "—" : `${record.capacity.metrics.remainingCpuPercent}${record.capacity.metrics.cpuStar ? "*" : ""}`;
+    const collapsedMem = v.code === "offline" || record.capacity.metrics.remainingMemPercent === null ? "—" : String(record.capacity.metrics.remainingMemPercent);
     assert.equal(chip.cpuText, collapsedCpu, `${suffix}/${record.spec.serverId} collapsed CPU percent`);
     assert.equal(chip.memText, collapsedMem, `${suffix}/${record.spec.serverId} collapsed memory percent`);
     if (v.code === "ok") {
@@ -459,13 +460,14 @@ async function assertScenario(mobile, themeName, stateName, specs, saveScreensho
       assert.equal(row.rowOverflow <= 1, true);
       continue;
     }
-    assert.equal(row.cpu.value, String(m.cpuPercent), `${suffix}/${i} CPU visible number is 60s avg`);
+    assert.equal(row.cpu.value, String(m.remainingCpuPercent), `${suffix}/${i} CPU visible number is remaining percent based on the 60s avg`);
     assert.equal(row.mem.value, formatGB(m.availableAfterReserveGB), `${suffix}/${i} memory visible number is usable GB after reserve`);
     assert.equal(row.sessions.text, String(record.spec.runningCount ?? 0));
     assert.ok(row.aria.includes("60 秒平均"));
-    assert.ok(row.aria.includes("距承接上限"));
-    assert.ok(row.aria.includes(`可用内存 ${formatGB(m.availableAfterReserveGB)} GB`));
-    if (m.instantaneousCpuPercent !== null) assert.ok(row.aria.includes(`瞬时 CPU ${m.instantaneousCpuPercent}%`));
+    assert.ok(row.aria.includes(`CPU 剩余 ${m.remainingCpuPercent}%`));
+    assert.ok(row.aria.includes("剩余可派余量"));
+    assert.ok(row.aria.includes(`内存剩余 ${formatGB(m.availableAfterReserveGB)} GB`));
+    if (m.instantaneousRemainingCpuPercent !== null) assert.ok(row.aria.includes(`瞬时 CPU 剩余 ${m.instantaneousRemainingCpuPercent}%`));
     assert.ok(row.aria.includes(`内存总量 ${(m.totalMemMB / 1024).toFixed(1)} GB`));
     // Only the real trigger item is coloured; neutral stays neutral regardless of raw percentage.
     const cpuExpected = capacityMetricColor(v.cpuTriggered, v.tone, isDark, themeName === "dark" ? { foreground: "#f4f4f5", foregroundMuted: "#a1a1aa" } : { foreground: "#1a1a1e", foregroundMuted: "#71717a" });
@@ -483,11 +485,15 @@ async function assertScenario(mobile, themeName, stateName, specs, saveScreensho
     assert.ok(row.rowOverflow <= 1, `${suffix}/${i} row overflow ${row.rowOverflow}`);
     expectApprox(row.cpu.bar.height, 2, 0.6, `${suffix}/${i} CPU bar 2px`);
     expectApprox(row.mem.bar.height, 2, 0.6, `${suffix}/${i} memory bar 2px`);
-    expectApprox(row.cpu.fill.width / row.cpu.bar.width, m.cpuBarFraction, 0.03, `${suffix}/${i} CPU bar ratio`);
-    expectApprox(row.mem.fill.width / row.mem.bar.width, m.memoryBarFraction, 0.03, `${suffix}/${i} memory bar ratio`);
-    if (m.cpuBarFraction === 1) expectApprox(row.cpu.fill.width, row.cpu.bar.width, 0.75, "full CPU bar must be completely full");
-    if (m.memoryBarFraction === 1) expectApprox(row.mem.fill.width, row.mem.bar.width, 0.75, "full memory bar must be completely full");
-    assert.equal(row.cpu.arrow ?? null, null, "non-burst rows never show ↑");
+    // R190 battery bars: solid fill = net remaining after reservations; solid+gray = physical remaining.
+    expectApprox(row.cpu.fill.width / row.cpu.bar.width, m.netCpuRemaining, 0.03, `${suffix}/${i} CPU battery ratio follows net remaining`);
+    expectApprox(row.mem.fill.width / row.mem.bar.width, m.netMemRemaining, 0.03, `${suffix}/${i} memory battery ratio follows net remaining`);
+    assert.equal(m.reservedCpuSegment, 0, `${suffix}/${i}: no reservation segment in this scenario`);
+    assert.equal(m.reservedMemSegment, 0);
+    if (m.netCpuRemaining === 1) expectApprox(row.cpu.fill.width, row.cpu.bar.width, 0.75, "full remaining CPU battery is completely full");
+    if (m.netMemRemaining === 1) expectApprox(row.mem.fill.width, row.mem.bar.width, 0.75, "full remaining memory battery is completely full");
+    if (m.netCpuRemaining === 0) expectApprox(row.cpu.fill.width, 0, 0.75, "empty remaining CPU battery draws an empty solid fill");
+    assert.equal(row.cpu.arrow ?? null, null, "non-burst rows never show a burst arrow");
     // Name ellipsis when too long, never pushing metric columns.
     if (mobile) {
       assert.ok(row.name.right <= row.row.right + 0.75 && row.name.right <= row.cpu.bar.left + 0.75, "mobile long name stays in its column");
@@ -648,7 +654,7 @@ async function assertMutedScenario(mobile, themeName) {
     if (verdict.code === "controller" || verdict.code === "offline") {
       assert.equal(row.name.css?.color, colors.muted, `${suffix}/${id} hostname uses direct muted gray`);
       assert.equal(row.verdict.color, colors.muted, `${suffix}/${id} conclusion uses direct muted gray`);
-      assert.equal(row.cpu.value.trim(), verdict.code === "controller" ? String(record.capacity.metrics.cpuPercent) : "—");
+      assert.equal(row.cpu.value.trim(), verdict.code === "controller" ? String(record.capacity.metrics.remainingCpuPercent) : "—");
       assert.equal(row.cpu.color, colors.muted, `${suffix}/${id} CPU cell uses direct muted gray`);
       assert.equal(row.mem.color, colors.muted, `${suffix}/${id} memory cell uses direct muted gray`);
       assert.equal(row.sessions.color, colors.muted, `${suffix}/${id} sessions cell uses direct muted gray`);
@@ -746,13 +752,13 @@ r188Test("R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU
   // Explicit spot checks on the extreme row values in the real DOM.
   const data = await assertScenario(true, "dark", "stress", STRESS_SPECS, false);
   const first = data.rows[0];
-  assert.equal(first.cpu.value, "100");
+  assert.equal(first.cpu.value, "0");
   assert.equal(first.mem.value, formatGB(134656 / 1024 - 3));
   assert.equal(first.sessions.text, "128");
-  expectApprox(first.cpu.fill.width, first.cpu.bar.width, 0.75, "100% CPU fills the bar completely");
+  expectApprox(first.cpu.fill.width, 0, 0.75, "used 100% CPU leaves 0% remaining: the battery is empty");
 });
 
-r188Test("R188 real Edge burst and worker scale: short-window burst shows coloured ↑ with 当前 X% explanation; worker CPU bar divides by 80%; tap expands at most one supplemental row", async () => {
+r188Test("R188 real Edge burst and worker scale: short-window burst shows coloured ↓ with remaining-drop explanation; worker CPU remaining battery uses 80%; tap expands at most one supplemental row", async () => {
   const burstSpecs = [
     { serverId: "srv-burst", label: "突发-仅小任务", cores: 16, avg: 0.10, short: 0.50, totalMB: 32768, availMB: 24576, runningCount: 1, expect: "small_only" },
     { serverId: "srv-worker", label: "后台算力机", role: "worker", cores: 16, avg: 0.40, short: 0.40, totalMB: 32768, availMB: 24576, runningCount: 2, expect: "ok" },
@@ -767,23 +773,23 @@ r188Test("R188 real Edge burst and worker scale: short-window burst shows colour
   await openExpanded(true);
   const data = await readPanel(true);
   const burst = data.rows[0];
-  assert.equal(burst.cpu.arrow?.text, "↑", "burst-limited CPU shows ↑");
-  assert.equal(burst.cpu.arrow?.color, RGB.light.warning, "↑ shares the triggered CPU colour");
-  assert.equal(burst.cpu.value, "10", "number stays the real 60s average");
+  assert.equal(burst.cpu.arrow?.text, "↓", "R190 burst-limited CPU shows the downward remaining arrow");
+  assert.equal(burst.cpu.arrow?.color, RGB.light.warning, "↓ shares the triggered CPU colour");
+  assert.equal(burst.cpu.value, "90", "remaining percent from the real 60s average (used 10%)");
   assert.equal(burst.cpu.color, RGB.light.warning);
   assert.equal(burst.mem.color, RGB.light.foreground, "memory stays neutral");
-  assert.equal(data.rows[1].cpu.arrow ?? null, null, "green worker row has no ↑");
-  // Worker admit line is 80% from scheduler-policy: 40 / 80 = 0.5, not 40/70.
-  expectApprox(data.rows[1].cpu.fill.width / data.rows[1].cpu.bar.width, 0.5, 0.03, "worker CPU bar uses 80% admit line");
+  assert.equal(data.rows[1].cpu.arrow ?? null, null, "green worker row has no burst arrow");
+  // Worker admit line is 80% from scheduler-policy: remaining = 1 - 40 / 80 = 0.5, not 1 - 40/70.
+  expectApprox(data.rows[1].cpu.fill.width / data.rows[1].cpu.bar.width, 1 - 0.40 / 0.80, 0.03, "worker CPU remaining battery uses the 80% admit line");
   assert.equal(data.rows[2].cpu.arrow ?? null, null, "sustained load is not marked as burst");
   const alert60 = data.rows[3];
-  assert.equal(alert60.cpu.value, "60");
+  assert.equal(alert60.cpu.value, "40");
   assert.equal(alert60.cpu.color, RGB.light.warning);
   assert.equal(alert60.verdict.text, "稍后再派");
-  assert.equal(alert60.cpu.arrow ?? null, null, "avg=.60/short=.61 is sustained alert load, never ↑");
+  assert.equal(alert60.cpu.arrow ?? null, null, "avg=.60/short=.61 is sustained alert load, never ↓");
   const spike31 = data.rows[4];
-  assert.equal(spike31.cpu.value, "31");
-  assert.equal(spike31.cpu.arrow?.text, "↑", "avg=.31/short=.65 is a genuine short spike into alert");
+  assert.equal(spike31.cpu.value, "69");
+  assert.equal(spike31.cpu.arrow?.text, "↓", "avg=.31/short=.65 is a genuine short spike into alert: 69% remaining ↓");
   assert.equal(spike31.cpu.arrow?.color, RGB.light.warning);
   assert.equal(spike31.verdict.text, "稍后再派");
   if (EVIDENCE_DIR) {
@@ -794,7 +800,7 @@ r188Test("R188 real Edge burst and worker scale: short-window burst shows colour
   await page.getByTestId("host-capacity-row-srv-burst").click();
   const supp = page.getByTestId("host-capacity-supplement-srv-burst");
   await supp.waitFor({ state: "visible" });
-  assert.match(await supp.textContent(), /CPU 突然升高，当前 50%/);
+  assert.match(await supp.textContent(), /CPU 剩余骤降，当前剩 50%/);
   const suppStyle = await supp.evaluate((el) => ({ fontSize: getComputedStyle(el).fontSize, color: getComputedStyle(el).color }));
   assert.equal(suppStyle.fontSize, "12px");
   assert.equal(suppStyle.color, RGB.light.themeMuted);
@@ -802,19 +808,19 @@ r188Test("R188 real Edge burst and worker scale: short-window burst shows colour
   await page.getByTestId("host-capacity-row-srv-sustained").click();
   await page.getByTestId("host-capacity-supplement-srv-sustained").waitFor({ state: "visible" });
   assert.equal(await page.getByTestId("host-capacity-supplement-srv-burst").count(), 0, "at most one row expanded");
-  assert.match(await page.getByTestId("host-capacity-supplement-srv-sustained").textContent(), /CPU 持续偏高/);
+  assert.match(await page.getByTestId("host-capacity-supplement-srv-sustained").textContent(), /CPU 剩余持续偏低/);
   assert.equal(await page.locator('[data-testid^="host-capacity-supplement-"]').count(), 1);
   // Explicit review examples in the real DOM: 60% sustained is explained as sustained; 31% average
   // with a 65% short spike is explained as a sudden rise and carries the arrow.
   await page.getByTestId("host-capacity-row-srv-alert60").click();
   await page.getByTestId("host-capacity-supplement-srv-alert60").waitFor({ state: "visible" });
   const alert60Supp = await page.getByTestId("host-capacity-supplement-srv-alert60").textContent();
-  assert.match(alert60Supp, /CPU 持续偏高/);
-  assert.equal(/突然升高|↑/.test(alert60Supp), false);
+  assert.match(alert60Supp, /CPU 剩余持续偏低/);
+  assert.equal(/剩余骤降|突然升高|↑/.test(alert60Supp), false);
   assert.equal(await page.getByTestId("host-capacity-supplement-srv-sustained").count(), 0, "only one supplemental row");
   await page.getByTestId("host-capacity-row-srv-spike31").click();
   await page.getByTestId("host-capacity-supplement-srv-spike31").waitFor({ state: "visible" });
-  assert.match(await page.getByTestId("host-capacity-supplement-srv-spike31").textContent(), /CPU 突然升高，当前 65%/);
+  assert.match(await page.getByTestId("host-capacity-supplement-srv-spike31").textContent(), /CPU 剩余骤降，当前剩 35%/);
   assert.equal(await page.getByTestId("host-capacity-supplement-srv-alert60").count(), 0);
   if (EVIDENCE_DIR) await page.screenshot({ path: join(EVIDENCE_DIR, "r188-mobile-390-light-burst-supplement.png"), fullPage: false });
   // Tap the currently open spike row again: collapses.
@@ -843,7 +849,8 @@ r188Test("R188 real Edge reservations and header actions: gray segments follow t
   assert.equal(record.capacity.verdict.code, "ok", "0.20 + reserved/pending projected CPU stays green");
   assert.equal(record.capacity.metrics.reservedCores, 1);
   assert.equal(record.capacity.metrics.reservedMemMB, 1024);
-  assert.ok(record.capacity.metrics.reservedCpuBarFraction > 0 && record.capacity.metrics.reservedMemBarFraction > 0);
+  assert.ok(record.capacity.metrics.reservedCpuSegment > 0 && record.capacity.metrics.reservedMemSegment > 0, "R190 gray reservation segments are positive");
+  assert.ok(record.capacity.metrics.reservedCpuBarFraction > 0 && record.capacity.metrics.reservedMemBarFraction > 0, "legacy used-scale reservation fields stay populated");
   const fixture = { records: [record], hosts: [{ serverId: spec.serverId, label: spec.label, status: "online" }], snapshots: { [spec.serverId]: record.snapshot }, views: { [spec.serverId]: { version: 1, role: "controller", generatedAt: new Date(T0).toISOString(), doorbellPaused: false, summaryLine: "当前无任务被主机资源卡住 · 1 个会话在跑", hosts: [record.viewHost], doorbells: [] } } };
   await page.setViewportSize({ width: 1200, height: 900 });
   await fx(async (input) => { await window.fixture.mountHostResources(input); }, { mobile: false, compact: false, themeName: "light", hosts: fixture.hosts, snapshots: fixture.snapshots, views: fixture.views, showTopSlot: true, sidebarWidth: 320 });
@@ -856,9 +863,12 @@ r188Test("R188 real Edge reservations and header actions: gray segments follow t
   assert.equal(row.mem.reserved.color, RGB.light.reservation);
   expectApprox(row.cpu.reserved.left, row.cpu.fill.right, 0.75, "gray CPU segment starts immediately after the fill");
   expectApprox(row.mem.reserved.left, row.mem.fill.right, 0.75, "gray memory segment starts immediately after the fill");
-  expectApprox(row.cpu.fill.width / row.cpu.bar.width, record.capacity.metrics.cpuBarFraction, 0.03, "CPU fill uses its own scale");
-  expectApprox(row.cpu.reserved.width / row.cpu.bar.width, record.capacity.metrics.reservedCpuBarFraction, 0.04, "CPU gray segment uses same scale");
-  expectApprox(row.mem.reserved.width / row.mem.bar.width, record.capacity.metrics.reservedMemBarFraction, 0.04, "memory gray segment uses same scale");
+  expectApprox(row.cpu.fill.width / row.cpu.bar.width, record.capacity.metrics.netCpuRemaining, 0.03, "CPU solid fill is the net remaining battery");
+  expectApprox(row.cpu.reserved.width / row.cpu.bar.width, record.capacity.metrics.reservedCpuSegment, 0.04, "CPU gray segment is the reserved share of remaining");
+  expectApprox(row.mem.fill.width / row.mem.bar.width, record.capacity.metrics.netMemRemaining, 0.03, "memory solid fill is the net remaining battery");
+  expectApprox(row.mem.reserved.width / row.mem.bar.width, record.capacity.metrics.reservedMemSegment, 0.04, "memory gray segment is the reserved share of remaining");
+  expectApprox((row.cpu.fill.width + row.cpu.reserved.width) / row.cpu.bar.width, record.capacity.metrics.cpuRemainingFraction, 0.05, "CPU solid+gray equals physical remaining");
+  expectApprox((row.mem.fill.width + row.mem.reserved.width) / row.mem.bar.width, record.capacity.metrics.memRemainingFraction, 0.05, "memory solid+gray equals physical remaining");
   assert.ok(row.cpu.fill.right + row.cpu.reserved.width <= row.cpu.bar.right + 0.75);
   assert.ok(row.mem.fill.right + row.mem.reserved.width <= row.mem.bar.right + 0.75);
   assert.equal(data.reservedNodes, 2, "exactly one gray segment on each gauge");

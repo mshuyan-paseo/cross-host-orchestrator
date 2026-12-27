@@ -134,7 +134,7 @@ test("R188 colors: reservation segments are quiet grays and status dots use dist
   assert.equal(new Set(shapes.slice(0, 7)).size, 7, "four conclusions, probing, pause and controller all differ in shape");
 });
 
-test("R188 progress bars: full CPU reaches the role admit line and means 不可承接; worker uses 80%; zero usable memory is full and red", async () => {
+test("R188 progress bars: R190 remaining battery is full at idle and empty at the role admit line (worker uses 80%); legacy pressure fields are preserved; zero usable memory is empty and red", async () => {
   const model = await loadModel();
   const shared = await import("../shared/capacity-verdict.ts");
   const green = shared.selectCapacityVerdict({ evaluations: { heavy: { admitted: true, elasticState: "open", reason: "可承接" }, normal: { admitted: true, elasticState: "open", reason: "可承接" }, light: { admitted: true, elasticState: "open", reason: "可承接" } } });
@@ -142,22 +142,32 @@ test("R188 progress bars: full CPU reaches the role admit line and means 不可�
   // interactive: bar = avg / 0.70. At exactly 70% the bar is full and the verdict cannot be green.
   const at70 = shared.buildCapacityMetrics({ role: "interactive", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0.70, cpuShortRatio: 0.70, cpuAvg60sSpanMs: 60_000 }, red);
   assert.equal(at70.cpuBarFraction, 1);
+  assert.equal(at70.cpuRemainingFraction, 0, "R190: at the interactive admit line the remaining battery is empty");
+  assert.equal(at70.netCpuRemaining, 0);
+  assert.equal(at70.reservedCpuSegment, 0);
   assert.equal(at70.admitCpuThreshold, 0.7);
   const below = shared.buildCapacityMetrics({ role: "interactive", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0.35, cpuShortRatio: 0.35, cpuAvg60sSpanMs: 60_000 }, green);
   assert.ok(Math.abs(below.cpuBarFraction - 0.5) < 1e-9);
+  assert.ok(Math.abs(below.cpuRemainingFraction - 0.5) < 1e-9, "R190: used 35% of a 70% admit line leaves half battery");
+  const idle = shared.buildCapacityMetrics({ role: "interactive", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0, cpuShortRatio: 0, cpuAvg60sSpanMs: 60_000 }, green);
+  assert.equal(idle.cpuRemainingFraction, 1, "R190: idle CPU lights the whole battery");
   // worker uses the scheduler-policy 80% line, not a hard-coded 70%.
   const workerHalf = shared.buildCapacityMetrics({ role: "worker", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 2048, cpuCores: 16, cpuAvg60s: 0.40, cpuShortRatio: 0.40, cpuAvg60sSpanMs: 60_000 }, green);
   assert.equal(workerHalf.admitCpuThreshold, 0.8);
   assert.ok(Math.abs(workerHalf.cpuBarFraction - 0.5) < 1e-9);
+  assert.ok(Math.abs(workerHalf.cpuRemainingFraction - 0.5) < 1e-9, "R190: worker remaining battery uses the 80% admit line");
   const workerFull = shared.buildCapacityMetrics({ role: "worker", totalMemMB: 32_768, availMemMB: 24_576, baseReserveMB: 2048, cpuCores: 16, cpuAvg60s: 0.80, cpuShortRatio: 0.80, cpuAvg60sSpanMs: 60_000 }, red);
   assert.equal(workerFull.cpuBarFraction, 1);
+  assert.equal(workerFull.cpuRemainingFraction, 0);
   // Memory: usable capacity = total - reserve. availableAfterReserve zero => bar full, verdict red.
   const zeroMem = shared.buildCapacityMetrics({ role: "interactive", totalMemMB: 16_384, availMemMB: 3_072, baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0.1, cpuShortRatio: 0.1, cpuAvg60sSpanMs: 60_000 }, red);
   assert.equal(zeroMem.availableAfterReserveMB, 0);
   assert.equal(zeroMem.memoryBarFraction, 1);
+  assert.equal(zeroMem.memRemainingFraction, 0, "R190: zero net available memory leaves an empty battery");
   const halfMem = shared.buildCapacityMetrics({ role: "interactive", totalMemMB: 19_456, availMemMB: 9_728, baseReserveMB: 3072, cpuCores: 16, cpuAvg60s: 0.1, cpuShortRatio: 0.1, cpuAvg60sSpanMs: 60_000 }, green);
   // usable = 16384MB, availableAfter = 6656MB => pressure = 1 - 6656/16384 = 0.59375.
   assert.ok(Math.abs(halfMem.memoryBarFraction - (1 - 6656 / 16384)) < 1e-9);
+  assert.ok(Math.abs(halfMem.memRemainingFraction - 6656 / 16384) < 1e-9, "R190 memory remaining = net available / usable");
   assert.equal(halfMem.availableAfterReserveGB, 6.5);
   // Reservation gray segments use the same scales and never push the total past 100%.
   const reservedVerdict = shared.selectCapacityVerdict({ evaluations: { heavy: { admitted: true, elasticState: "open", reason: "可承接", pendingBufferMB: 1024, pendingReservationCores: 1 }, normal: { admitted: true, elasticState: "open", reason: "可承接" }, light: { admitted: true, elasticState: "open", reason: "可承接" } } });
@@ -169,4 +179,13 @@ test("R188 progress bars: full CPU reaches the role admit line and means 不可�
   assert.ok(reserved.cpuBarFraction + reserved.reservedCpuBarFraction <= 1);
   assert.ok(reserved.memoryBarFraction + reserved.reservedMemBarFraction <= 1);
   assert.ok(reserved.reservedMemBarFraction > 0);
+  // R190: CPU is empty at the admit line so there is no gray room either; memory keeps a quiet gray
+  // segment right after the solid net-remaining fill and solid+gray equals physical remaining.
+  assert.equal(reserved.cpuRemainingFraction, 0);
+  assert.equal(reserved.netCpuRemaining, 0);
+  assert.equal(reserved.reservedCpuSegment, 0);
+  assert.ok(reserved.memRemainingFraction > 0);
+  assert.ok(reserved.reservedMemSegment > 0, "R190 memory gray reservation segment is positive");
+  assert.ok(Math.abs(reserved.memRemainingFraction - (reserved.netMemRemaining + reserved.reservedMemSegment)) < 1e-12);
+  assert.ok(reserved.netMemRemaining < reserved.memRemainingFraction);
 });

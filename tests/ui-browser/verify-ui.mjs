@@ -960,16 +960,19 @@ const R164_HOSTS = [
   { serverId: 'srv-long', label: '公司-pc-cage', status: 'online' },
 ];
 const R164_ALIASES = { 'srv-ben': '本', 'srv-gong': '公', 'srv-jia': '家', 'srv-long': '笼' };
-/** 8 / 38 / 62 / 74 / 92% all appear across CPU + memory and normal/warning/danger peaks. */
+/** Snapshot used percentages for the legacy R164 fixture (8 / 38 / 62 / 74 / 92). */
 const R164_VALUES = {
   'srv-ben': { cpu: 8, mem: 38 },
   'srv-gong': { cpu: 62, mem: 74 },
   'srv-jia': { cpu: 92, mem: 62 },
   'srv-long': { cpu: 74, mem: 38 },
 };
+/** R190 collapsed meters display the remaining integers (100 - used) for the same fixture. */
+const R164_REMAINING_VALUES = Object.fromEntries(Object.entries(R164_VALUES).map(([id, value]) => [id, { cpu: 100 - value.cpu, mem: 100 - value.mem }]));
 function r164Snapshot(serverId, cpu, mem, overrides = {}) {
   return r148Snapshot(serverId, {
     cpuCores: 8, cpuUsageRatio: cpu / 100, cpuUsedCores: Number(((cpu / 100) * 8).toFixed(2)), cpuPercent: cpu, cpuReady: true,
+    cpuAvg60s: cpu / 100, cpuAvg60sSpanMs: 60_000,
     totalMemMB: 32768, availMemMB: Math.round(32768 * (1 - mem / 100)), usedMemMB: Math.round(32768 * (mem / 100)),
     memUsageRatio: mem / 100, memPercent: mem, capacityState: mem >= 85 ? 'full' : mem >= 65 ? 'cruise' : 'open',
     ...overrides,
@@ -1042,7 +1045,7 @@ async function r164MountMobile(options = {}) {
   await page.waitForFunction((values) => Object.entries(values).every(([id, expected]) => (
     document.querySelector(`[data-testid="host-resource-value-cpu-${id}"]`)?.textContent === String(expected.cpu)
     && document.querySelector(`[data-testid="host-resource-value-mem-${id}"]`)?.textContent === String(expected.mem)
-  )), R164_VALUES);
+  )), R164_REMAINING_VALUES);
 }
 
 async function r164ReadTopBar() {
@@ -1218,7 +1221,21 @@ test('R188 real Edge desktop dark: quiet all-normal and mixed conclusions in one
 test('R188 real Edge mobile 390×844 light: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots', R188_EDGE_CASES[2][1]);
 test('R188 real Edge mobile 390×844 dark: quiet all-normal and mixed conclusions, 3-line tap supplement, screenshots', R188_EDGE_CASES[3][1]);
 test('R188 real Edge stress: 7 hosts with long names, 128 sessions, 100% CPU and 128.5GB usable never wrap, overflow or misalign (desktop + 390, light + dark)', R188_EDGE_CASES[4][1]);
-test('R188 real Edge burst and worker scale: short-window burst shows coloured ↑ with 当前 X% explanation; worker CPU bar divides by 80%; tap expands at most one supplemental row', R188_EDGE_CASES[5][1]);
+test('R188 real Edge burst and worker scale: short-window burst shows coloured ↓ with remaining-drop explanation; worker CPU remaining battery uses 80%; tap expands at most one supplemental row', R188_EDGE_CASES[5][1]);
 test('R188 real Edge reservations and header actions: gray segments follow the real ledger; refresh/pause/settings work, pause icon turns accent', R188_EDGE_CASES[6][1]);
 test('R188 r2 real Edge muted rows and borderless title actions: controller/offline use one contrast-safe gray without opacity; refresh/pause/settings are quiet icons with soft hover feedback', R188_EDGE_CASES[7][1]);
 after(closeR188Browser);
+
+// R190 real Edge suite: remaining-battery numbers and graphics, ↓ burst arrow, remaining wording, screenshots.
+process.env.CHO_R190_VERIFY_HOST = '1';
+const { R190_EDGE_CASES, closeR190Browser } = await import('./r190-capacity-ui.mjs');
+if (R190_EDGE_CASES.length !== 8) throw new Error('R190 real Edge callback count mismatch');
+test('R190 real Edge desktop light and dark normal+mixed: remaining integers, battery bars, 剩余 CPU/剩余内存 headers and net GB values', R190_EDGE_CASES[0][1]);
+test('R190 real Edge mobile 390 light and dark normal+mixed: single-line remaining integers and battery bars, aligned headers and GB values', R190_EDGE_CASES[1][1]);
+test('R190 real Edge burst and star: ↓ arrow on burst-limited rows, remaining-drop/remaining-low explanations, partial star wording collapsed and expanded', R190_EDGE_CASES[2][1]);
+test('R190 real Edge muted and offline: controller shows remaining numbers in muted token, offline shows dashes and no bars, collapsed contrast >=4.5 and borderless icons', R190_EDGE_CASES[3][1]);
+test('R190 real Edge rings: concentric ring arcs strictly follow remainingCpuPercent and remainingMemPercent in both themes and form factors', R190_EDGE_CASES[4][1]);
+test('R190 real Edge reservations: gray segment immediately follows net-remaining solid fill; solid+gray equals physical remaining', R190_EDGE_CASES[5][1]);
+test('R190 real Edge mobile 390 stress: four hosts with 3-digit remaining 100*/100 stay single-line with zero overflow', R190_EDGE_CASES[6][1]);
+test('R190 real Edge screenshots: desktop and mobile-390 × light and dark × normal/mixed/burst/muted collapsed and expanded', R190_EDGE_CASES[7][1]);
+after(closeR190Browser);

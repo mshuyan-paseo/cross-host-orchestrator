@@ -291,11 +291,12 @@ test("R188-R2-05 R-05 sustained alert load avg=.60 short=.61 is projected CPU60s
   assert.equal(heavy.capacityLimit.cpuBurst, false, "a small short-window difference is not a burst when the average itself is in alert");
   assert.equal(selected.code, "wait");
   assert.equal(selected.burst, false);
-  assert.equal(selected.reasonText, "CPU 持续偏高");
+  assert.equal(selected.reasonText, "CPU 剩余持续偏低");
   assert.equal(selected.reasonText.includes("突然升高"), false);
+  assert.equal(selected.reasonText.includes("持续偏高"), false);
 });
 
-test("R188-R2-05b R-05 control avg=.31 short=.65: sustained projection .3725 < 55%, short spike drives peak .7125 into alert: genuine burst ↑", async () => {
+test("R188-R2-05b R-05 control avg=.31 short=.65: sustained projection .3725 < 55%, short spike drives peak .7125 into alert: genuine burst ↓", async () => {
   const { heavy, selected } = await evaluateCpuCase(0.31, 0.65);
   assert.ok(Math.abs(heavy.projectedCpu60s - 0.3725) < 1e-9, `projectedCpu60s=${heavy.projectedCpu60s}`);
   assert.ok(Math.abs(heavy.projectedCpuPeak - 0.7125) < 1e-9, `projectedCpuPeak=${heavy.projectedCpuPeak}`);
@@ -305,5 +306,6 @@ test("R188-R2-05b R-05 control avg=.31 short=.65: sustained projection .3725 < 5
   assert.equal(heavy.capacityLimit.cpuBurst, true);
   assert.equal(selected.code, "wait");
   assert.equal(selected.burst, true);
-  assert.equal(selected.reasonText, "CPU 突然升高，当前 65%");
+  assert.equal(selected.reasonText, "CPU 剩余骤降，当前剩 35%");
+  assert.equal(selected.reasonText.includes("突然升高"), false);
 });

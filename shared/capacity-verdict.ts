@@ -167,9 +167,16 @@ export function deriveCapacityReasonText(evaluation: CapacityRawEvaluation | nul
         const current = typeof evaluation.cpuShortRatio === "number" && Number.isFinite(evaluation.cpuShortRatio)
           ? evaluation.cpuShortRatio
           : evaluation.cpuAvg60s;
-        parts.push(`CPU 突然升高，当前 ${capacityPercentText(current)}`);
+        // R190: the burst sentence speaks remaining capacity (short-window usage 65% -> 当前剩 35%).
+        if (typeof current === "number" && Number.isFinite(current)) {
+          const usedPercent = Math.round(Math.max(0, Math.min(1, current)) * 100);
+          const remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent));
+          parts.push(`CPU 剩余骤降，当前剩 ${remainingPercent}%`);
+        } else {
+          parts.push("CPU 剩余骤降");
+        }
       } else {
-        parts.push("CPU 持续偏高");
+        parts.push("CPU 剩余持续偏低");
       }
     }
     if (limit.memory) {
@@ -269,9 +276,12 @@ export interface CapacityMetricFacts {
 }
 
 export interface CapacityMetrics {
-  /** Displayed CPU ratio: 60s average when available, otherwise the honest short-window fallback. */
+  /** Displayed CPU usage ratio: 60s average when available, otherwise the honest short-window fallback. */
   readonly cpuRatio: number | null;
+  /** Legacy used percentage (kept for existing tool consumers). R190 display uses remainingCpuPercent. */
   readonly cpuPercent: number | null;
+  /** R190 remaining CPU percent: max(0, min(100, 100 - cpuPercent)). 25% used -> 75 remaining. */
+  readonly remainingCpuPercent: number | null;
   readonly cpuSource: "avg60s" | "fallback-short" | "unavailable";
   readonly cpuSpanMs: number | null;
   readonly cpuSpanSeconds: number | null;
@@ -281,26 +291,43 @@ export interface CapacityMetrics {
   readonly cpuStar: boolean;
   readonly cpuStarReason: string | null;
   readonly cpuShortRatio: number | null;
+  /** Instantaneous short-window CPU usage percent (legacy read-only fact). */
   readonly instantaneousCpuPercent: number | null;
+  /** R190 remaining instantaneous CPU percent: max(0, min(100, 100 - instantaneousCpuPercent)). */
+  readonly instantaneousRemainingCpuPercent: number | null;
   readonly admitCpuThreshold: number;
   readonly cpuCores: number | null;
-  /** Progress bar fraction 0..1: 60s avg ÷ role admit threshold (full = cannot accept more). */
+  /** Legacy used-pressure fraction 0..1: 60s avg ÷ role admit threshold (full = reached admit line). Kept for backward compatibility. */
   readonly cpuBarFraction: number | null;
-  /** Light-gray reservation segment adjacent to the CPU fill (same scale, already capped). */
+  /** Legacy used-scale light-gray reservation segment adjacent to the CPU fill (kept for backward compatibility). */
   readonly reservedCpuBarFraction: number;
+  /** R190 battery fraction 0..1: clamp01(1 - cpuRatio / admitCpuThreshold). Full = idle, empty = at admit line. */
+  readonly cpuRemainingFraction: number | null;
+  /** R190 solid net remaining fraction after subtracting just-dispatched reserved cores. */
+  readonly netCpuRemaining: number;
+  /** R190 light-gray segment right after the solid fill: max(0, cpuRemainingFraction - netCpuRemaining). */
+  readonly reservedCpuSegment: number;
   readonly totalMemMB: number | null;
   readonly availMemMB: number | null;
-  /** Current memory usage percentage (rounded like the snapshot); never averaged. */
+  /** Current memory usage percentage (rounded like the snapshot); never averaged. Legacy used value. */
   readonly memPercent: number | null;
+  /** R190 remaining memory percent: max(0, min(100, 100 - memPercent)). */
+  readonly remainingMemPercent: number | null;
   readonly baseReserveMB: number;
   readonly usableMemMB: number;
   /** max(0, availMemMB - baseReserveMB), never negative. */
   readonly availableAfterReserveMB: number;
   readonly availableAfterReserveGB: number;
-  /** Progress bar fraction 0..1: 1 - (availableAfterReserve / usableCapacity). */
+  /** Legacy used-pressure fraction 0..1: 1 - (availableAfterReserve / usableCapacity). Kept for backward compatibility. */
   readonly memoryBarFraction: number | null;
-  /** Light-gray reservation memory segment adjacent to the memory fill. */
+  /** Legacy used-scale light-gray reservation memory segment adjacent to the memory fill (kept for backward compatibility). */
   readonly reservedMemBarFraction: number;
+  /** R190 battery fraction 0..1: clamp01(availableAfterReserveMB / usableMemMB). Full = all usable memory available, empty = 0 GB. */
+  readonly memRemainingFraction: number | null;
+  /** R190 solid net remaining fraction after subtracting just-dispatched reserved memory. */
+  readonly netMemRemaining: number;
+  /** R190 light-gray segment right after the solid fill: max(0, memRemainingFraction - netMemRemaining). */
+  readonly reservedMemSegment: number;
   readonly reservedCores: number;
   readonly reservedMemMB: number;
 }
@@ -335,12 +362,14 @@ export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: Capaci
   const spanSeconds = span !== null ? Math.max(1, Math.round(span / 1000)) : null;
   const star = source === "fallback-short" || partial;
   const starReason = source === "fallback-short"
-    ? "旧版主机未上报 60 秒平均，CPU 显示的是短窗值"
+    ? "旧版主机未上报 60 秒平均，CPU 剩余显示的是短窗值"
     : partial && spanSeconds !== null
-      ? `CPU 平均已统计 ${spanSeconds} 秒，不足 60 秒`
+      ? `CPU 剩余平均已统计 ${spanSeconds} 秒，不足 60 秒`
       : null;
   const cpuPercent = ratio !== null ? Math.round(ratio * 100) : null;
+  const remainingCpuPercent = cpuPercent !== null ? Math.max(0, Math.min(100, 100 - cpuPercent)) : null;
   const instantaneous = short !== null ? Math.round(short * 100) : null;
+  const instantaneousRemainingCpuPercent = instantaneous !== null ? Math.max(0, Math.min(100, 100 - instantaneous)) : null;
   const coresRaw = finiteNumber(facts.cpuCores);
   const cpuCores = coresRaw !== null && coresRaw > 0 ? coresRaw : null;
   const admit = profile.admitThreshold;
@@ -348,6 +377,11 @@ export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: Capaci
   const reservedCores = finiteNonNegative(verdict.reservedCores);
   const rawReservedCpu = cpuCores !== null && admit > 0 ? clamp01((reservedCores / cpuCores) / admit) : 0;
   const reservedCpuBarFraction = cpuBarFraction === null ? 0 : Math.min(rawReservedCpu, Math.max(0, 1 - cpuBarFraction));
+  // R190 — battery-style remaining CPU: full track = 100% of the role admit-line headroom.
+  const cpuRemainingFraction = ratio !== null && admit > 0 ? clamp01(1 - ratio / admit) : null;
+  const reservedCpuRatio = ratio !== null && cpuCores !== null && admit > 0 ? reservedCores / cpuCores : 0;
+  const netCpuRemaining = cpuRemainingFraction === null ? 0 : clamp01(1 - ((ratio ?? 0) + reservedCpuRatio) / admit);
+  const reservedCpuSegment = cpuRemainingFraction === null ? 0 : Math.max(0, cpuRemainingFraction - netCpuRemaining);
 
   const totalRaw = finiteNumber(facts.totalMemMB);
   const totalMemMB = totalRaw !== null && totalRaw > 0 ? totalRaw : null;
@@ -364,6 +398,7 @@ export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: Capaci
     : totalMemMB !== null && availMemMB !== null && totalMemMB > 0
       ? Math.min(100, Math.max(0, Math.round((1 - availMemMB / totalMemMB) * 100)))
       : null;
+  const remainingMemPercent = memPercent !== null ? Math.max(0, Math.min(100, 100 - memPercent)) : null;
   const memoryBarFraction = totalMemMB !== null && availMemMB !== null && usableMemMB > 0
     ? clamp01(1 - availableAfterReserveMB / usableMemMB)
     : totalMemMB !== null && availMemMB !== null
@@ -372,10 +407,17 @@ export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: Capaci
   const reservedMemMB = finiteNonNegative(verdict.reservedMemMB);
   const rawReservedMem = usableMemMB > 0 ? clamp01(reservedMemMB / usableMemMB) : 0;
   const reservedMemBarFraction = memoryBarFraction === null ? 0 : Math.min(rawReservedMem, Math.max(0, 1 - memoryBarFraction));
+  // R190 — battery-style remaining memory: full track = all usable memory (total minus base reserve).
+  const memRemainingFraction = totalMemMB !== null && availMemMB !== null
+    ? usableMemMB > 0 ? clamp01(availableAfterReserveMB / usableMemMB) : 0
+    : null;
+  const netMemRemaining = memRemainingFraction === null ? 0 : usableMemMB > 0 ? clamp01((availableAfterReserveMB - reservedMemMB) / usableMemMB) : 0;
+  const reservedMemSegment = memRemainingFraction === null ? 0 : Math.max(0, memRemainingFraction - netMemRemaining);
 
   return Object.freeze({
     cpuRatio: ratio,
     cpuPercent,
+    remainingCpuPercent,
     cpuSource: source,
     cpuSpanMs: span,
     cpuSpanSeconds: spanSeconds,
@@ -384,19 +426,27 @@ export function buildCapacityMetrics(facts: CapacityMetricFacts, verdict: Capaci
     cpuStarReason: starReason,
     cpuShortRatio: short,
     instantaneousCpuPercent: instantaneous,
+    instantaneousRemainingCpuPercent,
     admitCpuThreshold: admit,
     cpuCores,
     cpuBarFraction,
     reservedCpuBarFraction,
+    cpuRemainingFraction,
+    netCpuRemaining,
+    reservedCpuSegment,
     totalMemMB,
     availMemMB,
     memPercent,
+    remainingMemPercent,
     baseReserveMB,
     usableMemMB,
     availableAfterReserveMB,
     availableAfterReserveGB,
     memoryBarFraction,
     reservedMemBarFraction,
+    memRemainingFraction,
+    netMemRemaining,
+    reservedMemSegment,
     reservedCores,
     reservedMemMB,
   });

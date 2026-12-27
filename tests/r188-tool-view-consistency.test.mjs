@@ -272,8 +272,12 @@ test("R188-21 unretired reservation flows through tool and view identically; gre
     assert.equal(rowBefore.metrics.reservedMemMB, 0);
     assert.equal(rowBefore.cpu.reservedFraction, 0);
     assert.equal(rowBefore.memory.reservedFraction, 0);
+    assert.equal(rowBefore.metrics.reservedCpuSegment, 0);
+    assert.equal(rowBefore.metrics.reservedMemSegment, 0);
     assert.equal(rowBefore.metrics.reservedCpuBarFraction, 0);
     assert.equal(rowBefore.metrics.reservedMemBarFraction, 0);
+    assert.ok(Math.abs(rowBefore.cpu.barFraction - rowBefore.metrics.cpuRemainingFraction) < 1e-12, "R190: no reservation makes solid net fill equal physical remaining");
+    assert.ok(Math.abs(rowBefore.memory.barFraction - rowBefore.metrics.memRemainingFraction) < 1e-12);
 
     const claim = h.service.tryClaimDispatch("srv-r188-local", "heavy");
     assert.equal(claim.granted, true, claim.reason);
@@ -297,6 +301,12 @@ test("R188-21 unretired reservation flows through tool and view identically; gre
     assert.equal(row.metrics.reservedMemMB, 1024);
     assert.ok(row.metrics.reservedCpuBarFraction > 0, "CPU gray reservation segment positive");
     assert.ok(row.metrics.reservedMemBarFraction > 0, "memory gray reservation segment positive");
+    assert.ok(row.metrics.reservedCpuSegment > 0, "R190 CPU gray reserved segment is positive");
+    assert.ok(row.metrics.reservedMemSegment > 0, "R190 memory gray reserved segment is positive");
+    assert.ok(row.cpu.barFraction < row.cpu.remainingFraction, "R190 solid CPU fill is net remaining, smaller than physical remaining");
+    assert.ok(row.memory.barFraction < row.memory.remainingFraction, "R190 solid memory fill is net remaining, smaller than physical remaining");
+    assert.ok(Math.abs(row.cpu.remainingFraction - (row.cpu.barFraction + row.cpu.reservedFraction)) < 1e-12, "R190 CPU solid+gray = physical remaining");
+    assert.ok(Math.abs(row.memory.remainingFraction - (row.memory.barFraction + row.memory.reservedFraction)) < 1e-12, "R190 memory solid+gray = physical remaining");
     assert.ok(row.cpu.barFraction + row.cpu.reservedFraction <= 1.0000001, "CPU fill + gray never exceeds 100%");
     assert.ok(row.memory.barFraction + row.memory.reservedFraction <= 1.0000001, "memory fill + gray never exceeds 100%");
     assert.ok(row.accessibilityLabel.includes("已预留 1 核 / 1 GB"), row.accessibilityLabel);
@@ -397,9 +407,9 @@ test("R188-23 mutation sensitivity: real edits to the production admit threshold
     mutate(dir) {
       const file = join(dir, "shared", "capacity-verdict.ts");
       const source = readFileSync(file, "utf8");
-      const needle = "clamp01(ratio / admit) : null";
-      assert.equal(source.split(needle).length - 1, 1, "CPU bar denominator anchor exists exactly once");
-      writeFileSync(file, source.replace(needle, "clamp01(ratio / 0.8) : null"), "utf8");
+      const needle = "clamp01(1 - ratio / admit) : null";
+      assert.equal(source.split(needle).length - 1, 1, "R190 CPU remaining denominator anchor exists exactly once");
+      writeFileSync(file, source.replace(needle, "clamp01(1 - ratio / 0.8) : null"), "utf8");
     },
   });
   assert.notEqual(barMutation.status, 0, `edited production CPU bar denominator must be caught by R188-14:\n${barMutation.output.slice(-3000)}`);
@@ -428,9 +438,11 @@ test("R188-24 no scheduler view: fall back to the same pure engine from the snap
   assert.equal(row.reservationNotice, "未含刚派出任务的预留");
   assert.ok(row.accessibilityLabel.includes("未含刚派出任务的预留"));
   assert.equal(row.verdict.code, "ok");
-  assert.equal(row.cpu.text, "20");
+  assert.equal(row.cpu.text, "80", "R190 expanded CPU shows remaining percent (avg 20% used -> 80% remaining)");
   assert.equal(row.cpu.star, false);
   assert.equal(row.memory.text, "7.0", "10GB avail - 3GB reserve = 7.0GB");
+  assert.ok(row.accessibilityLabel.includes("CPU 剩余 80%"));
+  assert.ok(row.accessibilityLabel.includes("内存剩余 7.0 GB"));
   // Directly matches the real evaluateHost outputs for the same snapshot.
   const view = deriveCapacityFromSnapshot(snap, { now: snap.sampledAt });
   assert.equal(view.verdict.code, row.verdict.code);
@@ -449,15 +461,18 @@ test("R188-25 legacy host without cpuAvg60s falls back to the short-window ratio
   assert.equal(view.evaluations.heavy.admitted, false, "authoritative scheduler never admits a host without the real 60s average");
   assert.equal(view.verdict.code, "unknown", "display conclusion is 未知, not a fabricated admission");
   const row = buildCapacityRowModel({ view: { serverId: "srv-old", label: "旧版主机", status: "ready", snapshot: legacy }, now: legacy.sampledAt });
-  assert.equal(row.cpu.text, "7");
+  assert.equal(row.cpu.text, "93", "R190 legacy short-window 7% used is spoken as 93% remaining");
   assert.equal(row.cpu.star, true);
   assert.equal(row.cpu.arrow, false);
   assert.ok(row.accessibilityLabel.includes("旧版主机回退短窗值，非 60 秒平均"));
+  assert.ok(row.accessibilityLabel.includes("CPU 剩余 93%*"));
   assert.ok(row.accessibilityLabel.includes("未知"));
-  assert.ok(row.supplementalText.includes("旧版主机未上报 60 秒平均"));
+  assert.ok(row.supplementalText.includes("旧版主机未上报 60 秒平均，CPU 剩余显示的是短窗值"));
   const collapsed = formatCollapsedMetric(row);
-  assert.equal(collapsed.cpuPercentText, "7");
-  assert.equal(collapsed.memPercentText, "38", "collapsed memory stays the current used percentage, not averaged/available");
+  assert.equal(collapsed.cpuRemainingPercentText, "93*", "collapsed remaining integer keeps the honest star");
+  assert.equal(collapsed.memRemainingPercentText, "62", "collapsed memory is remaining (100 - 38 used)");
+  assert.equal(collapsed.cpuPercentText, "93*");
+  assert.equal(collapsed.memPercentText, "62");
 });
 
 test("R188-26 under-60s average is marked with * and explains measured seconds; full window is unmarked", () => {
@@ -467,12 +482,15 @@ test("R188-26 under-60s average is marked with * and explains measured seconds; 
   assert.equal(rowPartial.metrics.cpuPartialWindow, true);
   assert.equal(rowPartial.metrics.cpuSpanSeconds, 25);
   assert.equal(rowPartial.cpu.star, true);
+  assert.equal(rowPartial.cpu.text, "80", "R190 partial-window CPU still speaks remaining (avg 20% used -> 80% remaining)");
+  assert.equal(rowPartial.metrics.cpuStarReason, "CPU 剩余平均已统计 25 秒，不足 60 秒");
   assert.match(rowPartial.supplementalText, /已统计 25 秒/);
   assert.ok(rowPartial.accessibilityLabel.includes("已统计 25 秒"));
   const full = snapshot({ cpuAvg60s: 0.2, cpuAvg60sSpanMs: 60_000, cpuUsageRatio: 0.2, runningCount: 0, dshRunningCount: 0 });
   const rowFull = buildCapacityRowModel({ view: { serverId: "srv-old", label: "新主机", status: "ready", snapshot: full }, now: full.sampledAt });
   assert.equal(rowFull.cpu.star, false);
   assert.equal(rowFull.metrics.cpuPartialWindow, false);
+  assert.equal(rowFull.metrics.cpuStarReason, null);
 });
 
 test("R188-27 offline rows show dashes only; controller rows are muted with blank sessions; order is fixed and never reordered by load", () => {
@@ -486,6 +504,10 @@ test("R188-27 offline rows show dashes only; controller rows are muted with blan
   assert.equal(offline.memory.unit, "");
   assert.equal(offline.cpu.barFraction, null, "offline draws no progress bars");
   assert.equal(offline.memory.barFraction, null);
+  assert.equal(offline.cpu.remainingFraction, null);
+  assert.equal(offline.memory.remainingFraction, null);
+  assert.equal(offline.cpu.text, "—");
+  assert.equal(offline.memory.text, "—");
   assert.equal(offline.sessionsText, "—");
   assert.equal(offline.dotShape, "dash");
 

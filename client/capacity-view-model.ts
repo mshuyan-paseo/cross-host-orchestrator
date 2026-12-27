@@ -154,7 +154,11 @@ export interface CapacityRowMetricModel {
   readonly unit: string;
   readonly star: boolean;
   readonly arrow: boolean;
+  /** R190 physical remaining fraction before subtracting recently dispatched reservations (0..1). */
+  readonly remainingFraction: number | null;
+  /** R190 solid battery segment actually filled with the main colour: net remaining after reservations. */
   readonly barFraction: number | null;
+  /** R190 light-gray reservation segment drawn immediately right of the solid fill. */
   readonly reservedFraction: number;
   readonly triggered: boolean;
   readonly colorRole: "neutral" | "warning" | "danger";
@@ -214,12 +218,14 @@ export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel
   const cpuKnown = !offline && metrics.cpuPercent !== null;
   const cpuTriggered = verdict.cpuTriggered && (tone === "warning" || tone === "danger");
   const cpu: CapacityRowMetricModel = {
-    text: cpuKnown ? String(metrics.cpuPercent) : "—",
+    // R190: every displayed CPU number is remaining capacity (100 - used), never the used percent.
+    text: cpuKnown && metrics.remainingCpuPercent !== null ? String(metrics.remainingCpuPercent) : "—",
     unit: cpuKnown ? "%" : "",
     star: cpuKnown && metrics.cpuStar,
     arrow: cpuTriggered && verdict.burst,
-    barFraction: cpuKnown && metrics.cpuBarFraction !== null ? clamp01(metrics.cpuBarFraction) : null,
-    reservedFraction: cpuKnown ? clamp01(metrics.reservedCpuBarFraction) : 0,
+    remainingFraction: cpuKnown && metrics.cpuRemainingFraction !== null ? clamp01(metrics.cpuRemainingFraction) : null,
+    barFraction: cpuKnown && metrics.cpuRemainingFraction !== null ? clamp01(metrics.netCpuRemaining) : null,
+    reservedFraction: cpuKnown && metrics.cpuRemainingFraction !== null ? clamp01(metrics.reservedCpuSegment) : 0,
     triggered: cpuTriggered,
     colorRole: cpuTriggered ? (tone === "danger" ? "danger" : "warning") : "neutral",
   };
@@ -231,8 +237,9 @@ export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel
     unit: memKnown ? "GB" : "",
     star: false,
     arrow: false,
-    barFraction: memKnown && metrics.memoryBarFraction !== null ? clamp01(metrics.memoryBarFraction) : null,
-    reservedFraction: memKnown ? clamp01(metrics.reservedMemBarFraction) : 0,
+    remainingFraction: memKnown && metrics.memRemainingFraction !== null ? clamp01(metrics.memRemainingFraction) : null,
+    barFraction: memKnown && metrics.memRemainingFraction !== null ? clamp01(metrics.netMemRemaining) : null,
+    reservedFraction: memKnown && metrics.memRemainingFraction !== null ? clamp01(metrics.reservedMemSegment) : 0,
     triggered: memoryTriggered,
     colorRole: memoryTriggered ? (tone === "danger" ? "danger" : "warning") : "neutral",
   };
@@ -268,23 +275,23 @@ export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel
   if (!cpuKnown) {
     segments.push("CPU 数据不可用");
   } else {
-    const cpuBarPct = cpu.barFraction !== null ? Math.round(cpu.barFraction * 100) : null;
     const averageLabel = metrics.cpuSource === "fallback-short"
       ? "旧版主机回退短窗值，非 60 秒平均"
       : metrics.cpuPartialWindow && metrics.cpuSpanSeconds !== null
         ? `已统计 ${metrics.cpuSpanSeconds} 秒，不足 60 秒平均`
         : "60 秒平均";
-    segments.push(`CPU ${metrics.cpuPercent}%${cpu.star ? "*" : ""}（${averageLabel}${cpu.arrow ? "，短时突发" : ""}）${cpuBarPct !== null ? `，距承接上限还剩 ${100 - cpuBarPct}%` : ""}`);
+    const cpuRemainingPct = cpu.remainingFraction !== null ? Math.round(cpu.remainingFraction * 100) : null;
+    segments.push(`CPU 剩余 ${metrics.remainingCpuPercent}%${cpu.star ? "*" : ""}（${averageLabel}${cpu.arrow ? "，短时突发" : ""}）${cpuRemainingPct !== null ? `，剩余可派余量 ${cpuRemainingPct}%` : ""}`);
   }
   if (!memKnown) {
     segments.push("内存数据不可用");
   } else {
-    const memBarPct = memory.barFraction !== null ? Math.round(memory.barFraction * 100) : null;
-    segments.push(`可用内存 ${metrics.availableAfterReserveGB.toFixed(1)} GB（已扣基础保留 ${(metrics.baseReserveMB / 1024).toFixed(1)} GB，不为负）${memBarPct !== null ? `，距承接上限还剩 ${100 - memBarPct}%` : ""}`);
+    const memRemainingPct = memory.remainingFraction !== null ? Math.round(memory.remainingFraction * 100) : null;
+    segments.push(`内存剩余 ${metrics.availableAfterReserveGB.toFixed(1)} GB（已扣基础保留 ${(metrics.baseReserveMB / 1024).toFixed(1)} GB，不为负）${memRemainingPct !== null ? `，剩余可派余量 ${memRemainingPct}%` : ""}`);
   }
   if (reservedText) segments.push(reservedText);
   segments.push(sessionsAccessible);
-  if (metrics.instantaneousCpuPercent !== null && !offline) segments.push(`瞬时 CPU ${metrics.instantaneousCpuPercent}%`);
+  if (metrics.instantaneousRemainingCpuPercent !== null && !offline) segments.push(`瞬时 CPU 剩余 ${metrics.instantaneousRemainingCpuPercent}%`);
   if (!offline && metrics.totalMemMB !== null) segments.push(`内存总量 ${(metrics.totalMemMB / 1024).toFixed(1)} GB`);
   if (controller) segments.push("本机为主控，不参与派单");
   if (reservationNotice) segments.push(reservationNotice);
@@ -316,14 +323,35 @@ export function buildCapacityRows(inputs: readonly CapacityRowInput[]): Capacity
   return inputs.map((input) => buildCapacityRowModel(input));
 }
 
-export function formatCollapsedMetric(model: CapacityRowModel): { cpuPercentText: string; memPercentText: string; cpuArrow: boolean } {
-  // Collapsed state keeps raw percentages (CPU is the 60s average when real, legacy short fallback
-  // otherwise; memory is current used %). Colors are decided by trigger flags, never by thresholds.
+export interface CollapsedMetricModel {
+  /** R190 remaining CPU integer for the single-line collapsed meter, e.g. "75" or "75*" for partial/legacy data. */
+  readonly cpuRemainingPercentText: string;
+  /** R190 remaining memory integer (100 - memPercent), e.g. "62". */
+  readonly memRemainingPercentText: string;
+  readonly cpuRemainingPercent: number | null;
+  readonly memRemainingPercent: number | null;
+  readonly cpuArrow: boolean;
+  /** Backward-compatible aliases: both now carry the remaining integer text, never used percent. */
+  readonly cpuPercentText: string;
+  readonly memPercentText: string;
+}
+
+export function formatCollapsedMetric(model: CapacityRowModel): CollapsedMetricModel {
+  // R190: collapsed meters show the same remaining language as the full battery graphic:
+  // CPU remaining = 100 - rounded 60s-average used% (fallback short-window kept with *),
+  // memory remaining = 100 - current used%. Colors are still decided only by trigger flags.
   const offline = model.verdict.code === "offline";
-  const memPercent = offline ? null : model.metrics.memPercent;
+  const cpuRemainingPercent = offline || model.cpu.text === "—" || model.metrics.remainingCpuPercent === null ? null : model.metrics.remainingCpuPercent;
+  const memRemainingPercent = offline || model.metrics.remainingMemPercent === null ? null : model.metrics.remainingMemPercent;
+  const cpuText = cpuRemainingPercent === null ? "—" : `${cpuRemainingPercent}${model.cpu.star ? "*" : ""}`;
+  const memText = memRemainingPercent === null ? "—" : String(memRemainingPercent);
   return {
-    cpuPercentText: model.cpu.text === "—" ? "—" : model.cpu.text,
-    memPercentText: memPercent === null ? "—" : String(memPercent),
+    cpuRemainingPercentText: cpuText,
+    memRemainingPercentText: memText,
+    cpuRemainingPercent,
+    memRemainingPercent,
+    cpuPercentText: cpuText,
+    memPercentText: memText,
     cpuArrow: model.cpu.arrow,
   };
 }

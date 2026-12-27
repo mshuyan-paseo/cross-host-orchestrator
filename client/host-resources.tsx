@@ -36,11 +36,13 @@ import {
  *
  * Collapsed PC footer / mobile top strip keep the compact single-line meters (now preceded by a
  * shape-coded verdict dot; numbers are neutral unless that resource actually triggered the
- * scheduler limitation). The expanded PC popover and mobile drawer share ONE pure view model and
- * ONE list panel: title "主机", icon-only title actions (refresh / pause-resume / settings inline),
- * one column header, fixed-order rows with thin separators, 60s-average CPU and usable-memory
- * gauges whose full scale means "cannot accept more", gray reservation segments, and a single
- * tappable supplemental explanation line on mobile.
+ * scheduler limitation). R190: every number and every graphic speaks remaining capacity like a
+ * battery — fuller means more left, empty means cannot accept more, and only structured triggers
+ * turn the affected metric yellow/red. The expanded PC popover and mobile drawer share ONE pure
+ * view model and ONE list panel: title "主机", icon-only title actions (refresh / pause-resume /
+ * settings inline), one column header (剩余 CPU / 剩余内存 / 会话), fixed-order rows with thin
+ * separators, remaining battery gauges with gray reservation segments, and a single tappable
+ * supplemental explanation line on mobile.
  */
 
 export const PC_RESOURCE_BAR_HEIGHT = 28;
@@ -181,8 +183,9 @@ interface CollapsedMeterModel {
   readonly row: CapacityRowModel;
   readonly serverId: string;
   readonly shortName: string;
-  readonly cpuPercent: number | null;
-  readonly memPercent: number | null;
+  /** R190 remaining percentages drive the collapsed column heights and ring arcs directly. */
+  readonly cpuRemainingPercent: number | null;
+  readonly memRemainingPercent: number | null;
   readonly cpuText: string;
   readonly memText: string;
   readonly cpuColor: string;
@@ -203,16 +206,18 @@ function collapsedMeterFromRow(row: CapacityRowModel, shortName: string, theme: 
   // gray for alias and values; neither relies on ancestor opacity.
   const muted = row.verdict.code === "controller" || row.verdict.code === "offline";
   const neutralText = muted ? palette.foregroundMuted : palette.foreground;
-  const cpuPercent = row.verdict.code === "offline" || collapsed.cpuPercentText === "—" ? null : Number(collapsed.cpuPercentText);
-  const memPercent = row.verdict.code === "offline" || collapsed.memPercentText === "—" ? null : Number(collapsed.memPercentText);
+  const cpuRemainingPercent = row.verdict.code === "offline" || collapsed.cpuRemainingPercent === null ? null : collapsed.cpuRemainingPercent;
+  const memRemainingPercent = row.verdict.code === "offline" || collapsed.memRemainingPercent === null ? null : collapsed.memRemainingPercent;
   return {
     row,
     serverId: row.serverId,
     shortName,
-    cpuPercent: Number.isFinite(cpuPercent as number) ? cpuPercent : null,
-    memPercent: Number.isFinite(memPercent as number) ? memPercent : null,
-    cpuText: formatMetricPercent(cpuPercent),
-    memText: formatMetricPercent(memPercent),
+    cpuRemainingPercent: Number.isFinite(cpuRemainingPercent as number) ? cpuRemainingPercent : null,
+    memRemainingPercent: Number.isFinite(memRemainingPercent as number) ? memRemainingPercent : null,
+    // Keep the honest star on the collapsed CPU integer when the average window is still partial
+    // or an old host only reported the short-window value; memory never carries the star.
+    cpuText: collapsed.cpuRemainingPercentText === "—" ? formatMetricPercent(null) : collapsed.cpuRemainingPercentText,
+    memText: formatMetricPercent(memRemainingPercent),
     cpuColor: row.cpu.triggered ? capacityMetricColor(true, row.tone, isDark, colors) : neutralText,
     memColor: row.memory.triggered ? capacityMetricColor(true, row.tone, isDark, colors) : neutralText,
     cpuGraphicColor: row.cpu.triggered ? capacityBarColor(true, row.tone, isDark, colors) : palette.neutralBar,
@@ -247,8 +252,8 @@ function capacityInputsFor(resources: ReturnType<typeof useHostResources>): Capa
 function PcDualColumnBars({ meter, theme }: { meter: CollapsedMeterModel; theme: any }) {
   const trackColor = mobileTrackColor(theme);
   const columns: readonly { kind: "cpu" | "mem"; percent: number | null; color: string }[] = [
-    { kind: "cpu", percent: meter.cpuPercent, color: meter.cpuGraphicColor },
-    { kind: "mem", percent: meter.memPercent, color: meter.memGraphicColor },
+    { kind: "cpu", percent: meter.cpuRemainingPercent, color: meter.cpuGraphicColor },
+    { kind: "mem", percent: meter.memRemainingPercent, color: meter.memGraphicColor },
   ];
   return (
     <View testID={`host-resources-pc-bars-${meter.serverId}`} style={{ flexDirection: "row", alignItems: "flex-end", gap: PC_BAR_COLUMN_GAP, height: PC_BAR_COLUMN_HEIGHT, flexShrink: 0 }}>
@@ -314,9 +319,9 @@ function PcConcentricRings({ meter, theme }: { meter: CollapsedMeterModel; theme
   const inset = (PC_RING_OUTER_DIAMETER - PC_RING_INNER_DIAMETER) / 2;
   return (
     <View testID={`host-resources-pc-rings-${meter.serverId}`} style={{ position: "relative", width: PC_RING_OUTER_DIAMETER, height: PC_RING_OUTER_DIAMETER, flexShrink: 0 }}>
-      <MobileRingArc sid={`pc-${meter.serverId}`} kind="cpu" diameter={PC_RING_OUTER_DIAMETER} stroke={PC_RING_STROKE_WIDTH} percent={meter.cpuPercent} color={meter.cpuGraphicColor} trackColor={trackColor} />
+      <MobileRingArc sid={`pc-${meter.serverId}`} kind="cpu" diameter={PC_RING_OUTER_DIAMETER} stroke={PC_RING_STROKE_WIDTH} percent={meter.cpuRemainingPercent} color={meter.cpuGraphicColor} trackColor={trackColor} />
       <View style={{ position: "absolute", left: inset, top: inset, width: PC_RING_INNER_DIAMETER, height: PC_RING_INNER_DIAMETER }}>
-        <MobileRingArc sid={`pc-${meter.serverId}`} kind="mem" diameter={PC_RING_INNER_DIAMETER} stroke={PC_RING_STROKE_WIDTH} percent={meter.memPercent} color={meter.memGraphicColor} trackColor={trackColor} />
+        <MobileRingArc sid={`pc-${meter.serverId}`} kind="mem" diameter={PC_RING_INNER_DIAMETER} stroke={PC_RING_STROKE_WIDTH} percent={meter.memRemainingPercent} color={meter.memGraphicColor} trackColor={trackColor} />
       </View>
     </View>
   );
@@ -505,13 +510,13 @@ function MetricCell({
       <View style={{ flexDirection: "row", alignItems: "baseline", height: 18 }}>
         <Text testID={`host-capacity-${kind}-value-${serverId}`} numberOfLines={1} style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "500", fontVariant: ["tabular-nums"], color: numberColor }}>{metric.text}</Text>
         {metric.unit ? <Text testID={`host-capacity-${kind}-unit-${serverId}`} numberOfLines={1} style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 1.5, color: subduedColor }}>{metric.unit}</Text> : null}
-        {metric.arrow ? <Text testID={`host-capacity-cpu-arrow-${serverId}`} numberOfLines={1} style={{ fontSize: 12.5, lineHeight: 18, fontWeight: "600", marginLeft: 1.5, color: numberColor }}>↑</Text> : null}
+        {metric.arrow ? <Text testID={`host-capacity-cpu-arrow-${serverId}`} numberOfLines={1} style={{ fontSize: 12.5, lineHeight: 18, fontWeight: "600", marginLeft: 1.5, color: numberColor }}>↓</Text> : null}
         {metric.star ? <Text testID={`host-capacity-cpu-star-${serverId}`} numberOfLines={1} style={{ fontSize: 10.5, lineHeight: 14, marginLeft: 1.5, color: subduedColor }}>*</Text> : null}
       </View>
       {metric.barFraction !== null ? (
         <View
           testID={`host-capacity-${kind}-bar-${serverId}`}
-          accessibilityLabel={kind === "cpu" ? "CPU 距承接上限进度条" : "可用内存距承接上限进度条"}
+          accessibilityLabel={kind === "cpu" ? "CPU 剩余电量条，满为充裕、空为达到派单上限" : "内存剩余电量条，满为充裕、空为可承接内存耗尽"}
           style={{ height: 2, borderRadius: 1, marginTop: 5, backgroundColor: colors.surface2, overflow: "hidden", position: "relative", width: "100%" }}
         >
           <View testID={`host-capacity-${kind}-fill-${serverId}`} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${fillPct}%`, borderRadius: 1, backgroundColor: barColor }} />
@@ -675,15 +680,15 @@ function HostCapacityList({ resources, theme, variant }: { resources: HostResour
               <View testID="host-capacity-columns" style={{ height: 24, flexDirection: "row", alignItems: "center", gap: CAPACITY_DESKTOP_COLUMN_GAP, borderBottomWidth: 1, borderBottomColor: colors.border }}>
                 <View style={{ width: CAPACITY_DESKTOP_NAME_WIDTH, flexShrink: 0 }} />
                 <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0 }} />
-                <Text testID="host-capacity-col-cpu" style={{ width: CAPACITY_DESKTOP_CPU_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>CPU</Text>
-                <Text testID="host-capacity-col-mem" style={{ width: CAPACITY_DESKTOP_MEM_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>可用内存</Text>
+                <Text testID="host-capacity-col-cpu" numberOfLines={1} style={{ width: CAPACITY_DESKTOP_CPU_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>剩余 CPU</Text>
+                <Text testID="host-capacity-col-mem" numberOfLines={1} style={{ width: CAPACITY_DESKTOP_MEM_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>剩余内存</Text>
                 <Text testID="host-capacity-col-sessions" style={{ width: CAPACITY_DESKTOP_SESSION_WIDTH, textAlign: "right", fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>会话</Text>
               </View>
             ) : (
               <View testID="host-capacity-columns" style={{ height: 24, flexDirection: "row", alignItems: "center", gap: CAPACITY_MOBILE_COLUMN_GAP, borderBottomWidth: 1, borderBottomColor: colors.border }}>
                 <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0 }} />
-                <Text testID="host-capacity-col-cpu" style={{ width: CAPACITY_MOBILE_CPU_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>CPU</Text>
-                <Text testID="host-capacity-col-mem" style={{ width: CAPACITY_MOBILE_MEM_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>可用内存</Text>
+                <Text testID="host-capacity-col-cpu" numberOfLines={1} style={{ width: CAPACITY_MOBILE_CPU_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>剩余 CPU</Text>
+                <Text testID="host-capacity-col-mem" numberOfLines={1} style={{ width: CAPACITY_MOBILE_MEM_WIDTH, fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>剩余内存</Text>
                 <Text testID="host-capacity-col-sessions" style={{ width: CAPACITY_MOBILE_SESSION_WIDTH, textAlign: "right", fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>会话</Text>
               </View>
             )}
@@ -737,8 +742,8 @@ function MobileMeterValues({ meter }: { meter: CollapsedMeterModel }) {
 function MobileDualColumnBars({ meter, theme }: { meter: CollapsedMeterModel; theme: any }) {
   const trackColor = mobileTrackColor(theme);
   const columns: readonly { kind: "cpu" | "mem"; percent: number | null; color: string }[] = [
-    { kind: "cpu", percent: meter.cpuPercent, color: meter.cpuGraphicColor },
-    { kind: "mem", percent: meter.memPercent, color: meter.memGraphicColor },
+    { kind: "cpu", percent: meter.cpuRemainingPercent, color: meter.cpuGraphicColor },
+    { kind: "mem", percent: meter.memRemainingPercent, color: meter.memGraphicColor },
   ];
   return (
     <View testID={`host-resource-bars-${meter.serverId}`} style={{ flexDirection: "row", alignItems: "flex-end", gap: MOBILE_BAR_COLUMN_GAP, height: MOBILE_BAR_COLUMN_HEIGHT, flexShrink: 0 }}>
@@ -760,9 +765,9 @@ function MobileConcentricRings({ meter, theme }: { meter: CollapsedMeterModel; t
   const outerInset = (MOBILE_RING_OUTER_DIAMETER - MOBILE_RING_INNER_DIAMETER) / 2;
   return (
     <View testID={`host-resource-rings-${meter.serverId}`} style={{ position: "relative", width: MOBILE_RING_OUTER_DIAMETER, height: MOBILE_RING_OUTER_DIAMETER, flexShrink: 0 }}>
-      <MobileRingArc sid={meter.serverId} kind="cpu" diameter={MOBILE_RING_OUTER_DIAMETER} stroke={MOBILE_RING_STROKE_WIDTH} percent={meter.cpuPercent} color={meter.cpuGraphicColor} trackColor={trackColor} />
+      <MobileRingArc sid={meter.serverId} kind="cpu" diameter={MOBILE_RING_OUTER_DIAMETER} stroke={MOBILE_RING_STROKE_WIDTH} percent={meter.cpuRemainingPercent} color={meter.cpuGraphicColor} trackColor={trackColor} />
       <View style={{ position: "absolute", left: outerInset, top: outerInset, width: MOBILE_RING_INNER_DIAMETER, height: MOBILE_RING_INNER_DIAMETER }}>
-        <MobileRingArc sid={meter.serverId} kind="mem" diameter={MOBILE_RING_INNER_DIAMETER} stroke={MOBILE_RING_STROKE_WIDTH} percent={meter.memPercent} color={meter.memGraphicColor} trackColor={trackColor} />
+        <MobileRingArc sid={meter.serverId} kind="mem" diameter={MOBILE_RING_INNER_DIAMETER} stroke={MOBILE_RING_STROKE_WIDTH} percent={meter.memRemainingPercent} color={meter.memGraphicColor} trackColor={trackColor} />
       </View>
     </View>
   );

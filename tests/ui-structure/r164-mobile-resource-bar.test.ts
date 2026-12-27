@@ -150,11 +150,16 @@ test("R188 mobile slot: wide desktop renders null; compact strip shows shape-cod
     assert.equal(summary.props.title, aria, "hover title carries the same conclusion text");
     assertCleanStructure(renderer.toJSON());
 
-    // CPU shows the real 60s average (20/47/57/72); memory keeps the current used percentage.
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-green")), "20");
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-green")), "25");
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-small")), "47");
-    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-small")), "31");
+    // R190: CPU shows remaining percent from the real 60s average (used 20/47/57/72 -> 80/53/43/28);
+    // memory shows remaining percent (100 - used 25/31/25/31 -> 75/69/75/69).
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-green")), "80");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-green")), "75");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-small")), "53");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-small")), "69");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-wait")), "43");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-wait")), "75");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-cpu-srv-red")), "28");
+    assert.equal(textOf(nodeByTestID(renderer, "host-resource-value-mem-srv-red")), "69");
 
     // Green dot is solid success; all numbers/meters stay neutral.
     const greenDot = flattenStyle(nodeByTestID(renderer, "host-resource-chip-dot-srv-green").props.style);
@@ -201,8 +206,8 @@ test("R188 mobile drawer: one tap opens the unified list, vector icon actions, s
     assert.equal(textOf(nodeByTestID(renderer, "host-capacity-title")), "主机");
     assert.equal(nodesByTestID(renderer, "host-capacity-panel").length, 1, "single unified panel");
     assert.equal(nodesByTestID(renderer, "host-capacity-columns").length, 1, "column header only once");
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-cpu")), "CPU");
-    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-mem")), "可用内存");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-cpu")), "剩余 CPU");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-mem")), "剩余内存");
     assert.equal(textOf(nodeByTestID(renderer, "host-capacity-col-sessions")), "会话");
     const drawerText = textOf(drawer);
     for (const forbidden of ["优先派", "推荐顺序", "排名", "台可承接"]) assert.equal(drawerText.includes(forbidden), false, `forbidden copy ${forbidden}`);
@@ -229,7 +234,9 @@ test("R188 mobile drawer: one tap opens the unified list, vector icon actions, s
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-mem-fill-srv-small").props.style).backgroundColor, "#a1a1aa");
     assert.equal(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-bar-srv-small").props.style).height, 2);
     const smallCpuFill = parseFloat(String(flattenStyle(nodeByTestID(renderer, "host-capacity-cpu-fill-srv-small").props.style).width));
-    assert.ok(Math.abs(smallCpuFill - (0.47 / 0.70) * 100) < 0.01, `CPU bar is 60s avg ÷ 70% admit line: ${smallCpuFill}%`);
+    assert.ok(Math.abs(smallCpuFill - (1 - 0.47 / 0.70) * 100) < 0.01, `R190 CPU solid battery is remaining headroom (1 - used ÷ 70% admit line): ${smallCpuFill}%`);
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-cpu-value-srv-small")), "53");
+    assert.equal(textOf(nodeByTestID(renderer, "host-capacity-mem-value-srv-small")), ((22528 - 3072) / 1024).toFixed(1));
     // Mobile header actions: vector icons, readable names/titles, 44px hit areas.
     for (const [key, label, icon] of [["refresh", "立即刷新", "RefreshCw"], ["pause-toggle", "暂停唤醒", "Pause"], ["settings-toggle", "设置", "Settings"]] as const) {
       const button = nodeByTestID(renderer, `host-resource-${key}`);
@@ -278,7 +285,7 @@ test("R188 mobile drawer: one tap opens the unified list, vector icon actions, s
     await act(async () => { nodeByTestID(renderer, "host-capacity-row-srv-small").props.onPress(); });
     await settle();
     const supp = nodeByTestID(renderer, "host-capacity-supplement-srv-small");
-    assert.ok(textOf(supp).includes("CPU 持续偏高"));
+    assert.ok(textOf(supp).includes("CPU 剩余持续偏低"));
     assert.equal(flattenStyle(supp.props.style).fontSize, 12);
     await act(async () => { nodeByTestID(renderer, "host-capacity-row-srv-wait").props.onPress(); });
     await settle();
