@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.12.6（2026-12-27）
 
 - **R196 CPU/内存剩余显示颜色与派单判断一体化（确认卡 `c-73`，基线 `origin/main` v0.12.5 `d62e4ac369c774b8d0c1c75b09d0288020b93b28`，分支 `feat/r190-verdict-align`，版本保持 `0.12.5`，仅推送功能分支，不发版/不打 tag/不合入 main/dev/不安装或重载插件/不改受保护文件与 `shared/prompt.ts`）**：
   - **单一权威判断引擎（新增 `shared/capacity-judge.ts`，全链路接入 `shared/elastic-scheduler.ts`、`shared/capacity-verdict.ts`、`shared/capacity-build.ts`、`shared/scheduler.ts`、`server/host-load.ts`、`server/doorbell-scheduler.ts`、`client/capacity-view-model.ts`、`client/host-resources.tsx`）**：界面展示、`list_host_load`、`claim:true`、门铃 `waitKey` 唤醒与 `recommendedOrder` 严格消费同一裁决，杜绝展示与派单口径分裂。
