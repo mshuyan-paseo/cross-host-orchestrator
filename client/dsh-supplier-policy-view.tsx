@@ -5,30 +5,36 @@ import {
   formatDshSupplierRemaining,
   type DshSupplierView,
 } from "../shared/dsh-supplier-policy.ts";
-import type { OrchestratorView } from "../shared/scheduler.ts";
 
 /**
  * R200 — shared DSH supplier policy UI for the settings screen and scheduler detail popover.
- * The authoritative list comes from get-orchestrator-view (`dshSuppliers` optional field); every
- * item exposes a one-click 「恢复可用」 button bound to set-scheduler-control(restore_dsh_supplier).
+ * R200 r2: the authoritative list comes from the dedicated get-dsh-supplier-policy-view RPC; every
+ * item exposes a one-click 「恢复可用」 button bound to the dedicated restore-dsh-supplier RPC.
  */
 
 export interface DshSupplierPolicyResources {
-  readonly orchestratorView: OrchestratorView | null;
-  readonly orchestratorControlPending: boolean;
-  readonly controlScheduler: (input: { action: "restore_dsh_supplier"; supplier: string }) => Promise<boolean>;
+  readonly dshSuppliers: readonly DshSupplierView[];
+  readonly dshPolicyPending: boolean;
+  readonly restoreDshSupplier: (supplier: string) => Promise<boolean>;
 }
 
 function supplierSlug(key: string): string {
   return key.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "supplier";
 }
 
-function useNowTick(intervalMs = 1000): number {
+function useNowTick(views: readonly DshSupplierView[] | undefined, intervalMs = 1000): number {
   const [now, setNow] = useState(() => Date.now());
+  // S-04: only run the 1s countdown ticker while at least one cooldown is actually active.
+  const hasActiveCooldown = (views ?? []).some((view) =>
+    view.state === "cooldown"
+    && (typeof view.cooldownUntil === "number" && Number.isFinite(view.cooldownUntil)
+      ? view.cooldownUntil > now
+      : view.remainingMs > 0));
   useEffect(() => {
+    if (!hasActiveCooldown) return;
     const timer = setInterval(() => { setNow(Date.now()); }, intervalMs);
     return () => { clearInterval(timer); };
-  }, [intervalMs]);
+  }, [hasActiveCooldown, intervalMs]);
   return now;
 }
 
@@ -78,10 +84,10 @@ function useDshSupplierRestore(resources: DshSupplierPolicyResources) {
   const toast = useToast();
   const [pendingSupplier, setPendingSupplier] = useState<string | null>(null);
   const restore = async (supplier: string): Promise<void> => {
-    if (pendingSupplier || resources.orchestratorControlPending) return;
+    if (pendingSupplier || resources.dshPolicyPending) return;
     setPendingSupplier(supplier);
     try {
-      const ok = await resources.controlScheduler({ action: "restore_dsh_supplier", supplier });
+      const ok = await resources.restoreDshSupplier(supplier);
       if (ok) toast.show(`已恢复 DSH 供应商「${supplier}」为可用。`, { variant: "success" });
       else toast.error(`恢复 DSH 供应商「${supplier}」失败，请稍后重试。`);
     } catch {
@@ -95,10 +101,10 @@ function useDshSupplierRestore(resources: DshSupplierPolicyResources) {
 
 /** Settings screen cards. Must be rendered directly inside SettingsSection (fragment of sibling cards). */
 export function DshSupplierSettingsCards({ resources }: { resources: DshSupplierPolicyResources }) {
-  const now = useNowTick();
+  const now = useNowTick(resources.dshSuppliers);
   const { pendingSupplier, restore } = useDshSupplierRestore(resources);
-  const active = activeSupplierInfos(resources.orchestratorView?.dshSuppliers, now);
-  const disabled = pendingSupplier !== null || resources.orchestratorControlPending;
+  const active = activeSupplierInfos(resources.dshSuppliers, now);
+  const disabled = pendingSupplier !== null || resources.dshPolicyPending;
   return (
     <>
       <SettingsCard testID="dsh-supplier-policy-summary-card">
@@ -143,12 +149,12 @@ export function DshSupplierDetailSection({
   resources: DshSupplierPolicyResources;
   theme: any;
 }) {
-  const now = useNowTick();
+  const now = useNowTick(resources.dshSuppliers);
   const { pendingSupplier, restore } = useDshSupplierRestore(resources);
-  const active = activeSupplierInfos(resources.orchestratorView?.dshSuppliers, now);
+  const active = activeSupplierInfos(resources.dshSuppliers, now);
   if (active.length === 0) return null;
   const colors = theme?.colors ?? {};
-  const disabled = pendingSupplier !== null || resources.orchestratorControlPending;
+  const disabled = pendingSupplier !== null || resources.dshPolicyPending;
   return (
     <View
       testID="dsh-supplier-detail-panel"

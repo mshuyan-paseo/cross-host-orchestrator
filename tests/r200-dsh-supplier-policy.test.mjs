@@ -493,7 +493,7 @@ test("R200-08 server manual events broadcast every revision to all targets, isol
   assert.ok(Date.now() - started < 1000, "bounded push must finish even if a target never responds");
   assert.equal(hangCalls, 1);
 
-  // Strict RPC + view contracts: additive optional fields, legacy view still valid, invalid extras rejected.
+  // Strict RPC + view contracts: old scheduler schemas stay v0.12.6-strict; DSH has dedicated RPCs.
   assert.equal(shared.syncDshSupplierPolicyRpc.name, "cross-host-orchestrator.sync-dsh-supplier-policy");
   const doc = svc.getDocument();
   assert.equal(shared.syncDshSupplierPolicyRpc.input.safeParse(doc).success, true);
@@ -509,16 +509,18 @@ test("R200-08 server manual events broadcast every revision to all targets, isol
   };
   assert.equal(schedulerShared.orchestratorViewSchema.safeParse(legacyView).success, true);
   const newView = { ...legacyView, dshSuppliers: [] };
-  assert.equal(schedulerShared.orchestratorViewSchema.safeParse(newView).success, true);
-  assert.equal(schedulerShared.setSchedulerControlInputSchema.safeParse({ action: "restore_dsh_supplier", supplier: "OpenRouter" }).success, true);
-  assert.equal(schedulerShared.setSchedulerControlInputSchema.safeParse({ action: "restore_dsh_supplier", supplier: "  " }).success, false);
-  assert.equal(schedulerShared.setSchedulerControlInputSchema.safeParse({ action: "restore_dsh_supplier", supplier: "OpenRouter", extra: 1 }).success, false);
+  assert.equal(schedulerShared.orchestratorViewSchema.safeParse(newView).success, false);
+  assert.equal(schedulerShared.setSchedulerControlInputSchema.safeParse({ action: "restore_dsh_supplier", supplier: "OpenRouter" }).success, false);
+  assert.equal(shared.getDshSupplierPolicyViewRpc.output.safeParse({ dshSuppliers: svc.getSupplierViews(now) }).success, true);
+  assert.equal(shared.getDshSupplierPolicyViewRpc.output.safeParse({ dshSuppliers: [], legacy: true }).success, false);
+  assert.equal(shared.restoreDshSupplierRpc.input.safeParse({ supplier: "OpenRouter" }).success, true);
+  assert.equal(shared.restoreDshSupplierRpc.input.safeParse({ supplier: "  " }).success, false);
+  assert.equal(shared.restoreDshSupplierRpc.input.safeParse({ supplier: "OpenRouter", extra: 1 }).success, false);
 });
 
-test("R200-09 host-resources snapshot carries additive dshPolicyRevision / sanitized recent failures / AG children; legacy snapshots still validate", async (t) => {
+test("R200-09 dedicated get-dsh-supplier-facts RPC carries strict DSH revision/failure/AG facts while v0.12.6 get-host-resources snapshot stays unchanged", async () => {
   const shared = await loadShared();
   const hostShared = await import("../shared/host-resources.ts");
-  const hostServer = await import("../server/host-resources.ts");
   const legacy = validSnapshot();
   assert.equal(hostShared.hostResourcesSnapshotSchema.safeParse(legacy).success, true);
   assert.equal(Object.prototype.hasOwnProperty.call(hostShared.hostResourcesSnapshotSchema.parse(legacy), "dshPolicyRevision"), false);
@@ -527,10 +529,12 @@ test("R200-09 host-resources snapshot carries additive dshPolicyRevision / sanit
     dshRecentFailures: [{ eventId: "e1", supplier: "OpenRouter", kind: "non_quota", parentAgentId: "parent-1", failedAt: 1000 }],
     dshRecentAgChildren: [{ eventId: "ag1", parentAgentId: "parent-1", createdAt: 2000 }],
   };
-  const extended = hostShared.hostResourcesSnapshotSchema.parse({ ...legacy, ...fields });
-  assert.equal(extended.dshPolicyRevision, 4);
-  assert.equal(extended.dshRecentFailures[0].kind, "non_quota");
-  assert.equal(extended.dshRecentAgChildren[0].parentAgentId, "parent-1");
+  // Old strict snapshot must reject DSH fields entirely (they are forbidden on get-host-resources).
+  assert.equal(hostShared.hostResourcesSnapshotSchema.safeParse({ ...legacy, ...fields }).success, false);
+  const facts = shared.getDshSupplierFactsRpc.output.parse(fields);
+  assert.equal(facts.dshPolicyRevision, 4);
+  assert.equal(facts.dshRecentFailures[0].kind, "non_quota");
+  assert.equal(facts.dshRecentAgChildren[0].parentAgentId, "parent-1");
   for (const [field, value] of [
     ["dshPolicyRevision", -1],
     ["dshPolicyRevision", 1.5],
@@ -538,40 +542,11 @@ test("R200-09 host-resources snapshot carries additive dshPolicyRevision / sanit
     ["dshRecentFailures", [{ eventId: "e1", supplier: "X", kind: "non_quota", parentAgentId: null, failedAt: 1, reason: "leak" }]],
     ["dshRecentAgChildren", [{ eventId: "ag", parentAgentId: "p", createdAt: 1, extra: true }]],
   ]) {
-    assert.equal(hostShared.hostResourcesSnapshotSchema.safeParse({ ...legacy, [field]: value }).success, false, `${field}=${JSON.stringify(value)} must reject`);
+    assert.equal(shared.getDshSupplierFactsRpc.output.safeParse({ ...fields, [field]: value }).success, false, `${field}=${JSON.stringify(value)} must reject`);
   }
-
-  const files = async (path) => {
-    if (path === "/proc/meminfo") return "MemTotal:       8388608 kB\nMemFree:        5000000 kB\nMemAvailable:   6291456 kB\n";
-    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-  };
-  let tick = 0;
-  const cpuTimes = () => [{ times: { user: tick++, nice: 0, sys: 0, irq: 0, idle: 100 } }];
-  const baseOptions = {
-    serverId: "srv-facts",
-    hostname: "facts-host",
-    platform: "linux",
-    cpuCount: 2,
-    cpuTimes,
-    now: () => 1_900_000_000_000,
-    readFileText: files,
-    totalmemBytes: () => 8 * 1024 ** 3,
-    freememBytes: () => 6 * 1024 ** 3,
-    getScheduling: () => ({ paused: false, role: "interactive", controller: false }),
-    autoSample: false,
-  };
-  const withFields = hostServer.createHostResourcesService({ ...baseOptions, getDshPolicyState: () => fields });
-  const snap = await withFields.getSnapshot();
-  assert.equal(snap.dshPolicyRevision, 4);
-  assert.deepEqual(snap.dshRecentFailures, fields.dshRecentFailures);
-  assert.deepEqual(snap.dshRecentAgChildren, fields.dshRecentAgChildren);
-  assert.equal(hostShared.hostResourcesSnapshotSchema.safeParse(snap).success, true);
-  withFields.dispose();
-  const plain = hostServer.createHostResourcesService(baseOptions);
-  const plainSnap = await plain.getSnapshot();
-  assert.equal(Object.prototype.hasOwnProperty.call(plainSnap, "dshPolicyRevision"), false);
-  assert.equal(Object.prototype.hasOwnProperty.call(plainSnap, "dshRecentFailures"), false);
-  plain.dispose();
+  assert.equal(shared.getDshSupplierFactsRpc.name, "cross-host-orchestrator.get-dsh-supplier-facts");
+  assert.equal(shared.getDshSupplierFactsRpc.input.safeParse({}).success, true);
+  assert.equal(shared.getDshSupplierFactsRpc.input.safeParse({ extra: true }).success, false);
 });
 
 test("R200-10 host-facts-client DaemonClient path exposes invoke(method,input) for sync RPC without changing get-host-resources", async () => {
@@ -901,7 +876,7 @@ test("R200-14 hooks: agent.turn.after auto-retires quota failures from snapshot 
     },
   };
   const cleanup = server.registerDshSupplierPolicyHooks(mockServer, service);
-  assert.deepEqual([...hooks.keys()].sort(), ["agent.create.after", "agent.create.before", "agent.turn.after"]);
+  assert.deepEqual([...hooks.keys()].sort(), ["agent.archive.after", "agent.close.after", "agent.create.after", "agent.create.before", "agent.open.before", "agent.turn.after"]);
   const turnAfter = hooks.get("agent.turn.after");
   const ctx = (paseo) => ({ paseo, signal: new AbortController().signal });
   const agentBase = { id: "agent-1", workspaceId: null, parentAgentId: "parent-1", provider: "dsh-managed", cwd: "/x", title: null, background: false, metadata: {} };
@@ -916,7 +891,7 @@ test("R200-14 hooks: agent.turn.after auto-retires quota failures from snapshot 
         timeline: {
           refetch: async () => {
             timelineCalls += 1;
-            return { items: timelineItems };
+            return { entries: timelineItems };
           },
         },
       }),
@@ -930,8 +905,8 @@ test("R200-14 hooks: agent.turn.after auto-retires quota failures from snapshot 
     },
     ctx(makePaseo({
       timelineItems: [
-        { turnId: "other-turn", type: "error", error: { code: "insufficient_quota", message: "belongs to another turn" } },
-        { turnId: "turn-quota", type: "error", error: { code: "insufficient_quota", message: "quota exhausted on AllocationQuota" } },
+        { provider: "dsh", turnId: "other-turn", item: { type: "error", message: "insufficient_quota belongs to another turn" } },
+        { provider: "dsh", turnId: "turn-quota", item: { type: "notification", level: "error", message: "quota exhausted on AllocationQuota" } },
       ],
     })),
   );
@@ -953,20 +928,20 @@ test("R200-14 hooks: agent.turn.after auto-retires quota failures from snapshot 
       outcome: { kind: "failed", error: { code: "provider_error", message: "Provider request failed" } },
     },
     ctx(makePaseo({
-      timelineItems: [{ turnId: "turn-quota", type: "error", error: { code: "insufficient_quota", message: "quota exhausted" } }],
+      timelineItems: [{ provider: "dsh", turnId: "turn-quota", item: { type: "notification", level: "error", message: "quota exhausted on AllocationQuota" } }],
     })),
   );
   assert.equal(service.getRevision(), 1);
   assert.equal(pushes.length, 1);
   assert.equal(service.getSnapshotFields().dshRecentFailures.length, 1);
 
-  // Timeline evidence from another turnId must NOT be applied: generic error stays non-quota (no retire).
+  // Timeline evidence from another turnId must NOT be applied: real supplier-unavailable primary stays non_quota (no retire).
   const otherTurnService = server.createDshSupplierPolicyService({ dataDir: null, now: () => now, isController: () => true });
   const otherHooks = new Map();
   server.registerDshSupplierPolicyHooks({ addHook: (name, handler) => { otherHooks.set(name, handler); return () => {}; } }, otherTurnService);
   await otherHooks.get("agent.turn.after")(
-    { agent: { ...agentBase, id: "agent-2", parentAgentId: "parent-2" }, turnId: "turn-mismatch", outcome: { kind: "failed", error: { message: "Provider request failed" } } },
-    ctx(makePaseo({ timelineItems: [{ turnId: "different", type: "error", error: { code: "insufficient_quota", message: "other turn" } }] })),
+    { agent: { ...agentBase, id: "agent-2", parentAgentId: "parent-2" }, turnId: "turn-mismatch", outcome: { kind: "failed", error: { code: "503", message: "service_unavailable" } } },
+    ctx(makePaseo({ timelineItems: [{ provider: "dsh", turnId: "different", item: { type: "error", message: "insufficient_quota other turn" } }] })),
   );
   assert.equal(otherTurnService.getRevision(), 0);
   assert.deepEqual(otherTurnService.getSupplierViews(), []);
@@ -982,7 +957,7 @@ test("R200-14 hooks: agent.turn.after auto-retires quota failures from snapshot 
         ref: (id) => ({
           refresh: async () => ({ agent: { id, provider: "dsh-managed", model: '["OpenRouter","deepseek-v4"]', lastError: null, labels: {} } }),
           current: () => null,
-          timeline: { refetch: async () => { taskTimelineCalls += 1; return { items: [] }; } },
+          timeline: { refetch: async () => { taskTimelineCalls += 1; return { entries: [] }; } },
         }),
       },
     }),
@@ -1004,7 +979,7 @@ test("R200-14 hooks: agent.turn.after auto-retires quota failures from snapshot 
   assert.equal(otherTurnService.getRevision(), 0);
 
   cleanup();
-  assert.equal(hooks.size, 0, "cleanup removes all three hooks");
+  assert.equal(hooks.size, 0, "cleanup removes all policy hooks");
 });
 
 test("R200-15 hooks: non-quota turn failure followed by same-parent antigravity agent.create.after cools for 5 minutes and broadcasts; automatic cooldown never renews", async (t) => {
@@ -1031,7 +1006,7 @@ test("R200-15 hooks: non-quota turn failure followed by same-parent antigravity 
       ref: (id) => ({
         refresh: async () => ({ agent: { id, provider: "dsh-managed", model: '["OpenRouter","deepseek-v4"]', lastError: null, labels: {} } }),
         current: () => null,
-        timeline: { refetch: async () => ({ items: [] }) },
+        timeline: { refetch: async () => ({ entries: [] }) },
       }),
     },
   };
@@ -1083,7 +1058,7 @@ test("R200-15 hooks: non-quota turn failure followed by same-parent antigravity 
   cleanup();
 });
 
-test("R200-16 agent.create.before blocks dispatched DSH sessions in cooldown/retired with clear messages, but never blocks manual UI sessions or non-DSH providers", async (t) => {
+test("R200-16 real two-stage create.before(metadata)+open.before(labels) blocks dispatched DSH sessions in cooldown/retired with clear messages, but never blocks manual UI sessions or non-DSH providers", async (t) => {
   const server = await loadServer();
   const dir = await tempDir(t);
   let now = 1_890_000_000_000;
@@ -1092,21 +1067,35 @@ test("R200-16 agent.create.before blocks dispatched DSH sessions in cooldown/ret
   server.registerDshSupplierPolicyHooks({
     addHook: (name, handler) => { hooks.set(name, handler); return () => { hooks.delete(name); }; },
   }, service);
-  const before = hooks.get("agent.create.before");
+  const createBefore = hooks.get("agent.create.before");
+  const openBefore = hooks.get("agent.open.before");
   const ctx = { paseo: {}, signal: new AbortController().signal };
   const baseConfig = { provider: "dsh-managed", model: '["OpenRouter","deepseek-v4"]', cwd: "E:\\ai-workspace" };
-  const call = (request) => before({ request, workspaceId: "w1" }, ctx);
+  const call = async ({ config = baseConfig, labels = {}, reason = "create", agentId = "child-real-shape" }) => {
+    const prepared = await createBefore({ request: { config, metadata: { keep: "1" }, workspaceId: "w1" } }, ctx);
+    const request = {
+      agentId,
+      workspaceId: "w1",
+      provider: config.provider,
+      cwd: config.cwd,
+      reason,
+      purpose: "interactive",
+      title: null,
+      background: false,
+      labels,
+      ...(prepared?.metadata ? { metadata: prepared.metadata } : {}),
+    };
+    return await openBefore({ request }, ctx);
+  };
 
   await service.applySupplierEvent({ action: "record_fallback", supplier: "OpenRouter", errorText: "503 upstream unavailable" });
-  for (const request of [
-    { config: { ...baseConfig, labels: { requirement: "R200" } } },
-    { config: { ...baseConfig, parentAgentId: "parent-1" } },
-    { config: { ...baseConfig, labels: { "paseo.parent-agent-id": "parent-2" } } },
-    { config: baseConfig, labels: { requirement: "R200" } },
-    { config: baseConfig, parentAgentId: "parent-3" },
+  for (const labels of [
+    { requirement: "R200" },
+    { "paseo.parent-agent-id": "parent-2" },
+    { requirement: "R200", "paseo.parent-agent-id": "parent-1" },
   ]) {
     await assert.rejects(
-      async () => await call(request),
+      async () => await call({ labels }),
       (error) => {
         assert.match(error.message, /OpenRouter/);
         assert.match(error.message, /冷却中/);
@@ -1118,21 +1107,21 @@ test("R200-16 agent.create.before blocks dispatched DSH sessions in cooldown/ret
     );
   }
   // Manual user-created session in the UI (no parent/labels/requirement) is never intercepted.
-  assert.equal(await call({ config: baseConfig }), undefined);
-  assert.equal(await call({ config: { ...baseConfig, labels: { requirement: "  " } } }), undefined);
+  assert.equal(await call({}), undefined);
+  assert.equal(await call({ labels: { requirement: "  " } }), undefined);
   // Different provider is not touched by DSH policy.
-  assert.equal(await call({ config: { provider: "antigravity/gemini-4-neon", model: "gemini-4-neon", labels: { requirement: "R200" } } }), undefined);
+  assert.equal(await call({ config: { provider: "antigravity/gemini-4-neon", model: "gemini-4-neon" }, labels: { requirement: "R200" } }), undefined);
 
   // At 4m59s still blocked with 1 second remaining; at exactly 5m00s allowed.
   now += 299_000;
-  await assert.rejects(async () => await call({ config: { ...baseConfig, labels: { requirement: "R200" } } }), /0 分 1 秒/);
+  await assert.rejects(async () => await call({ labels: { requirement: "R200" } }), /0 分 1 秒/);
   now += 1_000;
-  assert.equal(await call({ config: { ...baseConfig, labels: { requirement: "R200" } } }), undefined);
+  assert.equal(await call({ labels: { requirement: "R200" } }), undefined);
 
   // Retired blocks dispatched sessions until manual restore, and manual UI sessions remain allowed.
   await service.applySupplierEvent({ action: "retire", supplier: "OpenRouter", errorText: "insufficient_quota 余额不足" });
   await assert.rejects(
-    async () => await call({ config: { ...baseConfig, labels: { requirement: "R200" } } }),
+    async () => await call({ labels: { requirement: "R200" } }),
     (error) => {
       assert.match(error.message, /OpenRouter/);
       assert.match(error.message, /额度耗尽/);
@@ -1142,9 +1131,9 @@ test("R200-16 agent.create.before blocks dispatched DSH sessions in cooldown/ret
       return true;
     },
   );
-  assert.equal(await call({ config: baseConfig }), undefined);
+  assert.equal(await call({}), undefined);
   await service.restoreSupplier("OpenRouter");
-  assert.equal(await call({ config: { ...baseConfig, labels: { requirement: "R200" } } }), undefined);
+  assert.equal(await call({ labels: { requirement: "R200" } }), undefined);
 });
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1259,7 +1248,7 @@ test("R200-17 list_host_load exposes dshSupplierEvent record_fallback/retire/res
   assert.equal(shared.DSH_SUPPLIER_COOLDOWN_MS, 300_000);
 });
 
-test("R200-18 get-orchestrator-view / set-scheduler-control expose optional dshSuppliers and one-click restore, with legacy compatibility", async () => {
+test("R200-18 v0.12.6 get-orchestrator-view / set-scheduler-control stay strictly unchanged; dedicated policy-view/restore RPC contracts handle suppliers", async () => {
   const { createDoorbellScheduler, applySchedulerControl } = await import("../server/doorbell-scheduler.ts");
   const server = await loadServer();
   const shared = await loadShared();
@@ -1273,25 +1262,33 @@ test("R200-18 get-orchestrator-view / set-scheduler-control expose optional dshS
     dataDir: null,
     now: () => now,
     getRole: () => "controller",
-    getDshSuppliers: () => service.getSupplierViews(),
-    restoreDshSupplier: async (supplier) => { await service.restoreSupplier(supplier); },
   });
   try {
     const view = await scheduler.buildView(null);
     assert.equal(schedulerShared.orchestratorViewSchema.safeParse(view).success, true);
-    assert.equal(view.dshSuppliers.length, 2);
-    assert.deepEqual(view.dshSuppliers.map((item) => [item.supplier, item.state]).sort(), [["DeepSeek Direct", "retired"], ["OpenRouter", "cooldown"]]);
-    const restoredView = await applySchedulerControl(scheduler, { action: "restore_dsh_supplier", supplier: "OpenRouter" }, null);
-    assert.equal(schedulerShared.orchestratorViewSchema.safeParse(restoredView).success, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(view, "dshSuppliers"), false, "old scheduler view must not carry DSH fields");
+    assert.equal(schedulerShared.setSchedulerControlInputSchema.safeParse({ action: "restore_dsh_supplier", supplier: "OpenRouter" }).success, false);
+    const ignored = await applySchedulerControl(scheduler, { action: "restore_dsh_supplier", supplier: "OpenRouter" }, null);
+    assert.equal(service.getRevision(), 2, "old scheduler control path must not invoke any restore");
+    assert.equal(schedulerShared.orchestratorViewSchema.safeParse(ignored).success, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(ignored, "dshSuppliers"), false);
+    // Dedicated policy view/restore contracts.
+    assert.equal(shared.getDshSupplierPolicyViewRpc.name, "cross-host-orchestrator.get-dsh-supplier-policy-view");
+    assert.equal(shared.restoreDshSupplierRpc.name, "cross-host-orchestrator.restore-dsh-supplier");
+    const policyView = shared.dshSupplierPolicyViewSchema.parse({ dshSuppliers: service.getSupplierViews(now) });
+    assert.deepEqual(policyView.dshSuppliers.map((item) => [item.supplier, item.state]).sort(), [["DeepSeek Direct", "retired"], ["OpenRouter", "cooldown"]]);
+    const restored = await service.restoreSupplier("OpenRouter");
+    assert.equal(restored.changed, true);
     assert.equal(service.getRevision(), 3);
-    assert.deepEqual(restoredView.dshSuppliers.map((item) => item.supplier), ["DeepSeek Direct"]);
-    const restoredRetired = await applySchedulerControl(scheduler, { action: "restore_dsh_supplier", supplier: "DeepSeek Direct" }, null);
+    assert.deepEqual(restored.views.map((item) => item.supplier), ["DeepSeek Direct"]);
+    const restoredRetired = await service.restoreSupplier("DeepSeek Direct");
+    assert.equal(restoredRetired.changed, true);
     assert.equal(service.getRevision(), 4);
-    assert.deepEqual(restoredRetired.dshSuppliers, []);
+    assert.deepEqual(restoredRetired.views, []);
   } finally {
     scheduler.dispose();
   }
-  // Un-upgraded/legacy controllers omit dshSuppliers: still parse cleanly and new client treats it as optional.
+  // Un-upgraded/legacy controllers remain accepted by the restored strict schema.
   const legacy = {
     version: 1,
     role: "controller",
@@ -1302,7 +1299,10 @@ test("R200-18 get-orchestrator-view / set-scheduler-control expose optional dshS
     doorbells: [],
   };
   assert.equal(schedulerShared.orchestratorViewSchema.safeParse(legacy).success, true);
-  assert.equal(schedulerShared.orchestratorViewSchema.parse(legacy).dshSuppliers, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(schedulerShared.orchestratorViewSchema.parse(legacy), "dshSuppliers"), false);
+  assert.equal(shared.restoreDshSupplierRpc.input.safeParse({ supplier: "OpenRouter" }).success, true);
+  assert.equal(shared.restoreDshSupplierRpc.input.safeParse({ action: "restore_dsh_supplier", supplier: "OpenRouter" }).success, false);
+  assert.equal(shared.getDshSupplierPolicyViewRpc.output.safeParse({ dshSuppliers: [], extra: true }).success, false);
 });
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1341,6 +1341,10 @@ test("R200-19 prompt section four syncs 5-minute record_fallback and permanent r
     "AccessDenied.Unpurchased",
     "not a quota error",
     "5 分钟冷却",
+    "agent.create.before",
+    "metadata",
+    "agent.open.before",
+    'labels["paseo.parent-agent-id"]',
   ]) {
     assert.ok(mounted.includes(needle), `mounted prompt must include single-authority R200 wording: ${needle}`);
   }

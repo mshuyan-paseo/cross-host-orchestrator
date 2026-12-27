@@ -10,6 +10,7 @@ import {
 } from "./host-resources-pool.ts";
 import type { HostResourcesSnapshot } from "../shared/host-resources.ts";
 import { orchestratorViewSchema, type OrchestratorView, type SetSchedulerControlInput } from "../shared/scheduler.ts";
+import { dshSupplierPolicyViewSchema, type DshSupplierView } from "../shared/dsh-supplier-policy.ts";
 export type { HostResourcesHostStatus } from "./host-resources-pool.ts";
 export {
   DEFAULT_MOBILE_RESOURCE_BAR_STYLE,
@@ -52,6 +53,8 @@ export const HOST_RESOURCES_RUNTIME_API_VERSION = 2 as const;
 export const REQUIRED_RUNTIME_METHODS = [
   "refreshOrchestratorView",
   "controlScheduler",
+  "refreshDshSupplierPolicyView",
+  "restoreDshSupplier",
   "refresh",
   "getSnapshot",
   "subscribe",
@@ -112,6 +115,9 @@ export interface HostResourcesState {
   readonly orchestratorView: OrchestratorView | null;
   readonly orchestratorLoading: boolean;
   readonly orchestratorControlPending: boolean;
+  /** R200 r2: dedicated policy view (old scheduler view stays strictly v0.12.6-shaped). */
+  readonly dshSuppliers: readonly DshSupplierView[];
+  readonly dshPolicyPending: boolean;
 }
 
 type RootObject = Record<PropertyKey, unknown>;
@@ -171,6 +177,9 @@ export class HostResourcesController {
   orchestratorControlPending: boolean;
   orchestratorControllerServerId: string | null;
   orchestratorRequestSeq: number;
+  dshSuppliers: readonly DshSupplierView[];
+  dshPolicyPending: boolean;
+  dshPolicyRequestSeq: number;
   state: HostResourcesState;
 
   constructor(options: HostResourcesControllerOptions = {}) {
@@ -218,6 +227,9 @@ export class HostResourcesController {
     this.orchestratorControlPending = false;
     this.orchestratorControllerServerId = null;
     this.orchestratorRequestSeq = 0;
+    this.dshSuppliers = [];
+    this.dshPolicyPending = false;
+    this.dshPolicyRequestSeq = 0;
     this.unsubscribeExecutorBinding = subscribeHostResourcesExecutorBinding((serverId) => {
       this.handleExecutorBound(serverId);
     }, this.root);
@@ -268,6 +280,8 @@ export class HostResourcesController {
       orchestratorView: this.orchestratorView,
       orchestratorLoading: this.orchestratorLoading,
       orchestratorControlPending: this.orchestratorControlPending,
+      dshSuppliers: this.dshSuppliers,
+      dshPolicyPending: this.dshPolicyPending,
     };
   }
 
@@ -281,9 +295,10 @@ export class HostResourcesController {
     if (this.disposed) return;
     const entries = getHostResourcesPoolEntries(this.root).filter((entry) => typeof entry.invokeView === "function");
     if (entries.length === 0) {
-      if (this.orchestratorView !== null || this.orchestratorLoading) {
+      if (this.orchestratorView !== null || this.orchestratorLoading || this.dshSuppliers.length > 0) {
         this.orchestratorView = null;
         this.orchestratorLoading = false;
+        this.dshSuppliers = [];
         this.emit();
       }
       return;
@@ -309,9 +324,12 @@ export class HostResourcesController {
     if (controller?.view) {
       this.orchestratorView = controller.view;
       this.orchestratorControllerServerId = controller.entry.serverId ?? this.orchestratorControllerServerId;
+      await this.refreshDshSupplierPolicyView();
     } else {
       this.orchestratorView = null;
       this.orchestratorControllerServerId = null;
+      this.dshPolicyRequestSeq += 1;
+      this.dshSuppliers = [];
     }
     this.emit();
   }
@@ -340,6 +358,69 @@ export class HostResourcesController {
     } finally {
       if (!this.disposed) {
         this.orchestratorControlPending = false;
+        this.emit();
+      }
+    }
+  }
+
+  private pickDshPolicyEntry(kind: "invokePolicyView" | "invokePolicyRestore") {
+    const entries = getHostResourcesPoolEntries(this.root).filter((entry) => typeof entry[kind] === "function");
+    if (entries.length === 0) return undefined;
+    if (this.orchestratorControllerServerId !== null) {
+      return entries.find((entry) => entry.serverId !== null && entry.serverId === this.orchestratorControllerServerId);
+    }
+    return entries.length === 1 ? entries[0] : undefined;
+  }
+
+  /** R200 r2: dedicated policy-view refresh; old servers / missing RPC degrade to empty without throwing. */
+  async refreshDshSupplierPolicyView(): Promise<void> {
+    if (this.disposed) return;
+    const seq = ++this.dshPolicyRequestSeq;
+    const entry = this.pickDshPolicyEntry("invokePolicyView");
+    if (!entry?.invokePolicyView) {
+      if (this.dshSuppliers.length > 0) {
+        this.dshSuppliers = [];
+        this.emit();
+      }
+      return;
+    }
+    const timeoutMs = this.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS;
+    try {
+      const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokePolicyView!()), timeoutMs);
+      if (this.disposed || seq !== this.dshPolicyRequestSeq) return;
+      const parsed = dshSupplierPolicyViewSchema.safeParse(raw);
+      const next = parsed.success ? parsed.data.dshSuppliers : [];
+      this.dshSuppliers = next;
+      this.emit();
+    } catch {
+      if (this.disposed || seq !== this.dshPolicyRequestSeq) return;
+      if (this.dshSuppliers.length > 0) {
+        this.dshSuppliers = [];
+        this.emit();
+      }
+    }
+  }
+
+  /** R200 r2: one-click restore through the dedicated restore-dsh-supplier RPC only. */
+  async restoreDshSupplier(supplier: string): Promise<boolean> {
+    if (this.disposed || this.dshPolicyPending) return false;
+    const entry = this.pickDshPolicyEntry("invokePolicyRestore");
+    if (!entry?.invokePolicyRestore) return false;
+    const timeoutMs = this.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS;
+    this.dshPolicyPending = true;
+    this.emit();
+    try {
+      const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokePolicyRestore!({ supplier })), timeoutMs);
+      if (this.disposed) return false;
+      const parsed = dshSupplierPolicyViewSchema.safeParse(raw);
+      if (!parsed.success) return false;
+      this.dshSuppliers = parsed.data.dshSuppliers;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (!this.disposed) {
+        this.dshPolicyPending = false;
         this.emit();
       }
     }
@@ -716,6 +797,7 @@ export class HostResourcesController {
     this.disposed = true;
     this.generation += 1;
     this.orchestratorRequestSeq += 1;
+    this.dshPolicyRequestSeq += 1;
     this.clearTimer();
     this.resetIncrementalTracking();
     try { this.unsubscribeExecutorBinding(); } catch { /* best effort */ }

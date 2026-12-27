@@ -6,6 +6,7 @@ import { registerHostResourcesExecutor } from "./client/host-resources-pool.ts";
 import { createServerIdResolver } from "./client/server-id-resolver.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
 import { getOrchestratorViewRpc, setSchedulerControlRpc } from "./shared/scheduler.ts";
+import { getDshSupplierPolicyViewRpc, restoreDshSupplierRpc } from "./shared/dsh-supplier-policy.ts";
 import { registerSidebarTopSlot } from "./shared/sidebar-top-slot.ts";
 
 export default function contribute(client: PluginClientContext) {
@@ -17,6 +18,8 @@ export default function contribute(client: PluginClientContext) {
     {
       invokeView: async () => await client.rpc(getOrchestratorViewRpc, {}),
       invokeControl: async (input) => await client.rpc(setSchedulerControlRpc, input),
+      invokePolicyView: async () => await client.rpc(getDshSupplierPolicyViewRpc, {}),
+      invokePolicyRestore: async (input) => await client.rpc(restoreDshSupplierRpc, input),
     },
   );
   const serverIdResolver = createServerIdResolver({

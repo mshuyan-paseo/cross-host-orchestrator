@@ -131,8 +131,23 @@ export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
   const revision = settings.status === "ready" ? settings.revision : null;
 
   useEffect(() => {
-    // R200: load the authoritative controller view (including dshSuppliers) when settings opens.
+    // R200 r2: load controller view (which also loads the dedicated policy view) on open, then
+    // refresh the dedicated policy-view RPC periodically and on focus/visibility regain.
     void resources.refreshOrchestratorView();
+    const timer = setInterval(() => { void resources.refreshDshSupplierPolicyView(); }, 10_000);
+    const focusTarget = (globalThis as { window?: { addEventListener?: (type: string, listener: () => void) => void; removeEventListener?: (type: string, listener: () => void) => void } }).window;
+    const documentTarget = (globalThis as { document?: { visibilityState?: string; addEventListener?: (type: string, listener: () => void) => void; removeEventListener?: (type: string, listener: () => void) => void } }).document;
+    const onFocus = () => { void resources.refreshDshSupplierPolicyView(); };
+    const onVisibility = () => {
+      if (documentTarget?.visibilityState === "visible") void resources.refreshDshSupplierPolicyView();
+    };
+    try { focusTarget?.addEventListener?.("focus", onFocus); } catch { /* non-browser host */ }
+    try { documentTarget?.addEventListener?.("visibilitychange", onVisibility); } catch { /* non-browser host */ }
+    return () => {
+      clearInterval(timer);
+      try { focusTarget?.removeEventListener?.("focus", onFocus); } catch { /* best effort */ }
+      try { documentTarget?.removeEventListener?.("visibilitychange", onVisibility); } catch { /* best effort */ }
+    };
   }, []);
 
   useEffect(() => {

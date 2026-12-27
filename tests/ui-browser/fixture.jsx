@@ -152,9 +152,12 @@ controls.r144 = {
   invocations: [],
   snapshots: new Map(),
   views: new Map(),
+  dshPolicyViews: new Map(),
   viewFailures: new Set(),
   controlFailures: false,
+  dshPolicyFailures: false,
   controlCalls: [],
+  policyRestoreCalls: [],
   failures: new Set(),
   delays: new Map(),
   cleanups: [],
@@ -190,7 +193,7 @@ controls.mountHostResources = async (options = {}) => {
   controls.unmount();
   const {
     mobile = false, compact = mobile, theme, themeName = 'light', hosts = [], snapshots = {},
-    views = {}, viewFailures = [], controlFailures = false,
+    views = {}, dshPolicyViews = {}, viewFailures = [], controlFailures = false, dshPolicyFailures = false,
     selectedServerId = hosts[0]?.serverId, delays = {}, failures = [], sidebarWidth = 320,
     preserveStorage = false, showTopSlot = false, syncSettings = false,
   } = options;
@@ -211,10 +214,24 @@ controls.mountHostResources = async (options = {}) => {
   r144.registrations = [];
   r144.invocations = [];
   r144.snapshots = new Map(Object.entries(snapshots));
-  r144.views = new Map(Object.entries(views));
+  r144.views = new Map();
+  r144.dshPolicyViews = new Map();
+  for (const [id, view] of Object.entries(views)) {
+    const clone = JSON.parse(JSON.stringify(view));
+    const extracted = clone?.dshSuppliers;
+    if (clone && typeof clone === 'object') delete clone.dshSuppliers;
+    r144.views.set(id, clone);
+    if (Array.isArray(extracted)) r144.dshPolicyViews.set(id, JSON.parse(JSON.stringify(extracted)));
+  }
+  for (const [id, value] of Object.entries(dshPolicyViews)) {
+    const suppliers = Array.isArray(value) ? value : Array.isArray(value?.dshSuppliers) ? value.dshSuppliers : [];
+    r144.dshPolicyViews.set(id, JSON.parse(JSON.stringify(suppliers)));
+  }
   r144.viewFailures = new Set(viewFailures);
   r144.controlFailures = Boolean(controlFailures);
+  r144.dshPolicyFailures = Boolean(dshPolicyFailures);
   r144.controlCalls = [];
+  r144.policyRestoreCalls = [];
   r144.failures = new Set(failures);
   r144.delays = new Map(Object.entries(delays));
   r144.cleanups = [];
@@ -235,10 +252,6 @@ controls.mountHostResources = async (options = {}) => {
           if (input?.action === 'cancel_doorbell') {
             next.doorbells = (next.doorbells ?? []).filter((bell) => !(bell.controllerAgentId === input.controllerAgentId && (bell.waitKey === input.waitKey || input.waitKey === '*')));
           }
-          if (input?.action === 'restore_dsh_supplier') {
-            const targetKey = String(input.supplier ?? '').trim().toLowerCase();
-            next.dshSuppliers = (next.dshSuppliers ?? []).filter((item) => item?.supplier !== input.supplier && item?.key !== targetKey);
-          }
           // Mirrors the server's single-source summary formulas for browser click-flow assertions.
           const running = (next.hosts ?? []).reduce((sum, host) => sum + (typeof host.runningCount === 'number' ? host.runningCount : 0), 0);
           const waiting = (next.doorbells ?? []).length;
@@ -254,6 +267,17 @@ controls.mountHostResources = async (options = {}) => {
           }
           return JSON.parse(JSON.stringify(next));
         }
+        if (contractName === 'cross-host-orchestrator.restore-dsh-supplier') {
+          r144.policyRestoreCalls.push({ serverId, input: JSON.parse(JSON.stringify(input ?? null)) });
+          if (r144.controlFailures || r144.dshPolicyFailures) throw new Error('simulated DSH policy restore failure');
+          const hasController = [...r144.views.values()].some((view) => view?.role === 'controller');
+          if (!hasController) throw new Error(`unknown plugin rpc on ${serverId}: no orchestrator view installed`);
+          const targetKey = String(input?.supplier ?? '').trim().toLowerCase();
+          const current = r144.dshPolicyViews.get(serverId) ?? [];
+          const nextSuppliers = current.filter((item) => item?.supplier !== input?.supplier && item?.key !== targetKey);
+          r144.dshPolicyViews.set(serverId, JSON.parse(JSON.stringify(nextSuppliers)));
+          return { dshSuppliers: JSON.parse(JSON.stringify(nextSuppliers)) };
+        }
         if (r144.failures.has(serverId)) throw new Error(`simulated failure for ${serverId}`);
         const delayMs = r144.delays.get(serverId) ?? 0;
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -263,6 +287,13 @@ controls.mountHostResources = async (options = {}) => {
           const view = r144.views.get(serverId);
           if (!view) throw new Error(`unknown plugin rpc on ${serverId}: orchestrator view not installed (old endpoint)`);
           return JSON.parse(JSON.stringify(view));
+        }
+        if (contractName === 'cross-host-orchestrator.get-dsh-supplier-policy-view') {
+          if (r144.viewFailures.has(serverId)) throw new Error(`simulated policy view failure for ${serverId}`);
+          const hasController = [...r144.views.values()].some((view) => view?.role === 'controller');
+          if (!hasController) throw new Error(`unknown plugin rpc on ${serverId}: orchestrator view not installed (old endpoint)`);
+          if (!r144.dshPolicyViews.has(serverId)) return { dshSuppliers: [] };
+          return { dshSuppliers: JSON.parse(JSON.stringify(r144.dshPolicyViews.get(serverId))) };
         }
         const snapshot = r144.snapshots.get(serverId);
         if (!snapshot) throw new Error(`unknown plugin rpc on ${serverId}: host-resources not installed`);

@@ -6,18 +6,23 @@ import type { PluginHookAgent, PluginHookContext, PluginServerContext, PluginTur
 import { sanitizeErrorText } from "./sanitize.ts";
 import {
   DSH_SUPPLIER_FAILURE_RETENTION_MS,
+  DSH_SUPPLIER_METADATA_KEY,
   DSH_SUPPLIER_POLICY_FILE,
   DSH_SUPPLIER_POLICY_VERSION,
   DSH_SUPPLIER_RECENT_AG_LIMIT,
   DSH_SUPPLIER_RECENT_FAILURE_LIMIT,
+  DSH_SUPPLIER_SEEN_CACHE_LIMIT,
+  DSH_SUPPLIER_SYNC_INTERVAL_MS,
   applyDshSupplierPolicyEvent,
   classifyDshSupplierFailure,
   createEmptyDshSupplierPolicyDocument,
   dshRecentAgChildSchema,
+  dshSupplierFactsSchema,
   dshSupplierFailureEventSchema,
   dshSupplierPolicyDocumentSchema,
   dshSupplierViewSchema,
   dshSupplierBlockMessage,
+  isExplicitDshNonQuotaFailure,
   listDshSupplierViews,
   parseDshSupplier,
   syncDshSupplierPolicyOutputSchema,
@@ -27,8 +32,10 @@ import {
   type DshSupplierFailureClassification,
   type DshSupplierFailureEvent,
   type DshSupplierFailureKind,
+  type DshSupplierFacts,
   type DshSupplierPolicyAction,
   type DshSupplierPolicyDocument,
+  type DshSupplierPolicyEntry,
   type DshSupplierView,
   type SyncDshSupplierPolicyOutput,
 } from "../shared/dsh-supplier-policy.ts";
@@ -114,6 +121,8 @@ export interface DshSupplierTurnFailureObservation {
   providerOrModel?: string | readonly unknown[] | null;
   supplier?: string | null;
   error: { code?: string | number | null; message?: string | null } | string | null | undefined;
+  /** Optional classification override used when controller/timeline evidence outranks the flattened outcome text. */
+  classification?: DshSupplierFailureClassification;
   parentAgentId?: string | null;
   failedAt?: number;
 }
@@ -142,10 +151,26 @@ export interface DshSupplierPolicyServiceOptions {
     document: DshSupplierPolicyDocument,
     options: { timeoutMs: number },
   ) => Promise<unknown>;
+  /** Bounded pull transport for the dedicated get-dsh-supplier-facts RPC. */
+  fetchRemoteFacts?: (serverId: string, options: { timeoutMs: number }) => Promise<unknown>;
   pushTimeoutMs?: number;
   pushOverallTimeoutMs?: number;
+  factsTimeoutMs?: number;
+  factsOverallTimeoutMs?: number;
   pushConcurrency?: number;
+  syncIntervalMs?: number;
+  setIntervalFn?: (handler: () => void, ms: number) => unknown;
+  clearIntervalFn?: (handle: unknown) => void;
   logError?: (line: string) => void;
+}
+
+export interface DshSupplierSyncPullResult {
+  changed: boolean;
+  revision: number;
+  fetched: number;
+  failed: number;
+  broadcast?: DshSupplierPolicyBroadcastReport;
+  views: DshSupplierView[];
 }
 
 export interface DshSupplierPolicyService {
@@ -159,6 +184,8 @@ export interface DshSupplierPolicyService {
     dshRecentAgChildren: DshRecentAgChild[];
   };
   getCreateBlockMessage(input: unknown, now?: number): string | null;
+  prepareCreateRequest(input: unknown): Record<string, unknown> | undefined;
+  getOpenBlockMessage(request: unknown, now?: number): string | null;
   getBlockMessageForModel(providerOrModel: string | readonly unknown[] | null | undefined, now?: number): string | null;
   applySupplierEvent(input: DshSupplierEventInput): Promise<DshSupplierEventOutcome>;
   restoreSupplier(supplier: string): Promise<DshSupplierEventOutcome>;
@@ -171,6 +198,9 @@ export interface DshSupplierPolicyService {
   ): Promise<DshSupplierHostFactsObserveResult>;
   applySyncedPolicy(input: unknown): SyncDshSupplierPolicyOutput;
   broadcastPolicy(): Promise<DshSupplierPolicyBroadcastReport>;
+  syncDshFactsFromTargets(): Promise<DshSupplierSyncPullResult>;
+  noteControllerRootSession(agentId: string | null | undefined, active: boolean): void;
+  getSeenCacheSizes(): { seenFailureIds: number; seenAgIds: number; correlatedPairs: number };
   flushPendingSync(): Promise<void>;
   handleTurnAfter(
     payload: { agent: PluginHookAgent; turnId: string | null; outcome: PluginTurnOutcome },
@@ -284,49 +314,34 @@ function isDshProvider(provider: unknown): boolean {
   return lower === "dsh-managed" || lower.startsWith("dsh-managed/");
 }
 
-function collectErrorStrings(node: unknown, out: string[], depth: number, seen: WeakSet<object>): void {
-  if (depth > 6 || out.length >= 12) return;
-  if (typeof node === "string") {
-    const trimmed = node.trim();
-    if (trimmed && trimmed.length <= 2_000) out.push(trimmed);
-    return;
-  }
-  if (!node || typeof node !== "object") return;
-  if (seen.has(node as object)) return;
-  seen.add(node as object);
-  if (Array.isArray(node)) {
-    for (const item of node) collectErrorStrings(item, out, depth + 1, seen);
-    return;
-  }
-  const record = node as Record<string, unknown>;
-  for (const key of ["error", "errorMessage", "errorText", "lastError", "code", "message", "detail", "reason", "text", "content"]) {
-    if (key in record) collectErrorStrings(record[key], out, depth + 1, seen);
-  }
-}
-
-function extractTimelineErrorText(payload: unknown, turnId: string): string {
-  if (!payload || typeof payload !== "object") return "";
+/**
+ * Real Paseo 0.22.4 FetchAgentTimelinePayload: `{ entries: [{ provider, turnId?, item }] }`.
+ * Only `entry.item` carries the error payload; top-level entry has no type/error fields.
+ */
+function extractTimelineErrorMessages(payload: unknown, turnId: string): string[] {
+  if (!payload || typeof payload !== "object") return [];
   const root = payload as Record<string, unknown>;
   const nested = root.payload && typeof root.payload === "object" ? root.payload as Record<string, unknown> : null;
-  const candidates: unknown[] = [];
+  const entries: unknown[] = [];
   for (const container of [root, nested]) {
-    if (!container) continue;
-    for (const key of ["items", "entries", "events", "timeline"]) {
-      if (Array.isArray(container[key])) candidates.push(...(container[key] as unknown[]));
-    }
+    if (container && Array.isArray(container.entries)) entries.push(...(container.entries as unknown[]));
   }
-  const texts: string[] = [];
-  for (const entry of candidates) {
+  const messages: string[] = [];
+  for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     const record = entry as Record<string, unknown>;
-    const entryTurn = typeof record.turnId === "string" ? record.turnId : typeof record.turn_id === "string" ? record.turn_id : null;
-    if (entryTurn !== turnId) continue;
-    const typeText = [record.type, record.kind, record.status, record.level].filter((value) => typeof value === "string").join(" ");
-    const looksLikeError = /error|fail/i.test(typeText) || record.error != null || record.errorMessage != null || record.lastError != null || record.isError === true;
-    if (!looksLikeError) continue;
-    collectErrorStrings(record, texts, 0, new WeakSet<object>());
+    if (record.turnId !== turnId) continue;
+    const item = record.item && typeof record.item === "object" ? record.item as Record<string, unknown> : null;
+    if (!item) continue;
+    if (item.type === "error" && typeof item.message === "string" && item.message.trim()) {
+      messages.push(item.message.trim());
+      continue;
+    }
+    if (item.type === "notification" && item.level === "error" && typeof item.message === "string" && item.message.trim()) {
+      messages.push(item.message.trim());
+    }
   }
-  return texts.join(" ");
+  return messages;
 }
 
 export function registerDshSupplierPolicyHooks(
@@ -357,10 +372,30 @@ export function registerDshSupplierPolicyHooks(
   });
   add("agent.create.before", async (payload: { request?: unknown }, _context: PluginHookContext) => {
     if (_context?.paseo) service.attachPaseo(_context.paseo);
-    const message = service.getCreateBlockMessage(payload);
+    return service.prepareCreateRequest(payload);
+  });
+  add("agent.open.before", async (payload: { request?: unknown }, context: PluginHookContext) => {
+    if (context?.paseo) service.attachPaseo(context.paseo);
+    const request = (payload?.request && typeof payload.request === "object" ? payload.request : payload) as Record<string, unknown> | null | undefined;
+    const message = service.getOpenBlockMessage(request);
     if (message) throw new Error(message);
+    if (request && typeof request.agentId === "string" && request.background !== true) {
+      const labels = request.labels && typeof request.labels === "object" && !Array.isArray(request.labels)
+        ? request.labels as Record<string, unknown>
+        : {};
+      const parent = typeof labels["paseo.parent-agent-id"] === "string" ? labels["paseo.parent-agent-id"].trim() : "";
+      const requirement = typeof labels["requirement"] === "string" ? labels["requirement"].trim() : "";
+      if (!parent && !requirement) service.noteControllerRootSession(request.agentId, true);
+    }
     return undefined;
   });
+  const noteClosed = (agentId: unknown) => {
+    if (typeof agentId === "string" && agentId.trim().length > 0) {
+      service.noteControllerRootSession(agentId, false);
+    }
+  };
+  add("agent.close.after", async (payload: { agent?: PluginHookAgent }) => { noteClosed(payload?.agent?.id); });
+  add("agent.archive.after", async (payload: { agent?: PluginHookAgent }) => { noteClosed(payload?.agent?.id); });
   return () => {
     for (const remove of removers.splice(0)) {
       try { remove(); } catch { /* idempotent cleanup */ }
@@ -381,7 +416,16 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
   const logError = options.logError ?? (() => {});
   const pushTimeoutMs = Math.max(1, Number.isFinite(options.pushTimeoutMs) ? Number(options.pushTimeoutMs) : 1_800);
   const pushOverallTimeoutMs = Math.max(1, Number.isFinite(options.pushOverallTimeoutMs) ? Number(options.pushOverallTimeoutMs) : 3_500);
+  const factsTimeoutMs = Math.max(1, Number.isFinite(options.factsTimeoutMs) ? Number(options.factsTimeoutMs) : 1_500);
+  const factsOverallTimeoutMs = Math.max(1, Number.isFinite(options.factsOverallTimeoutMs) ? Number(options.factsOverallTimeoutMs) : 3_000);
   const pushConcurrency = Math.max(1, Math.floor(Number.isFinite(options.pushConcurrency) ? Number(options.pushConcurrency) : 4));
+  const syncIntervalMs = Math.max(1, Number.isFinite(options.syncIntervalMs) ? Number(options.syncIntervalMs) : DSH_SUPPLIER_SYNC_INTERVAL_MS);
+  const setIntervalFn = options.setIntervalFn ?? ((handler: () => void, ms: number) => {
+    const timer = setInterval(handler, ms);
+    timer.unref?.();
+    return timer;
+  });
+  const clearIntervalFn = options.clearIntervalFn ?? ((handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>));
   const isController = (): boolean => (options.isController ? options.isController() !== false : true);
   const currentTime = (): number => {
     try {
@@ -398,12 +442,17 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
   let selfServerId: string | undefined;
   const knownHostIds = new Set<string>();
   let document: DshSupplierPolicyDocument = createEmptyDshSupplierPolicyDocument(currentTime());
+  /** S-02: worker-local unsynced optimistic entries, kept separate from the controller-synced document. */
+  let optimisticEntries: DshSupplierPolicyEntry[] = [];
   let recentFailures: DshSupplierFailureEvent[] = [];
   let recentAgChildren: DshRecentAgChild[] = [];
-  const seenFailureIds = new Set<string>();
-  const seenAgIds = new Set<string>();
-  const correlatedPairs = new Set<string>();
+  const seenFailureIds = new Map<string, number>();
+  const seenAgIds = new Map<string, number>();
+  const correlatedPairs = new Map<string, number>();
   const pendingOperations = new Set<Promise<unknown>>();
+  const activeControllerRoots = new Set<string>();
+  let syncTimer: unknown = null;
+  let inFlightSync: Promise<DshSupplierSyncPullResult> | null = null;
 
   // Load persisted policy synchronously; corrupt/unknown files fail safe to an empty policy.
   if (filePath) {
@@ -431,6 +480,17 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     }
   };
 
+  const pruneSeenCache = (cache: Map<string, number>, at: number): void => {
+    for (const [key, expiresAt] of cache) {
+      if (expiresAt <= at) cache.delete(key);
+    }
+    while (cache.size > DSH_SUPPLIER_SEEN_CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  };
+
   const pruneRecent = (at: number): void => {
     const cutoff = at - DSH_SUPPLIER_FAILURE_RETENTION_MS;
     recentFailures = recentFailures
@@ -439,14 +499,18 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     recentAgChildren = recentAgChildren
       .filter((child) => child.createdAt >= cutoff)
       .slice(-DSH_SUPPLIER_RECENT_AG_LIMIT);
+    pruneSeenCache(seenFailureIds, at);
+    pruneSeenCache(seenAgIds, at);
+    pruneSeenCache(correlatedPairs, at);
   };
 
   const ingestFailureEvent = (raw: unknown, at: number): DshSupplierFailureEvent | null => {
+    pruneRecent(at);
     const parsed = dshSupplierFailureEventSchema.safeParse(raw);
     if (!parsed.success) return null;
     const originalId = parsed.data.eventId;
     if (seenFailureIds.has(originalId)) return null;
-    seenFailureIds.add(originalId);
+    seenFailureIds.set(originalId, at + DSH_SUPPLIER_FAILURE_RETENTION_MS);
     if (parsed.data.failedAt < at - DSH_SUPPLIER_FAILURE_RETENTION_MS) return null;
     const sanitized: DshSupplierFailureEvent = {
       eventId: sanitizeBounded(originalId, 200) || `event-${shortHash(originalId)}`,
@@ -463,11 +527,12 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
   };
 
   const ingestAgChild = (raw: unknown, at: number): DshRecentAgChild | null => {
+    pruneRecent(at);
     const parsed = dshRecentAgChildSchema.safeParse(raw);
     if (!parsed.success) return null;
     const originalId = parsed.data.eventId;
     if (seenAgIds.has(originalId)) return null;
-    seenAgIds.add(originalId);
+    seenAgIds.set(originalId, at + DSH_SUPPLIER_FAILURE_RETENTION_MS);
     if (parsed.data.createdAt < at - DSH_SUPPLIER_FAILURE_RETENTION_MS) return null;
     const sanitized: DshRecentAgChild = {
       eventId: sanitizeBounded(originalId, 200) || `ag-${shortHash(originalId)}`,
@@ -486,40 +551,108 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     return delta >= -5_000 && delta <= DSH_SUPPLIER_FAILURE_RETENTION_MS;
   };
 
-  const markPair = (failure: DshSupplierFailureEvent, child: DshRecentAgChild): boolean => {
+  const markPair = (failure: DshSupplierFailureEvent, child: DshRecentAgChild, at: number): boolean => {
     const key = `${child.eventId}\u0000${failure.eventId}`;
     if (correlatedPairs.has(key)) return false;
-    correlatedPairs.add(key);
+    correlatedPairs.set(key, at + DSH_SUPPLIER_FAILURE_RETENTION_MS);
     return true;
   };
 
+  const entryEffectiveState = (entry: DshSupplierPolicyEntry | undefined, at: number): DshSupplierEffectiveState => {
+    if (!entry) return "available";
+    if (entry.status === "retired") return "retired";
+    return entry.status === "cooldown" && typeof entry.cooldownUntil === "number" && Number.isFinite(entry.cooldownUntil) && at < entry.cooldownUntil
+      ? "cooldown"
+      : "available";
+  };
+  const statePriority: Record<DshSupplierEffectiveState, number> = { available: 0, cooldown: 1, retired: 2 };
+
+  /** S-02: merge controller-authoritative entries with worker-local optimistic entries by supplier key. */
+  const mergedEntriesAt = (at: number): DshSupplierPolicyEntry[] => {
+    const merged = new Map<string, DshSupplierPolicyEntry>();
+    for (const entry of document.entries) merged.set(entry.key, { ...entry });
+    for (const optimistic of optimisticEntries) {
+      const base = merged.get(optimistic.key);
+      const optimisticState = entryEffectiveState(optimistic, at);
+      if (optimisticState === "available") continue;
+      const baseState = entryEffectiveState(base, at);
+      if (!base || statePriority[optimisticState] > statePriority[baseState]) {
+        merged.set(optimistic.key, { ...optimistic });
+      } else if (optimisticState === "cooldown" && baseState === "cooldown") {
+        const optimisticUntil = optimistic.cooldownUntil ?? Number.POSITIVE_INFINITY;
+        const baseUntil = base.cooldownUntil ?? Number.POSITIVE_INFINITY;
+        if (optimisticUntil < baseUntil) merged.set(optimistic.key, { ...optimistic });
+      }
+    }
+    return [...merged.values()];
+  };
+
   const applyPolicyActions = async (
-    actions: ReadonlyArray<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }>,
+    actions: ReadonlyArray<{ action: "record_fallback" | "retire"; supplier: string; reason?: string; classification?: DshSupplierFailureClassification }>,
     at: number,
   ): Promise<{ changed: boolean; broadcast: DshSupplierPolicyBroadcastReport }> => {
+    if (!isController()) {
+      let working: DshSupplierPolicyDocument = {
+        version: DSH_SUPPLIER_POLICY_VERSION,
+        revision: document.revision,
+        entries: mergedEntriesAt(at),
+        updatedAt: document.updatedAt,
+      };
+      const affected = new Set<string>();
+      let changed = false;
+      for (const action of actions) {
+        const result = applyDshSupplierPolicyEvent(working, {
+          action: action.action,
+          supplier: action.supplier,
+          ...(action.reason ? { reason: action.reason } : {}),
+          ...(action.classification ? { classification: action.classification } : {}),
+          now: at,
+        });
+        if (result.changed) {
+          working = result.document;
+          changed = true;
+          if (result.key) affected.add(result.key);
+        }
+      }
+      if (changed) {
+        for (const key of affected) {
+          const nextEntry = working.entries.find((entry) => entry.key === key);
+          const baseEntry = document.entries.find((entry) => entry.key === key);
+          const nextState = entryEffectiveState(nextEntry, at);
+          const baseState = entryEffectiveState(baseEntry, at);
+          const keepOptimistic = Boolean(nextEntry)
+            && nextState !== "available"
+            && (statePriority[nextState] > statePriority[baseState]
+              || (nextState === baseState && (nextEntry?.updatedAt ?? 0) > (baseEntry?.updatedAt ?? 0)));
+          if (keepOptimistic && nextEntry) {
+            const index = optimisticEntries.findIndex((entry) => entry.key === key);
+            if (index >= 0) optimisticEntries[index] = { ...nextEntry };
+            else optimisticEntries.push({ ...nextEntry });
+          } else {
+            optimisticEntries = optimisticEntries.filter((entry) => entry.key !== key);
+          }
+        }
+        // Worker optimistic state is deliberately kept out of the authoritative base document; no broadcast.
+        return { changed: true, broadcast: zeroReport(document.revision) };
+      }
+      return { changed: false, broadcast: zeroReport(document.revision) };
+    }
     let changed = false;
     for (const action of actions) {
       const result = applyDshSupplierPolicyEvent(document, {
         action: action.action,
         supplier: action.supplier,
         ...(action.reason ? { reason: action.reason } : {}),
+        ...(action.classification ? { classification: action.classification } : {}),
         now: at,
       });
       if (result.changed) {
-        if (isController()) {
-          document = result.document;
-        } else {
-          // Worker optimistic local block: keep the controller-synced revision untouched so the
-          // controller never mistakes a target-local observation for a newer authoritative policy.
-          const keptRevision = document.revision;
-          document = { ...result.document, revision: keptRevision };
-        }
+        document = result.document;
         changed = true;
       }
     }
     if (!changed) return { changed: false, broadcast: zeroReport(document.revision) };
     persist();
-    if (!isController()) return { changed: true, broadcast: zeroReport(document.revision) };
     const broadcast = await broadcastPolicy();
     return { changed: true, broadcast };
   };
@@ -631,7 +764,8 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
 
   const getSupplierViews = (at: number = currentTime()): DshSupplierView[] => {
     const time = finiteNonNegative(at) ?? currentTime();
-    return listDshSupplierViews(document, time).map((view) => dshSupplierViewSchema.parse(view));
+    const entries = isController() ? document.entries : mergedEntriesAt(time);
+    return listDshSupplierViews({ entries }, time).map((view) => dshSupplierViewSchema.parse(view));
   };
 
   const getSnapshotFields = (at: number = currentTime()) => {
@@ -656,6 +790,43 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       : input.action === "record_fallback"
         ? (rawErrorText.trim().length > 0 ? classifyDshSupplierFailure({ message: rawErrorText }) : "non_quota")
         : "none";
+    if (!isController()) {
+      let applied = { changed: false, broadcast: zeroReport(document.revision) };
+      if (input.action === "restore") {
+        // Worker restore clears only its local optimistic overlay; controller authority still converges later.
+        const hadActiveOptimistic = optimisticEntries.some((entry) =>
+          entry.key === parsedSupplier.key && entryEffectiveState(entry, at) !== "available");
+        if (hadActiveOptimistic) {
+          optimisticEntries = optimisticEntries.filter((entry) => entry.key !== parsedSupplier.key);
+          applied.changed = true;
+        }
+      } else {
+        applied = await applyPolicyActions([{
+          action: input.action,
+          supplier: input.supplier,
+          ...(safeReason !== undefined ? { reason: safeReason } : {}),
+          classification: classification as DshSupplierFailureClassification,
+        }], at);
+      }
+      const views = getSupplierViews(at);
+      const workingState = entryEffectiveState(
+        mergedEntriesAt(at).find((entry) => entry.key === parsedSupplier.key),
+        at,
+      );
+      return {
+        ok: true,
+        action: input.action,
+        supplier: parsedSupplier.supplier,
+        key: parsedSupplier.key,
+        classification: classification as DshSupplierFailureClassification,
+        changed: applied.changed,
+        revision: document.revision,
+        state: workingState,
+        view: views.find((view) => view.key === parsedSupplier.key) ?? null,
+        views,
+        broadcast: zeroReport(document.revision),
+      };
+    }
     const result = applyDshSupplierPolicyEvent(document, {
       action: input.action,
       supplier: input.supplier,
@@ -666,16 +837,14 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     });
     let changed = result.changed;
     if (changed) {
-      if (isController()) {
-        document = result.document;
-      } else {
-        const keptRevision = document.revision;
-        document = { ...result.document, revision: keptRevision };
-      }
+      document = result.document;
       persist();
+    } else if (input.action === "restore" && result.document.entries.length !== document.entries.length) {
+      // S-03: prune naturally expired residue in memory without revision/persist/broadcast.
+      document = { ...result.document, revision: document.revision };
     }
     let broadcast = zeroReport(document.revision);
-    if (changed && isController()) broadcast = await broadcastPolicy();
+    if (changed) broadcast = await broadcastPolicy();
     const views = getSupplierViews(at);
     return {
       ok: true,
@@ -704,7 +873,8 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       : input.error && typeof input.error === "object"
         ? input.error
         : {};
-    const classification = classifyDshSupplierFailure({ code: errorObj.code ?? null, message: errorObj.message ?? null });
+    const classification = input.classification
+      ?? classifyDshSupplierFailure({ code: errorObj.code ?? null, message: errorObj.message ?? null });
     if (classification === "none") {
       return { ignored: "task_level", classification, changed: false, revision: document.revision, views: getSupplierViews(at) };
     }
@@ -737,7 +907,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       actions.push({ action: "retire", supplier: failure.supplier, reason: "额度耗尽" });
     } else {
       for (const child of recentAgChildren) {
-        if (isAssociated(failure, child) && markPair(failure, child)) {
+        if (isAssociated(failure, child) && markPair(failure, child, at)) {
           actions.push({ action: "record_fallback", supplier: failure.supplier });
         }
       }
@@ -782,7 +952,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     }
     const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }> = [];
     for (const failure of recentFailures) {
-      if (isAssociated(failure, child) && markPair(failure, child)) {
+      if (isAssociated(failure, child) && markPair(failure, child, at)) {
         actions.push({ action: "record_fallback", supplier: failure.supplier });
       }
     }
@@ -795,16 +965,13 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     };
   };
 
-  const observeHostFacts = async (
+  const collectFactsActions = (
     serverId: string,
-    facts: DshSupplierHostFactsInput | null | undefined,
-    observeOptions: { isLocal?: boolean } = {},
-  ): Promise<DshSupplierHostFactsObserveResult> => {
-    const at = currentTime();
-    if (!isController()) return { changed: false, revision: document.revision, pushed: [], views: getSupplierViews(at) };
+    raw: DshSupplierHostFactsInput,
+    at: number,
+  ): Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }> => {
     const targetServerId = typeof serverId === "string" ? serverId.trim() : "";
     if (targetServerId) knownHostIds.add(targetServerId);
-    const raw = facts && typeof facts === "object" ? facts : {};
     const newFailures: DshSupplierFailureEvent[] = [];
     for (const item of Array.isArray(raw.dshRecentFailures) ? raw.dshRecentFailures : []) {
       const ingested = ingestFailureEvent(item, at);
@@ -823,18 +990,31 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     for (const failure of newFailures) {
       if (failure.kind !== "non_quota") continue;
       for (const child of recentAgChildren) {
-        if (isAssociated(failure, child) && markPair(failure, child)) {
+        if (isAssociated(failure, child) && markPair(failure, child, at)) {
           actions.push({ action: "record_fallback", supplier: failure.supplier });
         }
       }
     }
     for (const child of newChildren) {
       for (const failure of recentFailures) {
-        if (isAssociated(failure, child) && markPair(failure, child)) {
+        if (isAssociated(failure, child) && markPair(failure, child, at)) {
           actions.push({ action: "record_fallback", supplier: failure.supplier });
         }
       }
     }
+    return actions;
+  };
+
+  const observeHostFacts = async (
+    serverId: string,
+    facts: DshSupplierHostFactsInput | null | undefined,
+    observeOptions: { isLocal?: boolean } = {},
+  ): Promise<DshSupplierHostFactsObserveResult> => {
+    const at = currentTime();
+    if (!isController()) return { changed: false, revision: document.revision, pushed: [], views: getSupplierViews(at) };
+    const targetServerId = typeof serverId === "string" ? serverId.trim() : "";
+    const raw = facts && typeof facts === "object" ? facts : {};
+    const actions = collectFactsActions(targetServerId, raw, at);
     const applied = await applyPolicyActions(actions, at);
     const pushed: string[] = [];
     let broadcast: DshSupplierPolicyBroadcastReport | undefined = applied.broadcast;
@@ -872,11 +1052,100 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     };
   };
 
+  const syncDshFactsFromTargets = (): Promise<DshSupplierSyncPullResult> => {
+    if (inFlightSync) return inFlightSync;
+    const run = async (): Promise<DshSupplierSyncPullResult> => {
+      const at = currentTime();
+      if (disposed || !isController()) {
+        return { changed: false, revision: document.revision, fetched: 0, failed: 0, views: getSupplierViews(at) };
+      }
+      const targets = await resolveOnlineTargets();
+      if (targets.length === 0) {
+        return { changed: false, revision: document.revision, fetched: 0, failed: 0, views: getSupplierViews(at) };
+      }
+      if (!options.fetchRemoteFacts) {
+        // Old/unsupported target channel: gracefully ignore without affecting scheduling.
+        return { changed: false, revision: document.revision, fetched: 0, failed: targets.length, views: getSupplierViews(at) };
+      }
+      const results: Array<DshSupplierFacts | null> = new Array(targets.length).fill(null);
+      let failed = 0;
+      const deadlineAt = Date.now() + factsOverallTimeoutMs;
+      let next = 0;
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const index = next++;
+          if (index >= targets.length) return;
+          const serverId = targets[index];
+          const remaining = deadlineAt - Date.now();
+          if (remaining <= 0) {
+            failed += 1;
+            continue;
+          }
+          const timeoutMs = Math.max(1, Math.min(factsTimeoutMs, remaining));
+          try {
+            const raw = await raceTimeout(
+              Promise.resolve().then(() => options.fetchRemoteFacts!(serverId, { timeoutMs })),
+              timeoutMs,
+              "读取供应商事实",
+            );
+            const parsed = dshSupplierFactsSchema.safeParse(raw);
+            if (parsed.success) results[index] = parsed.data;
+            else failed += 1;
+          } catch {
+            // Missing RPC on an old v0.12.6 target / timeout / offline: silently degrade for this host.
+            failed += 1;
+          }
+        }
+      };
+      const workerCount = Math.max(1, Math.min(pushConcurrency, targets.length));
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      const fetchedCount = results.filter(Boolean).length;
+      if (fetchedCount === 0) {
+        return { changed: false, revision: document.revision, fetched: 0, failed, views: getSupplierViews(at) };
+      }
+      const actions: Array<{ action: "record_fallback" | "retire"; supplier: string; reason?: string }> = [];
+      for (let index = 0; index < targets.length; index += 1) {
+        const facts = results[index];
+        if (!facts) continue;
+        actions.push(...collectFactsActions(targets[index], facts, at));
+      }
+      const applied = await applyPolicyActions(actions, at);
+      return {
+        changed: applied.changed,
+        revision: document.revision,
+        fetched: fetchedCount,
+        failed,
+        ...(applied.changed ? { broadcast: applied.broadcast } : {}),
+        views: getSupplierViews(at),
+      };
+    };
+    const rawPromise = run();
+    const tracked = withPending(rawPromise).finally(() => {
+      if (inFlightSync === tracked) inFlightSync = null;
+    });
+    inFlightSync = tracked;
+    return tracked;
+  };
+
   const applySyncedPolicy = (input: unknown): SyncDshSupplierPolicyOutput => {
     const parsed = dshSupplierPolicyDocumentSchema.safeParse(input);
     if (!parsed.success) return { accepted: false, revision: document.revision };
     if (parsed.data.revision < document.revision) return { accepted: false, revision: document.revision };
-    document = cloneDocument(parsed.data);
+    const next = cloneDocument(parsed.data);
+    if (!isController()) {
+      // S-02: controller broadcast for supplier X only clears optimistic entries for suppliers whose
+      // authoritative state actually changed; unrelated local optimistic suppliers survive.
+      const oldByKey = new Map(document.entries.map((entry) => [entry.key, entry]));
+      const newByKey = new Map(next.entries.map((entry) => [entry.key, entry]));
+      const changedKeys = new Set<string>();
+      for (const key of new Set([...oldByKey.keys(), ...newByKey.keys()])) {
+        if (JSON.stringify(oldByKey.get(key) ?? null) !== JSON.stringify(newByKey.get(key) ?? null)) changedKeys.add(key);
+      }
+      if (changedKeys.size > 0) {
+        optimisticEntries = optimisticEntries.filter((entry) => !changedKeys.has(entry.key));
+      }
+    }
+    document = next;
     persist();
     return { accepted: true, revision: document.revision };
   };
@@ -902,14 +1171,67 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     let parsed = parseDshSupplier(config?.model ?? request?.model ?? raw.model);
     if (!parsed) parsed = parseDshSupplier(providerRaw);
     if (!parsed) return null;
-    const view = listDshSupplierViews(document, at).find((entry) => entry.key === parsed!.key);
+    const view = getSupplierViews(at).find((entry) => entry.key === parsed!.key);
+    return view ? dshSupplierBlockMessage(view, at) : null;
+  };
+
+  /**
+   * B-01 stage 1 (real Paseo 0.22.4 agent.create.before request): config has no labels/parentAgentId.
+   * Persist only the parsed supplier display name in internal metadata so the later agent.open.before
+   * (which receives real labels + propagated metadata) can enforce cooldown/retirement before
+   * client.createSession runs. No credentials or paths are written.
+   */
+  const prepareCreateRequest = (input: unknown): Record<string, unknown> | undefined => {
+    if (!input || typeof input !== "object") return undefined;
+    const raw = input as Record<string, any>;
+    const wrapper = raw.request && typeof raw.request === "object" ? raw.request : raw;
+    const config = wrapper.config && typeof wrapper.config === "object" ? wrapper.config : null;
+    if (!config) return undefined;
+    const providerRaw = config.provider;
+    if (!isDshProvider(providerRaw)) return undefined;
+    let parsed = parseDshSupplier(config.model);
+    if (!parsed) parsed = parseDshSupplier(providerRaw);
+    if (!parsed) return undefined;
+    const existingMetadata = wrapper.metadata && typeof wrapper.metadata === "object" && !Array.isArray(wrapper.metadata)
+      ? wrapper.metadata as Record<string, unknown>
+      : {};
+    const supplier = Array.from(parsed.supplier).slice(0, 200).join("");
+    return {
+      ...wrapper,
+      metadata: {
+        ...existingMetadata,
+        [DSH_SUPPLIER_METADATA_KEY]: supplier,
+      },
+    };
+  };
+
+  /** B-01 stage 2: real agent.open.before with actual labels + propagated metadata. */
+  const getOpenBlockMessage = (request: unknown, at: number = currentTime()): string | null => {
+    if (!request || typeof request !== "object") return null;
+    const req = request as Record<string, any>;
+    if (req.reason !== "create") return null;
+    if (!isDshProvider(req.provider)) return null;
+    const labels = req.labels && typeof req.labels === "object" && !Array.isArray(req.labels)
+      ? req.labels as Record<string, unknown>
+      : {};
+    const parent = typeof labels["paseo.parent-agent-id"] === "string" ? labels["paseo.parent-agent-id"].trim() : "";
+    const requirement = typeof labels["requirement"] === "string" ? labels["requirement"].trim() : "";
+    if (!parent && !requirement) return null;
+    const metadata = req.metadata && typeof req.metadata === "object" && !Array.isArray(req.metadata)
+      ? req.metadata as Record<string, unknown>
+      : {};
+    const metadataSupplier = metadata[DSH_SUPPLIER_METADATA_KEY];
+    let parsed = typeof metadataSupplier === "string" ? parseDshSupplier(metadataSupplier) : null;
+    if (!parsed) parsed = parseDshSupplier(req.provider);
+    if (!parsed) return null;
+    const view = getSupplierViews(at).find((entry) => entry.key === parsed!.key);
     return view ? dshSupplierBlockMessage(view, at) : null;
   };
 
   const getBlockMessageForModel = (providerOrModel: string | readonly unknown[] | null | undefined, at: number = currentTime()): string | null => {
     const parsed = parseDshSupplier(providerOrModel);
     if (!parsed) return null;
-    const view = listDshSupplierViews(document, at).find((entry) => entry.key === parsed.key);
+    const view = getSupplierViews(at).find((entry) => entry.key === parsed.key);
     return view ? dshSupplierBlockMessage(view, at) : null;
   };
 
@@ -932,7 +1254,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     return null;
   };
 
-  const handleTurnAfter = async (
+  const handleTurnAfterCore = async (
     payload: { agent: PluginHookAgent; turnId: string | null; outcome: PluginTurnOutcome },
     paseo?: unknown,
   ): Promise<DshSupplierObservationOutcome> => {
@@ -971,12 +1293,31 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     if (!code && !message) {
       return { ignored: "no_error", changed: false, revision: document.revision, views: getSupplierViews(at) };
     }
-    let classification = classifyDshSupplierFailure({ code, message });
-    if (classification === "none") {
-      return { ignored: "task_level", classification, supplier: parsed.supplier, key: parsed.key, changed: false, revision: document.revision, views: getSupplierViews(at) };
+    const outcomeClassification = classifyDshSupplierFailure({ code, message });
+    if (outcomeClassification === "quota_exhausted") {
+      const turnId = typeof payload.turnId === "string" && payload.turnId.trim().length > 0 ? payload.turnId.trim() : null;
+      const parentAgentId = parentFromAgentLike(agent as unknown as Record<string, unknown>)
+        ?? parentFromAgentLike(snapshot)
+        ?? null;
+      const eventId = turnId
+        ? `turn:${agent.id}:${turnId}`
+        : `turn:${agent.id}:no-turn:${at}:${shortHash(`${code ?? ""}|${message}`)}`;
+      return await observeTurnFailure({
+        eventId,
+        supplier: parsed.supplier,
+        error: { code, message },
+        parentAgentId,
+        failedAt: at,
+        classification: "quota_exhausted",
+      });
+    }
+    // Canonical task-level / explicit negation / tag-none evidence is terminal and never overridden by timeline.
+    if (isExplicitDshNonQuotaFailure({ code, message })) {
+      return { ignored: "task_level", classification: "none", supplier: parsed.supplier, key: parsed.key, changed: false, revision: document.revision, views: getSupplierViews(at) };
     }
     const turnId = typeof payload.turnId === "string" && payload.turnId.trim().length > 0 ? payload.turnId.trim() : null;
-    if (classification === "non_quota" && turnId) {
+    let timelineClassification: DshSupplierFailureClassification = "none";
+    if (turnId) {
       try {
         const timeline = (paseo as any)?.agents?.ref?.(agent.id)?.timeline;
         if (timeline && typeof timeline.refetch === "function") {
@@ -985,21 +1326,28 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
             1_500,
             "读取回合时间线",
           );
-          const extraText = extractTimelineErrorText(timelinePayload, turnId);
-          if (extraText) {
-            const combinedMessage = [message, extraText].filter(Boolean).join(" ");
-            const combined = classifyDshSupplierFailure({ code, message: combinedMessage });
-            if (combined === "quota_exhausted") {
-              classification = "quota_exhausted";
-              message = combinedMessage;
-            } else if (combined === "none") {
-              return { ignored: "task_level", classification: "none", supplier: parsed.supplier, key: parsed.key, changed: false, revision: document.revision, views: getSupplierViews(at) };
+          const timelineMessages = extractTimelineErrorMessages(timelinePayload, turnId);
+          for (let index = timelineMessages.length - 1; index >= 0; index -= 1) {
+            const text = timelineMessages[index];
+            const kind = classifyDshSupplierFailure({ message: text });
+            if (kind !== "none") {
+              timelineClassification = kind;
+              break;
             }
+            if (isExplicitDshNonQuotaFailure({ message: text })) break;
           }
         }
       } catch {
         // Timeline evidence is optional; primary outcome error remains authoritative.
       }
+    }
+    const classification: DshSupplierFailureClassification = timelineClassification === "quota_exhausted"
+      ? "quota_exhausted"
+      : outcomeClassification !== "none"
+        ? outcomeClassification
+        : timelineClassification;
+    if (classification === "none") {
+      return { ignored: "task_level", classification: "none", supplier: parsed.supplier, key: parsed.key, changed: false, revision: document.revision, views: getSupplierViews(at) };
     }
     const parentAgentId = parentFromAgentLike(agent as unknown as Record<string, unknown>)
       ?? parentFromAgentLike(snapshot)
@@ -1013,6 +1361,7 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
       error: { code, message },
       parentAgentId,
       failedAt: at,
+      classification,
     });
   };
 
@@ -1034,12 +1383,57 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     });
   };
 
+  const stopSyncTimer = (): void => {
+    if (syncTimer === null) return;
+    const handle = syncTimer;
+    syncTimer = null;
+    try { clearIntervalFn(handle); } catch { /* best-effort cleanup */ }
+  };
+
+  const ensureSyncTimer = (): void => {
+    if (disposed || !isController() || activeControllerRoots.size === 0) {
+      stopSyncTimer();
+      return;
+    }
+    if (syncTimer !== null) return;
+    syncTimer = setIntervalFn(() => {
+      if (disposed || !isController()) return;
+      void syncDshFactsFromTargets().catch((error) => {
+        reportHookError("periodic/sync", error);
+      });
+    }, syncIntervalMs);
+  };
+
+  const noteControllerRootSession = (agentId: string | null | undefined, active: boolean): void => {
+    const id = typeof agentId === "string" ? agentId.trim() : "";
+    if (!id) return;
+    if (active) activeControllerRoots.add(id);
+    else activeControllerRoots.delete(id);
+    if (active) ensureSyncTimer();
+    else if (activeControllerRoots.size === 0 || !isController()) stopSyncTimer();
+  };
+
+  const reportHookError = (label: string, error: unknown): void => {
+    logError(`[dsh-policy] ${label} 自动观测失败：${sanitizeErrorText(error)}`);
+  };
+
+  const getSeenCacheSizes = () => {
+    pruneRecent(currentTime());
+    return {
+      seenFailureIds: seenFailureIds.size,
+      seenAgIds: seenAgIds.size,
+      correlatedPairs: correlatedPairs.size,
+    };
+  };
+
   const service: DshSupplierPolicyService = {
     attachPaseo(paseo) {
       if (paseo && typeof paseo === "object") attachedPaseo = paseo;
     },
     getDocument() {
-      return cloneDocument(document);
+      if (isController()) return cloneDocument(document);
+      const merged = mergedEntriesAt(currentTime());
+      return { ...cloneDocument(document), entries: merged.map((entry) => ({ ...entry })) };
     },
     getRevision() {
       return document.revision;
@@ -1047,6 +1441,8 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     getSupplierViews,
     getSnapshotFields,
     getCreateBlockMessage,
+    prepareCreateRequest,
+    getOpenBlockMessage,
     getBlockMessageForModel,
     applySupplierEvent: (input) => withPending(applySupplierEvent(input)),
     restoreSupplier: (supplier) => withPending(applySupplierEvent({ action: "restore", supplier })),
@@ -1055,18 +1451,36 @@ export function createDshSupplierPolicyService(options: DshSupplierPolicyService
     observeHostFacts: (serverId, facts, observeOptions) => withPending(observeHostFacts(serverId, facts, observeOptions)),
     applySyncedPolicy,
     broadcastPolicy: () => withPending(broadcastPolicy()),
+    syncDshFactsFromTargets,
+    noteControllerRootSession,
+    getSeenCacheSizes,
     async flushPendingSync() {
       while (pendingOperations.size > 0) {
         await Promise.allSettled([...pendingOperations]);
       }
     },
-    handleTurnAfter,
-    handleAgentCreated,
-    reportHookError(label, error) {
-      logError(`[dsh-policy] ${label} 自动观测失败：${sanitizeErrorText(error)}`);
+    async handleTurnAfter(payload, paseo) {
+      try {
+        return await handleTurnAfterCore(payload, paseo);
+      } finally {
+        const agent = payload?.agent;
+        const isRoot = Boolean(agent && !agent.parentAgentId && agent.background !== true);
+        if (isRoot && agent) {
+          noteControllerRootSession(agent.id, true);
+          try {
+            await syncDshFactsFromTargets();
+          } catch (error) {
+            reportHookError("agent.turn.after/sync", error);
+          }
+        }
+      }
     },
+    handleAgentCreated,
+    reportHookError,
     dispose() {
       disposed = true;
+      stopSyncTimer();
+      activeControllerRoots.clear();
       attachedPaseo = null;
       pendingOperations.clear();
     },

@@ -31,6 +31,7 @@ export interface ListHostLoadToolOptions {
     attachPaseo?: (paseo: unknown) => void;
     applySupplierEvent: (input: DshSupplierEventInput) => Promise<DshSupplierEventOutcome>;
     getSupplierViews: (now?: number) => DshSupplierView[];
+    syncDshFactsFromTargets?: () => Promise<unknown>;
   };
 }
 
@@ -111,8 +112,6 @@ export function createListHostLoadTool({ service, scheduler, dshPolicy }: ListHo
           }
           dshSupplierEventOutcome = await dshPolicy.applySupplierEvent(input.dshSupplierEvent);
         }
-        const dshSuppliers = dshPolicy ? dshPolicy.getSupplierViews() : [];
-        const dshLine = formatDshSupplierPolicyLine(dshSuppliers);
         const weightRaw: unknown = input.weight ?? input.taskWeight ?? "heavy";
         const weight = (schedulerWeightSchema.safeParse(weightRaw).success ? weightRaw : "heavy") as SchedulerWeight;
         const requireZeroDsh = input.requireZeroDsh === true;
@@ -126,6 +125,17 @@ export function createListHostLoadTool({ service, scheduler, dshPolicy }: ListHo
           hostPolicy: policy,
           requireZeroDsh,
         });
+        // B-04/B-05: same-call cross-host facts are pulled and settled only after snapshot; supplier
+        // views/summary are snapshotted once afterwards so no stale "all available" line can leak.
+        if (dshPolicy?.syncDshFactsFromTargets) {
+          try {
+            await dshPolicy.syncDshFactsFromTargets();
+          } catch {
+            // Pull is best-effort; scheduling/load reporting must never fail because a target is old/offline.
+          }
+        }
+        const dshSuppliers = dshPolicy ? dshPolicy.getSupplierViews() : [];
+        const dshLine = formatDshSupplierPolicyLine(dshSuppliers);
         if (snapshot.error !== undefined) {
           return {
             isError: true,

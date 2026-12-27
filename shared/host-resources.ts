@@ -1,6 +1,5 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { dshRecentAgChildSchema, dshSupplierFailureEventSchema } from "./dsh-supplier-policy.ts";
 
 /**
  * R144: read-only, pure in-memory host CPU / memory snapshot shared between the daemon
@@ -61,15 +60,6 @@ export const hostResourcesSnapshotSchema = z
     runningCount: z.number().int().min(0).max(1_000_000).nullable().optional(),
     /** R151: running/initializing sessions whose provider is dsh-managed. */
     dshRunningCount: z.number().int().min(0).max(1_000_000).nullable().optional(),
-    /**
-     * R200: additive optional DSH supplier policy revision known by this host. Older hosts omit
-     * these fields and remain valid; upgraded hosts publish them through get-host-resources.
-     */
-    dshPolicyRevision: z.number().int().min(0).optional(),
-    /** R200: recent bounded, fully sanitized local DSH failure observations (10 min / max 20). */
-    dshRecentFailures: z.array(dshSupplierFailureEventSchema).max(20).optional(),
-    /** R200: recent sanitized antigravity-child observations used by the controller to correlate fallback. */
-    dshRecentAgChildren: z.array(dshRecentAgChildSchema).max(20).optional(),
     /** Epoch milliseconds when this snapshot was sampled. */
     sampledAt: z.number().finite().min(0),
   })

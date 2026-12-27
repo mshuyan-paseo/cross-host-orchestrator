@@ -183,7 +183,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 
 # 四、供应商容错、降级与返工止损
 1. **DSH 内容错（仅指供应商故障）**：
-   - **程序硬拦截清单（先看再派）**：${dshSupplierPolicyLookup}处于 5 分钟冷却中或已退役的供应商不得派发；程序会在 \`agent.create.before\` 硬拦截派发会话（带 \`parentAgentId\` / \`labels["paseo.parent-agent-id"]\` / \`labels["requirement"]\` 的 \`dsh-managed\` 会话），但不会拦截用户手工在界面新建的 DSH 会话。被拦截时按报错写明的供应商、剩余时间或退役恢复方式处理，不得绕过。
+- **程序硬拦截清单（先看再派）**：${dshSupplierPolicyLookup}处于 5 分钟冷却中或已退役的供应商不得派发；程序在 \`agent.create.before\` 仅写入内部供应商 metadata，并在真实 \`agent.open.before\` 硬拦截派发会话（按真实 \`labels["paseo.parent-agent-id"]\` / \`labels["requirement"]\` 识别 \`dsh-managed\` 创建），但不会拦截用户手工在界面新建的 DSH 会话。被拦截时按报错写明的供应商、剩余时间或退役恢复方式处理，不得绕过。
    - 网络类或瞬时服务端错误（502、503、连接中断、TLS 失败等）：先在原会话重试一次（保留上下文）；仍失败，换其他供应商的同一 DeepSeek 模型（同一 DeepSeek 模型换供应商）：本机会话用 \`update_agent\` 的 \`settings.model\` 原地切换（保留上下文）；远程无原地换模型工具（\`update_agent\` 只作用于本机，CLI \`paseo agent update\` 只能改 \`--name\`/\`--thinking\`/\`--label\`，不能换模型；运行模式可用 CLI \`paseo agent mode <agentId> <mode>\` 切换），直接新建同模型会话读交接说明续做；该 DeepSeek 模型全部供应商均失败即按第 2 条降级 Antigravity。不新建仅探测连通性会话；
    - **先分清额度耗尽与普通限流/拒绝**：只有硬额度信号（\`402\`、\`insufficient_quota\`、\`quota_exhausted\`、\`AllocationQuota\`、\`usage_limit_exceeded\`、\`余额不足\`、\`账号欠费\`/\`账户欠费\`/\`欠费停机\` 等，含中文 \`额度/配额/用量/余额/token包/资源包/套餐/免费额度\` + \`用尽/耗尽/用完/不足/超限/达到上限\`）才算额度耗尽；不含硬额度文案的 \`429\` 突发限流、\`403\`（如单模型 \`AccessDenied.Unpurchased\`）、\`502/503/504/529\`、超时/连接中断/TLS/socket、\`overloaded\`、\`service_unavailable\` 都只是非额度供应商故障，不得把整家供应商永久退役；确认后切到**其他可用供应商**的同一 DeepSeek 模型（本机原地切换，远程新建会话读交接说明续做）；
    - **非额度故障且由 Antigravity 接替 → 5 分钟冷却**：${dshSupplierFallbackRegistration}程序仅限 5 分钟内拦截所有会话派发给该供应商，满 5 分钟自动恢复，之后继续优先派发给该 DSH 供应商；同一波并发或迟到的旧会话报错不会把冷却无限续期。

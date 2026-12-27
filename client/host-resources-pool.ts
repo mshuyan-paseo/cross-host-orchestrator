@@ -1,5 +1,6 @@
 import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
 import type { OrchestratorView, SetSchedulerControlInput } from "../shared/scheduler.ts";
+import type { DshSupplierPolicyView, RestoreDshSupplierInput } from "../shared/dsh-supplier-policy.ts";
 
 /**
  * R144: shared pool of read-only `getHostResources` RPC executors across host plugin instances.
@@ -23,6 +24,9 @@ export type HostResourcesInvoke = () => Promise<HostResourcesSnapshot>;
 export type OrchestratorViewInvoke = () => Promise<OrchestratorView>;
 /** R151: control RPC (only the discovered controller host is ever called). */
 export type SchedulerControlInvoke = (input: SetSchedulerControlInput) => Promise<OrchestratorView>;
+/** R200 r2: dedicated policy-view/restore RPCs keep the legacy scheduler RPC shapes untouched. */
+export type DshPolicyViewInvoke = () => Promise<DshSupplierPolicyView>;
+export type DshPolicyRestoreInvoke = (input: RestoreDshSupplierInput) => Promise<DshSupplierPolicyView>;
 
 export interface HostResourcesPoolSnapshot {
   readonly id: symbol;
@@ -30,6 +34,8 @@ export interface HostResourcesPoolSnapshot {
   readonly invoke: HostResourcesInvoke;
   readonly invokeView?: OrchestratorViewInvoke;
   readonly invokeControl?: SchedulerControlInvoke;
+  readonly invokePolicyView?: DshPolicyViewInvoke;
+  readonly invokePolicyRestore?: DshPolicyRestoreInvoke;
 }
 
 export interface HostResourcesPoolRegistration {
@@ -42,6 +48,8 @@ interface MutablePoolEntry {
   invoke: HostResourcesInvoke;
   invokeView?: OrchestratorViewInvoke;
   invokeControl?: SchedulerControlInvoke;
+  invokePolicyView?: DshPolicyViewInvoke;
+  invokePolicyRestore?: DshPolicyRestoreInvoke;
 }
 
 type PoolMap = Map<symbol, MutablePoolEntry>;
@@ -93,7 +101,12 @@ export function subscribeHostResourcesExecutorBinding(
 export function registerHostResourcesExecutor(
   invoke: HostResourcesInvoke,
   root: RootObject = globalThis as unknown as RootObject,
-  options: { invokeView?: OrchestratorViewInvoke; invokeControl?: SchedulerControlInvoke } = {},
+  options: {
+    invokeView?: OrchestratorViewInvoke;
+    invokeControl?: SchedulerControlInvoke;
+    invokePolicyView?: DshPolicyViewInvoke;
+    invokePolicyRestore?: DshPolicyRestoreInvoke;
+  } = {},
 ): HostResourcesPoolRegistration {
   const pool = ensurePool(root);
   const id = Symbol("host-resources-rpc-executor");
@@ -102,6 +115,8 @@ export function registerHostResourcesExecutor(
     invoke,
     ...(typeof options.invokeView === "function" ? { invokeView: options.invokeView } : {}),
     ...(typeof options.invokeControl === "function" ? { invokeControl: options.invokeControl } : {}),
+    ...(typeof options.invokePolicyView === "function" ? { invokePolicyView: options.invokePolicyView } : {}),
+    ...(typeof options.invokePolicyRestore === "function" ? { invokePolicyRestore: options.invokePolicyRestore } : {}),
   };
   pool.set(id, entry);
   return {
@@ -148,6 +163,8 @@ export function getHostResourcesPoolEntries(
       invoke: entry.invoke,
       ...(entry.invokeView ? { invokeView: entry.invokeView } : {}),
       ...(entry.invokeControl ? { invokeControl: entry.invokeControl } : {}),
+      ...(entry.invokePolicyView ? { invokePolicyView: entry.invokePolicyView } : {}),
+      ...(entry.invokePolicyRestore ? { invokePolicyRestore: entry.invokePolicyRestore } : {}),
     }));
   }
   return snapshots;

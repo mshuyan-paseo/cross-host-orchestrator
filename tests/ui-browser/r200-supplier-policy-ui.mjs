@@ -137,12 +137,12 @@ function r200Fixtures() {
       statusTone: "controller",
     }],
     doorbells: [],
-    dshSuppliers: supplierViews,
   };
   return {
     hosts: [{ serverId: HOST_ID, label: HOST_LABEL, status: "online" }],
     snapshots: { [HOST_ID]: snapshot },
     views: { [HOST_ID]: view },
+    dshPolicyViews: { [HOST_ID]: { dshSuppliers: supplierViews } },
   };
 }
 
@@ -156,6 +156,7 @@ async function mountWithSuppliers({ syncSettings }) {
     hosts: fixtures.hosts,
     snapshots: fixtures.snapshots,
     views: fixtures.views,
+    dshPolicyViews: fixtures.dshPolicyViews,
     showTopSlot: false,
     sidebarWidth: 320,
     syncSettings,
@@ -163,11 +164,11 @@ async function mountWithSuppliers({ syncSettings }) {
   await page.waitForFunction(() => {
     const runtime = globalThis[Symbol.for("paseo.plugin.cross-host-orchestrator.host-resources-runtime.v1")];
     const state = runtime?.getState?.();
-    return Boolean(state?.orchestratorView?.dshSuppliers && state.orchestratorView.dshSuppliers.length === 2);
+    return Boolean(state?.dshSuppliers && state.dshSuppliers.length === 2);
   }, null, { timeout: 8000 });
 }
 
-r200Test("R200 real Edge settings: renders cooling + retired DSH supplier cards with countdown/reason and real 恢复可用 clicks refresh UI + Toast via set-scheduler-control", async () => {
+r200Test("R200 real Edge settings: renders cooling + retired DSH supplier cards with countdown/reason and real 恢复可用 clicks refresh UI + Toast via dedicated restore-dsh-supplier RPC", async () => {
   await mountWithSuppliers({ syncSettings: true });
   const panel = page.locator('[data-r164-sync-settings]');
   await panel.getByTestId("dsh-supplier-policy-summary-card").waitFor({ state: "visible" });
@@ -191,21 +192,23 @@ r200Test("R200 real Edge settings: renders cooling + retired DSH supplier cards 
   await panel.getByTestId("dsh-supplier-card-openrouter").getByRole("button", { name: "恢复可用", exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('[data-testid="dsh-supplier-card-openrouter"]'));
   assert.equal(await panel.getByTestId("dsh-supplier-card-deepseek-direct").isVisible(), true, "other retired supplier stays visible");
-  const callsAfterCooling = await fx(() => window.fixture.r144.controlCalls);
-  assert.deepEqual(callsAfterCooling.at(-1)?.input, { action: "restore_dsh_supplier", supplier: "OpenRouter" });
+  const callsAfterCooling = await fx(() => window.fixture.r144.policyRestoreCalls);
+  assert.deepEqual(callsAfterCooling.at(-1)?.input, { supplier: "OpenRouter" });
   assert.ok(callsAfterCooling.at(-1)?.serverId === HOST_ID);
   const toastsAfterCooling = await fx(() => window.__toastShows);
   assert.ok(toastsAfterCooling.some((toast) => toast.variant === "success" && toast.message.includes("OpenRouter") && toast.message.includes("已恢复")));
   const invocations = await fx(() => window.fixture.r144.invocations);
-  assert.ok(invocations.some((entry) => entry.serverId === HOST_ID && entry.name === "cross-host-orchestrator.set-scheduler-control"));
+  assert.ok(invocations.some((entry) => entry.serverId === HOST_ID && entry.name === "cross-host-orchestrator.restore-dsh-supplier"));
+  assert.equal(invocations.some((entry) => entry.name === "cross-host-orchestrator.set-scheduler-control"), false, "policy restore must not ride the old scheduler control RPC");
+  assert.ok(invocations.some((entry) => entry.name === "cross-host-orchestrator.get-dsh-supplier-policy-view"));
 
   // Real click on the retired supplier's button clears the last card and refreshes summary.
   await panel.getByTestId("dsh-supplier-card-deepseek-direct").getByRole("button", { name: "恢复可用", exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('[data-testid="dsh-supplier-card-deepseek-direct"]'));
-  const calls = await fx(() => window.fixture.r144.controlCalls);
+  const calls = await fx(() => window.fixture.r144.policyRestoreCalls);
   assert.deepEqual(calls.slice(-2).map((call) => call.input), [
-    { action: "restore_dsh_supplier", supplier: "OpenRouter" },
-    { action: "restore_dsh_supplier", supplier: "DeepSeek Direct" },
+    { supplier: "OpenRouter" },
+    { supplier: "DeepSeek Direct" },
   ]);
   assert.match(await panel.getByTestId("dsh-supplier-policy-summary-card").innerText(), /当前无冷却中或已退役的 DSH 供应商/);
   const toasts = await fx(() => window.__toastShows);
@@ -232,11 +235,75 @@ r200Test("R200 real Edge detail popover: shows cooling/retired supplier cards wi
   await page.getByTestId("dsh-supplier-detail-restore-openrouter").click();
   await page.waitForFunction(() => !document.querySelector('[data-testid="dsh-supplier-detail-openrouter"]'));
   assert.equal(await page.getByTestId("dsh-supplier-detail-deepseek-direct").isVisible(), true);
-  const calls = await fx(() => window.fixture.r144.controlCalls);
-  assert.deepEqual(calls.at(-1)?.input, { action: "restore_dsh_supplier", supplier: "OpenRouter" });
+  const calls = await fx(() => window.fixture.r144.policyRestoreCalls);
+  assert.deepEqual(calls.at(-1)?.input, { supplier: "OpenRouter" });
   const toasts = await fx(() => window.__toastShows);
   assert.ok(toasts.some((toast) => toast.variant === "success" && toast.message.includes("OpenRouter")));
   assert.equal((await page.getByTestId("dsh-supplier-detail-panel").innerText()).includes("OpenRouter"), false);
   assert.equal((await page.getByTestId("dsh-supplier-detail-panel").innerText()).includes("DeepSeek Direct"), true);
+  assert.deepEqual(pageErrors, []);
+});
+
+r200Test("R200-R2 S-04 real Edge settings: no 1s countdown timer without active cooldown; focus refresh loads dedicated policy-view changes and starts/stops the ticker on demand", async () => {
+  const allFixtures = r200Fixtures();
+  const allSuppliers = allFixtures.dshPolicyViews[HOST_ID].dshSuppliers;
+  const retiredOnly = allSuppliers.filter((view) => view.state === "retired");
+  await page.setViewportSize({ width: 1200, height: 900 });
+  await fx(async (input) => {
+    window.__auditOneSecondIntervals = { active: new Set(), created: 0 };
+    if (!window.__originalIntervalFns) {
+      window.__originalIntervalFns = { set: window.setInterval, clear: window.clearInterval };
+    }
+    const originals = window.__originalIntervalFns;
+    window.setInterval = function (handler, ms, ...args) {
+      const id = originals.set.call(window, handler, ms, ...args);
+      if (ms === 1000) {
+        window.__auditOneSecondIntervals.active.add(id);
+        window.__auditOneSecondIntervals.created += 1;
+      }
+      return id;
+    };
+    window.clearInterval = function (id) {
+      window.__auditOneSecondIntervals.active.delete(id);
+      return originals.clear.call(window, id);
+    };
+    await window.fixture.mountHostResources(input);
+  }, {
+    mobile: false,
+    compact: false,
+    themeName: "light",
+    hosts: allFixtures.hosts,
+    snapshots: allFixtures.snapshots,
+    views: allFixtures.views,
+    dshPolicyViews: { [HOST_ID]: { dshSuppliers: retiredOnly } },
+    showTopSlot: false,
+    sidebarWidth: 320,
+    syncSettings: true,
+  });
+  const panel = page.locator('[data-r164-sync-settings]');
+  await panel.getByTestId("dsh-supplier-card-deepseek-direct").waitFor({ state: "visible" });
+  assert.equal((await fx(() => window.__auditOneSecondIntervals.active.size)), 0, "retired-only view must not start a 1s countdown ticker");
+  assert.equal((await fx(() => window.__auditOneSecondIntervals.created)), 0);
+
+  // Server-side policy changes; focusing settings refreshes the dedicated policy-view RPC immediately.
+  await fx((suppliers) => {
+    window.fixture.r144.dshPolicyViews.set("srv-local", JSON.parse(JSON.stringify(suppliers)));
+    window.dispatchEvent(new Event("focus"));
+  }, allSuppliers);
+  await panel.getByTestId("dsh-supplier-card-openrouter").waitFor({ state: "visible" });
+  await page.waitForFunction(() => window.__auditOneSecondIntervals.active.size === 1);
+  assert.equal((await fx(() => window.__auditOneSecondIntervals.created)), 1, "active cooldown starts exactly one 1s ticker");
+
+  // After the cooldown disappears, focus refresh removes it and the on-demand ticker is cleared.
+  await fx((suppliers) => {
+    window.fixture.r144.dshPolicyViews.set("srv-local", JSON.parse(JSON.stringify(suppliers)));
+    window.dispatchEvent(new Event("focus"));
+  }, retiredOnly);
+  await page.waitForFunction(() => !document.querySelector('[data-testid="dsh-supplier-card-openrouter"]'));
+  await page.waitForFunction(() => window.__auditOneSecondIntervals.active.size === 0);
+  assert.equal(await panel.getByTestId("dsh-supplier-card-deepseek-direct").isVisible(), true);
+  const invocations = await fx(() => window.fixture.r144.invocations);
+  assert.ok(invocations.filter((entry) => entry.name === "cross-host-orchestrator.get-dsh-supplier-policy-view").length >= 3, "open + focus refreshes use the dedicated policy-view RPC");
+  assert.equal(invocations.some((entry) => entry.name === "cross-host-orchestrator.set-scheduler-control"), false);
   assert.deepEqual(pageErrors, []);
 });

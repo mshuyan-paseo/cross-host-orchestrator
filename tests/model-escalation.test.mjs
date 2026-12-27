@@ -350,7 +350,7 @@ test("派单166 长度（R151 重新计量）: 剔除已获批R50单行后，模
   const promptBytes = Buffer.byteLength(prompt, "utf8");
   // R200 adds the DSH supplier 5-minute cooldown/quota-retirement instructions to section four.
   // Re-pinned to the exact measured bytes/chars so any unplanned wording drift still fails this lock.
-  const R200_SUPPLIER_POLICY_BASELINE = Object.freeze({ coreChars: 17415, coreBytes: 37563, promptChars: 17696, promptBytes: 38180 });
+    const R200_SUPPLIER_POLICY_BASELINE = Object.freeze({ coreChars: 17439, coreBytes: 37617, promptChars: 17720, promptBytes: 38234 });
   assert.equal(coreChars, R200_SUPPLIER_POLICY_BASELINE.coreChars, `core chars drifted from the R200 measured baseline: ${coreChars}`);
   assert.ok(coreBytes <= R200_SUPPLIER_POLICY_BASELINE.coreBytes, `core bytes drifted from the R200 measured baseline: ${coreBytes}`);
   assert.equal(promptChars, R200_SUPPLIER_POLICY_BASELINE.promptChars, `full prompt chars drifted from the R200 measured baseline: ${promptChars}`);

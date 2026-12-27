@@ -1254,7 +1254,8 @@ after(closeR196Browser);
 // R200 real Edge suite: DSH supplier cooldown/retired cards + real 恢复可用 clicks in settings and detail popover.
 process.env.CHO_R200_VERIFY_HOST = '1';
 const { R200_EDGE_CASES, closeR200Browser } = await import('./r200-supplier-policy-ui.mjs');
-if (R200_EDGE_CASES.length !== 2) throw new Error('R200 real Edge callback count mismatch');
-test('R200 real Edge settings: renders cooling + retired DSH supplier cards with countdown/reason and real 恢复可用 clicks refresh UI + Toast via set-scheduler-control', R200_EDGE_CASES[0][1]);
+if (R200_EDGE_CASES.length !== 3) throw new Error('R200 real Edge callback count mismatch');
+test('R200 real Edge settings: renders cooling + retired DSH supplier cards with countdown/reason and real 恢复可用 clicks refresh UI + Toast via dedicated restore-dsh-supplier RPC', R200_EDGE_CASES[0][1]);
 test('R200 real Edge detail popover: shows cooling/retired supplier cards with countdown + reason and one-click 恢复可用 refreshes the authoritative list', R200_EDGE_CASES[1][1]);
+test('R200-R2 S-04 real Edge settings: no 1s countdown timer without active cooldown; focus refresh loads dedicated policy-view changes and starts/stops the ticker on demand', R200_EDGE_CASES[2][1]);
 after(closeR200Browser);

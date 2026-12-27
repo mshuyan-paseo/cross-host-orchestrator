@@ -17,7 +17,12 @@ import type { PaseoApiLike } from "./server/target-host-client.ts";
 import { createHostResourcesService, type HostResourcesPaseoLike } from "./server/host-resources.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
 import { getOrchestratorViewRpc, setSchedulerControlRpc, type OrchestratorRole } from "./shared/scheduler.ts";
-import { syncDshSupplierPolicyRpc } from "./shared/dsh-supplier-policy.ts";
+import {
+  getDshSupplierFactsRpc,
+  getDshSupplierPolicyViewRpc,
+  restoreDshSupplierRpc,
+  syncDshSupplierPolicyRpc,
+} from "./shared/dsh-supplier-policy.ts";
 import { createDshSupplierPolicyService, registerDshSupplierPolicyHooks } from "./server/dsh-supplier-policy.ts";
 
 export default function contribute(server: PluginServerContext) {
@@ -53,6 +58,10 @@ export default function contribute(server: PluginServerContext) {
       if (attachedPaseo) dshSupplierPolicyService.attachPaseo(attachedPaseo);
       return await hostFactsReader.invoke(syncDshSupplierPolicyRpc.name, document, { serverId, timeoutMs: options.timeoutMs });
     },
+    fetchRemoteFacts: async (serverId, options) => {
+      if (attachedPaseo) dshSupplierPolicyService.attachPaseo(attachedPaseo);
+      return await hostFactsReader.invoke(getDshSupplierFactsRpc.name, {}, { serverId, timeoutMs: options.timeoutMs });
+    },
   });
 
   // R151 layer 1: the ONLY physical capacity source. Every host serves its own pure in-memory
@@ -67,7 +76,6 @@ export default function contribute(server: PluginServerContext) {
             controller: (state.values.controllerLabel ?? "").trim().length > 0,
           }
         : null,
-    getDshPolicyState: () => dshSupplierPolicyService.getSnapshotFields(),
   });
   if (typeof server.handle === "function") {
     server.handle(getHostResourcesRpc, async (_input, context) => {
@@ -79,6 +87,27 @@ export default function contribute(server: PluginServerContext) {
       return await hostResourcesService.getSnapshot(paseo as unknown as HostResourcesPaseoLike | null);
     });
     server.handle(syncDshSupplierPolicyRpc, async (input) => dshSupplierPolicyService.applySyncedPolicy(input));
+    server.handle(getDshSupplierFactsRpc, async () => dshSupplierPolicyService.getSnapshotFields());
+    server.handle(getDshSupplierPolicyViewRpc, async (_input, context) => {
+      const paseo = context?.paseo as PaseoApiLike | null | undefined;
+      if (paseo) {
+        attachedPaseo = paseo;
+        dshSupplierPolicyService.attachPaseo(paseo);
+      }
+      await readyPromise;
+      await dshSupplierPolicyService.syncDshFactsFromTargets();
+      return { dshSuppliers: dshSupplierPolicyService.getSupplierViews() };
+    });
+    server.handle(restoreDshSupplierRpc, async (input, context) => {
+      const paseo = context?.paseo as PaseoApiLike | null | undefined;
+      if (paseo) {
+        attachedPaseo = paseo;
+        dshSupplierPolicyService.attachPaseo(paseo);
+      }
+      await readyPromise;
+      await dshSupplierPolicyService.restoreSupplier(input.supplier);
+      return { dshSuppliers: dshSupplierPolicyService.getSupplierViews() };
+    });
   }
 
   // R151 layer 3: the controller aggregates pure facts (local direct read, remote bounded RPC with
@@ -92,15 +121,10 @@ export default function contribute(server: PluginServerContext) {
       if (isSelf) return await hostResourcesService.getSnapshot(api as unknown as HostResourcesPaseoLike);
       return await hostFactsReader.read(serverId);
     },
-    onHostFactsObserved: ({ serverId, isLocal, facts }) => {
-      void dshSupplierPolicyService.observeHostFacts(serverId, facts, { isLocal }).catch(() => undefined);
-    },
   });
   const doorbellScheduler = createDoorbellScheduler({
     service: hostLoadService,
     getRole: resolveRole,
-    getDshSuppliers: () => dshSupplierPolicyService.getSupplierViews(),
-    restoreDshSupplier: async (supplier) => { await dshSupplierPolicyService.restoreSupplier(supplier); },
   });
   // Still exactly ONE scheduler MCP tool: list_host_load. No second/third dispatch tool exists.
   const listHostLoadTool = createListHostLoadTool({ service: hostLoadService, scheduler: doorbellScheduler, dshPolicy: dshSupplierPolicyService });
@@ -145,7 +169,6 @@ export default function contribute(server: PluginServerContext) {
     dshSupplierPolicyService.attachPaseo(paseo);
     doorbellScheduler.attachPaseo(paseo as PaseoApiLike);
   });
-  const removeDshSupplierPolicyHooks = registerDshSupplierPolicyHooks(server, dshSupplierPolicyService);
 
   const unsubscribe = settings.subscribe((next) => {
     seenSubscribeUpdate = true;
@@ -183,6 +206,7 @@ export default function contribute(server: PluginServerContext) {
     // the running turn after a plugin reload). A first open stays register-only until turn.before.
     notificationDelivery.trackController(request.agentId, paseo, { immediateAttach: request.reason === "refresh" });
     schedulerLifecycle.noteControllerRoot(request.agentId, request.title);
+    dshSupplierPolicyService.noteControllerRootSession(request.agentId, true);
     const disabled = new Set(request.capabilities?.disabledTools ?? []);
     const toolsEnabled = request.capabilities?.tools ?? true;
     const canAttachListTool = toolsEnabled && !disabled.has(listTargetProjectsTool.name);
@@ -215,6 +239,9 @@ export default function contribute(server: PluginServerContext) {
       ...(attachedTools.length > 0 ? { tools: [...(request.tools ?? []), ...attachedTools] } : {}),
     };
   });
+  // Register policy hooks last so the existing controller prompt open hook remains the first
+  // agent.open.before handler while the policy open stage still blocks create before createSession.
+  const removeDshSupplierPolicyHooks = registerDshSupplierPolicyHooks(server, dshSupplierPolicyService);
 
   return () => {
     disposed = true;

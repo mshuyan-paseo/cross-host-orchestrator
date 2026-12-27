@@ -208,12 +208,6 @@ export interface HostLoadServiceOptions {
   reservationTtlMs?: number;
   /** R188: orchestration role of this installation; decides whether the local row is 主控机. */
   getRole?: () => "controller" | "worker" | string | null | undefined;
-  /**
-   * R200: observe the raw validated host-facts snapshots after every scan. Index wires this to
-   * DshSupplierPolicyService.observeHostFacts so DSH policy revision lag triggers an automatic
-   * bounded re-push and target-local failure observations reach the authoritative controller.
-   */
-  onHostFactsObserved?: (input: { serverId: string; isLocal: boolean; facts: HostResourcesSnapshot }) => void;
 }
 
 export interface HostLoadSnapshotOptions {
@@ -1282,16 +1276,6 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
         raw = await subscribeToInflight(target, signal);
       }
       lastRaw = raw;
-      if (options.onHostFactsObserved) {
-        for (const host of raw.hosts) {
-          if (host.status !== "ok" || !host.facts) continue;
-          try {
-            options.onHostFactsObserved({ serverId: host.serverId, isLocal: host.isLocal === true, facts: host.facts });
-          } catch {
-            // Fact observation is a side channel and must never break the load snapshot.
-          }
-        }
-      }
       const monoMs = currentMonotonicNow();
       if (Number.isFinite(nowMs)) {
         observationMemory = advanceObservationMemory(observationMemory, toElasticHostInputs(raw), nowMs, reservations, monoMs);

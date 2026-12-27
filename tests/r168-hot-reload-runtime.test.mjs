@@ -96,10 +96,10 @@ test("R168 style preference: generic PC/mobile aliases share one live store and 
   off();
 });
 
-test("R168 r3 runtime contract: REQUIRED_RUNTIME_METHODS enumerates all 17 actually invoked capabilities and rejects any apiVersion>=2 impostor missing exactly one", async () => {
+test("R168 r3 runtime contract: REQUIRED_RUNTIME_METHODS enumerates all 19 actually invoked capabilities and rejects any apiVersion>=2 impostor missing exactly one", async () => {
   const mod = await loadStore();
   const expected = [
-    "refreshOrchestratorView", "controlScheduler", "refresh", "getSnapshot", "subscribe",
+    "refreshOrchestratorView", "controlScheduler", "refreshDshSupplierPolicyView", "restoreDshSupplier", "refresh", "getSnapshot", "subscribe",
     "setStorage", "getState", "setHosts", "attachConsumer", "detachConsumer",
     "setConsumerForeground", "setIntervalSec", "setCollapsed", "refreshNow", "setSchedulerPaused",
     "cancelDoorbell", "dispose",
