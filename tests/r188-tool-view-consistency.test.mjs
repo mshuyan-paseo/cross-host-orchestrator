@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -349,6 +350,23 @@ test("R188-22 half-open probe is 试探中 (yellow) in tool/view/UI even when ad
 });
 
 const MUTATION_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// release.mjs materializes the target tree under .git/paseo-release-target-*/tree, where a
+// worktree-relative node_modules does not exist. Resolve the real installed dependency directory
+// through Node package lookup (the same convention as r115-host-load-contract and sdk-pin).
+const requireFromTest = createRequire(import.meta.url);
+const MUTATION_NODE_MODULES = (() => {
+  try {
+    const lifecycleEntry = realpathSync(requireFromTest.resolve("@getpaseo/plugin/internal/lifecycle"));
+    const sdkRoot = resolve(dirname(lifecycleEntry), "..", "..");
+    const nodeModulesDir = resolve(sdkRoot, "..", "..");
+    if (!statSync(nodeModulesDir).isDirectory() || !existsSync(join(nodeModulesDir, "@getpaseo", "plugin", "package.json"))) {
+      throw new Error(`derived path is not the installed node_modules directory: ${nodeModulesDir}`);
+    }
+    return nodeModulesDir;
+  } catch (error) {
+    throw new Error(`R188-23 cannot locate installed node_modules through Node package resolution: ${error instanceof Error ? error.message : String(error)}`);
+  }
+})();
 
 /**
  * S-04: run the REAL R188 tests against temporary copies of the production tree whose source
@@ -360,7 +378,7 @@ function runMutation({ file, pattern, mutate }) {
     for (const part of ["server", "shared", "client", "tests"]) {
       cpSync(join(MUTATION_REPO_ROOT, part), join(dir, part), { recursive: true });
     }
-    symlinkSync(join(MUTATION_REPO_ROOT, "node_modules"), join(dir, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+    symlinkSync(MUTATION_NODE_MODULES, join(dir, "node_modules"), process.platform === "win32" ? "junction" : "dir");
     mutate(dir);
     const env = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
