@@ -6,7 +6,7 @@
 
 - **权威母版与统一向量**：经母仓 `node scripts/sync-gates.mjs --apply --repos cross-host-orchestrator` 精准同步，`shared/private-text-redaction.ts` 对齐 R141 r15 晋升母版（`8f8986c1`，LF 287,019 B，SHA-256 `b3781963ebe1a7f1499e0ac3f20822ee302c7f64422faff2eb8635321c5b7646`），修复 URL 密码脱敏泄漏等，隐私默认零放宽；`tests/fixtures/path-redaction-vectors.json` 对齐 1,892 条统一向量（LF 619,511 B，SHA-256 `32d41b4f0b0aaafaa7ffbdff4da8b608f526ac70a7a36cb358a4187ab6884264`）。
 - **发布门禁模板**：`scripts/release.mjs`（22,541 B，SHA-256 `e9030585addf208c9697b5cc21351a64438b8be6285352a2e2c8894af4ad9ccb`）与 `scripts/release-selftest.mjs`（35,833 B，SHA-256 `23353302b15008be1c13ee1ec34a5a3ebb95c3febaa7385b337a4be484e162d6`）同步到 `8f8986c1` 模板（发布脚本补齐目标版本树检查等发布前校验）。
-- **运行时影响**：`server/sanitize.ts`、`server/local-daemon-connection.ts` 等运行时出口继续唯一委托共享母版，业务源码零改动；本次不升版本号、不发版，需随下一次正式发版生效。测试侧仅将 `tests/r151-architecture-contract.test.mjs` 的版本锁由 0.12.1 对齐已发布 `0.12.2`（原基线即失败），不涉及功能代码。
+- **运行时影响**：`server/sanitize.ts`、`server/local-daemon-connection.ts` 等运行时出口继续唯一委托共享母版，业务源码零改动；本次不升版本号、不发版，需随下一次正式发版生效。测试侧将 `tests/r151-architecture-contract.test.mjs` 的写死版本锁改为版本无关一致性断言：package.json 版本只校验稳定 semver，并与 package-lock.json 两处根版本及 paseo-plugin.json 描述前缀一致；保留 `@getpaseo/plugin` 0.22.4 与受保护文件形态断言，并同步绑定标题（目标版本树演练通过）。
 
 ## v0.12.2（2026-12-27）
 
