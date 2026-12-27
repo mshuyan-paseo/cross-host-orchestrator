@@ -348,14 +348,13 @@ test("派单166 长度（R151 重新计量）: 剔除已获批R50单行后，模
   const coreBytes = Buffer.byteLength(core, "utf8");
   const promptChars = prompt.length;
   const promptBytes = Buffer.byteLength(prompt, "utf8");
-  // R178 Part 3 replaces the old pacing-lock wording in the mounted list_host_load sentence with
-  // the 20s continuous linear virtual ledger + alert-zone dynamic cooling contract. Re-pinned to
-  // the exact measured bytes/chars so any unplanned wording drift still fails this lock.
-  const R151_DOORBELL_BASELINE = Object.freeze({ coreChars: 16010, coreBytes: 34994, promptChars: 16291, promptBytes: 35611 });
-  assert.equal(coreChars, R151_DOORBELL_BASELINE.coreChars, `core chars drifted from the R151 measured baseline: ${coreChars}`);
-  assert.ok(coreBytes <= R151_DOORBELL_BASELINE.coreBytes, `core bytes drifted from the R151 measured baseline: ${coreBytes}`);
-  assert.equal(promptChars, R151_DOORBELL_BASELINE.promptChars, `full prompt chars drifted from the R151 measured baseline: ${promptChars}`);
-  assert.ok(promptBytes <= R151_DOORBELL_BASELINE.promptBytes, `full prompt bytes drifted from the R151 measured baseline: ${promptBytes}`);
+  // R200 adds the DSH supplier 5-minute cooldown/quota-retirement instructions to section four.
+  // Re-pinned to the exact measured bytes/chars so any unplanned wording drift still fails this lock.
+  const R200_SUPPLIER_POLICY_BASELINE = Object.freeze({ coreChars: 17415, coreBytes: 37563, promptChars: 17696, promptBytes: 38180 });
+  assert.equal(coreChars, R200_SUPPLIER_POLICY_BASELINE.coreChars, `core chars drifted from the R200 measured baseline: ${coreChars}`);
+  assert.ok(coreBytes <= R200_SUPPLIER_POLICY_BASELINE.coreBytes, `core bytes drifted from the R200 measured baseline: ${coreBytes}`);
+  assert.equal(promptChars, R200_SUPPLIER_POLICY_BASELINE.promptChars, `full prompt chars drifted from the R200 measured baseline: ${promptChars}`);
+  assert.ok(promptBytes <= R200_SUPPLIER_POLICY_BASELINE.promptBytes, `full prompt bytes drifted from the R200 measured baseline: ${promptBytes}`);
   // A quick canary against accidental truncation: the new chain must still be present in the measured text.
   assert.ok(core.includes("**先归档旧会话再建新会话**") && core.includes("最新的 qwen max"), "the measured core actually contains the new escalation text");
   assert.ok(fullCore.includes(R50_RULE_MARKER) && fullPrompt.includes(R50_RULE_MARKER), "the full core and prompt still carry the approved R50 rule");

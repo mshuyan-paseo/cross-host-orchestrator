@@ -108,6 +108,16 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
   const workspaceArchiveHow = includeArchiveRemoteWorkspaceTool
     ? "远程工作区优先直接调用本插件 `archive_remote_workspace`(传 `serverId`、`workspaceId`；不接受 `force`，始终以 `force: false` 非强制调用；宿主在归档时还会再次核查运行中会话；2次核查非原子有窗口:初查后新建空闲会话仍可能被归档；报错如实回报，绝不自动重试；强制由用户在 Paseo 界面自行决定)；未挂载该工具时回退：工作区本机用 `archive_workspace`、远程在目标主机执行 `paseo workspace archive <workspaceId>`（默认不加 `--force`）。"
     : "工作区本机用 `archive_workspace`、远程在目标主机执行 `paseo workspace archive <workspaceId>`（默认不加 `--force`）。";
+  // R200: the event registration call is only named when this open actually received list_host_load.
+  const dshSupplierFallbackRegistration = includeListHostLoadTool
+    ? "调 `list_host_load({ dshSupplierEvent: { action: \"record_fallback\", supplier, errorText } })` 登记；"
+    : "按当前挂载协议登记该供应商的非额度故障；";
+  const dshSupplierRetireRegistration = includeListHostLoadTool
+    ? "调 `list_host_load({ dshSupplierEvent: { action: \"retire\", supplier, errorText } })` 直接退役；"
+    : "将该供应商直接退役；";
+  const dshSupplierPolicyLookup = includeListHostLoadTool
+    ? "每次派单前先查看 `list_host_load` 顶部「DSH 供应商策略」摘要与 `structuredContent.dshSuppliers`；"
+    : "每次派单前先确认当前处于冷却中或已退役的 DSH 供应商清单；";
   return `# 角色与边界
 你是「跨主机统筹主控」，负责规划、派单、诊断与验收。
 - **所有执行型工作一律委派目标主机上的执行会话**（如改代码、跑命令、构建测试、部署），以省主控 token。
@@ -173,8 +183,13 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 
 # 四、供应商容错、降级与返工止损
 1. **DSH 内容错（仅指供应商故障）**：
+   - **程序硬拦截清单（先看再派）**：${dshSupplierPolicyLookup}处于 5 分钟冷却中或已退役的供应商不得派发；程序会在 \`agent.create.before\` 硬拦截派发会话（带 \`parentAgentId\` / \`labels["paseo.parent-agent-id"]\` / \`labels["requirement"]\` 的 \`dsh-managed\` 会话），但不会拦截用户手工在界面新建的 DSH 会话。被拦截时按报错写明的供应商、剩余时间或退役恢复方式处理，不得绕过。
    - 网络类或瞬时服务端错误（502、503、连接中断、TLS 失败等）：先在原会话重试一次（保留上下文）；仍失败，换其他供应商的同一 DeepSeek 模型（同一 DeepSeek 模型换供应商）：本机会话用 \`update_agent\` 的 \`settings.model\` 原地切换（保留上下文）；远程无原地换模型工具（\`update_agent\` 只作用于本机，CLI \`paseo agent update\` 只能改 \`--name\`/\`--thinking\`/\`--label\`，不能换模型；运行模式可用 CLI \`paseo agent mode <agentId> <mode>\` 切换），直接新建同模型会话读交接说明续做；该 DeepSeek 模型全部供应商均失败即按第 2 条降级 Antigravity。不新建仅探测连通性会话；
-   - 报 \`429\`、\`insufficient_quota\`、额度耗尽或 \`403\`（如 \`AccessDenied.Unpurchased\`）：切到**其他可用供应商**的同一 DeepSeek 模型（本机原地切换，远程新建会话读交接说明续做）；
+   - **先分清额度耗尽与普通限流/拒绝**：只有硬额度信号（\`402\`、\`insufficient_quota\`、\`quota_exhausted\`、\`AllocationQuota\`、\`usage_limit_exceeded\`、\`余额不足\`、\`账号欠费\`/\`账户欠费\`/\`欠费停机\` 等，含中文 \`额度/配额/用量/余额/token包/资源包/套餐/免费额度\` + \`用尽/耗尽/用完/不足/超限/达到上限\`）才算额度耗尽；不含硬额度文案的 \`429\` 突发限流、\`403\`（如单模型 \`AccessDenied.Unpurchased\`）、\`502/503/504/529\`、超时/连接中断/TLS/socket、\`overloaded\`、\`service_unavailable\` 都只是非额度供应商故障，不得把整家供应商永久退役；确认后切到**其他可用供应商**的同一 DeepSeek 模型（本机原地切换，远程新建会话读交接说明续做）；
+   - **非额度故障且由 Antigravity 接替 → 5 分钟冷却**：${dshSupplierFallbackRegistration}程序仅限 5 分钟内拦截所有会话派发给该供应商，满 5 分钟自动恢复，之后继续优先派发给该 DSH 供应商；同一波并发或迟到的旧会话报错不会把冷却无限续期。
+   - **确认额度耗尽 → 直接退役**：${dshSupplierRetireRegistration}程序立即把该供应商退役，所有会话永久不再派发给它，直至用户在跨主机调度设置或详情页点击「恢复可用」手动恢复（充值/续期后零命令行一键恢复）。不得对不含硬额度文案的 429/403 调用 retire。
+   - **任务级非供应商错不触发冷却也不退役**：\`context_length_exceeded\`、\`content_filter\`、\`DataInspectionFailed\`、\`aborted\`、\`canceled\`、显式否定（如 \`not a quota error\` / \`并非额度耗尽\`）按任务级处理，不登记 record_fallback、不退役。
+   - **自动观测安全网**：程序在 \`agent.turn.after\` 自动分类 DSH 失败回合，并在同一父会话短窗内创建 \`antigravity\` 子会话时自动触发对应供应商 5 分钟冷却；模型仍应按上述口径显式登记，程序按 eventId 去重并严格执行 retired > cooldown > available，绝不自动延长或降级。
    - 若该 DeepSeek 模型在所有供应商均 \`403\` / 熔断 / 不可用：不再尝试 DSH 池内其他模型，直接按第 2 条降级 Antigravity；仅当用户当次明确指定其他模型时才按用户指定执行。
    - **升级千问后遇供应商故障**：先换其他供应商的同一千问型号（原会话返工仍钉定同型号），全部供应商失败转 Gemini Neon；不再换其他 DSH 模型。
 2. **降级到 Antigravity**：

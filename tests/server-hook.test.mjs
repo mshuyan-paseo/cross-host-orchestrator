@@ -62,10 +62,15 @@ test("server hook is registered", () => {
 test("134-D: no recovery-only agent.create.after hook and no host observation/polling", async () => {
   const mock = createMockServer();
   const cleanup = contribute(mock.server);
-  assert.ok(
-    !mock.hooks.some((h) => h.name === "agent.create.after"),
-    "the recovery-only agent.create.after hook must not be registered",
+  // R200 adds exactly one agent.create.after observer for the DSH supplier policy (antigravity
+  // child correlation). The retired 134-D recovery-only after-hook and host observation stay gone.
+  assert.equal(
+    mock.hooks.filter((h) => h.name === "agent.create.after").length,
+    1,
+    "only the R200 DSH supplier policy observer may register agent.create.after",
   );
+  assert.equal(mock.hooks.filter((h) => h.name === "agent.create.before").length, 1, "R200 hard interception hook is registered once");
+  assert.equal(mock.hooks.filter((h) => h.name === "agent.turn.after").length >= 1, true, "R200 automatic turn observation hook is registered");
   const { paseo, calls } = hostsCapablePaseo();
   const open = mock.hooks.find((h) => h.name === "agent.open.before");
   await open.handler(

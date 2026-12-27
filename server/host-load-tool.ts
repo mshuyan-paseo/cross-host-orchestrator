@@ -7,6 +7,13 @@ import type { DoorbellScheduler, DoorbellToolResult } from "./doorbell-scheduler
 import { hostPolicyInputSchema, schedulerWeightSchema, type SchedulerWeight } from "../shared/scheduler.ts";
 import { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_CPU_CORES_BUFFER, TASK_MEMORY_BUFFER_MB, type TaskWeight } from "./elastic-scheduler.ts";
 import { HOST_ROLE_PROFILES } from "./capacity-signal.ts";
+import {
+  dshSupplierEventInputSchema,
+  formatDshSupplierPolicyLine,
+  type DshSupplierEventInput,
+  type DshSupplierView,
+} from "../shared/dsh-supplier-policy.ts";
+import type { DshSupplierEventOutcome } from "./dsh-supplier-policy.ts";
 
 /**
  * R151 — the ONE atomic dispatch scheduler tool `list_host_load`.
@@ -19,6 +26,12 @@ import { HOST_ROLE_PROFILES } from "./capacity-signal.ts";
 export interface ListHostLoadToolOptions {
   service: HostLoadService;
   scheduler?: DoorbellScheduler;
+  /** R200: authoritative DSH supplier policy service (extended single-tool contract only). */
+  dshPolicy?: {
+    attachPaseo?: (paseo: unknown) => void;
+    applySupplierEvent: (input: DshSupplierEventInput) => Promise<DshSupplierEventOutcome>;
+    getSupplierViews: (now?: number) => DshSupplierView[];
+  };
 }
 
 const RED_LINE = "严禁为了等自己派出的运行中子会话而传 waitKey";
@@ -38,6 +51,7 @@ const TOOL_DESCRIPTION = [
   `入参全部可选：weight=light|normal|heavy（默认 heavy，与旧 taskWeight 默认一致）。唯一判断口径：CPU 60s 平均剩余 ≥40% 正常、30%~39% 仅小任务（仅 light 可派）、20%~29% 稍后再派（不可派）、<20% 不可承接；内存按物理可用评估（不预扣保留），≥40% 一律正常（含小内存机器），低于 40% 时 <10% 或 <3GB 不可承接、≥20% 且 ≥5GB 正常、其余仅小任务（仅 light 可派）；任一红即不可承接，暂停/退避/离线保持专用状态不可派；5s 瞬时波动不触发变色或停派。唯一虚拟账本同时记内存与 CPU 核：待派任务与每笔未核销活跃占位权重恒 w=1.0，分别全额计入 ${TASK_BUFFER_COPY} 与 ${TASK_CORES_COPY}；已观测在跑活跃会话按连续线性衰减权重 w=clamp01(1-servedMs/${WARMUP_SECONDS}000ms)（0s=100%，10s=50%，满${WARMUP_SECONDS}s=0%成熟稳态不重复扣费）同时计入虚拟内存与虚拟核数，占位与真实落地会话按 claimedAt 顺序严格 1对1 核销（1 个新会话最多核销 1 笔占位，其余占位继续全额记账）。刚派出任务使扣除已派预留后的净剩余暂时掉出正常档时，在 ${WARMUP_SECONDS}s 预留窗口内返回稍后再派并按真实派单时间倒计时，到期或核销衰减后立即结束不自续期；half_open 仍严格单路试探，probeInFlight 或未核销 probe 占位时绝不连发第 2 路。角色参考参数：${ROLE_RESERVE_COPY}。净余排名同步使用投影值 netFreeCores=max(0,cpuCores×(1-projectedCpu60s))、netFreeMemGB=max(0,(projectedMemAvailMB-baseReserveMB)/1024)，连发后自动下调该机得分均衡负载；hostPolicy={include?,exclude?}（按 serverId 或已登记主机 label 归一化匹配）作为顶层统一过滤条件，同时作用于查询结果、${WARMUP_SECONDS}s claim 占位与 waitKey 门铃绑定，杜绝想等公司-pc 却误占家-pc；requireZeroDsh=true 时仅 dshRunningCount===0 的主机可承接（零 DSH 升级窗口）；claim=true 时同步原子领走匹配第 1 名的 ${WARMUP_SECONDS}s线性衰减虚拟账本占位，若同时传 waitKey 还会原子清掉本主控同 waitKey 旧门铃（绝不触碰其他 waitKey 或其他主控）；waitKey 为去首尾空白后的非空短键（<=64 字符，如 R141），当匹配可承接主机数为 0 时在同一次调用内原子挂上/刷新 (本主控, waitKey) 一次性门铃并绑定完全相同的 weight/hostPolicy/requireZeroDsh；匹配可承接主机>=1 时不挂铃并清理同 waitKey 旧铃。每主控最多同时挂 4 个不同 waitKey，第 5 个返回结构化 DOORBELL_LIMIT 错误且不破坏已有门铃；waitLabel 为详情面板可见的简短中文说明（限 80 字符并脱敏）；clearWaitKey 显式取消本主控指定 waitKey（"*" 清空本主控全部），绝不跨主控越权。本地占位 TTL=${RESERVATION_SECONDS}s 与热身窗同源。`,
   "一次性门铃语义：目标机会话结束/退出/归档边沿即时评估、秒级响铃；纯 CPU/内存自然回落需连续 2 拍满足才响；响后即焚且同一拍同一主控多个满足的门铃合并为 1 条精炼唤醒；1 个空位只按 FIFO 唤醒最前 1 个匹配主控；同 (主控,waitKey) 响后 60s 冷却；仅主控存活、未归档且 idle>=2s 时以 activeTurnBehavior:\"queue\" 投递（绝不 interrupt）；挂铃满 60 分钟无空位时存活主控收到 1 次终态超时提示，已归档/消失静默清理；全局暂停不丢铃。",
   `红线（必须遵守）：${RED_LINE}——子会话完成已有原生回调唤醒，本工具只用于“已有随时可派任务、且唯一瓶颈是目标主机当前无空位”的场景。`,
+  "R200 DSH 供应商策略（仍为同一个 list_host_load，无第五个调度工具）：顶部人话摘要与 structuredContent.dshSuppliers 始终列出当前冷却中（含剩余秒数）与已退役的 DSH 供应商，派单前一眼可见并优先避开受限供应商。可选入参 dshSupplierEvent={action:\"record_fallback\"|\"retire\"|\"restore\",supplier,errorText?,reason?}：非额度故障且由 Antigravity 接替时用 record_fallback 登记，程序仅限 5 分钟内拦截所有会话派发给该供应商，满 5 分钟自动恢复；确认额度耗尽（402/insufficient_quota/quota_exhausted/AllocationQuota/余额不足/欠费）时用 retire 直接永久退役；restore 用于手动恢复可用。若 record_fallback 传入的 errorText 命中硬额度耗尽会自动升级为 retired；未传 errorText 默认按 non_quota 处理；任务级错误（context_length_exceeded/content_filter/DataInspectionFailed/aborted/canceled/not a quota error）不会冷却或退役。",
 ].join("\n");
 
 function cancelledText(): AgentToolResult {
@@ -65,7 +79,7 @@ function doorbellText(outcome: DoorbellToolResult): string {
   }
 }
 
-export function createListHostLoadTool({ service, scheduler }: ListHostLoadToolOptions) {
+export function createListHostLoadTool({ service, scheduler, dshPolicy }: ListHostLoadToolOptions) {
   return defineAgentTool({
     name: "list_host_load",
     title: "查看跨主机实时负载并原子领锁 / 挂一次性空位门铃",
@@ -82,12 +96,23 @@ export function createListHostLoadTool({ service, scheduler }: ListHostLoadToolO
         waitKey: z.string().optional(),
         waitLabel: z.string().optional(),
         clearWaitKey: z.string().optional(),
+        dshSupplierEvent: dshSupplierEventInputSchema.optional(),
       })
       .strict(),
     async execute(input, context: AgentToolContext): Promise<AgentToolResult> {
       const signal = context.signal;
       if (signal?.aborted) return cancelledText();
       try {
+        dshPolicy?.attachPaseo?.(context.paseo);
+        let dshSupplierEventOutcome: DshSupplierEventOutcome | undefined;
+        if (input.dshSupplierEvent) {
+          if (!dshPolicy) {
+            return { isError: true, text: "DSH 供应商策略服务未启用，无法登记 dshSupplierEvent。" };
+          }
+          dshSupplierEventOutcome = await dshPolicy.applySupplierEvent(input.dshSupplierEvent);
+        }
+        const dshSuppliers = dshPolicy ? dshPolicy.getSupplierViews() : [];
+        const dshLine = formatDshSupplierPolicyLine(dshSuppliers);
         const weightRaw: unknown = input.weight ?? input.taskWeight ?? "heavy";
         const weight = (schedulerWeightSchema.safeParse(weightRaw).success ? weightRaw : "heavy") as SchedulerWeight;
         const requireZeroDsh = input.requireZeroDsh === true;
@@ -102,7 +127,15 @@ export function createListHostLoadTool({ service, scheduler }: ListHostLoadToolO
           requireZeroDsh,
         });
         if (snapshot.error !== undefined) {
-          return { isError: true, text: snapshot.error, structuredContent: snapshot };
+          return {
+            isError: true,
+            text: `${dshLine}\n${snapshot.error}`,
+            structuredContent: {
+              ...snapshot,
+              dshSuppliers,
+              ...(dshSupplierEventOutcome ? { dshSupplierEvent: dshSupplierEventOutcome } : {}),
+            },
+          };
         }
         scheduler?.observeSnapshot(snapshot);
         const claimRequested = input.claim === true || input.intent === "dispatch";
@@ -147,17 +180,25 @@ export function createListHostLoadTool({ service, scheduler }: ListHostLoadToolO
             });
           }
         }
-        const withDoorbell = doorbellOutcome ? { ...resultSnapshot, doorbell: doorbellOutcome } : resultSnapshot;
+        const withDoorbellBase = doorbellOutcome ? { ...resultSnapshot, doorbell: doorbellOutcome } : resultSnapshot;
+        const withDoorbell = {
+          ...withDoorbellBase,
+          dshSuppliers,
+          ...(dshSupplierEventOutcome ? { dshSupplierEvent: dshSupplierEventOutcome } : {}),
+        };
         if (doorbellOutcome && !doorbellOutcome.ok) {
           return {
             isError: true,
-            text: formatHostLoadLine(snapshot) + (claimLine ?? "") + `\n${doorbellText(doorbellOutcome)}`,
+            text: `${dshLine}\n${formatHostLoadLine(snapshot)}${claimLine ?? ""}\n${doorbellText(doorbellOutcome)}`,
             structuredContent: withDoorbell,
           };
         }
         const doorbellLine = doorbellOutcome ? `\n${doorbellText(doorbellOutcome)}` : "";
+        const eventLine = dshSupplierEventOutcome
+          ? `\n[DSH 供应商事件] ${dshSupplierEventOutcome.action} ${dshSupplierEventOutcome.supplier}：${dshSupplierEventOutcome.changed ? "已生效" : "无状态变化"}（revision ${dshSupplierEventOutcome.revision}）`
+          : "";
         return {
-          text: `${formatHostLoadLine(snapshot)}${claimLine}${doorbellLine}\n${JSON.stringify(withDoorbell, null, 2)}`,
+          text: `${dshLine}${eventLine}\n${formatHostLoadLine(snapshot)}${claimLine}${doorbellLine}\n${JSON.stringify(withDoorbell, null, 2)}`,
           structuredContent: withDoorbell,
         };
       } catch (error) {

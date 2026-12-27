@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { dshSupplierViewSchema } from "./dsh-supplier-policy.ts";
 
 /**
  * R151 layer 4 — single-source authoritative orchestrator view + scheduler control RPC contracts.
@@ -223,6 +224,8 @@ export const orchestratorViewSchema = z
     summaryLine: z.string().min(1),
     hosts: z.array(orchestratorHostViewSchema),
     doorbells: z.array(orchestratorDoorbellViewSchema),
+    /** R200 additive optional DSH supplier policy list; older controllers omit it entirely. */
+    dshSuppliers: z.array(dshSupplierViewSchema).optional(),
   })
   .strict();
 export type OrchestratorView = z.output<typeof orchestratorViewSchema>;
@@ -246,6 +249,12 @@ export const setSchedulerControlInputSchema = z.discriminatedUnion("action", [
       action: z.literal("cancel_doorbell"),
       controllerAgentId: z.string().trim().min(1).max(200),
       waitKey: z.string().trim().min(1).max(64),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("restore_dsh_supplier"),
+      supplier: z.string().trim().min(1).max(200),
     })
     .strict(),
 ]);

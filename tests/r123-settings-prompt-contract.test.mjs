@@ -82,14 +82,14 @@ test("R123/R178P3 prompt: list_host_load guidance stays concise within the re-pi
   assert.match(mounted, /推荐理由|理由/);
   // The R115 actionable guidance is still present verbatim as a prefix of the mounted rule.
   assert.ok(mounted.includes("派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`"));
-  // R151 requirement change: the prompt now carries the one-shot doorbell contract and red line;
-  // the measured baseline is updated to the new exact size, not an open-ended relaxation.
-  assert.equal(mounted.length, 16317, `core rules chars must equal the R178P3 measured baseline, got ${mounted.length}`);
-  assert.ok(Buffer.byteLength(mounted, "utf8") <= 35754, `core rules bytes must stay <= 35754, got ${Buffer.byteLength(mounted, "utf8")}`);
+  // R200 requirement change: section four now carries the DSH supplier 5-minute cooldown and
+  // quota-retirement policy; the measured baseline is updated to the new exact size, not relaxed.
+  assert.equal(mounted.length, 17722, `core rules chars must equal the R200 measured baseline, got ${mounted.length}`);
+  assert.ok(Buffer.byteLength(mounted, "utf8") <= 38323, `core rules bytes must stay <= 38323, got ${Buffer.byteLength(mounted, "utf8")}`);
   const baseValues = crossHostOrchestratorSettingsSchema.parse({ enabled: true, controllerLabel: "主控" });
   const rendered = buildCrossHostPrompt(baseValues);
-  assert.equal(rendered.length, 16570, `rendered chars must equal the R178P3 measured baseline, got ${rendered.length}`);
-  assert.ok(Buffer.byteLength(rendered, "utf8") <= 36329, `rendered bytes must stay <= 36329, got ${Buffer.byteLength(rendered, "utf8")}`);
+  assert.equal(rendered.length, 17975, `rendered chars must equal the R200 measured baseline, got ${rendered.length}`);
+  assert.ok(Buffer.byteLength(rendered, "utf8") <= 38898, `rendered bytes must stay <= 38898, got ${Buffer.byteLength(rendered, "utf8")}`);
 
   const unmountedCore = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmountedCore.includes("list_host_load"), false);

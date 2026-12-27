@@ -1250,3 +1250,11 @@ if (R196_EDGE_CASES.length !== 2) throw new Error('R196 real Edge callback count
 test('R196 real Edge desktop+mobile light+dark: H1~H12 scenarios, >=40% never coloured, physical GB floor, true-remaining bars with reserved inside total, independent CPU/memory colours', R196_EDGE_CASES[0][1]);
 test('R196 real Edge 20s countdown & special states: H3 20s wait with neutral numbers, H9 paused & H11 backing_off with real-remaining colours, zero old copy', R196_EDGE_CASES[1][1]);
 after(closeR196Browser);
+
+// R200 real Edge suite: DSH supplier cooldown/retired cards + real 恢复可用 clicks in settings and detail popover.
+process.env.CHO_R200_VERIFY_HOST = '1';
+const { R200_EDGE_CASES, closeR200Browser } = await import('./r200-supplier-policy-ui.mjs');
+if (R200_EDGE_CASES.length !== 2) throw new Error('R200 real Edge callback count mismatch');
+test('R200 real Edge settings: renders cooling + retired DSH supplier cards with countdown/reason and real 恢复可用 clicks refresh UI + Toast via set-scheduler-control', R200_EDGE_CASES[0][1]);
+test('R200 real Edge detail popover: shows cooling/retired supplier cards with countdown + reason and one-click 恢复可用 refreshes the authoritative list', R200_EDGE_CASES[1][1]);
+after(closeR200Browser);

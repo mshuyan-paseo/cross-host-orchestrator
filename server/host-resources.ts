@@ -4,6 +4,7 @@ import os from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { HostResourcesSnapshot, HostResourceCapacityState } from "../shared/host-resources.ts";
+import type { DshRecentAgChild, DshSupplierFailureEvent } from "../shared/dsh-supplier-policy.ts";
 
 /**
  * R144 — pure in-memory server resource collector.
@@ -59,6 +60,12 @@ export interface HostResourceSchedulingHint {
   controller?: boolean;
 }
 
+export interface HostResourcesDshPolicySnapshot {
+  dshPolicyRevision?: number;
+  dshRecentFailures?: DshSupplierFailureEvent[];
+  dshRecentAgChildren?: DshRecentAgChild[];
+}
+
 export interface HostResourcesPaseoLike {
   hosts?: {
     list?: () => Promise<{ self?: { serverId?: string } } | undefined | null>;
@@ -97,6 +104,12 @@ export interface HostResourcesServiceOptions {
   clearIntervalFn?: (handle: unknown) => void;
   /** R188: false disables the fixed sampler (deterministic legacy tests only). */
   autoSample?: boolean;
+  /**
+   * R200: optional pure in-memory DSH supplier policy revision + bounded sanitized recent
+   * observations. When provided, get-host-resources adds the additive optional fields; when
+   * omitted (legacy callers/tests), snapshots remain byte-for-byte compatible.
+   */
+  getDshPolicyState?: () => HostResourcesDshPolicySnapshot | null | undefined;
 }
 
 export interface HostResourcesService {
@@ -1096,6 +1109,12 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
       const capacityState = deriveCapacityLifecycleState(scheduling, cpuReady);
       const hostRole = scheduling?.role === "worker" ? "worker" : "interactive";
       const serverId = await resolveServerId(paseo);
+      let dshPolicyState: HostResourcesDshPolicySnapshot | null = null;
+      try {
+        dshPolicyState = options.getDshPolicyState ? options.getDshPolicyState() ?? null : null;
+      } catch {
+        dshPolicyState = null;
+      }
       const snapshot: HostResourcesSnapshot = {
         serverId: serverId.slice(0, 200),
         hostname,
@@ -1117,6 +1136,13 @@ export function createHostResourcesService(options: HostResourcesServiceOptions 
         hostRole,
         runningCount: localRunning.runningCount,
         dshRunningCount: localRunning.dshRunningCount,
+        ...(dshPolicyState
+          ? {
+              ...(typeof dshPolicyState.dshPolicyRevision === "number" ? { dshPolicyRevision: dshPolicyState.dshPolicyRevision } : {}),
+              ...(Array.isArray(dshPolicyState.dshRecentFailures) ? { dshRecentFailures: dshPolicyState.dshRecentFailures } : {}),
+              ...(Array.isArray(dshPolicyState.dshRecentAgChildren) ? { dshRecentAgChildren: dshPolicyState.dshRecentAgChildren } : {}),
+            }
+          : {}),
         sampledAt: Number.isFinite(sampledAt) && sampledAt >= 0
           ? Math.max(sampledAt, Number.isFinite(latestAppliedCpuSampleAt) ? latestAppliedCpuSampleAt : sampledAt)
           : Date.now(),

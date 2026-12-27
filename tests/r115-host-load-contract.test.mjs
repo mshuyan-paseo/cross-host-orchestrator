@@ -99,8 +99,9 @@ test("R151 contract: doorbell wakes only use non-interrupting queued follow-ups 
 });
 
 test("R115 M-01/P1 contract: mounted prompt names list_host_load, unmounted never does, strict budget not exceeded", () => {
-  assert.equal(ORCHESTRATOR_CORE_RULES.length, 16317);
-  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 35754);
+  // R200 re-pinned exact measured core size after adding DSH supplier cooldown/retirement policy.
+  assert.equal(ORCHESTRATOR_CORE_RULES.length, 17722);
+  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 38323);
   assert.match(ORCHESTRATOR_CORE_RULES, /派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐\/低负载可承接主机，勿自行轮询 `list_agents`/);
   const unmounted = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmounted.includes("list_host_load"), false);

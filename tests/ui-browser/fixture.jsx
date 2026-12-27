@@ -127,14 +127,14 @@ function R144Shell({ theme, compact, mobile, selectedHost, Item, controlsRef, si
               <div data-r144-list style={{ flex: 1, minHeight: 0 }} />
             </div>
           ) : (
-            <div style={{ display: 'flex', height: '100%', width: '100%' }}>
+            <div style={{ display: 'flex', height: '100%', width: syncSettings ? sidebarWidth : '100%', flexShrink: syncSettings ? 0 : undefined }}>
               <div data-r144-sidebar style={{ width: sidebarWidth, height: '100%', display: 'flex', flexDirection: 'column', background: theme.colors.surface1, borderRight: `1px solid ${theme.colors.border}` }}>
                 <div data-r144-list style={{ flex: 1, minHeight: 0, padding: 14, color: theme.colors.foregroundMuted, fontSize: 12 }}>工作区列表</div>
                 {showTopSlot ? <div data-r164-slot="desktop-top">{topSlotNodes}</div> : null}
                 <div data-r144-quota style={{ height: 44, flexShrink: 0, padding: '0 14px', display: 'flex', alignItems: 'center', color: theme.colors.foregroundMuted, fontSize: 12, borderTop: `1px solid ${theme.colors.border}` }}>Antigravity 额度</div>
                 <div data-r144-section="footer" style={{ padding: '8px 8px 10px', flexShrink: 0 }}>{item}</div>
               </div>
-              <div data-r144-main style={{ flex: 1, background: theme.colors.surface0 }} />
+              {syncSettings ? null : <div data-r144-main style={{ flex: 1, background: theme.colors.surface0 }} />}
             </div>
           )}
           {settingsPanel}
@@ -234,6 +234,10 @@ controls.mountHostResources = async (options = {}) => {
           if (input?.action === 'set_paused') next.doorbellPaused = input.paused === true;
           if (input?.action === 'cancel_doorbell') {
             next.doorbells = (next.doorbells ?? []).filter((bell) => !(bell.controllerAgentId === input.controllerAgentId && (bell.waitKey === input.waitKey || input.waitKey === '*')));
+          }
+          if (input?.action === 'restore_dsh_supplier') {
+            const targetKey = String(input.supplier ?? '').trim().toLowerCase();
+            next.dshSuppliers = (next.dshSuppliers ?? []).filter((item) => item?.supplier !== input.supplier && item?.key !== targetKey);
           }
           // Mirrors the server's single-source summary formulas for browser click-flow assertions.
           const running = (next.hosts ?? []).reduce((sum, host) => sum + (typeof host.runningCount === 'number' ? host.runningCount : 0), 0);

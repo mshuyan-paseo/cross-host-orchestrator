@@ -58,6 +58,8 @@ export interface HostFactsReadOptions {
   timeoutMs?: number;
   /** Host/tool cancellation; aborts the read and actively closes this call's routed handle. */
   signal?: AbortSignal;
+  /** R200: optional remote serverId target for generic plugin RPC invocation; omit for local origin. */
+  serverId?: string;
 }
 
 interface HostClientSdk {
@@ -122,6 +124,12 @@ export async function loadHostClientSdk(): Promise<HostClientSdk> {
 export interface HostFactsReader {
   /** Read the real in-memory facts of one Paseo serverId through DaemonClient.invokePluginRpc. */
   read(serverId: string, options?: HostFactsReadOptions): Promise<unknown>;
+  /**
+   * R200: invoke another plugin RPC method through the same real DaemonClient channel. With no
+   * `serverId` (or when it matches the local origin) it runs on this machine; otherwise it opens an
+   * exclusive routed remote client with the same bounded timeout/cancellation and cleanup rules.
+   */
+  invoke(method: string, input?: unknown, options?: HostFactsReadOptions): Promise<unknown>;
   dispose(): Promise<void>;
 }
 
@@ -412,9 +420,9 @@ export function createHostFactsReader(options: HostFactsReaderOptions = {}): Hos
   };
 
   /** Shared origin invocation for this machine; timeout never tears down the reusable origin. */
-  const invokeLocal = async (client: HostFactsDaemonClient, scope: CallScope): Promise<unknown> => {
+  const invokeLocal = async (client: HostFactsDaemonClient, method: string, input: unknown, scope: CallScope): Promise<unknown> => {
     if (scope.signal.aborted) throw scope.failure();
-    const pending = client.invokePluginRpc(FACTS_PLUGIN_ID, FACTS_RPC_NAME, {});
+    const pending = client.invokePluginRpc(FACTS_PLUGIN_ID, method, input);
     pending.then(() => undefined, () => undefined);
     return await raceAbort(pending, scope.signal, () => scope.failure());
   };
@@ -423,7 +431,7 @@ export function createHostFactsReader(options: HostFactsReaderOptions = {}): Hos
    * Exclusive routed call. The routed client is created per read and actively closed on every
    * exit path; openHostRoute timeout cancels its scope instead of leaving a daemon route behind.
    */
-  const invokeRemote = async (client: HostFactsDaemonClient, serverId: string, scope: CallScope): Promise<unknown> => {
+  const invokeRemote = async (client: HostFactsDaemonClient, serverId: string, method: string, input: unknown, scope: CallScope): Promise<unknown> => {
     const { createHostClient, createHostChannelTransport } = await loadHostClientSdk();
     if (scope.signal.aborted) throw scope.failure();
     const scopeId = `cho-facts-${randomUUID()}`;
@@ -482,7 +490,7 @@ export function createHostFactsReader(options: HostFactsReaderOptions = {}): Hos
       await raceAbort(connecting, scope.signal, () => scope.failure());
       if (scope.signal.aborted) throw scope.failure();
 
-      const invoking = routed.invokePluginRpc(FACTS_PLUGIN_ID, FACTS_RPC_NAME, {});
+      const invoking = routed.invokePluginRpc(FACTS_PLUGIN_ID, method, input);
       invoking.catch(() => undefined);
       const result = await raceAbort(invoking, scope.signal, () => scope.failure());
       if (scope.signal.aborted) throw scope.failure();
@@ -497,32 +505,53 @@ export function createHostFactsReader(options: HostFactsReaderOptions = {}): Hos
     }
   };
 
+  const withOrigin = async <T>(scope: CallScope, run: (client: HostFactsDaemonClient) => Promise<T>): Promise<T> => {
+    if (disposed) throw new Error(READER_CLOSED_MESSAGE);
+    try {
+      if (scope.signal.aborted) throw scope.failure();
+      let client: HostFactsDaemonClient;
+      try {
+        client = await raceAbort(ensureOrigin(), scope.signal, () => scope.failure());
+      } catch (error) {
+        if (scope.signal.aborted) throw scope.failure();
+        throw error;
+      }
+      if (disposed) throw new Error(READER_CLOSED_MESSAGE);
+      if (scope.signal.aborted) throw scope.failure();
+      return await run(client);
+    } finally {
+      scope.dispose();
+    }
+  };
+
   return {
     async read(serverId: string, readOptions: HostFactsReadOptions = {}): Promise<unknown> {
       if (disposed) throw new Error(READER_CLOSED_MESSAGE);
       const target = typeof serverId === "string" ? serverId.trim() : "";
       if (target.length === 0) throw new Error("主机资源事实目标无效");
       const scope = createCallScope(readOptions.timeoutMs, readOptions.signal);
-      try {
-        if (scope.signal.aborted) throw scope.failure();
-        let client: HostFactsDaemonClient;
-        try {
-          client = await raceAbort(ensureOrigin(), scope.signal, () => scope.failure());
-        } catch (error) {
-          if (scope.signal.aborted) throw scope.failure();
-          throw error;
-        }
-        if (disposed) throw new Error(READER_CLOSED_MESSAGE);
-        if (scope.signal.aborted) throw scope.failure();
+      return await withOrigin(scope, async (client) => {
         // DaemonClient.invokePluginRpc targets the daemon this socket is connected to. The origin
         // serves this machine; each remote server gets its own routed real DaemonClient above.
         if (client.getLastServerInfoMessage()?.serverId === target) {
-          return await invokeLocal(client, scope);
+          return await invokeLocal(client, FACTS_RPC_NAME, {}, scope);
         }
-        return await invokeRemote(client, target, scope);
-      } finally {
-        scope.dispose();
-      }
+        return await invokeRemote(client, target, FACTS_RPC_NAME, {}, scope);
+      });
+    },
+    async invoke(method: string, input: unknown = {}, invokeOptions: HostFactsReadOptions = {}): Promise<unknown> {
+      if (disposed) throw new Error(READER_CLOSED_MESSAGE);
+      const rpcMethod = typeof method === "string" ? method.trim() : "";
+      if (!rpcMethod) throw new Error("插件 RPC 方法无效");
+      const scope = createCallScope(invokeOptions.timeoutMs, invokeOptions.signal);
+      return await withOrigin(scope, async (client) => {
+        const localServerId = client.getLastServerInfoMessage()?.serverId;
+        const requestedTarget = typeof invokeOptions.serverId === "string" ? invokeOptions.serverId.trim() : "";
+        if (!requestedTarget || (localServerId && localServerId === requestedTarget)) {
+          return await invokeLocal(client, rpcMethod, input, scope);
+        }
+        return await invokeRemote(client, requestedTarget, rpcMethod, input, scope);
+      });
     },
     dispose(): Promise<void> {
       if (closingPromise) return closingPromise;

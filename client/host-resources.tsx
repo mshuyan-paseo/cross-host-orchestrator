@@ -30,6 +30,7 @@ import {
   type CapacityRowMetricModel,
   type CapacityRowModel,
 } from "./capacity-view-model.ts";
+import { DshSupplierDetailSection } from "./dsh-supplier-policy-view.tsx";
 
 /**
  * R188 — quiet, alignment-first host resource surfaces.
@@ -670,6 +671,8 @@ function HostCapacityList({ resources, theme, variant }: { resources: HostResour
       {notice ? (
         <Text testID="host-capacity-reservation-notice" style={{ fontSize: 11, lineHeight: 16, color: colors.foregroundMuted, paddingHorizontal: variant === "mobile" ? 12 : 20, paddingBottom: 6 }}>{notice}</Text>
       ) : null}
+
+      <DshSupplierDetailSection resources={resources} theme={theme} />
 
       <NativeScrollView testID="host-capacity-scroll" style={{ flexGrow: 0, flexShrink: 1, minHeight: 0 }} contentContainerStyle={{ paddingHorizontal: variant === "mobile" ? 12 : 20, paddingBottom: variant === "mobile" ? 14 : 16 }}>
         {rows.length === 0 ? (

@@ -17,6 +17,8 @@ import type { PaseoApiLike } from "./server/target-host-client.ts";
 import { createHostResourcesService, type HostResourcesPaseoLike } from "./server/host-resources.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
 import { getOrchestratorViewRpc, setSchedulerControlRpc, type OrchestratorRole } from "./shared/scheduler.ts";
+import { syncDshSupplierPolicyRpc } from "./shared/dsh-supplier-policy.ts";
+import { createDshSupplierPolicyService, registerDshSupplierPolicyHooks } from "./server/dsh-supplier-policy.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -26,6 +28,7 @@ export default function contribute(server: PluginServerContext) {
     | { status: "loading" } = { status: "loading" };
   let disposed = false;
   let seenSubscribeUpdate = false;
+  let attachedPaseo: PaseoApiLike | null = null;
 
   const updateState = (next: typeof state) => {
     state = next;
@@ -33,6 +36,23 @@ export default function contribute(server: PluginServerContext) {
 
   const listTargetProjectsTool = createListTargetProjectsTool({
     getSettings: () => (state.status === "ready" ? state.values : DEFAULT_CROSS_HOST_SETTINGS),
+  });
+
+  const resolveRole = (): OrchestratorRole => {
+    if (state.status !== "ready") return "worker";
+    const values = state.values;
+    const hasTargets = Array.isArray(values.targetHosts) && values.targetHosts.length > 0;
+    const hasControllerConfig = (values.controllerLabel ?? "").trim().length > 0;
+    return values.enabled === true && (hasTargets || hasControllerConfig) ? "controller" : "worker";
+  };
+  const hostFactsReader = createHostFactsReader();
+  const dshSupplierPolicyService = createDshSupplierPolicyService({
+    isController: () => resolveRole() === "controller",
+    getTargetHosts: () => (state.status === "ready" ? state.values.targetHosts ?? [] : []),
+    invokeRemote: async (serverId, document, options) => {
+      if (attachedPaseo) dshSupplierPolicyService.attachPaseo(attachedPaseo);
+      return await hostFactsReader.invoke(syncDshSupplierPolicyRpc.name, document, { serverId, timeoutMs: options.timeoutMs });
+    },
   });
 
   // R151 layer 1: the ONLY physical capacity source. Every host serves its own pure in-memory
@@ -47,23 +67,24 @@ export default function contribute(server: PluginServerContext) {
             controller: (state.values.controllerLabel ?? "").trim().length > 0,
           }
         : null,
+    getDshPolicyState: () => dshSupplierPolicyService.getSnapshotFields(),
   });
   if (typeof server.handle === "function") {
-    server.handle(getHostResourcesRpc, async (_input, context) => await hostResourcesService.getSnapshot(context?.paseo as unknown as HostResourcesPaseoLike | null));
+    server.handle(getHostResourcesRpc, async (_input, context) => {
+      const paseo = context?.paseo as unknown as PaseoApiLike | null | undefined;
+      if (paseo) {
+        attachedPaseo = paseo;
+        dshSupplierPolicyService.attachPaseo(paseo);
+      }
+      return await hostResourcesService.getSnapshot(paseo as unknown as HostResourcesPaseoLike | null);
+    });
+    server.handle(syncDshSupplierPolicyRpc, async (input) => dshSupplierPolicyService.applySyncedPolicy(input));
   }
 
   // R151 layer 3: the controller aggregates pure facts (local direct read, remote bounded RPC with
   // error backoff) for list_host_load, the one-shot doorbell state machine and the authoritative view.
   // M-01: remote reads use a real DaemonClient.invokePluginRpc-backed reader; createPaseoApi itself
   // exposes no such method in @getpaseo/client 0.22.4.
-  const resolveRole = (): OrchestratorRole => {
-    if (state.status !== "ready") return "worker";
-    const values = state.values;
-    const hasTargets = Array.isArray(values.targetHosts) && values.targetHosts.length > 0;
-    const hasControllerConfig = (values.controllerLabel ?? "").trim().length > 0;
-    return values.enabled === true && (hasTargets || hasControllerConfig) ? "controller" : "worker";
-  };
-  const hostFactsReader = createHostFactsReader();
   const hostLoadService = createHostLoadService({
     getSettings: () => (state.status === "ready" ? state.values : null),
     getRole: resolveRole,
@@ -71,23 +92,36 @@ export default function contribute(server: PluginServerContext) {
       if (isSelf) return await hostResourcesService.getSnapshot(api as unknown as HostResourcesPaseoLike);
       return await hostFactsReader.read(serverId);
     },
+    onHostFactsObserved: ({ serverId, isLocal, facts }) => {
+      void dshSupplierPolicyService.observeHostFacts(serverId, facts, { isLocal }).catch(() => undefined);
+    },
   });
   const doorbellScheduler = createDoorbellScheduler({
     service: hostLoadService,
     getRole: resolveRole,
+    getDshSuppliers: () => dshSupplierPolicyService.getSupplierViews(),
+    restoreDshSupplier: async (supplier) => { await dshSupplierPolicyService.restoreSupplier(supplier); },
   });
   // Still exactly ONE scheduler MCP tool: list_host_load. No second/third dispatch tool exists.
-  const listHostLoadTool = createListHostLoadTool({ service: hostLoadService, scheduler: doorbellScheduler });
+  const listHostLoadTool = createListHostLoadTool({ service: hostLoadService, scheduler: doorbellScheduler, dshPolicy: dshSupplierPolicyService });
   if (typeof server.handle === "function") {
     server.handle(getOrchestratorViewRpc, async (_input, context) => {
       await readyPromise;
       const paseo = context?.paseo as PaseoApiLike | null | undefined;
+      if (paseo) {
+        attachedPaseo = paseo;
+        dshSupplierPolicyService.attachPaseo(paseo);
+      }
       doorbellScheduler.attachPaseo(paseo);
       return await doorbellScheduler.buildView(paseo);
     });
     server.handle(setSchedulerControlRpc, async (input, context) => {
       await readyPromise;
       const paseo = context?.paseo as PaseoApiLike | null | undefined;
+      if (paseo) {
+        attachedPaseo = paseo;
+        dshSupplierPolicyService.attachPaseo(paseo);
+      }
       doorbellScheduler.attachPaseo(paseo);
       return await applySchedulerControl(doorbellScheduler, input, paseo);
     });
@@ -107,8 +141,11 @@ export default function contribute(server: PluginServerContext) {
   // state machine. Remote targets are covered by the bounded fresh probe detecting running-count
   // drops (edge) on each beat. No old telemetry publisher/lifecycle exists here anymore.
   const schedulerLifecycle = registerSchedulerLifecycle(server, doorbellScheduler, (paseo) => {
+    attachedPaseo = paseo as PaseoApiLike;
+    dshSupplierPolicyService.attachPaseo(paseo);
     doorbellScheduler.attachPaseo(paseo as PaseoApiLike);
   });
+  const removeDshSupplierPolicyHooks = registerDshSupplierPolicyHooks(server, dshSupplierPolicyService);
 
   const unsubscribe = settings.subscribe((next) => {
     seenSubscribeUpdate = true;
@@ -134,6 +171,10 @@ export default function contribute(server: PluginServerContext) {
   );
 
   const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    if (paseo) {
+      attachedPaseo = paseo as unknown as PaseoApiLike;
+      dshSupplierPolicyService.attachPaseo(paseo);
+    }
     schedulerLifecycle.onPaseo(paseo as PaseoApiLike);
     await readyPromise;
     if (disposed || state.status !== "ready") return;
@@ -180,10 +221,12 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     removeHook();
     schedulerLifecycle.remove();
+    removeDshSupplierPolicyHooks();
     doorbellScheduler.dispose();
     hostResourcesService.dispose();
     notificationDelivery.dispose();
     hostLoadService.dispose();
+    dshSupplierPolicyService.dispose();
     void hostFactsReader.dispose().catch(() => undefined);
   };
 }

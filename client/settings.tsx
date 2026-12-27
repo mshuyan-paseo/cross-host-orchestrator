@@ -25,6 +25,8 @@ import {
   setMobileResourceBarStyle,
   useMobileResourceBarStyle,
 } from "./mobile-resource-bar-style.ts";
+import { useHostResources } from "./use-host-resources.ts";
+import { DshSupplierSettingsCards } from "./dsh-supplier-policy-view.tsx";
 
 type TargetHost = CrossHostOrchestratorSettingsValues["targetHosts"][number];
 type PathMapping = CrossHostOrchestratorSettingsValues["pathMappings"][number];
@@ -102,6 +104,7 @@ export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
   // CHO's own client store (not the host settings document) so settings and the drawer switch
   // stay in realtime bidirectional sync without requiring a settings save.
   const mobileResourceBarStyle = useMobileResourceBarStyle();
+  const resources = useHostResources();
   const [enabled, setEnabled] = useState(false);
   const [controllerLabel, setControllerLabel] = useState("");
   const [controllerNodeHint, setControllerNodeHint] = useState("");
@@ -126,6 +129,11 @@ export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
   const [hydratedRevision, setHydratedRevision] = useState<string | null>(null);
 
   const revision = settings.status === "ready" ? settings.revision : null;
+
+  useEffect(() => {
+    // R200: load the authoritative controller view (including dshSuppliers) when settings opens.
+    void resources.refreshOrchestratorView();
+  }, []);
 
   useEffect(() => {
     if (settings.status === "ready") {
@@ -315,6 +323,8 @@ export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
           disabled={settings.saving}
         />
       </SettingsCard>
+
+      <DshSupplierSettingsCards resources={resources} />
 
       <SettingsCard>
         <SettingsRow

@@ -51,13 +51,13 @@ const DISPATCH_207B_MAX_CORE_CHARS = 15096;
  * 核心规则 15399 字符 / 33812 UTF-8 字节，基准渲染 15680 字符 / 34429 字节；
  * 该条含 "- " 151 字符 / 407 字节。改后同字数为 151 字符 / 361 字节，两条总字数均保持不变。
  */
-// R151 requirement change: the injected prompt now carries the one-shot doorbell contract and the
-// anti-misuse red line. Re-pinned to the exact measured sizes on the final R178 Part 3 tree
-// (20s continuous linear virtual ledger + alert-zone dynamic cooling wording in the mounted rule).
-const BASELINE_231C_CORE_CHARS = 16317;
-const BASELINE_231C_RENDERED_CHARS = 16598;
-const BASELINE_231C_CORE_BYTES = 35754;
-const BASELINE_231C_RENDERED_BYTES = 36371;
+// R200 requirement change: section four now carries the DSH supplier 5-minute cooldown and
+// quota-retirement policy. Re-pinned to the exact measured sizes on the final R200 tree (the
+// parallel-rule text is unchanged; the delta is the new section-four wording).
+const BASELINE_231C_CORE_CHARS = 17722;
+const BASELINE_231C_RENDERED_CHARS = 18003;
+const BASELINE_231C_CORE_BYTES = 38323;
+const BASELINE_231C_RENDERED_BYTES = 38940;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
 /** 派单 240-L 追加/R105 扩展后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
@@ -300,20 +300,20 @@ test("R115 M-01/P1：挂载 list_host_load 时并行派单条显式先调用它�
 test("R66/R50/207B/R151 长度：剔除已获批的R50规则单行后，核心规则与基准渲染锁定在 R151 实测精确基线；总长度恰为该基线加 R50 单行", () => {
   assert.equal(V073_CORE_CHARS, 15033);
   assert.equal(V073_RENDERED_CHARS, 15314);
-  // R151 requirement change: the prompt gained the mandatory one-shot doorbell contract and red
-  // line; these are the exact measured sizes of the final tree (not an open-ended upper bound).
-  const R151_CORE_WITHOUT_R50 = 16010;
-  const R151_RENDERED_WITHOUT_R50 = 16291;
+  // R200 requirement change: the prompt gained the DSH supplier cooldown/quota-retirement policy;
+  // these are the exact measured sizes of the final tree (not an open-ended upper bound).
+  const R200_CORE_WITHOUT_R50 = 17415;
+  const R200_RENDERED_WITHOUT_R50 = 17696;
   const ruleLine = r50RuleLineOf(ORCHESTRATOR_CORE_RULES);
   assert.equal(r50RuleLineOf(BASE_RENDERED), ruleLine, "基准渲染携带同一条 R50 规则行");
   const coreWithoutR50 = withoutR50Rule(ORCHESTRATOR_CORE_RULES);
   const renderedWithoutR50 = withoutR50Rule(BASE_RENDERED);
-  assert.equal(coreWithoutR50.length, R151_CORE_WITHOUT_R50, "核心规则等于 R151 实测基线");
-  assert.equal(renderedWithoutR50.length, R151_RENDERED_WITHOUT_R50, "基准渲染等于 R151 实测基线");
+  assert.equal(coreWithoutR50.length, R200_CORE_WITHOUT_R50, "核心规则等于 R200 实测基线");
+  assert.equal(renderedWithoutR50.length, R200_RENDERED_WITHOUT_R50, "基准渲染等于 R200 实测基线");
   const addedChars = ruleLine.length + 1;
   assert.equal(ORCHESTRATOR_CORE_RULES.length, coreWithoutR50.length + addedChars, "总长度只允许增加 R50 规则单行及换行");
   assert.equal(BASE_RENDERED.length, renderedWithoutR50.length + addedChars, "渲染总长度只允许增加同一条 R50 规则单行及换行");
   // Historical delta now includes the approved R151 doorbell contract in addition to 207B.
-  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, R151_CORE_WITHOUT_R50 - V073_CORE_CHARS);
-  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, R151_RENDERED_WITHOUT_R50 - V073_RENDERED_CHARS);
+  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, R200_CORE_WITHOUT_R50 - V073_CORE_CHARS);
+  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, R200_RENDERED_WITHOUT_R50 - V073_RENDERED_CHARS);
 });

@@ -23,6 +23,7 @@ import type {
   SchedulerWeight,
   SetSchedulerControlInput,
 } from "../shared/scheduler.ts";
+import type { DshSupplierView } from "../shared/dsh-supplier-policy.ts";
 
 /**
  * R151 layer 3/4 — the ONE capacity doorbell state machine and authoritative view builder.
@@ -150,6 +151,10 @@ export interface DoorbellSchedulerOptions {
   inspectController?: (paseo: PaseoApiLike | null, agentId: string) => Promise<ControllerInspection | null | undefined>;
   logError?: (line: string) => void;
   randomId?: () => string;
+  /** R200: authoritative controller supplier views (cooling/retired) included in the view. */
+  getDshSuppliers?: (now?: number) => readonly DshSupplierView[];
+  /** R200: one-click manual restore bound to the server policy service. */
+  restoreDshSupplier?: (supplier: string) => Promise<void> | void;
 }
 
 export interface DoorbellScheduler {
@@ -173,6 +178,7 @@ export interface DoorbellScheduler {
   beat(paseo?: PaseoApiLike | null): Promise<void>;
   evaluateNow(paseo?: PaseoApiLike | null): Promise<void>;
   buildView(paseo?: PaseoApiLike | null): Promise<OrchestratorView>;
+  restoreDshSupplier(supplier: string): Promise<boolean>;
   dispose(): void;
 }
 
@@ -1374,6 +1380,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       armedAt: bell.armedAt,
     }));
     const at = now();
+    const dshSuppliers = options.getDshSuppliers ? options.getDshSuppliers(at).map((view) => ({ ...view })) : undefined;
     return {
       version: 1,
       role,
@@ -1382,6 +1389,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       summaryLine: formatOrchestratorSummary({ paused: doorbellPaused, waiting: ordered.length, running }),
       hosts,
       doorbells,
+      ...(dshSuppliers !== undefined ? { dshSuppliers } : {}),
     };
   }
 
@@ -1412,6 +1420,11 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       await runEvaluation("event", paseo ?? null);
     },
     buildView,
+    async restoreDshSupplier(supplier) {
+      if (!options.restoreDshSupplier) return false;
+      await options.restoreDshSupplier(supplier);
+      return true;
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -1435,6 +1448,8 @@ export async function applySchedulerControl(
     scheduler.setPaused(input.paused === true);
   } else if (input.action === "cancel_doorbell") {
     scheduler.cancelDoorbell(input.controllerAgentId, input.waitKey);
+  } else if (input.action === "restore_dsh_supplier") {
+    await scheduler.restoreDshSupplier(input.supplier);
   }
   return await scheduler.buildView(paseo ?? null);
 }
