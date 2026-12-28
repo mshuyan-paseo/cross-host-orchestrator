@@ -255,7 +255,9 @@ test("R202-r1 M2: absence classifier rejects other plugins, generic codes and tr
   assert.equal(classify(err("Method not found: dsh-orchestrator.get-supplier-failure-facts")), true);
   assert.equal(classify(err("dsh-orchestrator facts probe failed: Plugin is not available: dsh-orchestrator")), true);
   assert.equal(classify({ message: "Plugin is not available: dsh-orchestrator", code: "PLUGIN_NOT_AVAILABLE" }), true);
-  assert.equal(classify({ message: "dsh-orchestrator", code: "PLUGIN_DISABLED" }), true, "generic code is acceptable only with confirmed dsh-orchestrator identity");
+  // Rework #2 M1: generic code fallback additionally requires an anchored explicit absence
+  // predicate in the original message; a bare identity is no longer sufficient.
+  assert.equal(classify({ message: "dsh-orchestrator", code: "PLUGIN_DISABLED" }), false, "generic code without an anchored absence predicate is not enough");
   assert.equal(classify(null), false);
   assert.equal(classify("Plugin is not available: dsh-orchestrator"), true);
 });

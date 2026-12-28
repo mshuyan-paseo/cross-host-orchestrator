@@ -24,7 +24,24 @@ import { POLL_DIRECTORY_TIMEOUT_MS, runBounded, sanitizeLabel, withTimeout } fro
  */
 const DSH_ORCHESTRATOR_ID = "dsh-orchestrator";
 const DSH_ABSENT_CODE_RE = /\b(?:PLUGIN_NOT_AVAILABLE|PLUGIN_NOT_INSTALLED|PLUGIN_NOT_FOUND|PLUGIN_UNAVAILABLE|PLUGIN_DISABLED|PLUGIN_NOT_ENABLED)\b/;
-const TRANSIENT_TRANSPORT_RE = /\b(?:timeout|timed\s*out|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|closed|unreachable|hang(?:ing)?\s*up|socket|websocket|disconnected|abort(?:ed)?|cancel(?:led|ed)?|network\s+(?:down|error|unreachable|timeout)|connection\s+(?:reset|refused|closed|lost))\b/i;
+// Rework #2 M1: transient/overload/startup wording always wins (never a long absent-plugin cooldown).
+const TRANSIENT_TRANSPORT_RE = /\b(?:timeout|timed\s*out|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|closed|unreachable|hang(?:ing)?\s*up|socket|websocket|disconnected|abort(?:ed)?|cancel(?:led|ed)?|temporarily|overload(?:ed|ing)?|rate[\s_-]*limit(?:ed|ing)?|still[\s-]+starting|starting(?:[\s-]+up)?|not\s+ready(?:\s+yet)?|retry[\s-]+later|too\s+many\s+requests|(?:429|502|503|504)|network\s+(?:down|error|unreachable|timeout)|connection\s+(?:reset|refused|closed|lost))\b/i;
+/** Hyphenated status words are absence predicates, never foreign plugin IDs. */
+const STATUS_KEBAB_RE = /^(?:plugin-)?(?:not-(?:available|installed|enabled|found|present|ready)|unavailable|disabled|missing)$/i;
+/** Auxiliary/copula/stop words must never be mistaken for a plugin identity. */
+const AUXILIARY_PLUGIN_TOKENS = new Set([
+  "is", "was", "are", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
+  "not", "no", "still", "temporarily", "currently", "already", "yet", "the", "a", "an", "this", "that",
+  "these", "those", "its", "our", "your", "their", "plugin", "plugins",
+]);
+
+/** Normalize hyphenated status words such as not-installed/plugin-not-installed to plain predicates. */
+function normalizeStatusCompounds(text: string): string {
+  return text
+    .replace(/\bplugin-not-(available|installed|enabled|found|present|ready)\b/gi, "plugin not $1")
+    .replace(/\bplugin-(unavailable|disabled|missing)\b/gi, "plugin $1")
+    .replace(/\bnot-(available|installed|enabled|found|present|ready)\b/gi, "not $1");
+}
 
 function errorLayers(error: unknown): Array<{ texts: string[]; codes: string[] }> {
   const layers: Array<{ texts: string[]; codes: string[] }> = [];
@@ -77,47 +94,61 @@ export function isDshOrchestratorAbsentError(error: unknown): boolean {
   const rawOriginal = originalLayer.texts[0] ?? "";
   const original = innermostMessageText(rawOriginal);
   if (original.length === 0) return false;
-  // Any transient transport wording disqualifies the error, even if it also mentions a plugin/code.
+  // Rework #2 M1: transient/overload/startup wording disqualifies first, even when dsh-orchestrator
+  // is named or a generic PLUGIN_* code is attached.
   if (TRANSIENT_TRANSPORT_RE.test(original)) return false;
   // If the innermost error explicitly names any other plugin-looking identity (kebab-case id such
   // as session-workbench), it is pointing at a foreign plugin even if dsh-orchestrator also appears.
+  // Hyphenated status words (not-installed/plugin-not-installed) are explicitly not plugin IDs.
   const foreignPluginToken = [...original.matchAll(/\b[a-z][a-z0-9]*(?:-[a-z0-9]+)+\b/gi)]
     .map((match) => match[0].toLowerCase())
-    .find((token) => !(token === DSH_ORCHESTRATOR_ID || token.startsWith(`${DSH_ORCHESTRATOR_ID}.`) || token.includes("get-supplier-failure-facts")));
+    .find((token) => !(
+      token === DSH_ORCHESTRATOR_ID
+      || token.startsWith(`${DSH_ORCHESTRATOR_ID}.`)
+      || token.includes("get-supplier-failure-facts")
+      || STATUS_KEBAB_RE.test(token)
+    ));
   if (foreignPluginToken) return false;
+  const matchText = normalizeStatusCompounds(original);
+  const isUsablePluginId = (value: string): boolean => value.length > 0 && !AUXILIARY_PLUGIN_TOKENS.has(value.toLowerCase());
   const isDshId = (value: string): boolean => {
     const id = value.toLowerCase();
     return id === DSH_ORCHESTRATOR_ID || id.startsWith(`${DSH_ORCHESTRATOR_ID}.`);
   };
-  const hasDshIdentity = /\bdsh-orchestrator\b/i.test(original);
+  const hasDshIdentity = /\bdsh-orchestrator\b/i.test(matchText);
 
   // Explicit daemon phrases that name a plugin: the named identity decides true/false.
-  const explicitUnavailable = /plugin\s+is\s+not\s+available\s*:\s*["'`]?([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)/i.exec(original);
-  if (explicitUnavailable) return isDshId(explicitUnavailable[1]);
-  const namedPluginAbsent = /\bplugin\s+["'`]?([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)["'`]?\s+(?:is\s+|has\s+been\s+)?(?:not\s+(?:available|installed|enabled|found|present)|unavailable|disabled|missing)\b/i.exec(original);
-  if (namedPluginAbsent) return isDshId(namedPluginAbsent[1]);
-  const pluginFirstAbsent = /\b([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\s+plugin\s+(?:is\s+|has\s+been\s+)?(?:not\s+(?:available|installed|enabled|found|present)|unavailable|disabled|missing)\b/i.exec(original);
-  if (pluginFirstAbsent) return isDshId(pluginFirstAbsent[1]);
+  const explicitUnavailable = /plugin\s+is\s+not\s+available\s*:\s*["'`]?([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)/i.exec(matchText);
+  if (explicitUnavailable) return isUsablePluginId(explicitUnavailable[1]) && isDshId(explicitUnavailable[1]);
+  const absencePredicate = "(?:not\\s+(?:available|installed|enabled|found|present|ready)|unavailable|disabled|missing)";
+  const copula = "(?:(?:is|was|are|were|has\\s+been|have\\s+been)\\s+)?";
+  // Rework #2 M1: check "<plugin-id> plugin ... absent" first and never treat copula/aux words as IDs.
+  const pluginFirstAbsent = new RegExp(`\\b([A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)\\s+plugin\\s+${copula}${absencePredicate}\\b`, "i").exec(matchText);
+  if (pluginFirstAbsent && isUsablePluginId(pluginFirstAbsent[1])) return isDshId(pluginFirstAbsent[1]);
+  const namedPluginAbsent = new RegExp(`\\bplugin\\s+["'\`]?([A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)["'\`]?\\s+${copula}${absencePredicate}\\b`, "i").exec(matchText);
+  if (namedPluginAbsent && isUsablePluginId(namedPluginAbsent[1])) return isDshId(namedPluginAbsent[1]);
 
-  // Anchored dsh-orchestrator absence/disabled statements. A colon ends the anchor so wrapper
-  // context such as "dsh-orchestrator probe error: <other failure>" can never borrow the name.
-  if (hasDshIdentity) {
-    if (/\bdsh-orchestrator\b[^:\n]{0,100}?\b(?:not\s+(?:available|installed|enabled|found|present)|unavailable|disabled|missing)\b/i.test(original)) return true;
-    if (/\bdsh-orchestrator\b[^:\n]{0,60}(?:未安装|未启用|不可用|未找到|被停用)/.test(original)) return true;
-  }
+  // Anchored dsh-orchestrator absence/disabled statements. A plain colon ends the no-colon anchor so
+  // wrapper context such as "dsh-orchestrator probe error: <other failure>" can never borrow the
+  // name; the dedicated colon form only accepts an absence predicate directly after the colon.
+  const dshAbsenceNoColon = /\bdsh-orchestrator\b[^:\n]{0,100}?\b(?:not\s+(?:available|installed|enabled|found|present|ready)|unavailable|disabled|missing)\b/i.test(matchText);
+  const dshAbsenceColon = /\bdsh-orchestrator\s*:\s*(?:(?:the\s+)?plugin\s+)?(?:(?:is|was|has\s+been)\s+)?(?:not\s+(?:available|installed|enabled|found|present|ready)|unavailable|disabled|missing)\b/i.test(matchText);
+  const dshAbsenceChinese = /\bdsh-orchestrator\b[^:\n]{0,60}(?:未安装|未启用|不可用|未找到|被停用)/.test(matchText);
+  const anchoredDshAbsence = hasDshIdentity && (dshAbsenceNoColon || dshAbsenceColon || dshAbsenceChinese);
+  if (anchoredDshAbsence) return true;
 
   // Older dsh-orchestrator builds without the known facts RPC: deterministic capability absence.
   const factsMethod = /(?:^|[^A-Za-z0-9_-])(?:dsh-orchestrator\.)?get-supplier-failure-facts\b/i;
-  if (factsMethod.test(original)) {
-    if (/\bunknown\s+(?:(?:rpc\s+)?method|rpc)\b[^\n]{0,120}?(?:dsh-orchestrator\.)?get-supplier-failure-facts\b/i.test(original)) return true;
-    if (/\bmethod\s+(?:not\s+found|does\s+not\s+exist|missing|unknown)\b[^\n]{0,120}?(?:dsh-orchestrator\.)?get-supplier-failure-facts\b/i.test(original)) return true;
-    if (/(?:dsh-orchestrator\.)?get-supplier-failure-facts\b[^\n]{0,120}?\b(?:unknown|not\s+found|not\s+supported|unsupported|does\s+not\s+exist|missing|not\s+implemented)\b/i.test(original)) return true;
+  if (factsMethod.test(matchText)) {
+    if (/\bunknown\s+(?:(?:rpc\s+)?method|rpc)\b[^\n]{0,120}?(?:dsh-orchestrator\.)?get-supplier-failure-facts\b/i.test(matchText)) return true;
+    if (/\bmethod\s+(?:not\s+found|does\s+not\s+exist|missing|unknown)\b[^\n]{0,120}?(?:dsh-orchestrator\.)?get-supplier-failure-facts\b/i.test(matchText)) return true;
+    if (/(?:dsh-orchestrator\.)?get-supplier-failure-facts\b[^\n]{0,120}?\b(?:unknown|not\s+found|not\s+supported|unsupported|does\s+not\s+exist|missing|not\s+implemented)\b/i.test(matchText)) return true;
   }
 
-  // A generic absence code is accepted only when the innermost original message positively names
-  // dsh-orchestrator and has already passed the foreign-plugin/transient checks above.
+  // Rework #2 M1: generic PLUGIN_* codes never establish absence by themselves; they are accepted
+  // only alongside an anchored dsh-orchestrator explicit absence predicate in the original text.
   const codeBlob = layers.flatMap((layer) => layer.codes).join(" ").toUpperCase();
-  if (hasDshIdentity && DSH_ABSENT_CODE_RE.test(codeBlob) && !/\bdsh-orchestrator\b\s*:/i.test(original)) return true;
+  if (DSH_ABSENT_CODE_RE.test(codeBlob) && anchoredDshAbsence) return true;
   return false;
 }
 
@@ -169,6 +200,9 @@ export function installFacts(rt: DshPolicyRuntime): void {
   let factsInFlightManual = false;
   /** Rework #1 M1: monotonic reset generation invalidates any stale in-flight probe commit. */
   let resetEpoch = 0;
+  /** Rework #2 S1: monotonic pass order so a delayed older background pass cannot overwrite a newer manual commit. */
+  let passSeq = 0;
+  let latestCommittedPassSeq = 0;
 
   const resetFactsProbeBackoff = (): void => {
     resetEpoch += 1;
@@ -201,16 +235,20 @@ export function installFacts(rt: DshPolicyRuntime): void {
     }
     let run: Promise<void> = Promise.resolve();
     const myResetEpoch = resetEpoch;
+    const myPassSeq = ++passSeq;
     run = (async () => {
       try {
         const resolved = await resolvePollTargets(api);
         if (!resolved || rt.disposed || resetEpoch !== myResetEpoch) return;
         const nowAtStart = nowFn();
         const online = resolved.targets.filter((target) => target.online);
+        // Rework #2 S1: collect every absentProbeBackoff mutation locally; shared state is touched
+        // only by the winning committed pass below (epoch + passSeq guard).
+        const pendingBackoff = new Map<string, number | null>();
         // Drop cooldowns for hosts that are no longer online targets: if they come back online
         // later, probe them once immediately instead of hiding behind an old cooldown.
         for (const serverId of [...absentProbeBackoff.keys()]) {
-          if (!online.some((target) => target.serverId === serverId)) absentProbeBackoff.delete(serverId);
+          if (!online.some((target) => target.serverId === serverId)) pendingBackoff.set(serverId, null);
         }
         // Skipped hosts stay visible in the authoritative view with their previous status record.
         const carriedStatuses = new Map<string, HostFactsStatus>();
@@ -237,7 +275,10 @@ export function installFacts(rt: DshPolicyRuntime): void {
             results[index] = { target, ok: false, absent: isDshOrchestratorAbsentError(error) };
           }
         });
-        if (rt.disposed || resetEpoch !== myResetEpoch) return;
+        if (rt.disposed || resetEpoch !== myResetEpoch || myPassSeq < latestCommittedPassSeq) return;
+        // From here until hostStatuses/lastRefreshedAt are assigned there is no await: this pass is
+        // the newest committed pass and owns all hostStatuses + absentProbeBackoff mutations.
+        latestCommittedPassSeq = myPassSeq;
         const now = nowFn();
         const nextStatuses = new Map<string, HostFactsStatus>(carriedStatuses);
         let anyDirty = false;
@@ -252,10 +293,10 @@ export function installFacts(rt: DshPolicyRuntime): void {
             const everReported = previous?.everReported === true;
             if (result.absent === true && !everReported) {
               // Never reported + explicitly missing plugin/capability: long cooldown, no log spam.
-              absentProbeBackoff.set(target.serverId, { until: now + absentBackoffMs });
+              pendingBackoff.set(target.serverId, now + absentBackoffMs);
             } else {
               // Network/timeout/transient failures and previously healthy hosts stay on the normal cadence.
-              absentProbeBackoff.delete(target.serverId);
+              pendingBackoff.set(target.serverId, null);
             }
             nextStatuses.set(target.serverId, {
               serverId: target.serverId,
@@ -271,7 +312,7 @@ export function installFacts(rt: DshPolicyRuntime): void {
             }
             continue;
           }
-          absentProbeBackoff.delete(target.serverId);
+          pendingBackoff.set(target.serverId, null);
           if (previous?.status === "unavailable" && previous?.everReported === true) {
             logThrottled(`facts-recovered:${target.serverId}`, `[dsh-policy] previously unreachable DSH facts host recovered: ${target.serverId}`);
           }
@@ -331,6 +372,10 @@ export function installFacts(rt: DshPolicyRuntime): void {
               }
             }
           }
+        }
+        for (const [serverId, until] of pendingBackoff) {
+          if (until === null) absentProbeBackoff.delete(serverId);
+          else absentProbeBackoff.set(serverId, { until });
         }
         rt.hostStatuses = nextStatuses;
         rt.lastRefreshedAt = now;

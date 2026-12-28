@@ -70,11 +70,16 @@ function dshPolicyErrorSignals(error: unknown): { text: string; codes: string[] 
  */
 export function isLegacyDshPolicyForceRefreshRejection(error: unknown): boolean {
   const { text, codes } = dshPolicyErrorSignals(error);
-  if (!/force[_-\s]?refresh/i.test(text)) return false;
-  const validationWords = /(?:unrecognized|unknown\s+key|unexpected\s+key|invalid\s+(?:input|params|parameters|arguments?|request)|validation|zod|not\s+allowed|additional\s+propert|too[_-]?(?:small|big)|参数[^\n]{0,12}(?:无效|错误)|校验)/i.test(text);
-  const validationCodes = codes.some((code) => /^(?:invalid|validation|unrecognized|unexpected|zod)/i.test(code));
-  const explicitlyUnrecognized = /unrecognized_keys|unrecognized\s+key/i.test(`${text} ${codes.join(" ")}`);
-  return explicitlyUnrecognized || validationWords || validationCodes;
+  const blob = `${text} ${codes.join(" ")}`;
+  // Rework #2 S2: any transient transport/overload wording vetoes the legacy retry first, even when
+  // the same error text also contains validation vocabulary.
+  const transient = /\b(?:timeout|timed\s*out|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|socket|websocket|closed|unreachable|disconnected|abort(?:ed)?|cancel(?:led|ed)?|temporarily|overload(?:ed|ing)?|rate[\s_-]*limit(?:ed)?|starting(?:[\s-]+up)?|not\s+ready|retry[\s-]+later|(?:429|502|503|504))\b/i;
+  if (transient.test(blob)) return false;
+  if (!/force[_-\s]?refresh/i.test(blob)) return false;
+  // Rework #2 S2: only an explicit unknown/unrecognized-key validation rejection qualifies; plain
+  // type validation ("forceRefresh must be boolean") or generic "invalid input" does not.
+  const unknownKey = /(?:(?:unrecognized|unknown|unexpected)\s+(?:key|field|property|member)|unrecognized_keys|(?:未知|未识别|多余)\s*(?:字段|键|参数))/i.test(blob);
+  return unknownKey;
 }
 
 /**
