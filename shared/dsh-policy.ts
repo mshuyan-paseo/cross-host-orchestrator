@@ -155,6 +155,22 @@ export function canonicalSupplierId(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
+/**
+ * R200 S7: never trust a probe verdict at face value. `ok` must agree with the classification
+ * (`available` iff ok), and both the canonical id and reported supplier id must identify the
+ * supplier that was actually probed (trim/case-insensitive canonicalisation only).
+ */
+export function isDshProbeResultConsistent(
+  result: Pick<DshSupplierHealthProbeResult, "ok" | "canonicalSupplierId" | "supplierId" | "classification">,
+  requestedCanonicalSupplierId: string,
+): boolean {
+  const expected = canonicalSupplierId(requestedCanonicalSupplierId);
+  if (!expected) return false;
+  if (canonicalSupplierId(result.canonicalSupplierId) !== expected) return false;
+  if (canonicalSupplierId(result.supplierId) !== expected) return false;
+  return result.ok === (result.classification === "available");
+}
+
 export function createAvailableSupplierRecord(supplierId: string): DshPolicySupplierRecord {
   return {
     supplierId: supplierId.trim() || "unknown",

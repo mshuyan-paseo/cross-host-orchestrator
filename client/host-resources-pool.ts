@@ -1,5 +1,6 @@
 import { hostResourcesSnapshotSchema, type HostResourcesSnapshot } from "../shared/host-resources.ts";
 import type { OrchestratorView, SetSchedulerControlInput } from "../shared/scheduler.ts";
+import type { DshPolicyActionInput, DshPolicyView } from "../shared/dsh-policy.ts";
 
 /**
  * R144: shared pool of read-only `getHostResources` RPC executors across host plugin instances.
@@ -23,6 +24,13 @@ export type HostResourcesInvoke = () => Promise<HostResourcesSnapshot>;
 export type OrchestratorViewInvoke = () => Promise<OrchestratorView>;
 /** R151: control RPC (only the discovered controller host is ever called). */
 export type SchedulerControlInvoke = (input: SetSchedulerControlInput) => Promise<OrchestratorView>;
+/** R200 S5: DSH policy view/action executors registered by the same connected host client. */
+export type DshPolicyViewInvoke = () => Promise<DshPolicyView>;
+export type DshPolicyActionInvoke = (input: DshPolicyActionInput) => Promise<DshPolicyView>;
+export interface DshPolicyRpcBinding {
+  readonly invokeView: DshPolicyViewInvoke;
+  readonly invokeAction: DshPolicyActionInvoke;
+}
 
 export interface HostResourcesPoolSnapshot {
   readonly id: symbol;
@@ -30,6 +38,15 @@ export interface HostResourcesPoolSnapshot {
   readonly invoke: HostResourcesInvoke;
   readonly invokeView?: OrchestratorViewInvoke;
   readonly invokeControl?: SchedulerControlInvoke;
+  readonly invokeDshPolicyView?: DshPolicyViewInvoke;
+  readonly invokeDshPolicyAction?: DshPolicyActionInvoke;
+}
+
+export interface DshPolicyPoolSnapshot {
+  readonly id: symbol;
+  readonly serverId: string | null;
+  readonly invokeView: DshPolicyViewInvoke;
+  readonly invokeAction: DshPolicyActionInvoke;
 }
 
 export interface HostResourcesPoolRegistration {
@@ -39,9 +56,12 @@ export interface HostResourcesPoolRegistration {
 
 interface MutablePoolEntry {
   serverId: string | null;
-  invoke: HostResourcesInvoke;
+  /** Present for host-resource executors; policy-only registrations leave it undefined. */
+  invoke?: HostResourcesInvoke;
   invokeView?: OrchestratorViewInvoke;
   invokeControl?: SchedulerControlInvoke;
+  invokeDshPolicyView?: DshPolicyViewInvoke;
+  invokeDshPolicyAction?: DshPolicyActionInvoke;
 }
 
 type PoolMap = Map<symbol, MutablePoolEntry>;
@@ -93,7 +113,12 @@ export function subscribeHostResourcesExecutorBinding(
 export function registerHostResourcesExecutor(
   invoke: HostResourcesInvoke,
   root: RootObject = globalThis as unknown as RootObject,
-  options: { invokeView?: OrchestratorViewInvoke; invokeControl?: SchedulerControlInvoke } = {},
+  options: {
+    invokeView?: OrchestratorViewInvoke;
+    invokeControl?: SchedulerControlInvoke;
+    invokeDshPolicyView?: DshPolicyViewInvoke;
+    invokeDshPolicyAction?: DshPolicyActionInvoke;
+  } = {},
 ): HostResourcesPoolRegistration {
   const pool = ensurePool(root);
   const id = Symbol("host-resources-rpc-executor");
@@ -102,6 +127,8 @@ export function registerHostResourcesExecutor(
     invoke,
     ...(typeof options.invokeView === "function" ? { invokeView: options.invokeView } : {}),
     ...(typeof options.invokeControl === "function" ? { invokeControl: options.invokeControl } : {}),
+    ...(typeof options.invokeDshPolicyView === "function" ? { invokeDshPolicyView: options.invokeDshPolicyView } : {}),
+    ...(typeof options.invokeDshPolicyAction === "function" ? { invokeDshPolicyAction: options.invokeDshPolicyAction } : {}),
   };
   pool.set(id, entry);
   return {
@@ -134,6 +161,59 @@ export function bindHostResourcesExecutorServerId(
   return true;
 }
 
+/** R200 S5: registers DSH policy view/action executors in the same shared pool (no second registry). */
+export function registerDshPolicyExecutor(
+  invokeView: DshPolicyViewInvoke,
+  invokeAction: DshPolicyActionInvoke,
+  root: RootObject = globalThis as unknown as RootObject,
+): HostResourcesPoolRegistration {
+  const pool = ensurePool(root);
+  const id = Symbol("dsh-policy-rpc-executor");
+  const entry: MutablePoolEntry = { serverId: null, invokeDshPolicyView: invokeView, invokeDshPolicyAction: invokeAction };
+  pool.set(id, entry);
+  return {
+    setServerId(serverId: string): void {
+      const trimmed = typeof serverId === "string" ? serverId.trim() : "";
+      if (!trimmed || pool.get(id) !== entry || entry.serverId === trimmed) return;
+      entry.serverId = trimmed;
+      notifyExecutorBinding(root, trimmed);
+    },
+    unregister(): void {
+      pool.delete(id);
+    },
+  };
+}
+
+/** Policy registrations in registration order; resource-only entries are ignored. */
+export function getDshPolicyPoolEntries(root: RootObject = globalThis as unknown as RootObject): readonly DshPolicyPoolSnapshot[] {
+  const pool = root[HOST_RESOURCES_POOL_KEY] as PoolMap | undefined;
+  if (!pool) return [];
+  const snapshots: DshPolicyPoolSnapshot[] = [];
+  for (const [id, entry] of pool.entries()) {
+    if (typeof entry.invokeDshPolicyView !== "function" || typeof entry.invokeDshPolicyAction !== "function") continue;
+    snapshots.push(Object.freeze({
+      id,
+      serverId: entry.serverId,
+      invokeView: entry.invokeDshPolicyView,
+      invokeAction: entry.invokeDshPolicyAction,
+    }));
+  }
+  return snapshots;
+}
+
+/** Resolve this host's policy binding: exact connected serverId, then an unbound registration, then first. */
+export function resolveDshPolicyBinding(hostId?: string | null, root: RootObject = globalThis as unknown as RootObject): DshPolicyRpcBinding | null {
+  const entries = getDshPolicyPoolEntries(root);
+  const wanted = typeof hostId === "string" ? hostId.trim() : "";
+  if (wanted) {
+    const exact = entries.find((entry) => entry.serverId === wanted);
+    if (exact) return exact;
+  }
+  const unresolved = entries.find((entry) => entry.serverId === null);
+  const chosen = unresolved ?? entries[0];
+  return chosen ?? null;
+}
+
 /** Immutable snapshots in LIFO (newest registration first) order for duplicate-serverId priority. */
 export function getHostResourcesPoolEntries(
   root: RootObject = globalThis as unknown as RootObject,
@@ -142,12 +222,15 @@ export function getHostResourcesPoolEntries(
   if (!pool) return [];
   const snapshots: HostResourcesPoolSnapshot[] = [];
   for (const [id, entry] of [...pool.entries()].reverse()) {
+    if (typeof entry.invoke !== "function") continue;
     snapshots.push(Object.freeze({
       id,
       serverId: entry.serverId,
       invoke: entry.invoke,
       ...(entry.invokeView ? { invokeView: entry.invokeView } : {}),
       ...(entry.invokeControl ? { invokeControl: entry.invokeControl } : {}),
+      ...(entry.invokeDshPolicyView ? { invokeDshPolicyView: entry.invokeDshPolicyView } : {}),
+      ...(entry.invokeDshPolicyAction ? { invokeDshPolicyAction: entry.invokeDshPolicyAction } : {}),
     }));
   }
   return snapshots;

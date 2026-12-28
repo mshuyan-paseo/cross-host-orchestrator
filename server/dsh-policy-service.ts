@@ -306,8 +306,11 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     return run;
   };
   const getViewSafe = (): DshPolicyView => (isAuthority() ? rt.buildAuthorityView(nowFn()) : rt.buildWorkerView(nowFn()));
-  const getCreateBlockedMessage = (provider: unknown, labels: Readonly<Record<string, unknown>> | null | undefined, at: number = nowFn()): string | null => {
+  const getCreateBlockedMessage = (provider: unknown, labels: Readonly<Record<string, unknown>> | null | undefined, at?: number): string | null => {
     try {
+      // S10: resolve the clock inside the guarded region too — even a throwing time source must not
+      // turn the advisory dispatch gate into a hard failure for manual/top-level sessions.
+      const nowAt = at ?? nowFn();
       const parsed = parseDshManagedProvider(provider);
       if (!parsed) return null;
       if (!hasDispatchLabel(labels)) return null;
@@ -315,14 +318,20 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       if (!doc) return null;
       const record = doc.suppliers[parsed.supplierKey];
       if (!record) return null;
-      const state = effectiveSupplierState(record, at, isAuthority() && rt.probing.has(parsed.supplierKey));
+      const state = effectiveSupplierState(record, nowAt, isAuthority() && rt.probing.has(parsed.supplierKey));
       if (state === "available") return null;
       const display = record.supplierId || parsed.supplier;
       if (state === "retired") return `供应商 ${display} 已退役（${record.reason ?? "额度耗尽"}），主控已暂停向它派发新的 dsh-managed 会话；请在跨主机主控设置中充值或续期后点击「恢复可用」。`;
-      const remaining = Math.max(0, (record.until ?? 0) - at);
-      const tail = remaining > 0 ? `约 ${formatRemainingSeconds(remaining)} 后自动恢复` : record.holdUntil !== null && at < record.holdUntil ? "冷却窗口已到期，因仍有运行中的降级 Antigravity 子会话，正在等待健康探测确认可用" : "正在健康探测，确认可用后自动恢复";
+      const remaining = Math.max(0, (record.until ?? 0) - nowAt);
+      const tail = remaining > 0 ? `约 ${formatRemainingSeconds(remaining)} 后自动恢复` : record.holdUntil !== null && nowAt < record.holdUntil ? "冷却窗口已到期，因仍有运行中的降级 Antigravity 子会话，正在等待健康探测确认可用" : "正在健康探测，确认可用后自动恢复";
       return `供应商 ${display} 处于冷却期（${record.reason ?? "供应商暂不可用"}），${tail}；冷却期间不向它派发新的 dsh-managed 子会话。`;
-    } catch { return null; }
+    } catch {
+      // S10 + I1: this advisory gate must never false-kill manual/top-level sessions or crash a
+      // create hook because of an internal fault. Fail open, but emit one throttled sanitized log
+      // (never the raw exception message) so operators can diagnose the degraded gating.
+      rt.logThrottled("create-gate-internal-error", "[dsh-policy] create gate failed open (I1 manual/top-level protection): internal error while evaluating dispatch block; dispatching is temporarily unrestricted until the next successful check");
+      return null;
+    }
   };
   const collectVisibleLabels = (request: unknown): Record<string, unknown> | null => {
     if (!request || typeof request !== "object") return null;

@@ -9,6 +9,7 @@ import {
   DSH_POLICY_BACKGROUND_REFRESH_MS,
   DSH_POLICY_FACTS_TIMEOUT_MS,
   DSH_POLICY_MANUAL_PROBE_THROTTLE_MS,
+  DSH_POLICY_MAX_SUPPLIERS,
   DSH_POLICY_PROBE_RPC_TIMEOUT_MS,
   DSH_POLICY_PROBE_TIMEOUT_MS,
   DSH_POLICY_REMINDER_DELAY_MS,
@@ -139,12 +140,21 @@ export function installFacts(rt: DshPolicyRuntime): void {
           for (const row of result.facts.suppliers) {
             const key = canonicalSupplierId(row.canonicalSupplierId || row.supplierId);
             if (!key) continue;
+            const cached = rt.factsCache.get(key);
+            if (!cached && !Object.prototype.hasOwnProperty.call(candidate.suppliers, key)) {
+              // S10: the authority/mirror schema accepts at most 64 suppliers. Enforce the same cap
+              // while aggregating real facts (including records carried over across a restart).
+              const occupied = new Set<string>([...Object.keys(candidate.suppliers), ...rt.factsCache.keys()]);
+              if (occupied.size >= DSH_POLICY_MAX_SUPPLIERS) {
+                logThrottled("facts-supplier-limit", `[dsh-policy] supplier limit ${DSH_POLICY_MAX_SUPPLIERS} reached; ignoring additional DSH supplier facts`);
+                continue;
+              }
+            }
             // A3: durable-for-process history; membership is removed from factsCache on later answers,
             // but "ever reported this supplier" remains true for targeted breaker clearing.
             const everHosts = rt.everReportedSupplierHosts.get(key) ?? new Set<string>();
             everHosts.add(target.serverId);
             rt.everReportedSupplierHosts.set(key, everHosts);
-            const cached = rt.factsCache.get(key);
             if (cached) {
               cached.supplierId = row.supplierId || cached.supplierId;
               if (row.lastSuccessAt !== null && Number.isFinite(row.lastSuccessAt)) {

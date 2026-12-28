@@ -1255,7 +1255,7 @@ after(closeR196Browser);
 // native tokens, mobile 390 no overflow, facts-health neutral vs warning, real index.client RPCs).
 process.env.CHO_R200_VERIFY_HOST = '1';
 const { R200_EDGE_CASES, closeR200Browser } = await import('./r200-dsh-policy-ui.mjs');
-if (R200_EDGE_CASES.length !== 9) throw new Error('R200 real Edge callback count mismatch');
+if (R200_EDGE_CASES.length !== 13) throw new Error('R200 real Edge callback count mismatch');
 test('R200 UI desktop 1280×900 light: available / cooldown / retired render with native status tones, 「恢复可用」 only on restricted rows, screenshots', R200_EDGE_CASES[0][1]);
 test('R200 UI desktop dark: same three states remain legible with dark host tokens, screenshot', R200_EDGE_CASES[1][1]);
 test('R200 UI restore click: real button invokes dsh-policy-action restore, flips row to available, removes its button and updates revision; failure keeps state', R200_EDGE_CASES[2][1]);
@@ -1265,4 +1265,8 @@ test('R200 UI contributes through real index.client.tsx: each host installation 
 test('R200 UI read-only worker mirror shows state but removes restore controls', R200_EDGE_CASES[6][1]);
 test('R200 UI facts health: cage without dsh-orchestrator + three healthy Windows hosts shows neutral text, no warning; one previously reporting host failing turns yellow', R200_EDGE_CASES[7][1]);
 test('R200 UI legacy host without the new RPC shows a graceful inline error instead of crashing', R200_EDGE_CASES[8][1]);
+test('R200 UI S1 plain Chinese reasons and errors keep raw codes only in tooltips', R200_EDGE_CASES[9][1]);
+test('R200 UI S2 light warning/secondary small text reaches 4.5 contrast with host tokens', R200_EDGE_CASES[10][1]);
+test('R200 UI S3 while one supplier restores every other restore button is visibly disabled with a reason', R200_EDGE_CASES[11][1]);
+test('R200 UI A4 corrections and A3 legacy manual-clear cards expose count, latest correction time, halt warning', R200_EDGE_CASES[12][1]);
 after(closeR200Browser);

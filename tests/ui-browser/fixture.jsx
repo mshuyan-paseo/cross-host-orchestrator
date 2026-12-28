@@ -22,6 +22,8 @@ let r144Cleanups = [];
 let directPolicyRegistration = null;
 let directPolicyView = null;
 let directPolicyFailure = false;
+let directPolicyDeferred = false;
+const directPolicyPending = [];
 const directPolicyActions = [];
 controls.lightTheme = lightTheme;
 controls.darkTheme = darkTheme;
@@ -65,6 +67,12 @@ controls.r200 = {
   actions: directPolicyActions,
   setView(view) { directPolicyView = cloneJson(view); },
   setActionFailure(value) { directPolicyFailure = Boolean(value); },
+  setActionDeferred(value) { directPolicyDeferred = Boolean(value); },
+  releasePendingActions() {
+    const pending = directPolicyPending.splice(0);
+    for (const resolve of pending) resolve();
+    return pending.length;
+  },
   getView() { return cloneJson(directPolicyView); },
 };
 
@@ -381,7 +389,8 @@ controls.r144Unmount = () => { controls.unmount(); };
 controls.r144PoolEntries = () => {
   const pool = globalThis[R144_POOL_KEY];
   if (!(pool instanceof Map)) return [];
-  return [...pool.values()].map((entry) => ({
+  // R200 S5: policy executors share this pool but are not host-resource executors.
+  return [...pool.values()].filter((entry) => typeof entry?.invoke === 'function').map((entry) => ({
     serverId: entry?.serverId ?? null,
     hasInvoke: typeof entry?.invoke === 'function',
   }));
@@ -389,12 +398,12 @@ controls.r144PoolEntries = () => {
 controls.r144Invoke = async (serverId) => {
   const pool = globalThis[R144_POOL_KEY];
   if (!(pool instanceof Map)) throw new Error('host-resources pool is not registered');
-  const entry = [...pool.values()].find((candidate) => candidate?.serverId === serverId);
+  const entry = [...pool.values()].find((candidate) => candidate?.serverId === serverId && typeof candidate?.invoke === 'function');
   if (!entry || typeof entry.invoke !== 'function') throw new Error(`no executor bound for ${serverId}`);
   return await entry.invoke();
 };
 
-controls.mount = ({ compact = false, theme = lightTheme, policyView = null, policyActionFailure = false } = {}) => {
+controls.mount = ({ compact = false, theme = lightTheme, policyView = null, policyActionFailure = false, policyActionDeferred = false } = {}) => {
   // Unmount the previous root FIRST so its effects never leak into the next
   // scenario.
   controls.unmount();
@@ -402,12 +411,15 @@ controls.mount = ({ compact = false, theme = lightTheme, policyView = null, poli
   hostDirectoryStore.set([]);
   directPolicyView = policyView ? cloneJson(policyView) : emptyDshPolicyView();
   directPolicyFailure = Boolean(policyActionFailure);
+  directPolicyDeferred = Boolean(policyActionDeferred);
+  directPolicyPending.length = 0;
   directPolicyActions.length = 0;
   directPolicyRegistration = registerDshPolicyExecutor(
     async () => cloneJson(directPolicyView ?? emptyDshPolicyView()),
     async (input) => {
       directPolicyActions.push({ serverId: host.id, input: cloneJson(input ?? null) });
       if (directPolicyFailure) throw new Error('simulated dsh policy action failure');
+      if (directPolicyDeferred) await new Promise((resolve) => { directPolicyPending.push(resolve); });
       directPolicyView = applyMockPolicyAction(directPolicyView ?? emptyDshPolicyView(), input);
       return cloneJson(directPolicyView);
     },

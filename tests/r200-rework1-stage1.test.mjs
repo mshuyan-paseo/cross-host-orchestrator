@@ -597,3 +597,90 @@ test("R1-M9 follow-up: pending recovery expires after 15 minutes, logs unscanned
 });
 
 function clockStart() { return T0 + 19_999_000; }
+
+test("R1-S7 probe result cross-checks ok, canonicalSupplierId and supplierId; mismatched or inconsistent results are inconclusive and never restore or retire", async () => {
+  const baseProbe = (classification, at) => probe(classification, at);
+  const cases = [
+    { name: "ok=false with classification=available", mutate: (p) => ({ ...p, ok: false }) },
+    { name: "ok=true with classification=quota_exhausted", mutate: (p) => ({ ...baseProbe("quota_exhausted", p.probedAt), ok: true }) },
+    { name: "canonicalSupplierId belongs to another supplier", mutate: (p) => ({ ...p, canonicalSupplierId: "other-provider" }) },
+    { name: "supplierId belongs to another supplier", mutate: (p) => ({ ...p, supplierId: "other-provider" }) },
+  ];
+  for (const item of cases) {
+    const ck = clock(T0);
+    const h = await harness({ clock: ck, handlers: {
+      [FACT]: () => facts([row("tokenplan", failure("e-s7", "supplier_unavailable", T0 - 1))]),
+      [PROBE]: () => item.mutate(baseProbe("available", ck.now())),
+    } });
+    try {
+      await h.service.refreshFacts();
+      ck.set(T0 + 50_000);
+      const view = await h.service.handleAction({ action: "probe", supplier: "tokenplan" });
+      const supplier = view.suppliers.find((s) => s.canonicalSupplierId === "tokenplan");
+      assert.equal(h.r.count(PROBE), 1, item.name);
+      assert.equal(supplier.state, "cooldown", `${item.name}: must stay cooldown, never available/retired`);
+      assert.equal(supplier.probing, false, `${item.name}: probing flag released`);
+      assert.ok(h.logs.some((line) => /inconsistent probe result.*ignored as inconclusive/.test(line)), `${item.name}: rejection logged`);
+      assert.equal(supplier.lastProbeClassification, null, `${item.name}: invalid classification not recorded as fact`);
+      assert.ok(supplier.until >= T0 + COOLDOWN, `${item.name}: original natural cooldown window preserved`);
+    } finally { h.dispose(); }
+  }
+  // Trimmed/case-insensitive matching is canonicalisation, not a mismatch: a consistent result restores normally.
+  const ck = clock(T0);
+  const h = await harness({ clock: ck, handlers: {
+    [FACT]: () => facts([row("tokenplan", failure("e-s7-ok", "supplier_unavailable", T0 - 1))]),
+    [PROBE]: () => ({ ...baseProbe("available", ck.now()), canonicalSupplierId: " tokenplan ", supplierId: "TokenPlan" }),
+  } });
+  try {
+    await h.service.refreshFacts();
+    ck.set(T0 + 50_000);
+    const view = await h.service.handleAction({ action: "probe", supplier: "tokenplan" });
+    assert.equal(view.suppliers.find((s) => s.canonicalSupplierId === "tokenplan").state, "available");
+    assert.equal(h.logs.some((line) => /inconsistent probe result/.test(line)), false);
+  } finally { h.dispose(); }
+});
+
+test("R1-S10 supplier count is capped at 64 during real facts aggregation while existing suppliers stay maintainable", async () => {
+  const ck = clock(T0);
+  const rows = Array.from({ length: 70 }, (_, index) => row(`supplier-${String(index).padStart(2, "0")}`, failure(`soft-cap-${index}`, "supplier_unavailable", T0 - 1)));
+  const h = await harness({ clock: ck, handlers: { [FACT]: () => facts(rows) } });
+  try {
+    await h.service.refreshFacts();
+    const view = h.service.getView();
+    assert.equal(view.suppliers.length, 64, "view/authority never exceeds 64 suppliers");
+    const ids = view.suppliers.map((s) => s.canonicalSupplierId).sort();
+    assert.deepEqual(ids, rows.slice(0, 64).map((r) => r.canonicalSupplierId).sort());
+    const disk = JSON.parse(readFileSync(join(h.dir, "dsh-policy-authority.json"), "utf8"));
+    assert.equal(Object.keys(disk.suppliers).length, 64);
+    assert.ok(h.logs.some((line) => /supplier limit 64 reached; ignoring additional DSH supplier facts/.test(line)), "overflow logged once");
+    // At the cap, facts for an already-known supplier are still applied: severity can escalate to retired.
+    h.r.calls.length = 0;
+    const nextRows = [...rows.slice(0, 64)];
+    nextRows[0] = row("supplier-00", failure("quota-cap", "quota_exhausted", T0 + 10));
+    const h2 = await harness({ clock: ck, handlers: { [FACT]: () => facts(nextRows) } });
+    try {
+      await h2.service.refreshFacts();
+      assert.equal(h2.service.getView().suppliers.length, 64);
+      assert.equal(h2.service.getView().suppliers.find((s) => s.canonicalSupplierId === "supplier-00").state, "retired");
+    } finally { h2.dispose(); }
+  } finally { h.dispose(); }
+});
+
+test("R1-S10 create gate internal errors fail open for I1 with a throttled sanitized log and never leak the raw exception", async () => {
+  const ck = clock(T0);
+  const h = await harness({ clock: ck, handlers: { [FACT]: () => facts([row("tokenplan", failure("e-s10", "quota_exhausted", T0 - 1))]) } });
+  try {
+    await h.service.refreshFacts();
+    const DSH = 'dsh-managed/["tokenplan","deepseek-v4.1-flash-1214"]';
+    assert.ok(h.service.getCreateBlockedMessage(DSH, { requirement: "R200-S10" }), "normal dispatched path still blocked");
+    const boom = new Proxy({}, { get() { throw new Error("SECRET_RAW_GATE_DETAIL"); } });
+    assert.equal(h.service.getCreateBlockedMessage(DSH, boom), null, "internal error must fail open, not throw or block manual/top-level");
+    const gateLogs = h.logs.filter((line) => /create gate failed open/.test(line));
+    assert.equal(gateLogs.length, 1, "I1 fail-open logged");
+    assert.match(gateLogs[0], /I1/);
+    assert.match(gateLogs[0], /manual\/top-level/);
+    assert.doesNotMatch(gateLogs[0], /SECRET_RAW_GATE_DETAIL|boom|Error:/);
+    for (let i = 0; i < 5; i += 1) assert.equal(h.service.getCreateBlockedMessage(DSH, boom), null);
+    assert.equal(h.logs.filter((line) => /create gate failed open/.test(line)).length, 1, "repeated failures throttled to one line");
+  } finally { h.dispose(); }
+});

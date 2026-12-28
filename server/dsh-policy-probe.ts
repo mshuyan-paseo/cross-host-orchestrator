@@ -35,6 +35,7 @@ import {
   isAntigravityProvider,
   isCooldownRestricted,
   isDegradedAntigravitySession,
+  isDshProbeResultConsistent,
   markSupplierAvailable,
   parseDshManagedProvider,
   reduceSupplierFactsObservation,
@@ -119,7 +120,15 @@ export function installProbe(rt: DshPolicyRuntime): void {
         { timeoutMs: DSH_POLICY_PROBE_RPC_TIMEOUT_MS },
       );
       const parsed = dshSupplierHealthProbeResultSchema.safeParse(raw);
-      if (parsed.success) result = parsed.data;
+      if (parsed.success) {
+        if (isDshProbeResultConsistent(parsed.data, canonical)) {
+          result = parsed.data;
+        } else {
+          // S7: malformed cross-field results are neither success nor quota evidence. Treat them
+          // exactly like an inconclusive probe (bounded retry, never restore/retire on bad data).
+          log(`[dsh-policy] inconsistent probe result for supplier ${canonical} ignored as inconclusive: ok=${String(parsed.data.ok)} classification=${parsed.data.classification}`);
+        }
+      }
     } catch {
       result = null;
     }
