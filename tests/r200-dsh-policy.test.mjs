@@ -556,7 +556,8 @@ test("R200-I4 no running degraded AG: 5-minute cooldown expires naturally with z
     assert.equal(supplier.probing, false);
     assert.equal(h.service.getCreateBlockedMessage(DSH_PROVIDER, { requirement: "R200" }), null);
     assert.equal(h.reader.count(PROBE), 0, "zero probe consumption without degraded AG");
-    assert.equal(h.service.getView().revision, 1, "natural expiry needs no policy mutation/broadcast");
+    // Rework #1 M1: natural expiry is an explicit durable transition, revision bumps and persists.
+    assert.equal(h.service.getView().revision, 2, "natural expiry explicitly materializes available and bumps revision");
   } finally {
     h.dispose();
   }
@@ -637,7 +638,11 @@ test("R200-I4 probe classifications: 400/probe_protocol_error/config_error/non_q
       const supplier = h.service.getView().suppliers[0];
       assert.equal(supplier.state, "cooldown", `${classification} must not recover`);
       assert.equal(supplier.probing, false);
-      assert.equal(supplier.holding, true);
+      // A2: after an inconclusive scheduled probe the cooldown is re-armed for a bounded interval;
+      // the in-flight probing lease is released rather than persisting an unbounded hold.
+      assert.equal(supplier.holding, false);
+      assert.equal(supplier.holdUntil, null);
+      assert.equal(supplier.until, h.clock.now() + PROBE_INTERVAL);
       assert.equal(supplier.nextProbeAt, h.clock.now() + PROBE_INTERVAL);
       assert.equal(supplier.lastProbeClassification, classification);
       assert.ok(h.service.getCreateBlockedMessage(DSH_PROVIDER, { requirement: "R200" }), `${classification} keeps blocking`);
@@ -712,7 +717,8 @@ test("R200-I4 probe transport failure holds the block without retiring; manual p
     await h.service.tick();
     supplier = h.service.getView().suppliers[0];
     assert.equal(supplier.state, "cooldown");
-    assert.equal(supplier.holding, true);
+    assert.equal(supplier.holding, false);
+    assert.equal(supplier.holdUntil, null);
     assert.equal(supplier.probing, false);
     assert.ok(supplier.nextProbeAt >= h.clock.now() + PROBE_INTERVAL - 5_000);
     assert.equal(h.deliveries.length, 0);
@@ -1143,7 +1149,7 @@ test("R200-I6 index.server.ts wires exactly three new RPC handlers and separate 
       suppliers: {
         tokenplan: {
           supplierId: "tokenplan", state: "cooldown", reason: "503 unavailable", startedAt: now - 1000, until: now + 299_000, nextProbeAt: now + 299_000,
-          retiredAt: null, holding: false, restoredAt: null, lastFailureAt: null, lastEventIdsByHost: { home: "evt-1" }, lastProbeAt: null, lastProbeClassification: null,
+      retiredAt: null, holdUntil: null, restoredAt: null, lastEventIdsByHost: { home: "evt-1" }, lastProbeAt: null, lastProbeClassification: null,
         },
       },
     };

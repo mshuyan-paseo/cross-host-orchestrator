@@ -71,6 +71,8 @@ const AG_MAX_PAGES = 10;
 const AG_PAGE_LIMIT = 200;
 const REMINDER_BATCH_MAX_AGE_MS = 10 * 60_000;
 const RECOVERY_MAX_FACTS_AGE_LOG_MS = 60_000;
+/** A2: probing hold lease = one probe timeout + 60s grace. Workers never block past this lease. */
+const HOLD_LEASE_MS = DSH_POLICY_PROBE_TIMEOUT_MS + 60_000;
 
 export function resolveDshPolicyDataDir(
   env: Record<string, string | undefined> = process.env,
@@ -296,6 +298,13 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
   const probing = new Set<string>();
   const lastManualProbeAt = new Map<string, number>();
   const probeHostCursor = new Map<string, number>();
+  /** M2/M8: monotonically increasing per-supplier transition generation (in-memory, authority only). */
+  const transitionGen = new Map<string, number>();
+  const bumpTransition = (key: string): number => {
+    const next = (transitionGen.get(key) ?? 0) + 1;
+    transitionGen.set(key, next);
+    return next;
+  };
   const factsCache = new Map<string, SupplierFactsCacheEntry>();
   const lastLogAt = new Map<string, number>();
   let hostStatuses = new Map<string, HostFactsStatus>();
@@ -557,19 +566,22 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     });
   };
 
-  const scheduleInconclusiveRetry = (canonical: string, now: number): void => {
+  const scheduleInconclusiveRetry = (canonical: string, now: number): boolean => {
     const current = authority.suppliers[canonical];
-    if (!current || current.state !== "cooldown") return;
+    if (!current || current.state !== "cooldown") return false;
     const record = JSON.parse(JSON.stringify(current)) as DshPolicySupplierRecord;
-    const before = JSON.stringify(record);
-    record.holding = true;
-    record.nextProbeAt = now + (options.probeIntervalMs ?? 5 * 60_000);
-    if (JSON.stringify(record) !== before) {
-      authority.suppliers[canonical] = record;
-      authority.updatedAt = now;
-      authority.revision += 1;
-      persistAuthority();
+    record.holdUntil = null;
+    if (now >= (record.until ?? 0)) {
+      record.startedAt = now;
+      record.until = now + (options.probeIntervalMs ?? 5 * 60_000);
     }
+    record.nextProbeAt = now + (options.probeIntervalMs ?? 5 * 60_000);
+    authority.suppliers[canonical] = record;
+    authority.updatedAt = now;
+    authority.revision += 1;
+    bumpTransition(canonical);
+    persistAuthority();
+    return true;
   };
 
   const addReminderBatch = (canonical: string, recoveredAt: number, sessions: readonly DegradedAgSession[]): boolean => {
@@ -597,9 +609,10 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     if (existing.state === "available") return;
     // Retired is left ONLY by an explicit human restore; a late probe result can never revive it.
     if (existing.state === "retired" && source !== "manual") return;
-    const restricted = existing.state === "retired" || existing.state === "cooldown" && (existing.holding || now < (existing.until ?? 0) || probing.has(canonical));
+    const restricted = existing.state === "retired" || existing.state === "cooldown" && (source === "natural" || isCooldownRestricted(existing, now) || probing.has(canonical));
     if (!restricted) return;
     probing.delete(canonical);
+    bumpTransition(canonical);
     const record = markSupplierAvailable(existing, canonical, now);
     if (hints.probeResult) {
       record.lastProbeAt = Number.isFinite(hints.probeResult.probedAt) ? hints.probeResult.probedAt : now;
@@ -641,30 +654,35 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
 
   const runProbe = async (canonical: string, api: PaseoApi | null, now: number, manual: boolean): Promise<void> => {
     if (disposed || !api) return;
+    // M8: reserve both single-flight flags SYNCHRONOUSLY before the first await.
     if (probing.has(canonical) || probeInFlight) return;
     const initial = authority.suppliers[canonical];
-    if (!initial || initial.state !== "cooldown" || initial.holding && (initial.nextProbeAt ?? 0) > now && !manual) return;
-    const hostId = await pickProbeHost(canonical, api);
-    if (!hostId) {
-      if (manual) lastManualProbeAt.delete(canonical);
-      // No online host that reported this supplier: keep the hold and retry next interval.
-      const record = JSON.parse(JSON.stringify(authority.suppliers[canonical])) as DshPolicySupplierRecord;
-      const before = JSON.stringify(record);
-      record.holding = true;
-      record.nextProbeAt = now + (options.probeIntervalMs ?? 5 * 60_000);
-      if (JSON.stringify(record) !== before) {
-        authority.suppliers[canonical] = record;
-        authority.updatedAt = now;
-        authority.revision += 1;
-        persistAuthority();
-        await broadcastAuthority(api);
-      }
-      return;
-    }
+    if (!initial || initial.state !== "cooldown") return;
+    if (!manual && (initial.nextProbeAt ?? 0) > now) return;
     probeInFlight = true;
     probing.add(canonical);
+    const startedGen = bumpTransition(canonical);
     let result: DshSupplierHealthProbeResult | null = null;
     try {
+      const hostId = await pickProbeHost(canonical, api);
+      if (disposed || !hostId) {
+        if (disposed) return;
+        if (manual) lastManualProbeAt.delete(canonical);
+        // No online host that reported this supplier: bounded cooldown, retry next interval.
+        const changed = scheduleInconclusiveRetry(canonical, now);
+        if (changed) await broadcastAuthority(api);
+        return;
+      }
+      // A2: probing hold is a bounded, persisted, broadcast lease starting at probe start.
+      const probeRecord = authority.suppliers[canonical];
+      if (!probeRecord || probeRecord.state !== "cooldown") return;
+      const leased = JSON.parse(JSON.stringify(probeRecord)) as DshPolicySupplierRecord;
+      leased.holdUntil = now + HOLD_LEASE_MS;
+      authority.suppliers[canonical] = leased;
+      authority.updatedAt = now;
+      authority.revision += 1;
+      persistAuthority();
+      await broadcastAuthority(api);
       const raw = await options.hostFactsReader.invoke(
         hostId,
         DSH_FACTS_PLUGIN_ID,
@@ -680,13 +698,29 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     try {
       if (disposed) return;
       const finishedAt = nowFn();
+      // M2/M8: any state transition since probe start invalidates this late result.
+      if (transitionGen.get(canonical) !== startedGen) {
+        log(`[dsh-policy] discarded stale probe result for supplier ${canonical}: transition generation changed`);
+        return;
+      }
       const current = authority.suppliers[canonical];
       if (!current) return;
       if (!result || result.throttled === true) {
         if (current.state === "cooldown") {
           // Transport/protocol failure keeps the block, never retires and never renews the natural window early.
           if (finishedAt >= (current.until ?? 0)) {
-            scheduleInconclusiveRetry(canonical, finishedAt);
+            if (scheduleInconclusiveRetry(canonical, finishedAt)) await broadcastAuthority(api);
+          } else {
+            // Manual probe inside the original window: release the probe lease, keep original until.
+            const cleared = JSON.parse(JSON.stringify(current)) as DshPolicySupplierRecord;
+            cleared.holdUntil = null;
+            cleared.lastProbeAt = finishedAt;
+            cleared.lastProbeClassification = null;
+            authority.suppliers[canonical] = cleared;
+            authority.updatedAt = finishedAt;
+            authority.revision += 1;
+            bumpTransition(canonical);
+            persistAuthority();
             await broadcastAuthority(api);
           }
         }
@@ -703,17 +737,19 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
           authority.suppliers[canonical] = reduced.record;
           authority.updatedAt = finishedAt;
           authority.revision += 1;
+          bumpTransition(canonical);
           persistAuthority();
           await broadcastAuthority(api);
         }
         return;
       }
       // non_quota / config_error / probe_protocol_error (including HTTP 400) never retire.
-      const reduced = applyProbeInconclusive(current, result, finishedAt);
+      const reduced = applyProbeInconclusive(current, result, finishedAt, options.probeIntervalMs ?? 5 * 60_000);
       if (reduced.changed) {
         authority.suppliers[canonical] = reduced.record;
         authority.updatedAt = finishedAt;
         authority.revision += 1;
+        bumpTransition(canonical);
         persistAuthority();
         await broadcastAuthority(api);
       }
@@ -729,10 +765,9 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     const dueKeys = cooldownKeys.filter((key) => {
       const record = authority.suppliers[key];
       if (probing.has(key) || now < (record.until ?? 0)) return false;
-      if (!record.holding) return true;
-      const due = (record.nextProbeAt ?? 0) <= now;
-      const inventorySaysEmpty = lastAgInventory?.ok === true && lastAgInventory.sessions.length === 0;
-      return due || inventorySaysEmpty;
+      // A still-valid probing lease is left to finish (or expire) before a new transition.
+      if (record.holdUntil !== null && now < record.holdUntil) return false;
+      return true;
     });
     if (dueKeys.length === 0) return;
     let inventory = await refreshAgInventory(api);
@@ -744,23 +779,29 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       if (now < (record.until ?? 0)) continue;
       if (!inventory.ok) continue;
       const hasDegradedAg = inventory.sessions.length > 0;
-      if (!record.holding) {
-        if (!hasDegradedAg) continue; // natural expiry: effective state is already available by now
-        record.holding = true;
-        record.nextProbeAt = Math.min(record.nextProbeAt ?? now, now);
-        authority.updatedAt = now;
-        authority.revision += 1;
-        persistAuthority();
-        await broadcastAuthority(api);
-      } else if (!hasDegradedAg) {
-        // All degraded AG work finished after a hold: use the same single recovery exit.
+      if (!hasDegradedAg) {
+        // M1: natural expiry is an explicit durable transition through the single recovery exit.
         await onDshAvailable(key, now, "natural", api, { inventory });
         continue;
       }
-      if ((record.nextProbeAt ?? 0) <= now) {
-        await runProbe(key, api, now, false);
-        inventory = (await refreshAgInventory(api)) ?? inventory;
-      }
+      await runProbe(key, api, now, false);
+    }
+  };
+
+  /** A2: while a probe is genuinely in flight, each background cycle extends its lease. */
+  const renewProbeLeases = async (api: PaseoApi, now: number): Promise<void> => {
+    for (const key of [...probing].sort()) {
+      const record = authority.suppliers[key];
+      if (!record || record.state !== "cooldown") continue;
+      const nextHoldUntil = now + HOLD_LEASE_MS;
+      if (record.holdUntil !== null && nextHoldUntil <= record.holdUntil + 1_000) continue;
+      const renewed = JSON.parse(JSON.stringify(record)) as DshPolicySupplierRecord;
+      renewed.holdUntil = nextHoldUntil;
+      authority.suppliers[key] = renewed;
+      authority.updatedAt = now;
+      authority.revision += 1;
+      persistAuthority();
+      await broadcastAuthority(api);
     }
   };
 
@@ -793,8 +834,9 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
         const start = nowFn();
         if (start - lastFactsAttemptAt >= backgroundRefreshMs) {
           lastFactsAttemptAt = start;
-          await Promise.allSettled([refreshFacts(api), refreshAgInventory(api)]);
+          await Promise.allSettled([refreshFacts(api)]);
         }
+        await renewProbeLeases(api, nowFn());
         const afterFacts = nowFn();
         await processDueCooldowns(api, afterFacts);
         await processDueReminders(api, nowFn());
@@ -890,7 +932,10 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
             if (reduced.dirty) {
               authority.suppliers[key] = reduced.record;
               anyDirty = true;
-              if (reduced.policyChanged) anyPolicyChanged = true;
+              if (reduced.policyChanged) {
+                anyPolicyChanged = true;
+                bumpTransition(key);
+              }
             }
           }
         }
@@ -939,7 +984,8 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
         until: cooldown ? record?.until ?? null : null,
         nextProbeAt: cooldown ? record?.nextProbeAt ?? null : null,
         retiredAt: state === "retired" ? record?.retiredAt ?? null : null,
-        holding: cooldown && record?.holding === true,
+        holding: cooldown && record?.holdUntil !== null && record?.holdUntil !== undefined && now < record.holdUntil,
+        holdUntil: cooldown ? record?.holdUntil ?? null : null,
         remainingMs,
         remainingSeconds: Math.ceil(remainingMs / 1000),
         lastSuccessAt: facts?.lastSuccessAt ?? null,
@@ -994,7 +1040,8 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
         until: cooldown ? record.until : null,
         nextProbeAt: cooldown ? record.nextProbeAt : null,
         retiredAt: state === "retired" ? record.retiredAt : null,
-        holding: cooldown && record.holding,
+        holding: cooldown && record.holdUntil !== null && now < record.holdUntil,
+        holdUntil: cooldown ? record.holdUntil : null,
         remainingMs,
         remainingSeconds: Math.ceil(remainingMs / 1000),
         lastSuccessAt: null,
@@ -1045,7 +1092,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       const tail =
         remaining > 0
           ? `约 ${formatRemainingSeconds(remaining)} 后自动恢复`
-          : record.holding
+          : record.holdUntil !== null && at < record.holdUntil
             ? "冷却窗口已到期，因仍有运行中的降级 Antigravity 子会话，正在等待健康探测确认可用"
             : "正在健康探测，确认可用后自动恢复";
       return `供应商 ${display} 处于冷却期（${record.reason ?? "供应商暂不可用"}），${tail}；冷却期间不向它派发新的 dsh-managed 子会话。`;

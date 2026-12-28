@@ -119,9 +119,9 @@ export const dshPolicySupplierRecordSchema = z
     until: nullableTimestamp,
     nextProbeAt: nullableTimestamp,
     retiredAt: nullableTimestamp,
-    holding: z.boolean(),
+    /** R200 A2: probe hold lease deadline. Null when no probe lease is held. */
+    holdUntil: nullableTimestamp,
     restoredAt: nullableTimestamp,
-    lastFailureAt: nullableTimestamp,
     lastEventIdsByHost: z
       .record(z.string().min(1).max(200), z.string().min(1).max(300))
       .refine((value) => Object.keys(value).length <= DSH_POLICY_MAX_EVENT_HOSTS, "最多保留 3 台主机的最近事件"),
@@ -163,9 +163,8 @@ export function createAvailableSupplierRecord(supplierId: string): DshPolicySupp
     until: null,
     nextProbeAt: null,
     retiredAt: null,
-    holding: false,
+    holdUntil: null,
     restoredAt: null,
-    lastFailureAt: null,
     lastEventIdsByHost: {},
     lastProbeAt: null,
     lastProbeClassification: null,
@@ -188,8 +187,9 @@ export const dshPolicySupplierViewSchema = z
     until: nullableTimestamp,
     nextProbeAt: nullableTimestamp,
     retiredAt: nullableTimestamp,
-    /** True while a cooldown past its natural deadline is deliberately held for degraded AG work. */
+    /** True while a probing lease (`now < holdUntil`) is active; bounded, never permanent. */
     holding: z.boolean(),
+    holdUntil: nullableTimestamp,
     remainingMs: z.number().int().min(0),
     remainingSeconds: z.number().int().min(0),
     lastSuccessAt: nullableTimestamp,
@@ -315,7 +315,7 @@ export const dshPolicyActionRpc = defineRpc({
 /** True while the persisted cooldown still restricts: natural window or explicit probing hold. */
 export function isCooldownRestricted(record: DshPolicySupplierRecord | null | undefined, now: number): boolean {
   if (!record || record.state !== "cooldown") return false;
-  return now < (record.until ?? 0) || record.holding === true;
+  return now < (record.until ?? 0) || (record.holdUntil !== null && now < record.holdUntil);
 }
 
 export function effectiveSupplierState(
@@ -388,15 +388,13 @@ export function reduceSupplierFactsObservation(
   const failure = observation.activeFailure;
   if (!failure) return { record, dirty: false, policyChanged: false };
 
-  // Replays: an older/equal watermark, a failure already covered by a restore, or the same eventId
-  // from the same host can never move the state machine again.
-  if (record.lastFailureAt !== null && failure.occurredAt <= record.lastFailureAt) return { record, dirty: false, policyChanged: false };
+  // M3: dedup is strictly per (host, eventId); there is no global watermark that could let one
+  // host's soft failure swallow another host's hard quota verdict.
   if (record.restoredAt !== null && failure.occurredAt <= record.restoredAt) return { record, dirty: false, policyChanged: false };
   if (record.lastEventIdsByHost[observation.hostKey] === failure.eventId) return { record, dirty: false, policyChanged: false };
   if (record.state === "retired") return { record, dirty: false, policyChanged: false };
 
   record.lastEventIdsByHost = withEventIdForHost(record.lastEventIdsByHost, observation.hostKey, failure.eventId);
-  record.lastFailureAt = Math.max(record.lastFailureAt ?? 0, failure.occurredAt);
   const fallbackReason = failure.code ?? (failure.httpStatus !== null ? `HTTP ${failure.httpStatus}` : failure.kind);
   const reason = boundedReason(failure.sanitizedError, fallbackReason);
 
@@ -408,11 +406,11 @@ export function reduceSupplierFactsObservation(
     record.until = null;
     record.nextProbeAt = null;
     record.retiredAt = now;
-    record.holding = false;
+    record.holdUntil = null;
     return { record, dirty: true, policyChanged: true };
   }
 
-  const restrictedCooldown = record.state === "cooldown" && (now < (record.until ?? 0) || record.holding === true);
+  const restrictedCooldown = isCooldownRestricted(record, now);
   // Active cooldown never renews on further soft failures; only the watermark advanced.
   if (restrictedCooldown) return { record, dirty: true, policyChanged: false };
 
@@ -422,7 +420,7 @@ export function reduceSupplierFactsObservation(
   record.until = now + DSH_POLICY_COOLDOWN_MS;
   record.nextProbeAt = record.until;
   record.retiredAt = null;
-  record.holding = false;
+  record.holdUntil = null;
   return { record, dirty: true, policyChanged: true };
 }
 
@@ -431,14 +429,21 @@ export function applyProbeInconclusive(
   existing: DshPolicySupplierRecord,
   result: Pick<DshSupplierHealthProbeResult, "classification" | "sanitizedReason" | "probedAt">,
   now: number,
+  probeIntervalMs: number = DSH_POLICY_PROBE_INTERVAL_MS,
 ): { record: DshPolicySupplierRecord; changed: boolean } {
   const record = JSON.parse(JSON.stringify(existing)) as DshPolicySupplierRecord;
   const before = JSON.stringify(record);
   if (record.state === "cooldown") {
     // An inconclusive manual probe inside the original window never extends/renews it.
     if (now >= (record.until ?? 0)) {
-      record.holding = true;
-      record.nextProbeAt = now + DSH_POLICY_PROBE_INTERVAL_MS;
+      // A failed probe after expiry re-arms a bounded cooldown and clears the probing lease.
+      record.startedAt = now;
+      record.until = now + probeIntervalMs;
+      record.nextProbeAt = record.until;
+      record.holdUntil = null;
+    } else {
+      // Early manual probe inside the original cooldown: release its lease, keep the original window.
+      record.holdUntil = null;
     }
     record.lastProbeAt = Number.isFinite(result.probedAt) ? result.probedAt : now;
     record.lastProbeClassification = result.classification;
@@ -458,7 +463,7 @@ export function applyProbeQuotaRetired(
   record.startedAt = null;
   record.until = null;
   record.nextProbeAt = null;
-  record.holding = false;
+  record.holdUntil = null;
   record.retiredAt = now;
   record.lastProbeAt = Number.isFinite(result.probedAt) ? result.probedAt : now;
   record.lastProbeClassification = result.classification;
@@ -474,7 +479,7 @@ export function markSupplierAvailable(existing: DshPolicySupplierRecord | undefi
   record.until = null;
   record.nextProbeAt = null;
   record.retiredAt = null;
-  record.holding = false;
+  record.holdUntil = null;
   record.restoredAt = Math.max(record.restoredAt ?? 0, now);
   return record;
 }
