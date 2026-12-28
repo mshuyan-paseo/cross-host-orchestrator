@@ -747,7 +747,11 @@ test("R51: section three hard-locks standard Gemini Neon and grades reasoning fr
   assert.ok(section.includes("常规实现/写测/排障用 `high`"), "routine implementation/tests/troubleshooting map to high");
   assert.ok(section.includes("根因未明的疑难排障/并发状态机/架构决策/高风险评审在临时 Antigravity 会话中也只用 `high`"), "R200: hard work on a temporary Antigravity session also stays at high");
   assert.ok(section.includes("只选不高于 `high` 的已声明档位，绝不选 `xhigh`/`max`"), "R200: only declared levels at or below high may be selected");
-  assert.ok(section.includes("带派发标签的 Antigravity 会话若传 `xhigh`/`max` 及以上会被宿主静态硬拒"), "R200: prompt documents the static host rejection");
+assert.ok(section.includes("带派发标签的 Antigravity 会话若传白名单 `none`/`minimal`/`low`/`medium`/`high` 以外的档位（含 `xhigh`/`max` 或未知值）会在创建/打开时被宿主硬拒"), "R200 A4: prompt documents create/open whitelist hard rejection");
+assert.ok(section.includes("创建/打开硬拒不是静态硬上限"), "R200 A4: prompt no longer claims a static hard ceiling");
+assert.ok(section.includes("严禁使用 `update_agent` 或任何设置接口把 `thinkingOptionId` 调高到 `high` 以上"), "R200 A4: prompt forbids raising dispatched AG via update_agent");
+assert.ok(section.includes("立即自动改回 `high`、记录日志并计入策略视图的纠正次数"), "R200 A4: prompt documents immediate auto-correction and counting");
+assert.ok(section.includes("短时间反复调高会触发防死循环暂停自动纠正并告警"), "R200 A4: prompt documents loop breaker");
   assert.ok(section.includes("拿不准用 `high`"), "when unsure use high");
   assert.ok(section.includes("若该模型 `thinkingOptions` 为空则不传"), "empty thinkingOptions means omit thinkingOptionId");
   assert.ok(!section.includes("gemini-pro-orchestrator-neon") && !section.includes("Orchestrator (Neon)"), "retired hybrid references are gone from section three");

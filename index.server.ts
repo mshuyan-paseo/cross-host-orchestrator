@@ -20,6 +20,8 @@ import { getOrchestratorViewRpc, setSchedulerControlRpc, type OrchestratorRole }
 import { dshPolicyActionRpc, getDshPolicyViewRpc, syncDshPolicyRpc } from "./shared/dsh-policy.ts";
 import { createDshPolicyService } from "./server/dsh-policy-service.ts";
 import { registerAgTierGuard } from "./server/ag-tier-guard.ts";
+import { createAgTierCorrector } from "./server/ag-tier-correction.ts";
+import { createOfficialAgTierSetter, type OfficialAgTierSetter } from "./server/ag-tier-official-client.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -79,6 +81,27 @@ export default function contribute(server: PluginServerContext) {
     hostFactsReader,
     delivery: notificationDelivery,
     addHook: (name, handler) => server.addHook(name, handler),
+  });
+  // R200 A4: runtime correction uses the official local DaemonClient setter lazily (only after a
+  // dispatched Antigravity session actually rises above the whitelist) and official subscriptions.
+  let officialAgTierSetterPromise: Promise<OfficialAgTierSetter> | null = null;
+  const getOfficialAgTierSetter = (): Promise<OfficialAgTierSetter> => {
+    if (!officialAgTierSetterPromise) {
+      officialAgTierSetterPromise = createOfficialAgTierSetter().catch((error: unknown) => {
+        officialAgTierSetterPromise = null;
+        throw error;
+      });
+    }
+    return officialAgTierSetterPromise;
+  };
+  const agTierCorrector = createAgTierCorrector({
+    log: (line) => { try { process.stdout.write(`${line}\n`); } catch { /* logging must not break correction */ } },
+    setThinkingOption: async (agentId, thinkingOptionId) => {
+      const setter = await getOfficialAgTierSetter();
+      await setter.setAgentThinkingOption(agentId, thinkingOptionId);
+    },
+    onCorrected: (agentId, at) => { dshPolicyService.recordAgTierCorrection(agentId, at); },
+    onHalted: (agentId, haltedAt, until) => { dshPolicyService.recordAgTierHalt(agentId, haltedAt, until); },
   });
   const hostLoadService = createHostLoadService({
     getSettings: () => (state.status === "ready" ? state.values : null),
@@ -168,6 +191,7 @@ export default function contribute(server: PluginServerContext) {
   const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     schedulerLifecycle.onPaseo(paseo as PaseoApiLike);
     dshPolicyService.attachPaseo(paseo as PaseoApiLike);
+    void agTierCorrector.attachPaseo(paseo as PaseoApiLike).catch(() => undefined);
     await readyPromise;
     if (disposed || state.status !== "ready") return;
     if (request.reason === "create") {
@@ -220,6 +244,12 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     removeHook();
     removeAgTierGuard();
+    agTierCorrector.dispose();
+    if (officialAgTierSetterPromise) {
+      const pendingSetter = officialAgTierSetterPromise;
+      officialAgTierSetterPromise = null;
+      void pendingSetter.then((setter) => setter.close()).catch(() => undefined);
+    }
     dshPolicyService.dispose();
     schedulerLifecycle.remove();
     doorbellScheduler.dispose();

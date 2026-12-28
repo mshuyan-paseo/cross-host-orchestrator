@@ -102,6 +102,14 @@ export function installView(rt: DshPolicyRuntime): void {
       manualClearHosts: [...rt.manualClearHosts.entries()]
         .map(([serverId, entry]) => ({ serverId, label: sanitizeLabel(entry.label, serverId), suppliers: [...entry.suppliers].sort() }))
         .sort((a, b) => a.serverId.localeCompare(b.serverId)),
+      agTierCorrections: {
+        count: rt.agTierCorrectionCount,
+        lastAt: rt.agTierCorrectionLastAt,
+        haltedAgents: [...rt.agTierHaltedAgents.entries()]
+          .filter(([, entry]) => entry.until > now)
+          .map(([agentId, entry]) => ({ agentId, haltedAt: entry.haltedAt, until: entry.until }))
+          .sort((a, b) => a.agentId.localeCompare(b.agentId)),
+      },
     };
   };
 
@@ -148,6 +156,14 @@ export function installView(rt: DshPolicyRuntime): void {
       pendingReminders: 0,
       lastRecovery: null,
       manualClearHosts: [],
+      agTierCorrections: {
+        count: rt.agTierCorrectionCount,
+        lastAt: rt.agTierCorrectionLastAt,
+        haltedAgents: [...rt.agTierHaltedAgents.entries()]
+          .filter(([, entry]) => entry.until > now)
+          .map(([agentId, entry]) => ({ agentId, haltedAt: entry.haltedAt, until: entry.until }))
+          .sort((a, b) => a.agentId.localeCompare(b.agentId)),
+      },
     };
   };
 

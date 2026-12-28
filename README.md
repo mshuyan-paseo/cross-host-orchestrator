@@ -11,6 +11,12 @@
 - **冲突收敛**：工作机拒绝时会附带自己的当前版本元组。若工作机版本领先（例如主控重装后时钟/epoch 更小），主控持久化提升自己的 `authorityEpoch`（高于工作机）并递增 revision 后立即重发，不会死锁。
 - **持久化失败（S9）**：主控状态迁移先在候选文档上原子写盘，成功后才替换内存、递增 revision 并广播；写盘失败时状态/revision/镜像都不前进，下一周期重试。工作机镜像写盘失败时返回 `accepted:false` 且不更新内存镜像。
 
-## R200 档位纠正边界（返工 #1 A4，第 3 段继续完善）
+## R200 Antigravity 派发档位边界（返工 #1 A4）
 
-当前分支仍处于分段返工中；A3（按供应商清熔断）与 A4（创建/打开硬拒 + 改档后立即纠正）以最终第 3 段交付与 REQUIREMENTS 为准。
+Paseo v0.22.4 没有“修改档位之前”触发的 `agent.update.before` 钩子，因此本插件**不宣称静态硬上限**；实际边界是“创建/打开时硬拒 + 运行期被调高后立即自动纠正”：
+
+- **白名单与创建/打开硬拒**：带 CHO 派发标签的 `antigravity`/`antigravity/*` 会话只允许显式 `none`/`minimal`/`low`/`medium`/`high` 或不传该档位；`xhigh`/`max` 及任何未知/未来档位一律按超过上限 fail-closed 拒绝。真实 `agent.create.before` 看不到 labels，对超限的 AG 创建先写私有 pending 标记，再由同模块独立的 `agent.open.before` 根据宿主权威 `labels` 硬拒；创建钩子只信显式标签容器，不从任意 `metadata.requirement` 推断派发身份。无派发标签的手工会话/顶层主控不被拦截。
+- **运行期立即纠正**：创建后若有人（如 `update_agent`）把已派发 AG 会话调到白名单之外，运行在**该会话所在主机**上的插件实例通过官方 `agent_update` 流和 `PaseoAgentHandle.subscribe` 观察到超限档位，调用官方 `DaemonClient.setAgentThinkingOption(agentId,"high")` 立即改回 `high`，记一条脱敏日志并让本机策略视图的 `agTierCorrections.count` 加一。手工会话/顶层主控没有派发标签，一律不碰；每台主机只纠正本机会话。提示词禁止对已派发 AG 使用 `update_agent` 调高档位。
+- **防死循环**：同一会话在滚动 60 秒内已被纠正 3 次后再次超限，停止自动纠正并记一条告警，策略视图 `agTierCorrections.haltedAgents` 标出该 agentId 及恢复时间；窗口过后才可能重新自动纠正。
+- **观察资源释放**：插件卸载/服务 dispose 时释放官方 agent_update 流订阅、每个 handle 的订阅以及懒创建的官方思考档位客户端；卸载后不再处理事件。纠正计数与停机标记仅是本机进程内存，用于运行期保护。
+- **上游需求**：建议 Paseo 增加真正的 `agent.update.before` 钩子，草稿保存在交付物 `artifacts/work-cho-r200-s2/upstream-hook-request.md`（仅草稿，未提交上游）。

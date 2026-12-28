@@ -242,17 +242,17 @@ test("R200-I2 dispatched AG xhigh/max are hard rejected at create.before; high/m
   try {
     const create = hooks.get("agent.create.before");
     assert.equal(typeof create, "function", "guard must register its own agent.create.before hook");
-    for (const tier of ["xhigh", "max", "x-high", "maximum", "XHIGH"]) {
+    for (const tier of ["xhigh", "max", "x-high", "maximum", "XHIGH", "turbo", "future-ultra", "ultra"]) {
       await assert.rejects(
         () => create({ request: { config: { provider: "antigravity/gemini-4-neon", thinkingOptionId: tier }, labels: { "paseo.parent-agent-id": "root" }, metadata: {}, workspaceId: null } }),
         /R200-I2/,
       );
-      await assert.rejects(
-        () => create({ request: { config: { provider: "antigravity", thinkingOptionId: tier }, metadata: { requirement: "R200" }, workspaceId: null } }),
-        /R200-I2/,
-      );
+      // Rework #1 S8: raw metadata.requirement is NOT a CHO dispatch marker; it must not block here.
+      // The create is returned with only the guard's own pending marker for the later open hook.
+      const stamped = await create({ request: { config: { provider: "antigravity", thinkingOptionId: tier }, metadata: { requirement: "R200" }, workspaceId: null } });
+      assert.equal(stamped.metadata[guard.AG_TIER_PENDING_METADATA_KEY], tier.trim().toLowerCase().replace(/\s+/g, ""));
     }
-    for (const tier of ["high", "medium", "low", undefined]) {
+    for (const tier of ["high", "medium", "low", "minimal", "none", undefined, null]) {
       const result = await create({ request: { config: { provider: "antigravity/gemini-4-neon", thinkingOptionId: tier }, labels: { requirement: "R200" }, metadata: {}, workspaceId: null } });
       assert.equal(result, undefined, `${String(tier)} must pass`);
     }

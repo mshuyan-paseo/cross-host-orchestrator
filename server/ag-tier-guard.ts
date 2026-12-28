@@ -57,11 +57,10 @@ export function visibleDispatchLabels(request: unknown): Record<string, unknown>
       if (out[key] === undefined && record[key] !== undefined) out[key] = record[key];
     }
   };
+  // S8: only explicit authoritative label containers count. Never infer dispatch status from
+  // arbitrary caller metadata (e.g. metadata.requirement / metadata.labels are not CHO markers).
   pick(req.labels);
   pick(asRecord(req.config)?.labels);
-  const metadata = asRecord(req.metadata);
-  pick(metadata?.labels);
-  pick(metadata);
   return out;
 }
 
@@ -69,8 +68,8 @@ function rejectionMessage(thinking: string, where: "create" | "open"): string {
   const safe = normalizeThinkingOptionId(thinking).slice(0, SUSPECT_KEY_MAX_CHARS);
   const tail = safe ? `（收到：${safe}）` : "";
   return where === "create"
-    ? `[R200-I2] 派发到 Antigravity 的降级会话推理档位最高仅允许 high，已硬拒 ${tail}；请改传 high 或更低档位后重试。`
-    : `[R200-I2] 派发到 Antigravity 的降级会话禁止使用 xhigh/max 及更高推理档位，已硬拒 ${tail}；请改传 high 或更低档位后重试。`;
+    ? `[R200-I2] 派发到 Antigravity 的降级会话推理档位仅允许 none/minimal/low/medium/high 或省略，其他档位一律视为超过上限，已硬拒 ${tail}；请改传 high 或更低档位后重试。`
+    : `[R200-I2] 派发到 Antigravity 的降级会话禁止使用白名单（none/minimal/low/medium/high）以外的推理档位，已硬拒 ${tail}；请改传 high 或更低档位后重试。`;
 }
 
 export function inspectAgTierCreateBefore(request: unknown): AgTierCreateDecision {

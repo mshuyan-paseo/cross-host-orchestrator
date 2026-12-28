@@ -125,6 +125,10 @@ export interface DshPolicyService {
   handleAction(input: DshPolicyActionInput, paseo?: PaseoApi | null): Promise<DshPolicyView>;
   /** Gate for dispatched dsh-managed creations (shared by create.before and the open hook). */
   getCreateBlockedMessage(provider: unknown, labels: Readonly<Record<string, unknown>> | null | undefined, now?: number): string | null;
+  /** R200 A4: local corrector reports a successful auto-correction (increments the view counter). */
+  recordAgTierCorrection(agentId: string, at?: number): void;
+  /** R200 A4: local corrector opened the per-session loop breaker; view marks the agent until `until`. */
+  recordAgTierHalt(agentId: string, haltedAt: number, until: number): void;
   dispose(): void;
 }
 
@@ -252,7 +256,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     options, nowFn, log, isAuthority, disposed: false, paseo: null, timer: null as ReturnType<typeof setInterval> | null,
     authority: loadAuthority(), mirror: loadMirror(), probing: new Set<string>(), lastManualProbeAt: new Map<string, number>(),
     probeHostCursor: new Map<string, number>(), transitionGen: new Map<string, number>(), factsCache: new Map<string, SupplierFactsCacheEntry>(),
-    lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), everReportedSupplierHosts: new Map<string, Set<string>>(), breakerCapabilities: new Map<string, boolean>(), manualClearHosts: new Map(), lastRefreshedAt: null as number | null,
+    lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), everReportedSupplierHosts: new Map<string, Set<string>>(), breakerCapabilities: new Map<string, boolean>(), manualClearHosts: new Map(), agTierCorrectionCount: 0, agTierCorrectionLastAt: null as number | null, agTierHaltedAgents: new Map<string, { haltedAt: number; until: number }>(), lastRefreshedAt: null as number | null,
     lastAgInventory: null as DegradedAgInventory | null, reminderBatches: [] as ReminderBatch[], reminderSequence: 1, pendingRecoveryTasks: [] as PendingRecoveryTask[], pendingRecoverySequence: 1, lastRecovery: null as DshPolicyRecoverySummary | null,
     workerSyncStates: new Map(), lastWorkerDirectorySignature: "", factsInFlight: null as Promise<void> | null, tickInFlight: null as Promise<void> | null,
     probeInFlight: false, reminderDelayMs, lastFactsAttemptAt: 0,
@@ -363,6 +367,8 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       return getViewSafe();
     },
     getCreateBlockedMessage,
+    recordAgTierCorrection(_agentId: string, at: number = nowFn()): void { rt.agTierCorrectionCount += 1; rt.agTierCorrectionLastAt = at; },
+    recordAgTierHalt(agentId: string, haltedAt: number, until: number): void { rt.agTierHaltedAgents.set(agentId, { haltedAt, until }); },
     dispose(): void { if (rt.disposed) return; rt.disposed = true; if (rt.timer) clearInterval(rt.timer); rt.timer = null; for (const remove of removeHooks.splice(0)) { try { remove(); } catch { /* host already torn down */ } } rt.probing.clear(); rt.reminderBatches = []; rt.pendingRecoveryTasks = []; },
   };
   return service;

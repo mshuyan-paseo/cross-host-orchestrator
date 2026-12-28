@@ -86,12 +86,12 @@ test("R123/R178P3 prompt: list_host_load guidance stays concise within the re-pi
   // the measured baseline is updated to the new exact size, not an open-ended relaxation.
   // R200 stage 2 re-pinned: R178P3 ledger wording is unchanged; the delta is only the R200
   // Antigravity high cap + DSH supplier policy rules.
-  assert.equal(mounted.length, 17149, `core rules chars must equal the R200 measured baseline, got ${mounted.length}`);
-  assert.ok(Buffer.byteLength(mounted, "utf8") <= 37622, `core rules bytes must stay <= 37622, got ${Buffer.byteLength(mounted, "utf8")}`);
+  assert.equal(mounted.length, 17380, `core rules chars must equal the R200-A4 measured baseline, got ${mounted.length}`);
+  assert.ok(Buffer.byteLength(mounted, "utf8") <= 38101, `core rules bytes must stay <= 38101, got ${Buffer.byteLength(mounted, "utf8")}`);
   const baseValues = crossHostOrchestratorSettingsSchema.parse({ enabled: true, controllerLabel: "主控" });
   const rendered = buildCrossHostPrompt(baseValues);
-  assert.equal(rendered.length, 17402, `rendered chars must equal the R200 measured baseline, got ${rendered.length}`);
-  assert.ok(Buffer.byteLength(rendered, "utf8") <= 38197, `rendered bytes must stay <= 38197, got ${Buffer.byteLength(rendered, "utf8")}`);
+  assert.equal(rendered.length, 17633, `rendered chars must equal the R200-A4 measured baseline, got ${rendered.length}`);
+  assert.ok(Buffer.byteLength(rendered, "utf8") <= 38676, `rendered bytes must stay <= 38676, got ${Buffer.byteLength(rendered, "utf8")}`);
 
   const unmountedCore = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmountedCore.includes("list_host_load"), false);

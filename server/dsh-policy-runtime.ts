@@ -56,6 +56,9 @@ export interface DshPolicyRuntime {
   breakerCapabilities: Map<string, boolean>;
   /** A3: controller-side hosts/suppliers whose breaker could not be cleared automatically. */
   manualClearHosts: Map<string, { label: string; suppliers: Set<string> }>;
+  agTierCorrectionCount: number;
+  agTierCorrectionLastAt: number | null;
+  agTierHaltedAgents: Map<string, { haltedAt: number; until: number }>;
   lastRefreshedAt: number | null;
   lastAgInventory: DegradedAgInventory | null;
   reminderBatches: ReminderBatch[];

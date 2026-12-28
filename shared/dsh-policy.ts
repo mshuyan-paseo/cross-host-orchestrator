@@ -257,6 +257,25 @@ export const dshPolicyRecoverySummarySchema = z
   .strict();
 export type DshPolicyRecoverySummary = z.output<typeof dshPolicyRecoverySummarySchema>;
 
+export const dshAgTierHaltedAgentSchema = z
+  .object({
+    agentId: z.string().min(1).max(200),
+    haltedAt: nonNegativeTimestamp,
+    until: nonNegativeTimestamp,
+  })
+  .strict();
+export type DshAgTierHaltedAgent = z.output<typeof dshAgTierHaltedAgentSchema>;
+
+/** R200 A4: local host auto-correction counter and sessions whose loop breaker is open. */
+export const dshPolicyAgTierCorrectionsSchema = z
+  .object({
+    count: z.number().int().min(0).max(1_000_000),
+    lastAt: nullableTimestamp,
+    haltedAgents: z.array(dshAgTierHaltedAgentSchema).max(1_000),
+  })
+  .strict();
+export type DshPolicyAgTierCorrections = z.output<typeof dshPolicyAgTierCorrectionsSchema>;
+
 export const dshPolicyViewSchema = z
   .object({
     version: z.literal(DSH_POLICY_VERSION),
@@ -278,6 +297,8 @@ export const dshPolicyViewSchema = z
     lastRecovery: dshPolicyRecoverySummarySchema.nullable(),
     /** A3: online hosts that reported a supplier but whose old dsh cannot clear by supplierId. */
     manualClearHosts: z.array(dshManualClearHostSchema).max(32).optional(),
+    /** A4: correction count and loop-breaker markers for this host's dispatched Antigravity sessions. */
+    agTierCorrections: dshPolicyAgTierCorrectionsSchema.optional(),
   })
   .strict();
 export type DshPolicyView = z.output<typeof dshPolicyViewSchema>;
@@ -526,13 +547,23 @@ export const AG_HIGHER_THAN_HIGH_THINKING_OPTIONS: ReadonlySet<string> = new Set
   "extreme",
 ]);
 
+/** R200 A4 whitelist: the only explicitly safe Antigravity thinking levels (omitted is also allowed). */
+export const AG_SAFE_THINKING_OPTIONS: ReadonlySet<string> = new Set(["none", "minimal", "low", "medium", "high"]);
+
 export function normalizeThinkingOptionId(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase().replace(/\s+/g, "") : "";
 }
 
-/** I2: dispatched Antigravity is a degraded executor and may never use xhigh/max or higher. */
+/**
+ * R200 A4: whitelist only; any explicit level outside none/minimal/low/medium/high is treated as
+ * over the ceiling (fail-closed), including future/unknown ids such as turbo or xhigh/max.
+ * Absent (undefined/null) is allowed. An explicit empty/non-string value is unknown and rejected.
+ */
 export function isAntigravityThinkingRejected(value: unknown): boolean {
-  return AG_HIGHER_THAN_HIGH_THINKING_OPTIONS.has(normalizeThinkingOptionId(value));
+  if (value === undefined || value === null) return false;
+  const normalized = normalizeThinkingOptionId(value);
+  if (!normalized) return true;
+  return !AG_SAFE_THINKING_OPTIONS.has(normalized);
 }
 
 export function isAntigravityProvider(provider: unknown): boolean {
