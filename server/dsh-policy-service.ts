@@ -104,6 +104,8 @@ export interface DshPolicyServiceOptions {
   log?: (line: string) => void;
   /** Deterministic test seams; production uses the real Paseo facts. */
   scanAgents?: (paseo: PaseoApi) => Promise<DegradedAgInventory>;
+  /** M9 follow-up deterministic seam: rescan only the listed hosts for one recovery batch. */
+  scanAgHosts?: (paseo: PaseoApi, hostIds: readonly string[]) => Promise<DegradedAgInventory>;
   clearBreakers?: (paseo: PaseoApi) => Promise<void>;
   backgroundRefreshMs?: number;
   probeIntervalMs?: number;
@@ -147,6 +149,18 @@ export interface ReminderBatch {
   supplierId: string;
   sessions: DegradedAgSession[];
   reminded: boolean;
+}
+
+/** M9 follow-up: bounded in-memory recovery catch-up task (never restored across controller restarts). */
+export interface PendingRecoveryTask {
+  id: number;
+  batchId: number;
+  supplierId: string;
+  source: "probe" | "manual" | "natural";
+  pendingHosts: string[];
+  createdAt: number;
+  deadline: number;
+  lastAttemptAt: number | null;
 }
 
 export interface PollTarget {
@@ -239,7 +253,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     authority: loadAuthority(), mirror: loadMirror(), probing: new Set<string>(), lastManualProbeAt: new Map<string, number>(),
     probeHostCursor: new Map<string, number>(), transitionGen: new Map<string, number>(), factsCache: new Map<string, SupplierFactsCacheEntry>(),
     lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), everReportedSupplierHosts: new Map<string, Set<string>>(), breakerCapabilities: new Map<string, boolean>(), manualClearHosts: new Map(), lastRefreshedAt: null as number | null,
-    lastAgInventory: null as DegradedAgInventory | null, reminderBatches: [] as ReminderBatch[], reminderSequence: 1, lastRecovery: null as DshPolicyRecoverySummary | null,
+    lastAgInventory: null as DegradedAgInventory | null, reminderBatches: [] as ReminderBatch[], reminderSequence: 1, pendingRecoveryTasks: [] as PendingRecoveryTask[], pendingRecoverySequence: 1, lastRecovery: null as DshPolicyRecoverySummary | null,
     workerSyncStates: new Map(), lastWorkerDirectorySignature: "", factsInFlight: null as Promise<void> | null, tickInFlight: null as Promise<void> | null,
     probeInFlight: false, reminderDelayMs, lastFactsAttemptAt: 0,
   } as DshPolicyRuntime;
@@ -349,7 +363,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       return getViewSafe();
     },
     getCreateBlockedMessage,
-    dispose(): void { if (rt.disposed) return; rt.disposed = true; if (rt.timer) clearInterval(rt.timer); rt.timer = null; for (const remove of removeHooks.splice(0)) { try { remove(); } catch { /* host already torn down */ } } rt.probing.clear(); rt.reminderBatches = []; },
+    dispose(): void { if (rt.disposed) return; rt.disposed = true; if (rt.timer) clearInterval(rt.timer); rt.timer = null; for (const remove of removeHooks.splice(0)) { try { remove(); } catch { /* host already torn down */ } } rt.probing.clear(); rt.reminderBatches = []; rt.pendingRecoveryTasks = []; },
   };
   return service;
 }

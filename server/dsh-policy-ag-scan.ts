@@ -134,13 +134,13 @@ export function installAgScan(rt: DshPolicyRuntime): void {
 
 
 
-  const defaultScanAgents = async (api: PaseoApi): Promise<DegradedAgInventory> => {
+  const defaultScanAgents = async (api: PaseoApi, onlyHosts?: ReadonlySet<string>): Promise<DegradedAgInventory> => {
     const scannedAt = nowFn();
     let directory: Awaited<ReturnType<PaseoApi["hosts"]["list"]>>;
     try {
       directory = await withTimeout(Promise.resolve().then(() => api.hosts.list()), POLL_DIRECTORY_TIMEOUT_MS, "host directory timeout");
     } catch {
-      return { ok: false, scannedAt, sessions: [], failedHosts: ["<directory>"], truncatedHosts: [] };
+      return { ok: false, scannedAt, sessions: [], failedHosts: onlyHosts ? [...onlyHosts] : ["<directory>"], truncatedHosts: [] };
     }
     const selfId = typeof directory?.self?.serverId === "string" ? directory.self.serverId.trim() : "";
     const onlineById = new Map<string, boolean>();
@@ -165,7 +165,7 @@ export function installAgScan(rt: DshPolicyRuntime): void {
     const sessions: DegradedAgSession[] = [];
     const failedHosts: string[] = [];
     const truncatedHosts: string[] = [];
-    await runBounded(targets.filter((target) => target.online), 4, async (target) => {
+    await runBounded(targets.filter((target) => target.online && (!onlyHosts || onlyHosts.has(target.serverId))), 4, async (target) => {
       const isSelf = target.serverId === selfId;
       let client: PaseoApi | null = null;
       let remote = false;
@@ -228,6 +228,28 @@ export function installAgScan(rt: DshPolicyRuntime): void {
       }
     });
     return normalizeInventory({ ok: failedHosts.length === 0 && truncatedHosts.length === 0, scannedAt, sessions, failedHosts, truncatedHosts }, scannedAt);
+  };
+
+  /** M9 follow-up: rescan only the unfinished hosts of one recovery batch (never a full-network scan). */
+  const scanAgentsForHosts = async (api: PaseoApi, hostIds: readonly string[]): Promise<DegradedAgInventory> => {
+    const wanted = new Set(hostIds);
+    try {
+      if (options.scanAgHosts) {
+        const raw = await options.scanAgHosts(api, [...wanted]);
+        const normalized = normalizeInventory(raw, nowFn());
+        return { ...normalized, sessions: normalized.sessions.filter((session) => wanted.has(session.serverId)), failedHosts: normalized.failedHosts.filter((id) => wanted.has(id)), truncatedHosts: normalized.truncatedHosts.filter((id) => wanted.has(id)) };
+      }
+      if (options.scanAgents) {
+        // Test seam returns a whole inventory; keep only targeted hosts and their honest status.
+        const normalized = normalizeInventory(await options.scanAgents(api), nowFn());
+        const failedHosts = normalized.failedHosts.filter((id) => wanted.has(id));
+        const truncatedHosts = normalized.truncatedHosts.filter((id) => wanted.has(id));
+        return { ok: failedHosts.length === 0 && truncatedHosts.length === 0, scannedAt: normalized.scannedAt, sessions: normalized.sessions.filter((session) => wanted.has(session.serverId)), failedHosts, truncatedHosts };
+      }
+      return await defaultScanAgents(api, wanted);
+    } catch {
+      return { ok: false, scannedAt: nowFn(), sessions: [], failedHosts: [...wanted], truncatedHosts: [] };
+    }
   };
 
 
@@ -293,6 +315,7 @@ export function installAgScan(rt: DshPolicyRuntime): void {
   };
 
 
-rt.refreshAgInventory = refreshAgInventory;
-rt.deliverNotice = deliverNotice;
+  rt.refreshAgInventory = refreshAgInventory;
+  rt.scanAgentsForHosts = scanAgentsForHosts;
+  rt.deliverNotice = deliverNotice;
 }

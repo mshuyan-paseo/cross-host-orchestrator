@@ -13,6 +13,7 @@ import type {
   DshPolicyServiceOptions,
   HostFactsStatus,
   PaseoApi,
+  PendingRecoveryTask,
   PollTarget,
   ReminderBatch,
   SupplierFactsCacheEntry,
@@ -59,6 +60,8 @@ export interface DshPolicyRuntime {
   lastAgInventory: DegradedAgInventory | null;
   reminderBatches: ReminderBatch[];
   reminderSequence: number;
+  pendingRecoveryTasks: PendingRecoveryTask[];
+  pendingRecoverySequence: number;
   lastRecovery: DshPolicyRecoverySummary | null;
   workerSyncStates: Map<string, WorkerSyncState>;
   lastWorkerDirectorySignature: string;
@@ -73,6 +76,7 @@ export interface DshPolicyRuntime {
   commitAuthority: (candidate: DshPolicyDocument) => boolean;
   persistMirrorDocument: (candidate: DshPolicyDocument) => boolean;
   refreshAgInventory: (apiArg?: PaseoApi | null) => Promise<DegradedAgInventory | null>;
+  scanAgentsForHosts: (api: PaseoApi, hostIds: readonly string[]) => Promise<DegradedAgInventory>;
   deliverNotice: (api: PaseoApi, sessions: readonly DegradedAgSession[], input: DshPolicyNoticeInput) => Promise<number>;
   resolvePollTargets: (api: PaseoApi) => Promise<{ selfId: string; targets: PollTarget[] } | null>;
   refreshFacts: (apiArg?: PaseoApi | null) => Promise<void>;
@@ -85,7 +89,7 @@ export interface DshPolicyRuntime {
   runProbe: (canonical: string, api: PaseoApi | null, now: number, manual: boolean) => Promise<void>;
   processDueCooldowns: (api: PaseoApi, now: number) => Promise<void>;
   renewProbeLeases: (api: PaseoApi, now: number) => Promise<void>;
-  addReminderBatch: (canonical: string, recoveredAt: number, sessions: readonly DegradedAgSession[]) => boolean;
+  addReminderBatch: (canonical: string, recoveredAt: number, sessions: readonly DegradedAgSession[], forceEmpty?: boolean) => number | null;
   onDshAvailable: (canonical: string, now: number, source: "probe" | "manual" | "natural", api: PaseoApi | null, hints?: DshPolicyRecoveryHints) => Promise<void>;
   processDueReminders: (api: PaseoApi, now: number) => Promise<void>;
   buildAuthorityView: (now: number) => DshPolicyView;

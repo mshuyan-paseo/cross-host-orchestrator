@@ -456,3 +456,144 @@ test("R1-A3 breaker clear probes capability, targets only online ever-reported h
     assert.deepEqual(view.manualClearHosts.find((x) => x.serverId === "win-old"), { serverId: "win-old", label: "旧版主机", suppliers: ["tokenplan"] });
   } finally { h.dispose(); }
 });
+
+test("R1-M9 follow-up: reachability recovery wakes only newly discovered AG sessions once and merges them into the same batch reminder", async () => {
+  const ck = clock();
+  const known = { agentId: "ag-known", serverId: "home", ownerAgentId: "root-known", requirement: "R1" };
+  const late = { agentId: "ag-late", serverId: "win-late", ownerAgentId: "root-late", requirement: "R1" };
+  let reachable = false;
+  const scanCalls = [];
+  const options = {
+    scanAgents: async () => ({ ok: reachable, scannedAt: ck.now(), sessions: reachable ? [known, late] : [known], failedHosts: reachable ? [] : ["win-late"], truncatedHosts: [] }),
+    scanAgHosts: async (_api, hostIds) => {
+      scanCalls.push([...hostIds]);
+      return reachable
+        ? { ok: true, scannedAt: ck.now(), sessions: [late], failedHosts: [], truncatedHosts: [] }
+        : { ok: false, scannedAt: ck.now(), sessions: [], failedHosts: [...hostIds], truncatedHosts: [] };
+    },
+  };
+  const h = await harness({ clock: ck, options, handlers: { [FACT]: () => facts([row("tokenplan", failure("q1", "quota_exhausted", T0 - 1))]) } });
+  try {
+    await h.service.refreshFacts();
+    ck.set(T0 + 1_000);
+    const view = await h.service.handleAction({ action: "restore", supplier: "tokenplan" });
+    assert.equal(view.suppliers[0].state, "available");
+    assert.equal(h.deliveries.length, 1, "known partial-result AG woken immediately once");
+    assert.equal(h.deliveries[0].a, "root-known");
+    assert.equal(view.pendingReminders, 1);
+    // Repeated cycles while the missing host is unreachable: bounded task retried, no duplicate sends.
+    ck.advance(1_000); await h.service.tick();
+    ck.advance(1_000); await h.service.tick();
+    assert.ok(scanCalls.length >= 2);
+    assert.ok(scanCalls.every((hosts) => hosts.length === 1 && hosts[0] === "win-late"), "only unfinished hosts are rescanned");
+    assert.equal(h.deliveries.length, 1);
+    // Host becomes reachable before the 90s reminder: late session gets its first wakeup exactly once.
+    reachable = true;
+    ck.advance(1_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 2);
+    assert.equal(h.deliveries[1].a, "root-late");
+    assert.match(h.deliveries[1].t, /^\[DSH 恢复可用\]/);
+    assert.match(h.deliveries[1].t, /ag-late/);
+    ck.advance(1_000); await h.service.tick();
+    ck.advance(1_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 2, "already-woken agentId is not sent again on later scans");
+    // At the original batch deadline the newly discovered session is included in that same reminder.
+    ck.set(T0 + 1_000 + 90_000); await h.service.tick();
+    const reminders = h.deliveries.slice(2);
+    assert.equal(reminders.length, 2, "one reminder per owning controller for the merged batch");
+    assert.deepEqual(reminders.map((d) => d.a).sort(), ["root-known", "root-late"]);
+    for (const reminder of reminders) {
+      assert.match(reminder.t, /^\[DSH 恢复提醒\]/);
+      assert.match(reminder.t, /ag-known/);
+      assert.match(reminder.t, /ag-late/);
+    }
+    ck.advance(1_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 4, "reminder is never repeated");
+  } finally { h.dispose(); }
+});
+
+test("R1-M9 follow-up: pending recovery expires after 15 minutes, logs unscanned hosts without sending, and later recovery batches stay independent", async () => {
+  const ck = clock();
+  let reachedOld = false; let reachedNew = false;
+  const oldAg = { agentId: "ag-old", serverId: "old-host", ownerAgentId: "root-old", requirement: "R1" };
+  const newAg = { agentId: "ag-new", serverId: "new-host", ownerAgentId: "root-new", requirement: "R2" };
+  let fullMode = "old-only";
+  const options = {
+    scanAgents: async () => {
+      if (fullMode === "old-only") return { ok: false, scannedAt: ck.now(), sessions: [], failedHosts: ["old-host"], truncatedHosts: [] };
+      if (fullMode === "new-only") return { ok: false, scannedAt: ck.now(), sessions: [], failedHosts: ["new-host"], truncatedHosts: [] };
+      return { ok: true, scannedAt: ck.now(), sessions: [oldAg, newAg], failedHosts: [], truncatedHosts: [] };
+    },
+    scanAgHosts: async (_api, hostIds) => {
+      if (hostIds.includes("old-host")) {
+        return reachedOld ? { ok: true, scannedAt: ck.now(), sessions: [oldAg], failedHosts: [], truncatedHosts: [] } : { ok: false, scannedAt: ck.now(), sessions: [], failedHosts: ["old-host"], truncatedHosts: [] };
+      }
+      return reachedNew ? { ok: true, scannedAt: ck.now(), sessions: [newAg], failedHosts: [], truncatedHosts: [] } : { ok: false, scannedAt: ck.now(), sessions: [], failedHosts: ["new-host"], truncatedHosts: [] };
+    },
+  };
+  const h = await harness({ clock: ck, options, handlers: { [FACT]: () => facts([row("tokenplan", failure("q1", "quota_exhausted", T0 - 1)), row("deepseek", failure("q2", "quota_exhausted", T0 - 1))]) } });
+  try {
+    await h.service.refreshFacts();
+    ck.set(T0);
+    await h.service.handleAction({ action: "restore", supplier: "tokenplan" });
+    fullMode = "new-only";
+    ck.set(T0 + 1_000);
+    await h.service.handleAction({ action: "restore", supplier: "deepseek" });
+    assert.equal(h.deliveries.length, 0);
+    assert.equal(h.service.getView().pendingReminders, 2);
+    // Old batch host recovers: only its session is woken and appended to batch 1.
+    reachedOld = true;
+    ck.set(T0 + 2_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 1);
+    assert.equal(h.deliveries[0].a, "root-old");
+    assert.match(h.deliveries[0].t, /ag-old/);
+    // New batch host still down: old batch cleared independently, new one keeps retrying.
+    ck.set(T0 + 3_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 1);
+    reachedNew = true;
+    fullMode = "all";
+    ck.set(T0 + 4_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 2);
+    assert.equal(h.deliveries[1].a, "root-new");
+    assert.match(h.deliveries[1].t, /ag-new/);
+    // Batch 1 reminds at T0+90s only about its own session; batch 2 reminds one second later only about its own.
+    ck.set(T0 + 90_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 3);
+    assert.equal(h.deliveries[2].a, "root-old");
+    assert.match(h.deliveries[2].t, /^\[DSH 恢复提醒\][\s\S]*ag-old/);
+    assert.doesNotMatch(h.deliveries[2].t, /ag-new/);
+    ck.set(T0 + 91_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 4);
+    assert.equal(h.deliveries[3].a, "root-new");
+    assert.match(h.deliveries[3].t, /^\[DSH 恢复提醒\][\s\S]*ag-new/);
+    assert.doesNotMatch(h.deliveries[3].t, /ag-old/);
+  } finally { h.dispose(); }
+
+  // Expiry: a host that never becomes reachable is dropped at 15m with one sanitized log; no wakeup is emitted.
+  const ck2 = clock(T0 + 20_000_000);
+  let targetedCalls = 0;
+  const expiring = await harness({ clock: ck2, options: {
+    scanAgents: async () => ({ ok: false, scannedAt: ck2.now(), sessions: [], failedHosts: ["win-dead"], truncatedHosts: [] }),
+    scanAgHosts: async (_api, hostIds) => { targetedCalls += 1; return { ok: false, scannedAt: ck2.now(), sessions: [], failedHosts: [...hostIds], truncatedHosts: [] }; },
+  }, handlers: { [FACT]: () => facts([row("tokenplan", failure("q9", "quota_exhausted", clockStart()) )]) }, });
+  try {
+    await expiring.service.refreshFacts();
+    ck2.advance(1_000);
+    const start = ck2.now();
+    await expiring.service.handleAction({ action: "restore", supplier: "tokenplan" });
+    ck2.set(start + 1_000); await expiring.service.tick();
+    assert.equal(targetedCalls, 1);
+    ck2.set(start + 15 * 60_000 - 1); await expiring.service.tick();
+    assert.equal(targetedCalls, 2, "still retried just before deadline");
+    const logsBefore = expiring.logs.length;
+    ck2.set(start + 15 * 60_000); await expiring.service.tick();
+    const expiryLogs = expiring.logs.slice(logsBefore).filter((line) => /recovery catch-up batch .* expired after 15m; hosts never fully scanned: win-dead/.test(line));
+    assert.equal(expiryLogs.length, 1, "expired task logged once with batch/supplier/unscanned hosts");
+    assert.match(expiryLogs[0], /supplier tokenplan/);
+    ck2.advance(1_000); await expiring.service.tick();
+    assert.equal(targetedCalls, 2, "expired task is gone and never rescanned");
+    assert.equal(expiring.deliveries.length, 0, "expired pending recovery never sends wakeups or reminders");
+  } finally { expiring.dispose(); }
+});
+
+function clockStart() { return T0 + 19_999_000; }
