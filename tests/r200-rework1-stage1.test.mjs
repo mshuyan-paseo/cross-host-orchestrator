@@ -388,3 +388,71 @@ test("R1-M9 wake and 90s reminder are idempotent and retry after partial scan un
     assert.equal(h.service.getView().pendingReminders, 0);
   } finally { h.dispose(); }
 });
+
+test("R1-A3 breaker clear probes capability, targets only online ever-reported hosts with {supplierId}, skips legacy/false with view marker+log, caches and invalidates on directory change", async () => {
+  const ck = clock();
+  const kit = paseo();
+  const dirState = { oldLabel: "旧节点A" };
+  const hosts = [
+    { serverId: "win-reported", label: "曾上报主机", enabled: true, status: "online" },
+    { serverId: "win-never", label: "没上报过", enabled: true, status: "online" },
+    { serverId: "win-old", label: "旧版主机", enabled: true, status: "online" },
+    { serverId: "win-false", label: "能力为假主机", enabled: true, status: "online" },
+  ];
+  kit.api.hosts.list = async () => ({ self: { serverId: "home", label: "家-pc" }, hosts: hosts.map((h) => ({ ...h, label: h.serverId === "win-old" ? dirState.oldLabel : h.label })) });
+  let active = failure("q1", "quota_exhausted", T0 - 1);
+  const capCalls = [];
+  const clearCalls = [];
+  const handlers = {
+    [FACT]: ({ serverId }) => serverId === "win-never" || serverId === "win-new" ? facts([]) : facts([row("tokenplan", active)]),
+    ["dsh-orchestrator.get-capabilities"]: ({ serverId, input }) => {
+      assert.deepEqual(input, {});
+      capCalls.push(serverId);
+      if (serverId === "win-old") throw new Error("unknown rpc get-capabilities");
+      if (serverId === "win-false") return { clearBreakerBySupplier: false };
+      return { clearBreakerBySupplier: true };
+    },
+    ["dsh-orchestrator.clear-breaker"]: ({ serverId, input }) => { clearCalls.push({ serverId, input }); return { ok: true }; },
+  };
+  const targets = hosts.map((h) => ({ serverId: h.serverId, label: h.label }));
+  const h = await harness({ clock: ck, kit, handlers, targets });
+  try {
+    await h.service.refreshFacts();
+    let view = await h.service.handleAction({ action: "restore", supplier: "tokenplan" });
+    // Only capable online hosts that ever reported tokenplan receive the targeted request.
+    assert.deepEqual(clearCalls.map((c) => c.serverId).sort(), ["home", "win-reported"]);
+    for (const call of clearCalls) assert.deepEqual(call.input, { supplierId: "tokenplan" });
+    assert.equal(capCalls.includes("win-never"), false, "never-reported host gets neither capability probe nor clear");
+    assert.deepEqual([...capCalls].sort(), ["home", "win-false", "win-old", "win-reported"]);
+    // Legacy (no RPC) and explicit false never receive {} or any clear payload.
+    assert.equal(capCalls.includes("win-old"), true);
+    assert.equal(capCalls.includes("win-false"), true);
+    assert.deepEqual(view.manualClearHosts, [
+      { serverId: "win-false", label: "能力为假主机", suppliers: ["tokenplan"] },
+      { serverId: "win-old", label: "旧版主机", suppliers: ["tokenplan"] },
+    ]);
+    assert.equal(h.logs.filter((line) => /requires manual clearing/.test(line)).length, 2);
+    assert.equal(h.logs.some((line) => /"\{\}"/.test(line)), false);
+    // Capabilities are cached per host: a second recovery without directory changes reuses them.
+    ck.advance(1_000);
+    active = failure("q2", "quota_exhausted", ck.now());
+    await h.service.refreshFacts();
+    view = await h.service.handleAction({ action: "restore", supplier: "tokenplan" });
+    assert.deepEqual(clearCalls.map((c) => c.serverId).sort(), ["home", "home", "win-reported", "win-reported"]);
+    assert.equal(capCalls.length, 4, "no new capability probes while directory is unchanged");
+    assert.equal(view.manualClearHosts.length, 2);
+    // Directory change (label change here) invalidates cached capabilities; next recovery re-probes once per eligible host.
+    // Real directory change: a new host joins the Paseo directory (and target list). It never reported facts yet.
+    hosts.push({ serverId: "win-new", label: "新加入主机", enabled: true, status: "online" });
+    targets.push({ serverId: "win-new", label: "新加入主机" });
+    await h.service.tick();
+    ck.advance(1_000);
+    active = failure("q3", "quota_exhausted", ck.now());
+    await h.service.refreshFacts();
+    view = await h.service.handleAction({ action: "restore", supplier: "tokenplan" });
+    assert.equal(capCalls.length, 8, "directory change invalidated capability cache");
+    assert.equal(capCalls.filter((id) => id === "win-old").length, 2);
+    assert.equal(clearCalls.at(-1).input.supplierId, "tokenplan");
+    assert.deepEqual(view.manualClearHosts.find((x) => x.serverId === "win-old"), { serverId: "win-old", label: "旧版主机", suppliers: ["tokenplan"] });
+  } finally { h.dispose(); }
+});

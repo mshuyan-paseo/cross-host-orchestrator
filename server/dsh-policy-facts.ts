@@ -139,6 +139,11 @@ export function installFacts(rt: DshPolicyRuntime): void {
           for (const row of result.facts.suppliers) {
             const key = canonicalSupplierId(row.canonicalSupplierId || row.supplierId);
             if (!key) continue;
+            // A3: durable-for-process history; membership is removed from factsCache on later answers,
+            // but "ever reported this supplier" remains true for targeted breaker clearing.
+            const everHosts = rt.everReportedSupplierHosts.get(key) ?? new Set<string>();
+            everHosts.add(target.serverId);
+            rt.everReportedSupplierHosts.set(key, everHosts);
             const cached = rt.factsCache.get(key);
             if (cached) {
               cached.supplierId = row.supplierId || cached.supplierId;

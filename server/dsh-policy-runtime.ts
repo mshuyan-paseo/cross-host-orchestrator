@@ -49,6 +49,12 @@ export interface DshPolicyRuntime {
   factsCache: Map<string, SupplierFactsCacheEntry>;
   lastLogAt: Map<string, number>;
   hostStatuses: Map<string, HostFactsStatus>;
+  /** A3: supplier key -> host ids that have EVER successfully reported that supplier in facts. */
+  everReportedSupplierHosts: Map<string, Set<string>>;
+  /** A3: per-host capability cache; cleared whenever the Paseo host directory signature changes. */
+  breakerCapabilities: Map<string, boolean>;
+  /** A3: controller-side hosts/suppliers whose breaker could not be cleared automatically. */
+  manualClearHosts: Map<string, { label: string; suppliers: Set<string> }>;
   lastRefreshedAt: number | null;
   lastAgInventory: DegradedAgInventory | null;
   reminderBatches: ReminderBatch[];
@@ -73,7 +79,7 @@ export interface DshPolicyRuntime {
   refreshHotPath: (apiArg?: PaseoApi | null) => Promise<void>;
   reconcileAuthority: (api: PaseoApi, now: number, force: boolean, preResolved?: { selfId: string; targets: PollTarget[] } | null) => Promise<void>;
   broadcastAuthority: (api: PaseoApi) => Promise<void>;
-  clearBreakers: (api: PaseoApi) => Promise<void>;
+  clearBreakers: (api: PaseoApi, supplierId: string) => Promise<void>;
   scheduleInconclusiveRetry: (canonical: string, now: number) => boolean;
   pickProbeHost: (canonical: string, api: PaseoApi) => Promise<string | null>;
   runProbe: (canonical: string, api: PaseoApi | null, now: number, manual: boolean) => Promise<void>;

@@ -28,6 +28,7 @@ export const DSH_FACTS_PLUGIN_ID = "dsh-orchestrator";
 export const DSH_FACTS_RPC_NAME = "dsh-orchestrator.get-supplier-failure-facts";
 export const DSH_PROBE_RPC_NAME = "dsh-orchestrator.probe-supplier-health";
 export const DSH_CLEAR_BREAKER_RPC_NAME = "dsh-orchestrator.clear-breaker";
+export const DSH_GET_CAPABILITIES_RPC_NAME = "dsh-orchestrator.get-capabilities";
 
 export const DSH_POLICY_VIEW_RPC_NAME = "cross-host-orchestrator.get-dsh-policy-view";
 export const DSH_POLICY_SYNC_RPC_NAME = "cross-host-orchestrator.sync-dsh-policy";
@@ -211,6 +212,20 @@ export const dshPolicyFactsHostStatusSchema = z
   .strict();
 export type DshPolicyFactsHostStatus = z.output<typeof dshPolicyFactsHostStatusSchema>;
 
+/** R200 A3: read-only capability handshake before any breaker clear; old servers lack the RPC. */
+export const dshClearBreakerCapabilitiesSchema = z.object({ clearBreakerBySupplier: z.boolean() }).strict();
+export type DshClearBreakerCapabilities = z.output<typeof dshClearBreakerCapabilitiesSchema>;
+
+/** Controller-only diagnostic: hosts whose old dsh-orchestrator cannot clear breakers by supplier. */
+export const dshManualClearHostSchema = z
+  .object({
+    serverId: z.string().min(1).max(200),
+    label: z.string().max(120),
+    suppliers: z.array(z.string().min(1).max(128)).max(DSH_POLICY_MAX_SUPPLIERS),
+  })
+  .strict();
+export type DshManualClearHost = z.output<typeof dshManualClearHostSchema>;
+
 export interface DshFactsHealthSummary {
   /** Hosts that either currently answer or answered at least once (never-installed hosts excluded). */
   reportedCount: number;
@@ -261,6 +276,8 @@ export const dshPolicyViewSchema = z
     degradedAgCount: z.number().int().min(0).max(1_000_000).nullable(),
     pendingReminders: z.number().int().min(0).max(1_000),
     lastRecovery: dshPolicyRecoverySummarySchema.nullable(),
+    /** A3: online hosts that reported a supplier but whose old dsh cannot clear by supplierId. */
+    manualClearHosts: z.array(dshManualClearHostSchema).max(32).optional(),
   })
   .strict();
 export type DshPolicyView = z.output<typeof dshPolicyViewSchema>;

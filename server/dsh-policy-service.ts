@@ -238,7 +238,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     options, nowFn, log, isAuthority, disposed: false, paseo: null, timer: null as ReturnType<typeof setInterval> | null,
     authority: loadAuthority(), mirror: loadMirror(), probing: new Set<string>(), lastManualProbeAt: new Map<string, number>(),
     probeHostCursor: new Map<string, number>(), transitionGen: new Map<string, number>(), factsCache: new Map<string, SupplierFactsCacheEntry>(),
-    lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), lastRefreshedAt: null as number | null,
+    lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), everReportedSupplierHosts: new Map<string, Set<string>>(), breakerCapabilities: new Map<string, boolean>(), manualClearHosts: new Map(), lastRefreshedAt: null as number | null,
     lastAgInventory: null as DegradedAgInventory | null, reminderBatches: [] as ReminderBatch[], reminderSequence: 1, lastRecovery: null as DshPolicyRecoverySummary | null,
     workerSyncStates: new Map(), lastWorkerDirectorySignature: "", factsInFlight: null as Promise<void> | null, tickInFlight: null as Promise<void> | null,
     probeInFlight: false, reminderDelayMs, lastFactsAttemptAt: 0,
@@ -275,6 +275,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
           const signature = resolved.targets.filter((target: PollTarget) => target.online && target.serverId !== resolved.selfId).map((target: PollTarget) => `${target.serverId}:${target.label}`).sort().join("|");
           const directoryChanged = signature !== rt.lastWorkerDirectorySignature;
           rt.lastWorkerDirectorySignature = signature;
+          if (directoryChanged) rt.breakerCapabilities.clear();
           await rt.reconcileAuthority(api, nowFn(), directoryChanged, resolved);
         }
         await rt.renewProbeLeases(api, nowFn());

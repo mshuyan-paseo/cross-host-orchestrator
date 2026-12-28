@@ -25,6 +25,7 @@ const DSH_PROVIDER = 'dsh-managed/["tokenplan","deepseek-v4.1-flash-1214"]';
 const FACT = "dsh-orchestrator.get-supplier-failure-facts";
 const PROBE = "dsh-orchestrator.probe-supplier-health";
 const CLEAR = "dsh-orchestrator.clear-breaker";
+const CAP = "dsh-orchestrator.get-capabilities";
 const SYNC = "cross-host-orchestrator.sync-dsh-policy";
 
 function createClock(start = T0) {
@@ -147,6 +148,8 @@ async function makeHarness(overrides = {}) {
   const dataDir = overrides.dataDir ?? tempDir();
   const paseoKit = overrides.paseoKit ?? makePaseo();
   const reader = overrides.reader ?? makeReader();
+  // Rework #1 A3: default test hosts advertise clear-by-supplier; legacy fixtures override this.
+  if (reader.handlers[CAP] === undefined) reader.handlers[CAP] = { clearBreakerBySupplier: true };
   const deliveries = [];
   const logs = [];
   const delivery = overrides.delivery === undefined
@@ -800,9 +803,10 @@ test("R200-I5 manual restore of a retired supplier goes through the single exit:
     assert.equal(h.deliveries[0].agentId, "root-1");
     assert.match(h.deliveries[0].text, /ag-keep/);
     assert.doesNotMatch(h.deliveries[0].text, /ag-explicit|ag-escalation|manual-one/);
-    // clear-breaker sent to every online target through the real RPC path.
+    // A3: both online hosts reported this supplier in the shared facts fixture, so both are eligible.
     const cleared = reader.calls.filter((call) => call.method === CLEAR).map((call) => call.serverId).sort();
     assert.deepEqual(cleared, ["home", "worker-1"]);
+    assert.deepEqual(reader.calls.filter((call) => call.method === CLEAR).map((call) => call.input), [{ supplierId: "tokenplan" }, { supplierId: "tokenplan" }]);
     // Mirror broadcast is the raw policy document with the new revision.
     const syncCall = reader.calls.filter((call) => call.method === SYNC).at(-1);
     assert.ok(syncCall && syncCall.serverId === "worker-1");
@@ -1014,6 +1018,7 @@ test("R200-I6 cage controller without local dsh-orchestrator degrades gracefully
     });
     reader.on("home|" + PROBE, () => probeResult("available", h.clock.now()));
     reader.on(CLEAR, () => { throw new Error("clear-breaker unsupported on old node"); });
+    reader.on(CAP, () => { throw new Error("get-capabilities unsupported on old node"); });
     kit.setLocal([ag("ag-a", { "paseo.parent-agent-id": "root-1" })]);
     reader.on("home|" + FACT, facts([row("tokenplan", { activeFailure: failure("e1", "supplier_unavailable", h.clock.now() - 1) })]));
     await h.service.refreshFacts();
@@ -1021,7 +1026,10 @@ test("R200-I6 cage controller without local dsh-orchestrator degrades gracefully
     await assert.doesNotReject(() => h.service.tick());
     // The supplier was only reported by home, so exactly home receives the probe.
     const probes = reader.calls.filter((call) => call.method === PROBE);
-    assert.equal(h.logs.length, 0, "still no warning logs for never-installed hosts across background ticks");
+    // A3: the legacy host that reported the supplier is logged once as requiring manual breaker clearing;
+    // never-installed hosts still produce no logs and receive neither capability nor clear requests.
+    assert.equal(h.logs.filter((line) => /requires manual clearing/.test(line)).length, 1, "only the legacy supplier-reporting host needs manual breaker clearing");
+    assert.ok(h.service.getView().manualClearHosts.some((host) => host.serverId === "home" && host.suppliers.includes("tokenplan")));
     assert.equal(probes.length, 1);
     assert.equal(probes[0].serverId, "home");
     assert.equal(h.service.getView().suppliers[0].state, "available");

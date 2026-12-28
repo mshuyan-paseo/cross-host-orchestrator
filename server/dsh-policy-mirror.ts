@@ -99,11 +99,14 @@ export function installMirror(rt: DshPolicyRuntime): void {
     const resolved = preResolved === undefined ? await rt.resolvePollTargets(api) : preResolved;
     if (!resolved) return;
     const workers = resolved.targets.filter((target) => target.online && target.serverId !== resolved.selfId);
-    rt.lastWorkerDirectorySignature = resolved.targets
+    const nextSignature = resolved.targets
       .filter((target) => target.online && target.serverId !== resolved.selfId)
       .map((target) => `${target.serverId}:${target.label}`)
       .sort()
       .join("|");
+    // A3: any observed directory membership/label change invalidates cached dsh capabilities.
+    if (rt.lastWorkerDirectorySignature !== "" && rt.lastWorkerDirectorySignature !== nextSignature) rt.breakerCapabilities.clear();
+    rt.lastWorkerDirectorySignature = nextSignature;
     await runBounded(workers, 4, async (target) => {
       let state = rt.workerSyncStates.get(target.serverId) ?? { acked: null, attempts: 0, nextAttemptAt: 0, lastAttemptAt: 0 };
       rt.workerSyncStates.set(target.serverId, state);

@@ -99,6 +99,9 @@ export function installView(rt: DshPolicyRuntime): void {
       degradedAgCount: rt.lastAgInventory?.ok ? rt.lastAgInventory.sessions.length : null,
       pendingReminders: rt.reminderBatches.filter((batch) => !batch.reminded).length,
       lastRecovery: rt.lastRecovery ? { ...rt.lastRecovery } : null,
+      manualClearHosts: [...rt.manualClearHosts.entries()]
+        .map(([serverId, entry]) => ({ serverId, label: sanitizeLabel(entry.label, serverId), suppliers: [...entry.suppliers].sort() }))
+        .sort((a, b) => a.serverId.localeCompare(b.serverId)),
     };
   };
 
@@ -144,6 +147,7 @@ export function installView(rt: DshPolicyRuntime): void {
       degradedAgCount: null,
       pendingReminders: 0,
       lastRecovery: null,
+      manualClearHosts: [],
     };
   };
 

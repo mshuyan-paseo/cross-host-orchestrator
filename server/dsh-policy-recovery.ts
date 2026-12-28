@@ -80,7 +80,7 @@ export function installRecovery(rt: DshPolicyRuntime): void {
     rt.bumpTransition(canonical);
     if (api) {
       await rt.broadcastAuthority(api);
-      await rt.clearBreakers(api);
+      await rt.clearBreakers(api, canonical);
     }
     let inventory = hints.inventory ?? null;
     if (!inventory && api) inventory = (await rt.refreshAgInventory(api)) ?? null;
