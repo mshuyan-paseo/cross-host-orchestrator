@@ -356,7 +356,9 @@ test("派单166/R205 长度（重新计量）: 剔除已获批R50单行后，模
   // loosening the lock (R151 doorbell + R178P3 text remains byte-identical inside).
   // R205 adds the approved same-repo/same-feature small-requirement merge rule, three exceptions and
   // revised release wording (+264 chars / +742 UTF-8 bytes); re-pinned to the new exact measured sizes.
-  const R205_PROMPT_BASELINE = Object.freeze({ coreChars: 17337, coreBytes: 38083, promptChars: 17618, promptBytes: 38700 });
+  // R205 rework #1 M-1 clarifies new-child vs existing-session attribution (+162 chars / +324 UTF-8
+  // bytes over f5b3ceb); re-pinned to the new exact measured sizes without relaxing the lock.
+  const R205_PROMPT_BASELINE = Object.freeze({ coreChars: 17499, coreBytes: 38407, promptChars: 17780, promptBytes: 39024 });
   assert.equal(coreChars, R205_PROMPT_BASELINE.coreChars, `core chars drifted from the R205 measured baseline: ${coreChars}`);
   assert.ok(coreBytes <= R205_PROMPT_BASELINE.coreBytes, `core bytes drifted from the R205 measured baseline: ${coreBytes}`);
   assert.equal(promptChars, R205_PROMPT_BASELINE.promptChars, `full prompt chars drifted from the R205 measured baseline: ${promptChars}`);
