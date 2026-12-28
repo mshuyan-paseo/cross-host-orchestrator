@@ -138,11 +138,13 @@ export default function contribute(server: PluginServerContext) {
       doorbellScheduler.attachPaseo(paseo);
       return await applySchedulerControl(doorbellScheduler, input, paseo);
     });
-    server.handle(getDshPolicyViewRpc, async (_input, context) => {
+    server.handle(getDshPolicyViewRpc, async (input, context) => {
       await readyPromise;
       const paseo = context?.paseo as PaseoApiLike | null | undefined;
       dshPolicyService.attachPaseo(paseo);
-      if (paseo) await dshPolicyService.refreshFacts(paseo);
+      // R202: omitted/true keeps on-demand refresh semantics (manual policy-page refresh bypasses
+      // the long absent-plugin cooldown); the settings page's 15s background poll sends false.
+      if (paseo) await dshPolicyService.refreshFacts(paseo, { manual: input?.forceRefresh !== false });
       return dshPolicyService.getView();
     });
     server.handle(syncDshPolicyRpc, async (input) => dshPolicyService.applySyncedPolicy(input));
@@ -169,6 +171,8 @@ export default function contribute(server: PluginServerContext) {
     seenSubscribeUpdate = true;
     updateState(next);
     hostLoadService.invalidate();
+    doorbellScheduler.invalidateViewCache();
+    dshPolicyService.resetFactsProbeBackoff();
     if (next.status === "ready") {
       notificationDelivery.settingsChanged();
     }

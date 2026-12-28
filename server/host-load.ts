@@ -48,7 +48,9 @@ import {
  *  - 离线 / 未登记 / 被禁用 / 查询失败的目标一律不进入排序、推荐与倾斜判定（绝不把不可达误报为 0 在跑）；
  *  - 目录查询与单机查询都走 `QueryDeadline` 有界超时；整次扫描另有总预算；并发有界；
  *  - 单机失败/超时只降级该主机，其它主机照常返回；所有错误与主机标签都经共享脱敏门面；
- *  - 非 fresh 读取共享短 TTL 缓存与单飞扫描；显式 fresh（工具）绕过缓存拿实时数据；
+ *  - 非 fresh 读取共享短 TTL 原始扫描缓存与单飞扫描；每次调用仍按当前预留/时间重新派生容量视图
+ *    （R202：只读 get-orchestrator-view 复用 4 秒原始扫描缓存，绝不复用带旧预留的派生快照）；
+ *    显式 fresh（工具/控制）绕过缓存拿实时数据；
  *  - 缓存保存的是与主控无关的原始事实（在跑会话的 parent 标签），`controllerRunningCount`
  *    每次按调用主控 id 现算，避免多主控串数。
  */
@@ -184,7 +186,7 @@ export interface HostLoadServiceOptions {
   now?: () => number;
   /** Optional monotonic clock (ms, e.g. performance.now). Defaults to performance.now() only when `now` is not overridden. */
   monotonicNow?: () => number;
-  /** Short dedupe cache for non-fresh reads (tool explicit queries pass fresh:true). */
+  /** Short raw-scan dedupe cache for non-fresh reads (default 4s; tool explicit queries pass fresh:true). */
   cacheTtlMs?: number;
   perHostTimeoutMs?: number;
   directoryTimeoutMs?: number;
@@ -244,7 +246,8 @@ export interface HostLoadService {
   getObservationMemory(): HostObservationMemory;
 }
 
-export const DEFAULT_HOST_LOAD_CACHE_TTL_MS = 2500;
+/** R202: short raw-facts cache for read-only views; derived reservations/capacity stay per-call fresh. */
+export const DEFAULT_HOST_LOAD_CACHE_TTL_MS = 4_000;
 export const DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS = 2500;
 export const DEFAULT_HOST_LOAD_DIRECTORY_TIMEOUT_MS = 1500;
 export const DEFAULT_HOST_LOAD_OVERALL_TIMEOUT_MS = 8000;

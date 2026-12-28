@@ -633,7 +633,7 @@ function HostCapacityList({ resources, theme, variant }: { resources: HostResour
     if (expandedRow && !rows.some((row) => row.serverId === expandedRow && row.supplementalText)) setExpandedRow(null);
   }, [rows, expandedRow]);
 
-  const refresh = () => { void resources.refreshNow(); void resources.refreshOrchestratorView(); };
+  const refresh = () => { void resources.refreshNow(); void resources.refreshOrchestratorView(true); };
   const togglePause = () => { if (view && !controlPending) void resources.setSchedulerPaused(!paused); };
   const prefix = variant === "mobile" ? "host-resource" : "host-resources";
   const pauseLabel = paused ? "恢复唤醒" : "暂停唤醒";

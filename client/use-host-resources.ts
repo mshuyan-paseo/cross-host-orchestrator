@@ -27,7 +27,7 @@ export interface UseHostResourcesResult {
   readonly setCollapsed: (collapsed: boolean) => void;
   readonly setIntervalSec: (intervalSec: number) => void;
   readonly refreshNow: () => Promise<void>;
-  readonly refreshOrchestratorView: () => Promise<void>;
+  readonly refreshOrchestratorView: (options?: boolean | { force?: boolean }) => Promise<void>;
   readonly controlScheduler: (input: SetSchedulerControlInput) => Promise<boolean>;
   readonly setSchedulerPaused: (paused: boolean) => Promise<boolean>;
   readonly cancelDoorbell: (controllerAgentId: string, waitKey: string) => Promise<boolean>;
@@ -95,7 +95,7 @@ export function useHostResources(): UseHostResourcesResult {
     setCollapsed: (value: boolean) => { runtime.setCollapsed(value); },
     setIntervalSec: (value: number) => { runtime.setIntervalSec(value); },
     refreshNow: () => runtime.refresh(),
-    refreshOrchestratorView: () => runtime.refreshOrchestratorView(),
+    refreshOrchestratorView: (options?: boolean | { force?: boolean }) => runtime.refreshOrchestratorView(options),
     controlScheduler: (input: SetSchedulerControlInput) => runtime.controlScheduler(input),
     setSchedulerPaused: (paused: boolean) => runtime.controlScheduler({ action: "set_paused", paused }),
     cancelDoorbell: (controllerAgentId: string, waitKey: string) => runtime.controlScheduler({ action: "cancel_doorbell", controllerAgentId, waitKey }),

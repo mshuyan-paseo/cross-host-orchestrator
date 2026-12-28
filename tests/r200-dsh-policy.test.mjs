@@ -956,15 +956,21 @@ test("R200-I6 list_host_load input schema is exactly the v0.12.6 frozen key set 
   assert.equal("dshSupplierEvent" in (tool.input?.shape ?? {}), false);
 });
 
-test("R200-I6 I6 frozen files are byte-identical to v0.12.6 (SHA-256)", async () => {
+test("R200-I6 I6 frozen files keep their audited SHA-256 locks (R202 re-pins host-load + doorbell-scheduler)", async () => {
   const expected = {
     "shared/host-resources.ts": "db786e00569578aae95f802e3083af7cff53c5024babe633fcef4746ac2d7ae3",
     "server/host-resources.ts": "a1d6e882587e26745f403f06ed2018775d33a97cb325f64d2b10194e11138b95",
-    "server/host-load.ts": "ab02896333083ff0cd40f4ef50f777cf2d47cc2a2e440e0bb5a987bf3fd19674",
+    // R202: default raw-scan TTL 2.5s -> 4s for read-only orchestrator views; capacity/reservations
+    // are still derived fresh on every call (no derived-snapshot caching).
+    "server/host-load.ts": "d1c2f9bb68f4cb290d7869a76cf5410131dfe90391f3c57e0605cc851b62ee4f",
     "shared/scheduler.ts": "a58ec9284c00e20c820ca6ed9e7ca81858ef014cef0bea52e9cb7d4c79ee24f8",
-    "server/doorbell-scheduler.ts": "4f6148fe520d9f02f0c2fcb2f0d42abe92159a993eee2da9bfdbece10c9bb808",
+    // R202: read-only buildView single-flight + non-fresh HostLoadService caching, fresh control
+    // path, live doorbell/pause assembly, mutation invalidation (frozen R200 semantics unchanged).
+    "server/doorbell-scheduler.ts": "fe822787a99b9eda92f40dcb1be93d9f2d87893345c5d76de6db5102c076a204",
   };
-  // Hashes are filled at authoring time from `git show v0.12.6:<path>`; they bind the current files.
+  // R200 originally pinned all five to v0.12.6; R202 intentionally re-pins the two scheduler/view
+  // files it changes. shared/host-resources.ts, server/host-resources.ts and shared/scheduler.ts
+  // stay byte-identical to v0.12.6.
   for (const [file, hash] of Object.entries(expected)) {
     const actual = createHash("sha256").update(readFileSync(new URL(`../${file}`, import.meta.url))).digest("hex");
     if (hash.startsWith("__HASH_")) {

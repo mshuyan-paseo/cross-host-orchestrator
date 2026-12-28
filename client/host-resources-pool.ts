@@ -25,7 +25,7 @@ export type OrchestratorViewInvoke = () => Promise<OrchestratorView>;
 /** R151: control RPC (only the discovered controller host is ever called). */
 export type SchedulerControlInvoke = (input: SetSchedulerControlInput) => Promise<OrchestratorView>;
 /** R200 S5: DSH policy view/action executors registered by the same connected host client. */
-export type DshPolicyViewInvoke = () => Promise<DshPolicyView>;
+export type DshPolicyViewInvoke = (options?: { forceRefresh?: boolean }) => Promise<DshPolicyView>;
 export type DshPolicyActionInvoke = (input: DshPolicyActionInput) => Promise<DshPolicyView>;
 export interface DshPolicyRpcBinding {
   readonly invokeView: DshPolicyViewInvoke;

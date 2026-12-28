@@ -152,6 +152,11 @@ export interface DoorbellSchedulerOptions {
   randomId?: () => string;
 }
 
+export interface OrchestratorViewBuildOptions {
+  /** Explicit fresh host scan (control path / on-demand refresh); bypasses HostLoadService's raw cache. */
+  fresh?: boolean;
+}
+
 export interface DoorbellScheduler {
   attachPaseo(paseo: PaseoApiLike | null | undefined): void;
   noteControllerSeen(agentId: string, title?: string | null): void;
@@ -164,6 +169,8 @@ export interface DoorbellScheduler {
   noteTargetEdge(serverId?: string | null): void;
   /** Prime/refresh the session-count edge baseline from a fresh tool query without clearing bells. */
   observeSnapshot(snapshot: HostLoadSnapshot): void;
+  /** R202: drop the read-only view in-flight single-flight slot immediately (settings/role changes). */
+  invalidateViewCache(): void;
   restore(paseo?: PaseoApiLike | null): Promise<void>;
   applyToolDoorbell(request: DoorbellToolRequest): DoorbellToolResult;
   setPaused(paused: boolean): boolean;
@@ -172,7 +179,7 @@ export interface DoorbellScheduler {
   getDoorbells(): DoorbellRecord[];
   beat(paseo?: PaseoApiLike | null): Promise<void>;
   evaluateNow(paseo?: PaseoApiLike | null): Promise<void>;
-  buildView(paseo?: PaseoApiLike | null): Promise<OrchestratorView>;
+  buildView(paseo?: PaseoApiLike | null, options?: OrchestratorViewBuildOptions): Promise<OrchestratorView>;
   dispose(): void;
 }
 
@@ -394,6 +401,19 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   const lastRangAt = new Map<string, number>();
   const lastRunningByHost = new Map<string, { running: number | null; dsh: number | null }>();
   let lastProbeHosts: HostLoadEntry[] = [];
+  /**
+   * R202 read-only view single-flight state. The expensive raw scan cache lives in HostLoadService
+   * (short TTL, raw facts only); every buildView still derives a fresh capacity snapshot from it so
+   * reservations, claim cooldowns and clock-decayed values are never stale. State mutations bump the
+   * generation so read-only views arriving after a control/tool change never join an older in-flight read.
+   */
+  let viewSnapshotGeneration = 0;
+  let viewSnapshotInFlight: { generation: number; promise: Promise<HostLoadSnapshot | null> } | null = null;
+
+  function invalidateViewSnapshotCache(): void {
+    viewSnapshotGeneration += 1;
+    viewSnapshotInFlight = null;
+  }
 
   /* ------------------------------------------------------------------------------------------ */
   /* Persistence: tiny JSON, atomic write-temp-then-rename, strict sanitization on load.          */
@@ -621,6 +641,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
 
   function noteTargetEdge(serverId?: string | null): void {
     if (disposed) return;
+    invalidateViewSnapshotCache();
     const explicit = typeof serverId === "string" && serverId.trim().length > 0 ? serverId.trim() : null;
     if (explicit && lastProbeHosts.some((host) => host.isLocal && host.serverId === explicit)) {
       bumpEdge(LOCAL_EDGE_KEY);
@@ -1156,6 +1177,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
 
   function applyToolDoorbell(request: DoorbellToolRequest): DoorbellToolResult {
     if (disposed) return toolError("DISPOSED", "调度器已停用");
+    invalidateViewSnapshotCache();
     if (request.paseo) lastPaseo = request.paseo;
     const controllerId = typeof request.controllerAgentId === "string" ? request.controllerAgentId.trim().slice(0, 200) : "";
     const wantsWait = request.waitKey !== undefined && request.waitKey !== null;
@@ -1266,6 +1288,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
 
   function setPaused(paused: boolean): boolean {
     if (disposed) return false;
+    invalidateViewSnapshotCache();
     const next = Boolean(paused);
     const changed = next !== doorbellPaused;
     doorbellPaused = next;
@@ -1277,6 +1300,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
 
   function cancelDoorbell(controllerAgentId: string, waitKey: string): boolean {
     if (disposed) return false;
+    invalidateViewSnapshotCache();
     const controllerId = typeof controllerAgentId === "string" ? controllerAgentId.trim() : "";
     const key = typeof waitKey === "string" ? waitKey.trim() : "";
     if (controllerId.length === 0 || key.length === 0) return false;
@@ -1340,7 +1364,40 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     };
   }
 
-  async function buildView(paseo?: PaseoApiLike | null): Promise<OrchestratorView> {
+  /**
+   * R202: one expensive snapshot request at a time for read-only views. A request started with
+   * explicit fresh:true (or after an invalidation) supersedes any older in-flight read: the older
+   * promise still resolves for its original caller. `generation` invalidates synchronously on
+   * every control/tool state mutation so later reads never join a pre-mutation request.
+   */
+  function startViewSnapshot(activePaseo: PaseoApiLike, fresh: boolean): Promise<HostLoadSnapshot | null> {
+    const generation = viewSnapshotGeneration;
+    const entry = { generation, promise: Promise.resolve<HostLoadSnapshot | null>(null) };
+    const tracked = (async (): Promise<HostLoadSnapshot | null> => {
+      try {
+        return await options.service.getSnapshot(activePaseo, { fresh, controllerAgentId: null, taskWeight: "heavy" });
+      } catch (error) {
+        logError(`[doorbell] 读取权威视图失败：${describeError(error)}`);
+        return null;
+      }
+    })().then((snapshot) => {
+      if (viewSnapshotInFlight === entry) viewSnapshotInFlight = null;
+      return snapshot;
+    });
+    entry.promise = tracked;
+    viewSnapshotInFlight = entry;
+    return tracked;
+  }
+
+  async function viewSnapshotFor(activePaseo: PaseoApiLike, fresh: boolean): Promise<HostLoadSnapshot | null> {
+    if (fresh) return await startViewSnapshot(activePaseo, true);
+    if (viewSnapshotInFlight && viewSnapshotInFlight.generation === viewSnapshotGeneration) {
+      return await viewSnapshotInFlight.promise;
+    }
+    return await startViewSnapshot(activePaseo, false);
+  }
+
+  async function buildView(paseo?: PaseoApiLike | null, viewOptions: OrchestratorViewBuildOptions = {}): Promise<OrchestratorView> {
     if (paseo) lastPaseo = paseo;
     const activePaseo = lastPaseo;
     const role: OrchestratorRole = options.getRole?.() === "worker" ? "worker" : "controller";
@@ -1351,11 +1408,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       } catch {
         // Restore validation is best-effort; a stale provider never blocks the view.
       }
-      try {
-        snapshot = await options.service.getSnapshot(activePaseo, { fresh: true, controllerAgentId: null, taskWeight: "heavy" });
-      } catch (error) {
-        logError(`[doorbell] 读取权威视图失败：${describeError(error)}`);
-      }
+      snapshot = await viewSnapshotFor(activePaseo, viewOptions?.fresh === true);
     }
     const entries = snapshot?.hosts ?? [];
     const hosts = entries.map((entry) => hostView(entry, role));
@@ -1397,6 +1450,9 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     hasDoorbellsForOwner,
     noteTargetEdge,
     observeSnapshot,
+    invalidateViewCache() {
+      invalidateViewSnapshotCache();
+    },
     restore,
     applyToolDoorbell,
     setPaused,
@@ -1416,6 +1472,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       if (disposed) return;
       disposed = true;
       clearScheduledTimer();
+      invalidateViewSnapshotCache();
       inFlightGroups.clear();
       deliveryBackoff.clear();
       runtime.clear();
@@ -1436,5 +1493,6 @@ export async function applySchedulerControl(
   } else if (input.action === "cancel_doorbell") {
     scheduler.cancelDoorbell(input.controllerAgentId, input.waitKey);
   }
-  return await scheduler.buildView(paseo ?? null);
+  // Control mutations return a fresh authoritative view immediately (never a pre-mutation snapshot).
+  return await scheduler.buildView(paseo ?? null, { fresh: true });
 }

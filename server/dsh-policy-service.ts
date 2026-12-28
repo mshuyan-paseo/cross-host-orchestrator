@@ -115,12 +115,21 @@ export interface DshPolicyServiceOptions {
   /** R2-S2 capability cache TTL, default 5 minutes. */
   breakerCapabilityTtlMs?: number;
   manualProbeThrottleMs?: number;
+  /** R202: long cooldown for never-reported hosts explicitly missing dsh-orchestrator (default 10 minutes). */
+  pluginAbsentBackoffMs?: number;
+}
+
+export interface DshFactsRefreshOptions {
+  /** Explicit user on-demand refresh: ignore the long absent-plugin cooldown for one pass. */
+  manual?: boolean;
 }
 
 export interface DshPolicyService {
   attachPaseo(paseo: PaseoApi | null | undefined): void;
   /** 15s fallback + list_host_load hot path: pull DSH facts from every online host now. */
-  refreshFacts(paseo?: PaseoApi | null): Promise<void>;
+  refreshFacts(paseo?: PaseoApi | null, options?: DshFactsRefreshOptions): Promise<void>;
+  /** R202: settings changed — clear absent-plugin cooldowns and make the next background tick probe. */
+  resetFactsProbeBackoff(): void;
   refreshAgInventory(paseo?: PaseoApi | null): Promise<DegradedAgInventory | null>;
   refreshHotPath(paseo?: PaseoApi | null): Promise<void>;
   tick(paseo?: PaseoApi | null): Promise<void>;
@@ -351,6 +360,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
   if (autoStart) { rt.timer = setInterval(() => { void tick().catch(() => undefined); }, 1_000); (rt.timer as { unref?: () => void }).unref?.(); }
   const service: DshPolicyService = {
     attachPaseo, refreshFacts: rt.refreshFacts, refreshAgInventory: rt.refreshAgInventory, refreshHotPath: rt.refreshHotPath, tick, getView: getViewSafe,
+    resetFactsProbeBackoff: () => rt.resetFactsProbeBackoff(),
     applySyncedPolicy(input: unknown): DshPolicySyncOutput {
       const rejected = (): DshPolicySyncOutput => ({ accepted: false, authorityServerId: rt.mirror?.authorityServerId ?? "", authorityEpoch: rt.mirror?.authorityEpoch ?? 0, revision: rt.mirror?.revision ?? 0 });
       if (rt.disposed) return rejected();

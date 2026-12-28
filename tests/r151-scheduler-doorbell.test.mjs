@@ -923,7 +923,9 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
   const err = await harness({ sendWake: capturedWake });
   try {
     err.setFactsFailure(COMPANY, true);
-    const first = await err.scheduler.buildView(err.paseo);
+    // R202: default read-only views are short-TTL cached; this regression explicitly forces fresh
+    // scans to exercise the per-host facts backoff while healthy hosts keep being sampled.
+    const first = await err.scheduler.buildView(err.paseo, { fresh: true });
     const failed = first.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(failed.statusText, "报错退避中");
     assert.equal(failed.statusTone, "warn");
@@ -933,14 +935,14 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
     const readsAfterFirst = err.factsReadsFor(COMPANY);
     const homeReadsAfterFirst = err.factsReadsFor(HOME);
     err.clock.now += 1_000;
-    const second = await err.scheduler.buildView(err.paseo);
+    const second = await err.scheduler.buildView(err.paseo, { fresh: true });
     assert.equal(second.hosts.find((host) => host.serverId === COMPANY).statusText, "报错退避中");
     assert.equal(err.factsReadsFor(COMPANY), readsAfterFirst, "host in backoff is not queried again before its deadline");
     assert.equal(err.factsReadsFor(HOME), homeReadsAfterFirst + 1, "healthy hosts keep being sampled normally");
     assert.equal(second.hosts.find((host) => host.serverId === HOME).statusText, "可承接 · 空闲", "other hosts keep working");
     err.setFactsFailure(COMPANY, false);
     err.clock.now += 6_000;
-    const recovered = await err.scheduler.buildView(err.paseo);
+    const recovered = await err.scheduler.buildView(err.paseo, { fresh: true });
     assert.equal(recovered.hosts.find((host) => host.serverId === COMPANY).statusText, "可承接 · 空闲");
   } finally {
     err.dispose();

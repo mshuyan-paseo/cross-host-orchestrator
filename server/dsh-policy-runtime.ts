@@ -103,7 +103,9 @@ export interface DshPolicyRuntime {
   scanAgentsForHosts: (api: PaseoApi, hostIds: readonly string[]) => Promise<DegradedAgInventory>;
   deliverNotice: (api: PaseoApi, sessions: readonly DegradedAgSession[], input: DshPolicyNoticeInput) => Promise<number>;
   resolvePollTargets: (api: PaseoApi) => Promise<{ selfId: string; targets: PollTarget[] } | null>;
-  refreshFacts: (apiArg?: PaseoApi | null) => Promise<void>;
+  refreshFacts: (apiArg?: PaseoApi | null, refreshOptions?: { manual?: boolean }) => Promise<void>;
+  /** R202: settings change clears the long absent-plugin probe cooldown and lets the next tick probe. */
+  resetFactsProbeBackoff: () => void;
   refreshHotPath: (apiArg?: PaseoApi | null) => Promise<void>;
   reconcileAuthority: (api: PaseoApi, now: number, force: boolean, preResolved?: { selfId: string; targets: PollTarget[] } | null) => Promise<void>;
   broadcastAuthority: (api: PaseoApi) => Promise<void>;

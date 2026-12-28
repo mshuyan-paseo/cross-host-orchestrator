@@ -17,6 +17,8 @@ export const DSH_POLICY_PROBE_INTERVAL_MS = 5 * 60_000;
 export const DSH_POLICY_REMINDER_DELAY_MS = 90_000;
 export const DSH_POLICY_MANUAL_PROBE_THROTTLE_MS = 10_000;
 export const DSH_POLICY_BACKGROUND_REFRESH_MS = 15_000;
+/** R202: never-successful hosts that explicitly lack dsh-orchestrator are re-probed at most once per 10 minutes. */
+export const DSH_POLICY_PLUGIN_ABSENT_BACKOFF_MS = 10 * 60_000;
 export const DSH_POLICY_FACTS_TIMEOUT_MS = 4_000;
 export const DSH_POLICY_PROBE_RPC_TIMEOUT_MS = 22_000;
 export const DSH_POLICY_PROBE_TIMEOUT_MS = 12_000;
@@ -328,7 +330,10 @@ export type DshPolicyView = z.output<typeof dshPolicyViewSchema>;
 
 export const getDshPolicyViewRpc = defineRpc({
   name: DSH_POLICY_VIEW_RPC_NAME,
-  input: z.object({}).strict(),
+  // R202: optional additive hint. Omitted/true keeps the original on-demand refresh semantics
+  // (manual settings-page refresh bypasses the long absent-plugin cooldown); explicit false is
+  // the 15s background poll, which respects the cooldown.
+  input: z.object({ forceRefresh: z.boolean().optional() }).strict(),
   output: dshPolicyViewSchema,
 });
 

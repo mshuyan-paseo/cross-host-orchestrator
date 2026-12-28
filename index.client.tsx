@@ -23,7 +23,9 @@ export default function contribute(client: PluginClientContext) {
   );
   // R200 stage 2: bind this host installation's real RPCs for the DSH policy settings section.
   const dshPolicyRegistration = registerDshPolicyExecutor(
-    async () => await client.rpc(getDshPolicyViewRpc, {}),
+    // R202: on-demand/manual reads omit the hint (legacy {} stays manual); the 15s settings-page
+    // background poll explicitly asks the server to respect the absent-plugin cooldown.
+    async (options) => await client.rpc(getDshPolicyViewRpc, options?.forceRefresh === false ? { forceRefresh: false } : {}),
     async (input) => await client.rpc(dshPolicyActionRpc, input),
   );
   const serverIdResolver = createServerIdResolver({

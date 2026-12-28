@@ -171,6 +171,8 @@ export class HostResourcesController {
   orchestratorControlPending: boolean;
   orchestratorControllerServerId: string | null;
   orchestratorRequestSeq: number;
+  /** R202: single-flight record for read-only orchestrator view fan-out (generation-scoped). */
+  orchestratorInFlight: { generation: number; promise: Promise<void> } | null;
   state: HostResourcesState;
 
   constructor(options: HostResourcesControllerOptions = {}) {
@@ -218,6 +220,7 @@ export class HostResourcesController {
     this.orchestratorControlPending = false;
     this.orchestratorControllerServerId = null;
     this.orchestratorRequestSeq = 0;
+    this.orchestratorInFlight = null;
     this.unsubscribeExecutorBinding = subscribeHostResourcesExecutorBinding((serverId) => {
       this.handleExecutorBound(serverId);
     }, this.root);
@@ -277,16 +280,23 @@ export class HostResourcesController {
    * controller source. Old endpoints (no view executor / RPC error / invalid payload) leave
    * orchestratorView null so the popover falls back gracefully to get-host-resources snapshots.
    */
-  async refreshOrchestratorView(): Promise<void> {
-    if (this.disposed) return;
+  refreshOrchestratorView(options?: boolean | { force?: boolean }): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const force = options === true || (typeof options === "object" && options !== null && options.force === true);
+    const generation = this.generation;
+    if (!force && this.orchestratorInFlight && this.orchestratorInFlight.generation === generation) {
+      return this.orchestratorInFlight.promise;
+    }
     const entries = getHostResourcesPoolEntries(this.root).filter((entry) => typeof entry.invokeView === "function");
     if (entries.length === 0) {
+      this.orchestratorRequestSeq += 1;
+      this.orchestratorInFlight = null;
       if (this.orchestratorView !== null || this.orchestratorLoading) {
         this.orchestratorView = null;
         this.orchestratorLoading = false;
         this.emit();
       }
-      return;
+      return Promise.resolve();
     }
     const seq = ++this.orchestratorRequestSeq;
     const timeoutMs = this.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS;
@@ -294,26 +304,34 @@ export class HostResourcesController {
       this.orchestratorLoading = true;
       this.emit();
     }
-    const results = await Promise.all(entries.map(async (entry) => {
-      try {
-        const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokeView!()), timeoutMs);
-        const parsed = orchestratorViewSchema.safeParse(raw);
-        return parsed.success ? { entry, view: parsed.data } : { entry, view: null };
-      } catch {
-        return { entry, view: null };
+    const record: { generation: number; promise: Promise<void> } = { generation, promise: Promise.resolve() };
+    const run = (async () => {
+      const results = await Promise.all(entries.map(async (entry) => {
+        try {
+          const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokeView!()), timeoutMs);
+          const parsed = orchestratorViewSchema.safeParse(raw);
+          return parsed.success ? { entry, view: parsed.data } : { entry, view: null };
+        } catch {
+          return { entry, view: null };
+        }
+      }));
+      if (this.disposed || generation !== this.generation || seq !== this.orchestratorRequestSeq) return;
+      const controller = results.find((item) => item.view?.role === "controller" && item.entry.serverId) ?? results.find((item) => item.view?.role === "controller");
+      this.orchestratorLoading = false;
+      if (controller?.view) {
+        this.orchestratorView = controller.view;
+        this.orchestratorControllerServerId = controller.entry.serverId ?? this.orchestratorControllerServerId;
+      } else {
+        this.orchestratorView = null;
+        this.orchestratorControllerServerId = null;
       }
-    }));
-    if (this.disposed || seq !== this.orchestratorRequestSeq) return;
-    const controller = results.find((item) => item.view?.role === "controller" && item.entry.serverId) ?? results.find((item) => item.view?.role === "controller");
-    this.orchestratorLoading = false;
-    if (controller?.view) {
-      this.orchestratorView = controller.view;
-      this.orchestratorControllerServerId = controller.entry.serverId ?? this.orchestratorControllerServerId;
-    } else {
-      this.orchestratorView = null;
-      this.orchestratorControllerServerId = null;
-    }
-    this.emit();
+      this.emit();
+    })().finally(() => {
+      if (this.orchestratorInFlight === record) this.orchestratorInFlight = null;
+    });
+    record.promise = run;
+    this.orchestratorInFlight = record;
+    return run;
   }
 
   /** R151: pause/resume or owner-scoped doorbell cancel through set-scheduler-control. */
@@ -324,12 +342,20 @@ export class HostResourcesController {
     if (!entry) return false;
     const timeoutMs = this.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS;
     this.orchestratorControlPending = true;
+    // R202: a control mutation supersedes older read-only view generations, so a slow pre-control
+    // response can never overwrite the authoritative post-control state.
+    this.orchestratorRequestSeq += 1;
+    this.orchestratorInFlight = null;
+    this.orchestratorLoading = false;
     this.emit();
     try {
       const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokeControl!(input)), timeoutMs);
       const parsed = orchestratorViewSchema.safeParse(raw);
       if (this.disposed) return false;
       if (parsed.success) {
+        this.orchestratorRequestSeq += 1;
+        this.orchestratorInFlight = null;
+        this.orchestratorLoading = false;
         this.orchestratorView = parsed.data;
         this.orchestratorControllerServerId = entry.serverId ?? this.orchestratorControllerServerId;
         return true;
@@ -716,6 +742,7 @@ export class HostResourcesController {
     this.disposed = true;
     this.generation += 1;
     this.orchestratorRequestSeq += 1;
+    this.orchestratorInFlight = null;
     this.clearTimer();
     this.resetIncrementalTracking();
     try { this.unsubscribeExecutorBinding(); } catch { /* best effort */ }

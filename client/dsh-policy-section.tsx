@@ -118,7 +118,9 @@ export function DshPolicySection({ theme, hostId }: DshPolicySectionProps) {
   const [view, setView] = useState<DshPolicyView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<PolicyInlineError | null>(null);
-  const [refreshSeq, setRefreshSeq] = useState(0);
+  // R202: initial open and the explicit refresh button are on-demand (forceRefresh true);
+  // the 15s live poll is background cadence and must respect the server's absent-plugin cooldown.
+  const [refreshRequest, setRefreshRequest] = useState<{ seq: number; forceRefresh: boolean }>({ seq: 0, forceRefresh: true });
   const [receivedAt, setReceivedAt] = useState(() => Date.now());
   const [nowLocal, setNowLocal] = useState(() => Date.now());
   const [busySupplier, setBusySupplier] = useState<string | null>(null);
@@ -133,7 +135,7 @@ export function DshPolicySection({ theme, hostId }: DshPolicySectionProps) {
     }
     setLoading(true);
     Promise.resolve()
-      .then(() => binding.invokeView())
+      .then(() => binding.invokeView({ forceRefresh: refreshRequest.forceRefresh }))
       .then((next) => {
         if (cancelled) return;
         setView(next);
@@ -149,11 +151,11 @@ export function DshPolicySection({ theme, hostId }: DshPolicySectionProps) {
       })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [hostId, refreshSeq]);
+  }, [hostId, refreshRequest]);
 
   // Keep the view live while settings stay open: background facts/policy change every 15s.
   useEffect(() => {
-    const timer = setInterval(() => { setRefreshSeq((value) => value + 1); }, 15_000);
+    const timer = setInterval(() => { setRefreshRequest((previous) => ({ seq: previous.seq + 1, forceRefresh: false })); }, 15_000);
     return () => { clearInterval(timer); };
   }, []);
 
@@ -167,7 +169,7 @@ export function DshPolicySection({ theme, hostId }: DshPolicySectionProps) {
     return () => { clearInterval(timer); };
   }, [hasCountdown]);
 
-  const refresh = useCallback(() => { setRefreshSeq((value) => value + 1); }, []);
+  const refresh = useCallback(() => { setRefreshRequest((previous) => ({ seq: previous.seq + 1, forceRefresh: true })); }, []);
 
   const restore = useCallback(async (supplier: DshPolicySupplierView) => {
     const binding = resolveDshPolicyBinding(hostId);
