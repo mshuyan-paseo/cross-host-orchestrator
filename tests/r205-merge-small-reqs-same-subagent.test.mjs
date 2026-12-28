@@ -44,6 +44,9 @@ const EXISTING_RESPONSIBLE_APPEND_TEXT =
 const EXISTING_REUSE_INVARIANT_TEXT =
   "复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId";
 const RETIRED_AMBIGUOUS_APPEND = "已有负责会话仍在开发阶段时直接追加要求";
+/** R205 返工 #2：需求与派单划分的首要原则（单仓可写边界、严禁跨仓单条、追加前核对现状）。 */
+const SINGLE_REPO_PRINCIPLE_TEXT =
+  "需求与派单划分的首要原则：单仓可写边界优先于功能归类——1条需求只归属单个代码仓（单area），严禁把跨仓库改造合并成单条需求以防双会话同时写同一仓库互相覆盖；向同仓已有开发中负责会话追加新需求前，须先核对现状：需求工具返回的sameArea（status/assignees）或功能登记表FEATURES.md，确认该同仓负责会话未进入终审/发版临界。";
 
 function renderedPromptVariants() {
   return {
@@ -242,4 +245,37 @@ test("R205-06 返工1 S-1 文档同步：OVERVIEW.md 现行摘要不再残留旧
   }
   assert.ok(!currentSummary.includes("Unreleased"), "更新后的 OVERVIEW.md 第 38–39 行不得出现 Unreleased 字样");
   assert.doesNotMatch(overview, /^#{2,3}[ \t]+Unreleased\b/im, "OVERVIEW.md 不得新增或保留 Unreleased 标题（版本历史唯一源在根 CHANGELOG.md）");
+});
+
+test("R205-07 返工2 需求与派单划分首要原则：单仓可写边界优先于功能归类，1条需求只归属单个代码仓（单area），严禁把跨仓库改造合并成单条需求以防双会话同时写同一仓库互相覆盖，向同仓已有开发中负责会话追加前核对需求工具返回的sameArea（status/assignees）或功能登记表FEATURES.md并确认未进入终审/发版临界，OVERVIEW现行摘要同步", () => {
+  for (const [label, text] of Object.entries(renderedPromptVariants())) {
+    assert.ok(text.includes(SINGLE_REPO_PRINCIPLE_TEXT), `${label} 缺少完整单仓可写边界与追加前核对现状原则`);
+    const ruleLine = sectionThreeOf(text).split("\n").find((line) => line.includes(MERGE_DEFAULT_TEXT)) ?? "";
+    assert.ok(ruleLine.includes(SINGLE_REPO_PRINCIPLE_TEXT), `${label} 首要原则须与同仓合并规则位于同一条`);
+    const principlePos = ruleLine.indexOf("需求与派单划分的首要原则");
+    const defaultPos = ruleLine.indexOf(MERGE_DEFAULT_TEXT);
+    const newChildPos = ruleLine.indexOf(NEW_CHILD_ATTRIBUTION_TEXT);
+    const appendPos = ruleLine.indexOf(EXISTING_RESPONSIBLE_APPEND_TEXT);
+    const exceptionsPos = ruleLine.indexOf("仅三类例外不硬合并");
+    const existingInvariantPos = ruleLine.indexOf(EXISTING_REUSE_INVARIANT_TEXT);
+    assert.ok(principlePos > 0 && principlePos < defaultPos, `${label} 首要原则须写在“默认每会话聚焦一项”同仓合并规则之前`);
+    assert.ok(defaultPos < newChildPos && newChildPos < appendPos && appendPos < exceptionsPos && exceptionsPos < existingInvariantPos, `${label} 新增首要原则不得破坏既有合并/两类归属/三类例外/后句不变量的顺序`);
+    for (const required of [
+      "单仓可写边界优先于功能归类",
+      "1条需求只归属单个代码仓（单area）",
+      "严禁把跨仓库改造合并成单条需求以防双会话同时写同一仓库互相覆盖",
+      "向同仓已有开发中负责会话追加新需求前，须先核对现状",
+      "需求工具返回的sameArea（status/assignees）",
+      "功能登记表FEATURES.md",
+      "确认该同仓负责会话未进入终审/发版临界",
+    ]) {
+      assert.ok(ruleLine.includes(required), `${label} 首要原则缺少要点：${required}`);
+    }
+    assert.ok(ruleLine.indexOf("严禁把跨仓库改造合并成单条需求") < ruleLine.indexOf("功能登记表FEATURES.md"), `${label} 单仓边界须先于追加前核对要求`);
+  }
+  const overview = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "..", "OVERVIEW.md"), "utf8").replace(/\r\n/g, "\n");
+  const lines = overview.split("\n");
+  const currentSummary = lines.slice(37, 39).join("\n");
+  assert.ok(currentSummary.includes(SINGLE_REPO_PRINCIPLE_TEXT), "OVERVIEW.md 第 38–39 行现行摘要须同步单仓可写边界与追加前核对现状原则");
+  assert.ok(lines[37].indexOf("单仓可写边界优先于功能归类") < lines[37].indexOf("默认每会话聚焦一项"), "OVERVIEW 现行摘要须将首要原则写在同仓合并规则之前");
 });

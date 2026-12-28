@@ -101,9 +101,10 @@ test("R151 contract: doorbell wakes only use non-interrupting queued follow-ups 
 test("R115 M-01/P1 contract: mounted prompt names list_host_load, unmounted never does, strict budget not exceeded", () => {
   // R205 re-pins the strict measured baselines after the approved same-repo small-requirement merge rule
   // and revised release wording were added; rework #1 M-1 clarifies the two attribution paths
-  // (17380→17806 chars, 38101→39167 UTF-8 bytes over v0.13.1).
-  assert.equal(ORCHESTRATOR_CORE_RULES.length, 17806);
-  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 39167);
+  // (17380→17806 chars, 38101→39167 UTF-8 bytes); rework #2 prepends the single-repo boundary and
+  // pre-append verification principle (+177 chars / +449 bytes over 15b2e3d7).
+  assert.equal(ORCHESTRATOR_CORE_RULES.length, 17983);
+  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 39616);
   assert.match(ORCHESTRATOR_CORE_RULES, /派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐\/低负载可承接主机，勿自行轮询 `list_agents`/);
   const unmounted = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmounted.includes("list_host_load"), false);
