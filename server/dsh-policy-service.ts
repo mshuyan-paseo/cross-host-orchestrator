@@ -231,7 +231,6 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     return parsed.success ? parsed.data : null;
   };
   const isAuthority = (): boolean => (options.getRole?.() ?? "controller") === "controller";
-  void reminderDelayMs;
   const rt: any = {
     options, nowFn, log, isAuthority, disposed: false, paseo: null, timer: null as ReturnType<typeof setInterval> | null,
     authority: loadAuthority(), mirror: loadMirror(), probing: new Set<string>(), lastManualProbeAt: new Map<string, number>(),
@@ -239,7 +238,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), lastRefreshedAt: null as number | null,
     lastAgInventory: null as DegradedAgInventory | null, reminderBatches: [] as ReminderBatch[], reminderSequence: 1, lastRecovery: null as DshPolicyRecoverySummary | null,
     workerSyncStates: new Map(), lastWorkerDirectorySignature: "", factsInFlight: null as Promise<void> | null, tickInFlight: null as Promise<void> | null,
-    probeInFlight: false, reminderDelayMs, lastFactsAttemptAt: 0, lastWorkerDirectorySignatureInitialized: false,
+    probeInFlight: false, reminderDelayMs, lastFactsAttemptAt: 0,
   };
   rt.logThrottled = (key: string, line: string): void => {
     const now = nowFn();
@@ -348,6 +347,5 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     getCreateBlockedMessage,
     dispose(): void { if (rt.disposed) return; rt.disposed = true; if (rt.timer) clearInterval(rt.timer); rt.timer = null; for (const remove of removeHooks.splice(0)) { try { remove(); } catch { /* host already torn down */ } } rt.probing.clear(); rt.reminderBatches = []; },
   };
-  void reminderDelayMs;
   return service;
 }

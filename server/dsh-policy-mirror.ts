@@ -171,8 +171,6 @@ export function installMirror(rt: any): void {
     await reconcileAuthority(api, nowFn(), true);
   };
 
-rt.tupleOf = tupleOf;
-rt.sameTuple = sameTuple;
 rt.reconcileAuthority = reconcileAuthority;
 rt.broadcastAuthority = broadcastAuthority;
 }

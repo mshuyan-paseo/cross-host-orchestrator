@@ -129,59 +129,6 @@ export function sanitizeLabel(value: unknown, fallback: string): string {
 
 export function installAgScan(rt: any): void {
   const { options, nowFn, logThrottled, isAuthority, log } = rt;
-const POLL_DIRECTORY_TIMEOUT_MS = 2_000;
-const AG_CLIENT_TIMEOUT_MS = 1_600;
-const AG_LIST_TIMEOUT_MS = 2_000;
-const AG_MAX_PAGES = 10;
-const AG_PAGE_LIMIT = 200;
-const REMINDER_BATCH_MAX_AGE_MS = 10 * 60_000;
-const RECOVERY_MAX_FACTS_AGE_LOG_MS = 60_000;
-/** A2: probing hold lease = one probe timeout + 60s grace. Workers never block past this lease. */
-const HOLD_LEASE_MS = DSH_POLICY_PROBE_TIMEOUT_MS + 60_000;
-
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  return new Promise<T>((resolvePromise, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      reject(new Error(message));
-    }, Math.max(1, ms));
-    (timer as { unref?: () => void }).unref?.();
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolvePromise(value);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
-}
-
-async function runBounded<T>(items: readonly T[], limit: number, worker: (item: T, index: number) => Promise<void>): Promise<void> {
-  let next = 0;
-  const runners = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
-    for (;;) {
-      const index = next;
-      next += 1;
-      if (index >= items.length) return;
-      await worker(items[index], index);
-    }
-  });
-  await Promise.all(runners);
-}
-
-function sanitizeLabel(value: unknown, fallback: string): string {
-  const text = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
-  return (text || fallback).slice(0, 120);
-}
 
 
 
