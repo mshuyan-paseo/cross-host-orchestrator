@@ -338,7 +338,7 @@ test("派单166: 共用推理分级文字常量与全部渲染的 SHA-256 保持
   }
 });
 
-test("派单166 长度（R151 重新计量）: 剔除已获批R50单行后，模型升级等既有规则保持原样，新增的一次性门铃段落后核心与默认渲染锁定在 R151 实测精确基线", () => {
+test("派单166/R205 长度（重新计量）: 剔除已获批R50单行后，模型升级等既有规则保持原样，新增的一次性门铃及 R205 合并/发版文案后核心与默认渲染重新钉定在 R205 实测精确基线", () => {
   const fullCore = ORCHESTRATOR_CORE_RULES;
   const fullPrompt = buildCrossHostPrompt(baseValues);
   const core = withoutApprovedR50Rule(fullCore);
@@ -354,11 +354,13 @@ test("派单166 长度（R151 重新计量）: 剔除已获批R50单行后，模
   // R200 stage 2 (v0.13.0) adds the dispatched-Antigravity high cap and the DSH supplier
   // cooldown/retirement/switchback rules; re-pinned to the exact measured new sizes instead of
   // loosening the lock (R151 doorbell + R178P3 text remains byte-identical inside).
-  const R151_DOORBELL_BASELINE = Object.freeze({ coreChars: 17073, coreBytes: 37341, promptChars: 17354, promptBytes: 37958 });
-  assert.equal(coreChars, R151_DOORBELL_BASELINE.coreChars, `core chars drifted from the R151 measured baseline: ${coreChars}`);
-  assert.ok(coreBytes <= R151_DOORBELL_BASELINE.coreBytes, `core bytes drifted from the R151 measured baseline: ${coreBytes}`);
-  assert.equal(promptChars, R151_DOORBELL_BASELINE.promptChars, `full prompt chars drifted from the R151 measured baseline: ${promptChars}`);
-  assert.ok(promptBytes <= R151_DOORBELL_BASELINE.promptBytes, `full prompt bytes drifted from the R151 measured baseline: ${promptBytes}`);
+  // R205 adds the approved same-repo/same-feature small-requirement merge rule, three exceptions and
+  // revised release wording (+264 chars / +742 UTF-8 bytes); re-pinned to the new exact measured sizes.
+  const R205_PROMPT_BASELINE = Object.freeze({ coreChars: 17337, coreBytes: 38083, promptChars: 17618, promptBytes: 38700 });
+  assert.equal(coreChars, R205_PROMPT_BASELINE.coreChars, `core chars drifted from the R205 measured baseline: ${coreChars}`);
+  assert.ok(coreBytes <= R205_PROMPT_BASELINE.coreBytes, `core bytes drifted from the R205 measured baseline: ${coreBytes}`);
+  assert.equal(promptChars, R205_PROMPT_BASELINE.promptChars, `full prompt chars drifted from the R205 measured baseline: ${promptChars}`);
+  assert.ok(promptBytes <= R205_PROMPT_BASELINE.promptBytes, `full prompt bytes drifted from the R205 measured baseline: ${promptBytes}`);
   // A quick canary against accidental truncation: the new chain must still be present in the measured text.
   assert.ok(core.includes("**先归档旧会话再建新会话**") && core.includes("最新的 qwen max"), "the measured core actually contains the new escalation text");
   assert.ok(fullCore.includes(R50_RULE_MARKER) && fullPrompt.includes(R50_RULE_MARKER), "the full core and prompt still carry the approved R50 rule");

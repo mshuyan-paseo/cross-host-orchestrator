@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **R205（`cross-host-orchestrator` 面向 v0.13.2 的主控提示词改造：同仓/同功能小需求合并进同一负责子会话统一实现、测试、审查并同批发版；基线 `v0.13.1` `8516339038e253ece44520cd98dae64fcb336937`，分支 `feat/r205-merge-small-reqs-same-subagent`，版本保持 `0.13.1`，不碰 `main`/`dev`、不打 tag、不发版、不安装/重载插件）**
+  - **`shared/prompt.ts:150` 第三节第 3 条（会话归属与复用）**：将绝对化“每会话只做一项”替换为批准口径：`默认每会话聚焦一项，但同一主会话派发的同一仓库/同一功能的多个小需求（或紧密关联的中小需求）优先合并进同一个负责子会话，统一开发、测试、审查并同批发版：在labels.requirement写逗号分隔多项，若需求工具支持则标同一batch关联并各自保留独立验收条目，已有负责会话仍在开发阶段时直接追加要求；仅三类例外不硬合并：①跨仓库或互不相干模块仍分派不同子会话跨机并行；②前一个需求已进入终审/发版临界点时不中途加塞，待当前趟收尾后承接；③大需求不与紧急小修复混批，避免大需求拖死小修复上线。` 默认聚焦边界、合并后统一开发/测试/审查/同批发版、标签多项与 `batch` 关联、独立验收条目、开发中负责会话直接追加及仅三类例外全部明确；既有并行不限、多机合理分担、归属、禁止自带全局锁与重型套件调度、`list_host_load` 门控等规则全部保留。
+  - **`shared/prompt.ts:224` 第八节第 3 条（验收）**：将“独立小需求过审后立即单独发版，不等其他需求”替换为“无关联的独立小需求或同批合并的同仓小需求过审后立即发版并逐条关闭，不等其他无关需求或大需求。”验收通过当轮立即标 `done` 并填 `changeNote`、不攒到最后统一关闭，以及阶段性等待改标 `waiting` 的规则不变。
+  - **既有契约测试逐处同步（不删测、不弱化无关断言；行号为基线 `85163390`）**：`tests/requirement-order-prompt.test.mjs` 基线第 65 行旧并行条全文、第 91/99 行标题/必含旧绝对化句、第 127–128 行逐字与条长、第 170 行必含旧绝对化句、第 186–187 行完整旧条比较、第 216–217 行旧条长、第 220–223 行旧总预算、第 268 行必含旧句、第 285 行挂载条旧相邻文本、第 294–297 行旧总预算及第 58–61/301–319 行剔除 R50 旧基线——全部更新为 R205 新条全文、旧绝对化句反断言与 R205 实测精确钉值（并行条含 `- ` 888 字符/2374 字节；核心 17644 字符/38843 字节；基准渲染 17925 字符/39460 字节；剔 R50 后核心 17337/渲染 17618 字符），其余范围/归属/顺序/逐字契约保留。`tests/prompt-render.test.mjs` 基线第 515–531 行更新为新发版并逐条关闭口径、反断言旧发版句，仍锁定当轮 `done`、禁止攒到最后、暂停 `waiting` 与发版句位置。`tests/model-escalation.test.mjs` 基线第 341、357–361 行长度锁重钉 R205 剔 R50 后核心 17337 字符/38083 字节、默认渲染 17618 字符/38700 字节；`tests/r115-host-load-contract.test.mjs` 基线第 102–103 行重钉 17644 字符/≤38843 字节；`tests/r123-settings-prompt-contract.test.mjs` 基线第 89–94 行重钉挂载核心 17644/≤38843、`controllerLabel:"主控"` 渲染 17897/≤39418。
+  - **R205 专属回归与先红后绿**：新增 `tests/r205-merge-small-reqs-same-subagent.test.mjs` 4 条（合并规则/元数据、三类例外、新发版口径与位置、既有提示词不变量回归）。在未改 `shared/prompt.ts` 的基线 `85163390` 上实测 **tests 4 / pass 0 / fail 4 / exit 1**，均为新契约针对旧文案的真实失败（`artifacts/work-r205-cho-merge-small/logs/r205-red.log`）；仅实施两处提示词替换并同步旧契约后同 4 条 **4/4 绿**，提示词相关 16 文件 **211/211 绿**（`logs/r205-green.log`）。
+  - **零破坏边界与门禁**：仅改 `shared/prompt.ts`（两处硬文案）、对应测试与 `REQUIREMENTS.md`/`CHANGELOG.md`；相对 `v0.13.1` `85163390`，`package.json`、`package-lock.json`、`paseo-plugin.json`、`shared/version.ts`（基线不存在）、`scripts/`、R200 I6 审计锁文件（`shared/host-resources.ts`、`server/host-resources.ts`、`shared/scheduler.ts`、`server/host-load.ts`、`server/doorbell-scheduler.ts`）及脱敏母版/向量零 diff，版本保持 `0.13.1`。完整官方门禁结果与证据见仓外 `artifacts/work-r205-cho-merge-small/report-r205.md`（不入 Git）。
+
 ## v0.13.1（2026-12-28）
 
 - **R202 返工 #2（家-pc 第二轮终审 `REVIEW-R202-R2.md` 1 必修 + 2 极小建议极简清零；父提交 `0c5684f8f944777efa7e1e3bb9a9d161c61a2fac`，同一分支 `feat/r202-cho-view-cache-and-facts-backoff` 普通追加提交，版本保持 `0.13.0`，不碰 `main`/`dev`、不打 tag、不发版、不安装/重载线上插件）**

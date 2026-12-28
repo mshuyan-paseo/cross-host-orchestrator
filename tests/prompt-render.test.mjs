@@ -512,12 +512,13 @@ function renderedPromptVariants() {
   ];
 }
 
-test("派单240-C/R93 验收：独立小需求过审后立即单独发版，不等其他需求；仍保留当轮标 done 与等待时改标 waiting 的规则", () => {
-  const smallRelease = "独立小需求过审后立即单独发版，不等其他需求";
+test("派单240-C/R93/R205 验收：无关联独立小需求或同批合并的同仓小需求过审后立即发版并逐条关闭，不等其他无关需求或大需求；仍保留当轮标 done 与等待时改标 waiting 的规则", () => {
+  const smallRelease = "无关联的独立小需求或同批合并的同仓小需求过审后立即发版并逐条关闭，不等其他无关需求或大需求";
   for (const text of renderedPromptVariants()) {
     const section = text.split("# 八、")[1].split("# 九、")[0];
     const item3 = section.split("\n3. ")[1];
-    assert.ok(item3.includes(smallRelease), "section eight item 3 must require an independent small requirement to be released separately right after passing review");
+    assert.ok(item3.includes(smallRelease), "section eight item 3 must require unrelated standalone small requirements OR same-batch same-repo small requirements to be released and closed one by one right after passing review");
+    assert.ok(!item3.includes("独立小需求过审后立即单独发版，不等其他需求"), "section eight item 3 must not keep the retired unconditional separate-release wording");
     assert.ok(item3.includes("须在当轮向用户汇报前立即标 `done` 并填 `changeNote`"), "accepted requirements are still closed in the same turn before reporting");
     assert.ok(item3.includes("不要攒到全部任务结束再统一关闭"), "closing several requirements together at the end stays forbidden");
     assert.ok(item3.includes("当轮汇报前须改标 `waiting`") && item3.includes("不要一直挂着 `in_progress`"), "the waiting rule for paused staged deliveries stays intact");
@@ -525,10 +526,10 @@ test("派单240-C/R93 验收：独立小需求过审后立即单独发版，不�
     const closePos = item3.indexOf("不要攒到全部任务结束再统一关闭");
     const releasePos = item3.indexOf(smallRelease);
     const waitPos = item3.indexOf("若阶段性交付后停下来等用户确认、拍板或外部条件恢复");
-    assert.ok(closePos > 0 && closePos < releasePos && releasePos < waitPos, "immediate separate release must follow acceptance closure and precede the waiting paragraph");
+    assert.ok(closePos > 0 && closePos < releasePos && releasePos < waitPos, "immediate release and per-item closure must follow acceptance closure and precede the waiting paragraph");
   }
   const injected = buildCrossHostPrompt(baseValues);
-  assert.ok(injected.includes(smallRelease), "the injected controller prompt must carry the immediate separate-release rule");
+  assert.ok(injected.includes(smallRelease), "the injected controller prompt must carry the revised immediate release-and-close rule");
 });
 
 test("派单240-C/R93 唤醒：收到子会话结果后按固定顺序先看哪条需求能立即发版实测关闭并汇报，再补派空出来的主机，最后才继续大需求；打断恢复同样按第3条处理", () => {

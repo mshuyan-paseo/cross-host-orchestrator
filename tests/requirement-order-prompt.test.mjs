@@ -26,6 +26,14 @@ import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
  * 都可分担；跨机开发从远端仓库取指定提交、在独立分支上开发并推送、禁止两台主机同时改同一分支；
  * 依赖共享目录、专属环境或登录态的任务留在对应主机。不写死主机名，保留全部原约束；新增文字
  * 全部由同文件其他措辞等义精简抵消，核心/基准渲染仍 15399/15680 字符、33812/34429 字节。
+ *
+ * R205（v0.13.2 主控提示词改造）：用户明确批准以「默认每会话聚焦一项，但同仓/同功能多个小需求
+ * （或紧密关联的中小需求）优先合并进同一个负责子会话统一开发、测试、审查并同批发版，仅三类例外
+ * 不硬合并」取代绝对化「每会话只做一项」，并把验收发版改为「无关联独立小需求或同批合并的同仓
+ * 小需求过审后立即发版并逐条关闭，不等其他无关需求或大需求」。这是显式新增契约，旧「字数/字节
+ * 不增」钉值按 R205 实测精确基线重新校准，不删除总预算回归锁：并行条含 "- " 648→888 字符
+ * / 1704→2374 字节，核心规则 17380→17644 字符 / 38101→38843 字节，基准渲染 17661→17925 字符
+ * / 38718→39460 字节。
  */
 
 const baseValues = crossHostOrchestratorSettingsSchema.parse({
@@ -55,16 +63,18 @@ const DISPATCH_207B_MAX_CORE_CHARS = 15096;
 // anti-misuse red line. Re-pinned to the exact measured sizes on the final R178 Part 3 tree
 // (20s continuous linear virtual ledger + alert-zone dynamic cooling wording in the mounted rule).
 // R200 stage 2 re-pinned to the exact measured sizes (delta = Antigravity high cap + DSH policy).
-const BASELINE_231C_CORE_CHARS = 17380;
-const BASELINE_231C_RENDERED_CHARS = 17661;
-const BASELINE_231C_CORE_BYTES = 38101;
-const BASELINE_231C_RENDERED_BYTES = 38718;
+// R205 re-pins the exact measured sizes again (delta = approved same-repo/same-feature small-requirement
+// merging rule + three exceptions + revised release wording; no unrelated assertion is relaxed).
+const R205_CORE_CHARS = 17644;
+const R205_RENDERED_CHARS = 17925;
+const R205_CORE_BYTES = 38843;
+const R205_RENDERED_BYTES = 39460;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
-/** 派单 240-L 追加/R105 扩展后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
-const PARALLEL_RULE_TEXT_R105 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。该工具已整合纯内存物理事实（CPU短窗与60s均线）、真实硬件余量、20s线性衰减虚拟账本（待派任务与未核销占位全额记账，在跑会话按热身进度100%→0%平滑衰减；同一投影驱动硬准入、警惕区动态冷却与净余排名）及推荐理由；充裕区0秒冷却直接放行，仅警惕区或半开冷却，5s短窗突发只减速不硬停；派单前用claim:true调用一次，不调用时观测推导仍在下次扫描生效；需要等主机空位时按第九节第5条使用一次性门铃。";
-const PARALLEL_RULE_CHARS_R105 = 648;
-const PARALLEL_RULE_BYTES_R105 = 1704;
+/** R105 多机分担扩展经 R205 追加同仓小需求合并规则后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
+const PARALLEL_RULE_TEXT_R205 = "- 远程/非 dsh-orchestrator：并行不限，按CPU、内存、磁盘和额度看余量；变慢先换盘或换机，无解才减并行；资源紧张时按需求顺序派。默认每会话聚焦一项，但同一主会话派发的同一仓库/同一功能的多个小需求（或紧密关联的中小需求）优先合并进同一个负责子会话，统一开发、测试、审查并同批发版：在labels.requirement写逗号分隔多项，若需求工具支持则标同一batch关联并各自保留独立验收条目，已有负责会话仍在开发阶段时直接追加要求；仅三类例外不硬合并：①跨仓库或互不相干模块仍分派不同子会话跨机并行；②前一个需求已进入终审/发版临界点时不中途加塞，待当前趟收尾后承接；③大需求不与紧急小修复混批，避免大需求拖死小修复上线。派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台；有可独立推进的需求且某主机有余量，当轮就派给它；开发、测试、审查、核查、实测只要可独立完成，都可分担给其他主机；跨机开发须从远端仓库取指定提交，在独立分支上开发并推送，禁止两台主机同时改同一分支；依赖共享目录、专属环境或登录态的任务留在对应主机。大需求先设计再并行，质控不减。派单须在labels写requirement=R编号（多项逗号）；复用会话做另一条需求时旧标签不变，若需求工具支持assignees，改在需求上登记该会话完整agentId。禁止自带全局锁；重型套件只走测试调度器，超限即回报。该工具已整合纯内存物理事实（CPU短窗与60s均线）、真实硬件余量、20s线性衰减虚拟账本（待派任务与未核销占位全额记账，在跑会话按热身进度100%→0%平滑衰减；同一投影驱动硬准入、警惕区动态冷却与净余排名）及推荐理由；充裕区0秒冷却直接放行，仅警惕区或半开冷却，5s短窗突发只减速不硬停；派单前用claim:true调用一次，不调用时观测推导仍在下次扫描生效；需要等主机空位时按第九节第5条使用一次性门铃。";
+const PARALLEL_RULE_CHARS_R205 = 888;
+const PARALLEL_RULE_BYTES_R205 = 2374;
 const BASE_RENDERED = buildCrossHostPrompt(baseValues);
 const SECTION_THREE = ORCHESTRATOR_CORE_RULES.split("# 三、")[1].split("# 四、")[0];
 /** 派单 188（R50 配套）唯一获批新增的单行；剔除它后，其余文本仍不得比 v0.7.3 更长。 */
@@ -88,7 +98,7 @@ function parallelRuleItemOf(text) {
   return lines[0].trim();
 }
 
-test("R66/231丙/240-C/240-L追加R105 跨主机并行派单：远程/非 dsh-orchestrator 并行不限，按需判断资源余量并优先解决瓶颈，每会话只做一项，有独立需求且主机有余量时当轮就派，比较全部在线目标主机余量合理分担，大需求先设计，质控不减", () => {
+test("R66/231丙/240-C/240-L追加R105/R205 跨主机并行派单：远程/非 dsh-orchestrator 并行不限，按需判断资源余量并优先解决瓶颈，默认每会话聚焦一项且同仓小需求优先合并同一负责子会话同批发版（仅三类例外），有独立需求且主机有余量时当轮就派，比较全部在线目标主机余量合理分担，大需求先设计，质控不减", () => {
   console.log(`[R66-METRIC-CHO] prompt chars core=${ORCHESTRATOR_CORE_RULES.length} rendered=${BASE_RENDERED.length}`);
   for (const required of [
     "远程/非 dsh-orchestrator：并行不限",
@@ -96,7 +106,9 @@ test("R66/231丙/240-C/240-L追加R105 跨主机并行派单：远程/非 dsh-or
     "变慢先换盘或换机",
     "无解才减并行",
     "资源紧张时按需求顺序派",
-    "每会话只做一项",
+    "默认每会话聚焦一项",
+    "优先合并进同一个负责子会话，统一开发、测试、审查并同批发版",
+    "仅三类例外不硬合并",
     "有可独立推进的需求且某主机有余量，当轮就派给它",
     "派单前比较设置中登记的全部在线目标主机余量",
     "能分担就分担",
@@ -123,12 +135,16 @@ test("R66/231丙/240-C/240-L追加R105 跨主机并行派单：远程/非 dsh-or
   assert.equal(BASE_RENDERED.split("并行不限").length - 1, 1, "渲染结果中的并行规则同样只有一条");
   const ruleLine = SECTION_THREE.split("\n").find(line => line.includes("并行不限")) ?? "";
   const content = ruleLine.trim().replace(/^-\s*/, "");
-  // 240-L 追加/R105：逐字锁定扩展后的批准文本与精确长度；总预算不增由下方测试锁定。
-  assert.equal(content, PARALLEL_RULE_TEXT_R105.slice(2), "并行规则正文逐字等于 240-L 追加/R105 批准稿");
-  assert.equal(content.length, PARALLEL_RULE_CHARS_R105 - 2, `并行规则正文应为 ${PARALLEL_RULE_CHARS_R105 - 2} 字符，实为 ${content.length}`);
+  // 240-L 追加/R105 经 R205 扩展：逐字锁定批准文本与精确长度；R205 实测总预算由下方测试锁定。
+  assert.equal(content, PARALLEL_RULE_TEXT_R205.slice(2), "并行规则正文逐字等于 240-L 追加/R105 经 R205 扩展后的批准稿");
+  assert.equal(content.length, PARALLEL_RULE_CHARS_R205 - 2, `并行规则正文应为 ${PARALLEL_RULE_CHARS_R205 - 2} 字符，实为 ${content.length}`);
   // 新顺序：先并行派发与多机分担，再写依赖留机，大需求先设计，最后写归属与调度约束。
   const ordered = [
     "并行不限",
+    "默认每会话聚焦一项",
+    "优先合并进同一个负责子会话",
+    "仅三类例外不硬合并",
+    "避免大需求拖死小修复上线",
     "派单前比较设置中登记的全部在线目标主机余量",
     "能分担就分担",
     "不默认集中到一台",
@@ -155,19 +171,22 @@ test("R66/231丙/240-C/240-L追加R105 跨主机并行派单：远程/非 dsh-or
   }
 });
 
-test("R66 跨主机并行规则：删除/合并冲突的旧并行句，保留每会话同时一个任务、逐个单路建会话与理由口径", () => {
+test("R66 跨主机并行规则：删除/合并冲突的旧并行句，保留逐个单路建会话与理由口径，并以 R205 默认每会话聚焦一项、同仓小需求合并及三类例外取代绝对化旧口径", () => {
   // 与“有余量即派、并行不限”冲突的旧绝对化句子不再出现在主控规则与渲染结果中。
   for (const retired of [
     "派单前先排关键路径",
     "互不修改同一文件的独立任务可多会话并行",
     "不要在同一回合并发建多路",
+    "每会话只做一项",
   ]) {
     assert.ok(!ORCHESTRATOR_CORE_RULES.includes(retired), `旧并行句应删除或合并：${retired}`);
     assert.ok(!BASE_RENDERED.includes(retired), `渲染提示词不应残留旧并行句：${retired}`);
   }
-  // 保留非冲突约束：每会话同刻只做一个任务；同一主机多会话仍逐个单路创建（调用串行≠任务不能并行）。
+  // R205 批准口径：默认每会话聚焦一项，但同仓/同功能多个小需求优先合并同一负责子会话同批发版；同一主机多会话仍逐个单路创建。
   const parallelRuleLine = SECTION_THREE.split("\n").find(line => line.includes("每会话") && line.includes("大需求先设计再并行")) ?? "";
-  assert.ok(parallelRuleLine.includes("每会话只做一项"), "仍保留每个执行会话同一时间只承担一个任务");
+  assert.ok(parallelRuleLine.includes("默认每会话聚焦一项"), "保留默认每会话聚焦一项的边界");
+  assert.ok(!parallelRuleLine.includes("每会话只做一项"), "绝对化旧口径不再出现");
+  assert.ok(parallelRuleLine.includes("优先合并进同一个负责子会话，统一开发、测试、审查并同批发版"), "同仓/同功能小需求优先合并进同一负责子会话");
   assert.ok(BASE_RENDERED.includes("**逐个单路调用 `create_agent`**"), "保留逐个单路调用 create_agent 契约");
   assert.ok(BASE_RENDERED.includes("等上一个返回后再建下一个"), "保留建会话等上一个返回的串行调用契约");
   // 原同一条派单理由口径不能因删除旧并行前缀而丢失：常规只解释推理等级，难题升级另写换模型原因。
@@ -175,16 +194,16 @@ test("R66 跨主机并行规则：删除/合并冲突的旧并行句，保留每
   assert.ok(SECTION_THREE.includes("难题升级写明换模型原因"), "保留难题升级换模型原因口径");
 });
 
-test("派单240-C/R93/240-L追加R105：并行派单条逐字锁定完整渲染文本与 3 空格缩进，写明全部在线目标主机按余量分担、独立工作分担、跨机独立分支、环境依赖留机及原归属与调度器约束，并保持字符与字节预算不增", () => {
+test("派单240-C/R93/240-L追加R105/R205：并行派单条逐字锁定完整渲染文本与 3 空格缩进，写明全部在线目标主机按余量分担、独立工作分担、跨机独立分支、环境依赖留机及原归属与调度器约束，并锁定 R205 实测字符与字节精确基线", () => {
   const coreLines = ORCHESTRATOR_CORE_RULES.split("\n").filter((line) => line.includes("requirement="));
   assert.equal(coreLines.length, 1, "核心规则仅并行派单条携带 requirement= 标签约束");
   const rawRuleLine = coreLines[0];
   const item = rawRuleLine.trim();
   const indent = rawRuleLine.slice(0, rawRuleLine.length - rawRuleLine.trimStart().length);
   assert.equal(indent, "   ", "保留原 3 空格列表缩进");
-  // 完整渲染文本逐字锁定为 R105 扩展稿（含 "- "），不是只查零散关键字。
-  assert.equal(item, PARALLEL_RULE_TEXT_R105, "并行派单条渲染文本逐字等于 240-L 追加/R105 批准稿");
-  assert.equal(parallelRuleItemOf(BASE_RENDERED), PARALLEL_RULE_TEXT_R105, "基准渲染携带同一条并行派单条");
+  // 完整渲染文本逐字锁定为 R105 经 R205 扩展稿（含 "- "），不是只查零散关键字。
+  assert.equal(item, PARALLEL_RULE_TEXT_R205, "并行派单条渲染文本逐字等于 240-L 追加/R105 经 R205 扩展后的批准稿");
+  assert.equal(parallelRuleItemOf(BASE_RENDERED), PARALLEL_RULE_TEXT_R205, "基准渲染携带同一条并行派单条");
   assert.equal(SECTION_THREE.split("\n").filter((line) => line === rawRuleLine).length, 1, "并行派单条在第三节仅出现一次");
 
   // 作用域仍是远程目标或非 dsh-orchestrator 管理的执行，且不吞并本机 DSH 预算口径。
@@ -211,16 +230,16 @@ test("派单240-C/R93/240-L追加R105：并行派单条逐字锁定完整渲染�
   const schedulerPos = item.indexOf("重型套件只走测试调度器");
   assert.ok(labelPos > 0 && labelPos < reusePos && reusePos < assigneesPos && assigneesPos < lockPos && lockPos < schedulerPos, "先写标签归属与复用兜底，再禁自带全局锁，最后限定重型套件只走测试调度器并超限即回报");
 
-  // R105 精确字数：含 "- " 为 371 字符 / 997 UTF-8 字节（由同文件其他措辞等义精简抵消，总预算不变）。
+  // R205 精确字数：含 "- " 为 888 字符 / 2374 UTF-8 字节（旧 R105 为 371/997；R205 显式扩展后重新钉定精确基线）。
   assert.equal([...item].length, item.length, "该条 UTF-16 char 与 Unicode 码点计数一致");
-  assert.equal(item.length, PARALLEL_RULE_CHARS_R105, `并行派单条含 "- " 应为 ${PARALLEL_RULE_CHARS_R105} 字，实为 ${item.length} 字`);
-  assert.equal(Buffer.byteLength(item, "utf8"), PARALLEL_RULE_BYTES_R105, `并行派单条 UTF-8 字节应为 ${PARALLEL_RULE_BYTES_R105}，实为 ${Buffer.byteLength(item, "utf8")}`);
+  assert.equal(item.length, PARALLEL_RULE_CHARS_R205, `并行派单条含 "- " 应为 ${PARALLEL_RULE_CHARS_R205} 字，实为 ${item.length} 字`);
+  assert.equal(Buffer.byteLength(item, "utf8"), PARALLEL_RULE_BYTES_R205, `并行派单条 UTF-8 字节应为 ${PARALLEL_RULE_BYTES_R205}，实为 ${Buffer.byteLength(item, "utf8")}`);
 
-  // 提示词总字数与字节预算不增加：新增规则文字全部由其他旧句等义精简抵消，核心与基准渲染保持 231-C 基线上限。
-  assert.equal(ORCHESTRATOR_CORE_RULES.length, BASELINE_231C_CORE_CHARS, `核心规则总字数不得增加：${BASELINE_231C_CORE_CHARS} → ${ORCHESTRATOR_CORE_RULES.length}`);
-  assert.equal(BASE_RENDERED.length, BASELINE_231C_RENDERED_CHARS, `基准渲染总字数不得增加：${BASELINE_231C_RENDERED_CHARS} → ${BASE_RENDERED.length}`);
-  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= BASELINE_231C_CORE_BYTES, `核心规则 UTF-8 字节不得增加：${BASELINE_231C_CORE_BYTES} → ${Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8")}`);
-  assert.ok(Buffer.byteLength(BASE_RENDERED, "utf8") <= BASELINE_231C_RENDERED_BYTES, `基准渲染 UTF-8 字节不得增加：${BASELINE_231C_RENDERED_BYTES} → ${Buffer.byteLength(BASE_RENDERED, "utf8")}`);
+  // R205 重新钉定精确总预算：用户批准新增合并规则与发版口径；字符数精确等于实测基线，字节数不得超过实测基线。
+  assert.equal(ORCHESTRATOR_CORE_RULES.length, R205_CORE_CHARS, `核心规则总字数须精确等于 R205 实测基线：${R205_CORE_CHARS} ≠ ${ORCHESTRATOR_CORE_RULES.length}`);
+  assert.equal(BASE_RENDERED.length, R205_RENDERED_CHARS, `基准渲染总字数须精确等于 R205 实测基线：${R205_RENDERED_CHARS} ≠ ${BASE_RENDERED.length}`);
+  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= R205_CORE_BYTES, `核心规则 UTF-8 字节不得超过 R205 实测基线：${R205_CORE_BYTES} → ${Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8")}`);
+  assert.ok(Buffer.byteLength(BASE_RENDERED, "utf8") <= R205_RENDERED_BYTES, `基准渲染 UTF-8 字节不得超过 R205 实测基线：${R205_RENDERED_BYTES} → ${Buffer.byteLength(BASE_RENDERED, "utf8")}`);
 });
 
 test("派单240-L-r2：会话归属不可复用阈值保持原文零缩水——报错无法恢复、上下文接近上限、需要跨执行器切换与从现场续做全部保留，绝不放宽为报错难恢复", () => {
@@ -265,7 +284,8 @@ test("派单240-L追加/R105：并行派单条按四类要点扩展多机合理�
       "变慢先换盘或换机",
       "无解才减并行",
       "资源紧张时按需求顺序派",
-      "每会话只做一项",
+      "默认每会话聚焦一项",
+      "优先合并进同一个负责子会话，统一开发、测试、审查并同批发版",
       "有可独立推进的需求且某主机有余量，当轮就派给它",
       "大需求先设计再并行",
       "质控不减",
@@ -280,9 +300,10 @@ test("派单240-L追加/R105：并行派单条按四类要点扩展多机合理�
   }
 });
 
-test("R115 M-01/P1：挂载 list_host_load 时并行派单条显式先调用它并按实时负载派单且禁止自行轮询 list_agents；未挂载时保持原比较规则且不出现该工具，总预算不增", () => {
+test("R115 M-01/P1/R205：挂载 list_host_load 时并行派单条显式先调用它并按实时负载派单且禁止自行轮询 list_agents；未挂载时保持原比较规则且不出现该工具，总预算锁定 R205 实测精确基线", () => {
   const mounted = parallelRuleItemOf(ORCHESTRATOR_CORE_RULES);
-  assert.ok(mounted.includes("每会话只做一项；派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量"));
+  assert.ok(mounted.includes("默认每会话聚焦一项，但同一主会话派发的同一仓库/同一功能的多个小需求（或紧密关联的中小需求）优先合并进同一个负责子会话，统一开发、测试、审查并同批发版："));
+  assert.ok(mounted.includes("避免大需求拖死小修复上线。派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐/低负载可承接主机，勿自行轮询 `list_agents`；派单前比较设置中登记的全部在线目标主机余量"));
   assert.ok(mounted.indexOf("list_host_load") < mounted.indexOf("派单前比较设置中登记的全部在线目标主机余量"), "新工具指引位于原余量比较规则之前");
   const unmountedPrompt = buildCrossHostPrompt(baseValues, { includeListHostLoadTool: false });
   const unmountedRule = parallelRuleItemOf(unmountedPrompt);
@@ -290,31 +311,32 @@ test("R115 M-01/P1：挂载 list_host_load 时并行派单条显式先调用它�
   assert.ok(unmountedRule.includes("派单前比较设置中登记的全部在线目标主机余量，能分担就分担，不默认集中到一台"), "未挂载时保留原比较规则");
   assert.equal(unmountedRule.includes("派单前先调用 `list_host_load`"), false);
   assert.ok(unmountedPrompt.length <= BASE_RENDERED.length, "未挂载渲染不超出基准预算");
-  // 挂载版总预算仍不超过既有严格上限（字符保持 231-C 精确基线，字节不得增加）。
-  assert.equal(ORCHESTRATOR_CORE_RULES.length, BASELINE_231C_CORE_CHARS);
-  assert.equal(BASE_RENDERED.length, BASELINE_231C_RENDERED_CHARS);
-  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= BASELINE_231C_CORE_BYTES);
-  assert.ok(Buffer.byteLength(BASE_RENDERED, "utf8") <= BASELINE_231C_RENDERED_BYTES);
+  // 挂载版总预算重新钉定到 R205 实测精确基线（字符精确相等，字节不得超过实测基线）。
+  assert.equal(ORCHESTRATOR_CORE_RULES.length, R205_CORE_CHARS);
+  assert.equal(BASE_RENDERED.length, R205_RENDERED_CHARS);
+  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= R205_CORE_BYTES);
+  assert.ok(Buffer.byteLength(BASE_RENDERED, "utf8") <= R205_RENDERED_BYTES);
   console.log(`[R115-M01-METRIC] core=${ORCHESTRATOR_CORE_RULES.length}/${Buffer.byteLength(ORCHESTRATOR_CORE_RULES)} rendered=${BASE_RENDERED.length}/${Buffer.byteLength(BASE_RENDERED)} rule=${mounted.length}/${Buffer.byteLength(mounted)}`);
 });
 
-test("R66/R50/207B/R151 长度：剔除已获批的R50规则单行后，核心规则与基准渲染锁定在 R151 实测精确基线；总长度恰为该基线加 R50 单行", () => {
+test("R66/R50/207B/R151/R205 长度：剔除已获批的R50规则单行后，核心规则与基准渲染重新钉定在 R205 实测精确基线；总长度恰为该基线加 R50 单行", () => {
   assert.equal(V073_CORE_CHARS, 15033);
   assert.equal(V073_RENDERED_CHARS, 15314);
-  // R151 requirement change: the prompt gained the mandatory one-shot doorbell contract and red
-  // line; these are the exact measured sizes of the final tree (not an open-ended upper bound).
-  const R151_CORE_WITHOUT_R50 = 17073;
-  const R151_RENDERED_WITHOUT_R50 = 17354;
+  // R151 added the mandatory one-shot doorbell contract and red line; R205 adds the approved
+  // same-repo small-requirement merge rule and revised release wording. These are the exact
+  // measured sizes of the R205 tree without the single approved R50 line (not upper bounds).
+  const R205_CORE_WITHOUT_R50 = 17337;
+  const R205_RENDERED_WITHOUT_R50 = 17618;
   const ruleLine = r50RuleLineOf(ORCHESTRATOR_CORE_RULES);
   assert.equal(r50RuleLineOf(BASE_RENDERED), ruleLine, "基准渲染携带同一条 R50 规则行");
   const coreWithoutR50 = withoutR50Rule(ORCHESTRATOR_CORE_RULES);
   const renderedWithoutR50 = withoutR50Rule(BASE_RENDERED);
-  assert.equal(coreWithoutR50.length, R151_CORE_WITHOUT_R50, "核心规则等于 R151 实测基线");
-  assert.equal(renderedWithoutR50.length, R151_RENDERED_WITHOUT_R50, "基准渲染等于 R151 实测基线");
+  assert.equal(coreWithoutR50.length, R205_CORE_WITHOUT_R50, "核心规则等于 R205 实测基线（剔 R50 单行）");
+  assert.equal(renderedWithoutR50.length, R205_RENDERED_WITHOUT_R50, "基准渲染等于 R205 实测基线（剔 R50 单行）");
   const addedChars = ruleLine.length + 1;
   assert.equal(ORCHESTRATOR_CORE_RULES.length, coreWithoutR50.length + addedChars, "总长度只允许增加 R50 规则单行及换行");
   assert.equal(BASE_RENDERED.length, renderedWithoutR50.length + addedChars, "渲染总长度只允许增加同一条 R50 规则单行及换行");
-  // Historical delta now includes the approved R151 doorbell contract in addition to 207B.
-  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, R151_CORE_WITHOUT_R50 - V073_CORE_CHARS);
-  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, R151_RENDERED_WITHOUT_R50 - V073_RENDERED_CHARS);
+  // Historical delta now includes the approved R151 doorbell contract and R200/R205 prompt changes in addition to 207B.
+  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, R205_CORE_WITHOUT_R50 - V073_CORE_CHARS);
+  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, R205_RENDERED_WITHOUT_R50 - V073_RENDERED_CHARS);
 });
