@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.13.1（2026-12-28）
 
 - **R202 返工 #2（家-pc 第二轮终审 `REVIEW-R202-R2.md` 1 必修 + 2 极小建议极简清零；父提交 `0c5684f8f944777efa7e1e3bb9a9d161c61a2fac`，同一分支 `feat/r202-cho-view-cache-and-facts-backoff` 普通追加提交，版本保持 `0.13.0`，不碰 `main`/`dev`、不打 tag、不发版、不安装/重载线上插件）**
   - **R202-R2-M1（`server/dsh-policy-facts.ts`）**：分类器假阴性/假阳性双向收口。瞬时词表扩展 `temporarily`、`503/429/502/504`、`overload(ed|ing)?`、`rate[\s_-]*limit(ed|ing)?`、`still starting`、`starting up`、`not ready yet`、`retry later`、`too many requests`，继续保持先判一票否决；新增 `STATUS_KEBAB_RE`/`normalizeStatusCompounds` 把 `not-installed`/`not-available`/`plugin-not-installed`/`plugin-unavailable` 等连字符状态词归一为缺席谓词而不误当外插件 ID；`AUXILIARY_PLUGIN_TOKENS` 禁止 `is/was/are/were/has/have/had/been/not/the/...` 被当作插件身份；先判 `pluginFirstAbsent`（`<id> plugin ... absent`），支持 `dsh-orchestrator plugin is not installed/available/unavailable`、`The dsh-orchestrator plugin ...`、`dsh-orchestrator plugin-not-installed`，并以显式冒号锚定支持 `dsh-orchestrator: not installed`、`dsh-orchestrator: plugin not available`，`Plugin is not available: dsh-orchestrator (not-installed)` 由显式插件短语命中；通用 `PLUGIN_NOT_AVAILABLE`/`PLUGIN_DISABLED` code 回退必须原文同时命中锚定 `dsh-orchestrator` 的明确缺席谓词，`otherplugin unavailable while probing dsh-orchestrator`+code 与仅 `{message:"dsh-orchestrator",code}` 均判 false。返工 #1 测试中“仅 dsh 身份+通用 code 也 true”的过宽期望同步收紧为 false。
