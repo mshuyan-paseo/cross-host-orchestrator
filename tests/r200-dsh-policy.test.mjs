@@ -961,8 +961,10 @@ test("R200-I6 I6 frozen files keep their audited SHA-256 locks (R202 re-pins hos
     "shared/host-resources.ts": "db786e00569578aae95f802e3083af7cff53c5024babe633fcef4746ac2d7ae3",
     "server/host-resources.ts": "a1d6e882587e26745f403f06ed2018775d33a97cb325f64d2b10194e11138b95",
     // R202: default raw-scan TTL 2.5s -> 4s for read-only orchestrator views; capacity/reservations
-    // are still derived fresh on every call (no derived-snapshot caching).
-    "server/host-load.ts": "d1c2f9bb68f4cb290d7869a76cf5410131dfe90391f3c57e0605cc851b62ee4f",
+    // are still derived fresh on every call (no derived-snapshot caching). Rework #1 adds the
+    // invalidate()/epoch commit guard for cache+lastRaw+observationMemory and fresh:true bypasses
+    // any existing non-fresh in-flight scan.
+    "server/host-load.ts": "4d9bd128392ed12c747ca5e75e5c718e30811470f7b66a85f5b5df9c83bc4fcd",
     "shared/scheduler.ts": "a58ec9284c00e20c820ca6ed9e7ca81858ef014cef0bea52e9cb7d4c79ee24f8",
     // R202: read-only buildView single-flight + non-fresh HostLoadService caching, fresh control
     // path, live doorbell/pause assembly, mutation invalidation (frozen R200 semantics unchanged).

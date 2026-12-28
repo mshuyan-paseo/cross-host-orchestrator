@@ -355,7 +355,7 @@ export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarIt
   // authoritative view is refreshed even before the popover is opened (fallback still works).
   useEffect(() => {
     void resources.refreshOrchestratorView();
-  }, [resources.lastUpdatedAt]);
+  }, [resources.refreshCompletedSeq]);
   const shortNames = useMemo(() => shortHostNames(resources.hosts.map((host) => host.label)), [resources.hosts]);
   const rows = useMemo(() => buildCapacityRows(capacityInputsFor(resources)), [resources.hosts, resources.orchestratorView]);
   const hosts = resources.hosts;
@@ -628,7 +628,7 @@ function HostCapacityList({ resources, theme, variant }: { resources: HostResour
   const notice = rows.some((row) => row.fromSnapshotFallback) ? "未含刚派出任务的预留" : null;
   useEffect(() => {
     void resources.refreshOrchestratorView();
-  }, [resources.lastUpdatedAt]);
+  }, [resources.refreshCompletedSeq]);
   useEffect(() => {
     if (expandedRow && !rows.some((row) => row.serverId === expandedRow && row.supplementalText)) setExpandedRow(null);
   }, [rows, expandedRow]);
@@ -805,7 +805,7 @@ function MobileHostResourceBarConnected({ theme }: { theme: any }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   useEffect(() => {
     void resources.refreshOrchestratorView();
-  }, [resources.lastUpdatedAt]);
+  }, [resources.refreshCompletedSeq]);
   useEffect(() => {
     if (resources.hosts.length === 0 && (resources.orchestratorView?.hosts.length ?? 0) === 0) setDrawerOpen(false);
   }, [resources.hosts.length, resources.orchestratorView]);

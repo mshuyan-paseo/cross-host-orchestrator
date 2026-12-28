@@ -813,8 +813,10 @@ test("R202 DSH facts: explicit absence classifier distinguishes missing plugin/c
   assert.equal(classify(err("Plugin is not available: dsh-orchestrator")), true);
   assert.equal(classify(err("Plugin is not available: dsh-orchestrator requestType=plugin.rpc.invoke.request")), true);
   assert.equal(classify(err("plugin dsh-orchestrator is not installed")), true);
-  assert.equal(classify(err("whatever", { code: "plugin_not_available" })), true);
-  assert.equal(classify(err("whatever", { code: "PLUGIN_NOT_AVAILABLE" })), true);
+  // Rework #1 M2: generic PLUGIN_* codes alone never prove dsh-orchestrator absence.
+  assert.equal(classify(err("whatever", { code: "plugin_not_available" })), false);
+  assert.equal(classify(err("whatever", { code: "PLUGIN_NOT_AVAILABLE" })), false);
+  assert.equal(classify({ message: "Plugin is not available: dsh-orchestrator", code: "PLUGIN_NOT_AVAILABLE" }), true);
   assert.equal(classify(err("unknown method get-supplier-failure-facts")), true);
   assert.equal(classify(err("Plugin is not available: some-other-plugin")), false);
   assert.equal(classify(err("WebSocket closed unexpectedly: code=1006")), false);

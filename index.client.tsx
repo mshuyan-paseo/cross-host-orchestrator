@@ -2,7 +2,7 @@ import { Platform } from "react-native";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { CrossHostOrchestratorSettings } from "./client/settings.tsx";
 import { HostResourcesSidebarItem, MobileHostResourceBarSlot } from "./client/host-resources.tsx";
-import { registerHostResourcesExecutor } from "./client/host-resources-pool.ts";
+import { callDshPolicyViewCompat, registerHostResourcesExecutor } from "./client/host-resources-pool.ts";
 import { createServerIdResolver } from "./client/server-id-resolver.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
 import { getOrchestratorViewRpc, setSchedulerControlRpc } from "./shared/scheduler.ts";
@@ -24,8 +24,9 @@ export default function contribute(client: PluginClientContext) {
   // R200 stage 2: bind this host installation's real RPCs for the DSH policy settings section.
   const dshPolicyRegistration = registerDshPolicyExecutor(
     // R202: on-demand/manual reads omit the hint (legacy {} stays manual); the 15s settings-page
-    // background poll explicitly asks the server to respect the absent-plugin cooldown.
-    async (options) => await client.rpc(getDshPolicyViewRpc, options?.forceRefresh === false ? { forceRefresh: false } : {}),
+    // background poll explicitly asks the server to respect the absent-plugin cooldown and falls
+    // back once to {} when a mixed-version old v0.13.0 server rejects the unknown additive field.
+    async (options) => await callDshPolicyViewCompat(async (input) => await client.rpc(getDshPolicyViewRpc, input), options),
     async (input) => await client.rpc(dshPolicyActionRpc, input),
   );
   const serverIdResolver = createServerIdResolver({

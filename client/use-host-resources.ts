@@ -20,6 +20,7 @@ export interface UseHostResourcesResult {
   readonly peakMemPercent: number | null;
   readonly refreshing: boolean;
   readonly lastUpdatedAt: number | null;
+  readonly refreshCompletedSeq: number;
   readonly foreground: boolean;
   readonly orchestratorView: OrchestratorView | null;
   readonly orchestratorLoading: boolean;
@@ -88,6 +89,7 @@ export function useHostResources(): UseHostResourcesResult {
     peakMemPercent: state.peakMemPercent,
     refreshing: state.refreshing,
     lastUpdatedAt: state.lastUpdatedAt,
+    refreshCompletedSeq: state.refreshCompletedSeq,
     foreground: state.foreground,
     orchestratorView: state.orchestratorView,
     orchestratorLoading: state.orchestratorLoading,

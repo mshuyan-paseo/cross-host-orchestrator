@@ -46,8 +46,12 @@ export const DEFAULT_HOST_RESOURCES_MAX_DIRECTORY_DEBOUNCE_MS = 500;
 export const HOST_RESOURCES_RUNTIME_KEY: symbol = Symbol.for(
   "paseo.plugin.cross-host-orchestrator.host-resources-runtime.v1",
 );
-/** R168: capabilities required from a singleton shared across Paseo plugin hot reloads. */
-export const HOST_RESOURCES_RUNTIME_API_VERSION = 2 as const;
+/**
+ * R168: capabilities required from a singleton shared across Paseo plugin hot reloads.
+ * R202 rework #1 (M3): v3 adds generation-scoped orchestrator single-flight + control write-back
+ * protection; a complete v0.13.0 apiVersion=2 singleton must be migrated/replaced immediately.
+ */
+export const HOST_RESOURCES_RUNTIME_API_VERSION = 3 as const;
 /** R168 r3: single authoritative list of every method the current hook/components may invoke. */
 export const REQUIRED_RUNTIME_METHODS = [
   "refreshOrchestratorView",
@@ -107,6 +111,8 @@ export interface HostResourcesState {
   readonly peakMemPercent: number | null;
   readonly refreshing: boolean;
   readonly lastUpdatedAt: number | null;
+  /** R202 rework #1 S1: increments exactly once when a whole resource refresh round settles. */
+  readonly refreshCompletedSeq: number;
   readonly foreground: boolean;
   /** R151: authoritative controller view (null => old endpoint or unavailable, render fallback). */
   readonly orchestratorView: OrchestratorView | null;
@@ -154,6 +160,7 @@ export class HostResourcesController {
   hostEpochs: Map<string, number>;
   refreshing: boolean;
   lastUpdatedAt: number | null;
+  refreshCompletedSeq: number;
   foreground: boolean;
   consumers: Map<symbol, boolean>;
   timer: unknown;
@@ -204,6 +211,7 @@ export class HostResourcesController {
     this.hostEpochs = new Map();
     this.refreshing = false;
     this.lastUpdatedAt = null;
+    this.refreshCompletedSeq = 0;
     this.foreground = false;
     this.consumers = new Map();
     this.timer = null;
@@ -267,6 +275,7 @@ export class HostResourcesController {
       peakMemPercent,
       refreshing: this.refreshing,
       lastUpdatedAt: this.lastUpdatedAt,
+      refreshCompletedSeq: this.refreshCompletedSeq,
       foreground: this.foreground,
       orchestratorView: this.orchestratorView,
       orchestratorLoading: this.orchestratorLoading,
@@ -316,6 +325,14 @@ export class HostResourcesController {
         }
       }));
       if (this.disposed || generation !== this.generation || seq !== this.orchestratorRequestSeq) return;
+      // Rework #1 S2: while a control mutation is pending, a read-only result (even one started
+      // after the control began) must never overwrite the current state; the authoritative control
+      // response wins. Clear only this gated read's loading flag.
+      if (this.orchestratorControlPending) {
+        this.orchestratorLoading = false;
+        this.emit();
+        return;
+      }
       const controller = results.find((item) => item.view?.role === "controller" && item.entry.serverId) ?? results.find((item) => item.view?.role === "controller");
       this.orchestratorLoading = false;
       if (controller?.view) {
@@ -651,6 +668,14 @@ export class HostResourcesController {
     this.emit();
   }
 
+  /** Rework #1 S1: one token advance per settled whole-round (or partial incremental) refresh. */
+  finishRefreshRound(generation: number): void {
+    if (this.disposed || generation !== this.generation) return;
+    this.refreshing = false;
+    this.refreshCompletedSeq += 1;
+    this.emit();
+  }
+
   refresh(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     if (this.inFlight) return this.inFlight;
@@ -672,16 +697,8 @@ export class HostResourcesController {
         this.applyHostResult(result, expectedEpochs.get(result.serverId));
       },
     }).then(
-      () => {
-        if (this.disposed || generation !== this.generation) return;
-        this.refreshing = false;
-        this.emit();
-      },
-      () => {
-        if (this.disposed || generation !== this.generation) return;
-        this.refreshing = false;
-        this.emit();
-      },
+      () => this.finishRefreshRound(generation),
+      () => this.finishRefreshRound(generation),
     ).finally(() => {
       if (this.inFlight === run) {
         this.inFlight = null;
@@ -717,16 +734,8 @@ export class HostResourcesController {
         this.applyHostResult(result, expectedEpochs.get(result.serverId));
       },
     }).then(
-      () => {
-        if (this.disposed || generation !== this.generation) return;
-        this.refreshing = false;
-        this.emit();
-      },
-      () => {
-        if (this.disposed || generation !== this.generation) return;
-        this.refreshing = false;
-        this.emit();
-      },
+      () => this.finishRefreshRound(generation),
+      () => this.finishRefreshRound(generation),
     ).finally(() => {
       if (this.inFlight === run) {
         this.inFlight = null;

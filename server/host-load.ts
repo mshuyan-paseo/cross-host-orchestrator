@@ -312,6 +312,8 @@ interface RawScan {
 interface InflightScan {
   key: string;
   epoch: number;
+  /** Rework #1 S5: monotonic scan order; only the newest started scan may publish shared state. */
+  scanSeq: number;
   promise: Promise<RawScan>;
   controller: AbortController;
   subscribers: number;
@@ -1122,6 +1124,10 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
   let currentKey: string | null = null;
   let cache: { key: string; at: number; scan: RawScan } | null = null;
   let inflight: InflightScan | null = null;
+  let scanSequence = 0;
+  let latestScanSequence = 0;
+  /** Every scan still running (fresh scans are independent from an older non-fresh inflight). */
+  const activeScans = new Set<InflightScan>();
   let disposed = false;
   const reservationTtlMs = typeof options.reservationTtlMs === "number" && Number.isFinite(options.reservationTtlMs) && options.reservationTtlMs > 0 ? options.reservationTtlMs : HOST_RESERVATION_TTL_MS;
   /** Local reservations from this plugin instance only (pending buffers/pacing, never a global lock). */
@@ -1246,42 +1252,66 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       }
       const key = settingsKey(targets);
       ensureKey(key);
+      // Rework #1 M4: capture the caller's settings epoch before any await so a late scan can
+      // derive its own return value without committing shared state after invalidate()/dispose().
+      const callerEpoch = epoch;
       const { signal, fresh } = snapshotOptions;
       if (signal?.aborted) throw new QueryCancelled();
 
       let raw: RawScan;
       let source: "live" | "cache" = "live";
+      let rawInflight: InflightScan | null = null;
       if (!fresh && cache && cache.key === key && now() - cache.at < cacheTtlMs) {
         raw = cache.scan;
         source = "cache";
-      } else if (inflight && !inflight.controller.signal.aborted && inflight.key === key && inflight.epoch === epoch) {
+      } else if (!fresh && inflight && !inflight.controller.signal.aborted && inflight.key === key && inflight.epoch === epoch) {
+        // Rework #1 S5: only non-fresh reads may join an existing in-flight scan. Explicit
+        // fresh:true (control paths, list_host_load) always starts its own independent scan below.
+        rawInflight = inflight;
         raw = await subscribeToInflight(inflight, signal);
       } else {
-        const myEpoch = epoch;
+        const scanEpoch = epoch;
+        const myScanSeq = ++scanSequence;
+        latestScanSequence = myScanSeq;
         const controller = new AbortController();
         const target: InflightScan = {
           key,
-          epoch: myEpoch,
+          epoch: scanEpoch,
+          scanSeq: myScanSeq,
           promise: Promise.resolve({ hosts: [], warnings: [] }),
           controller,
           subscribers: 0,
         };
+        activeScans.add(target);
         const tracked: Promise<RawScan> = scanRegisteredTargets(paseo, targets, config, controller.signal)
           .then((scan) => {
-            if (epoch === myEpoch && !controller.signal.aborted) cache = { key, at: now(), scan };
+            const stillCurrent = epoch === scanEpoch && !disposed && !controller.signal.aborted && myScanSeq === latestScanSequence;
+            if (stillCurrent) cache = { key, at: now(), scan };
             return scan;
           })
           .finally(() => {
+            activeScans.delete(target);
             if (inflight === target) inflight = null;
           });
         target.promise = tracked;
         inflight = target;
+        rawInflight = target;
         raw = await subscribeToInflight(target, signal);
       }
-      lastRaw = raw;
       const monoMs = currentMonotonicNow();
-      if (Number.isFinite(nowMs)) {
-        observationMemory = advanceObservationMemory(observationMemory, toElasticHostInputs(raw), nowMs, reservations, monoMs);
+      // Rework #1 M4 + S5: cache, lastRaw and observationMemory are shared mutable state. Commit
+      // only when the caller's epoch is still current, the service is live, neither the caller nor
+      // the scan was aborted, and this is still the newest started scan. A late/invalidated caller
+      // still derives its own return value from the raw result it received, but never pollutes
+      // shared state for the next caller / tryClaimDispatch.
+      const rawControllerAborted = rawInflight !== null && rawInflight.controller.signal.aborted;
+      const rawScanIsLatest = rawInflight === null || rawInflight.scanSeq === latestScanSequence;
+      const canCommitShared = epoch === callerEpoch && !disposed && !rawControllerAborted && !signal?.aborted && rawScanIsLatest;
+      if (canCommitShared) {
+        lastRaw = raw;
+        if (Number.isFinite(nowMs)) {
+          observationMemory = advanceObservationMemory(observationMemory, toElasticHostInputs(raw), nowMs, reservations, monoMs);
+        }
       }
       const visibleRaw = filterRawScan(raw, snapshotOptions.hostPolicy);
       return deriveHostLoadSnapshot(visibleRaw, snapshotOptions.controllerAgentId, metaFor(source, monoMs));
@@ -1295,10 +1325,11 @@ export function createHostLoadService(options: HostLoadServiceOptions): HostLoad
       disposed = true;
       cache = null;
       epoch += 1;
-      if (inflight) {
-        if (!inflight.controller.signal.aborted) inflight.controller.abort();
-        inflight = null;
+      for (const target of activeScans) {
+        if (!target.controller.signal.aborted) target.controller.abort();
       }
+      activeScans.clear();
+      inflight = null;
       reservations = [];
       lastRaw = null;
       observationMemory = createHostObservationMemory();

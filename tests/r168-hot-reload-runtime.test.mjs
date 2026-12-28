@@ -24,8 +24,8 @@ test("R168 runtime self-heal: incomplete legacy singleton is disposed, intervalS
   assert.notEqual(runtime, legacy, "stale singleton must not be returned");
   assert.equal(root[mod.HOST_RESOURCES_RUNTIME_KEY], runtime, "new runtime is written back in place");
   assert.equal(disposed, 1, "legacy timers/subscriptions are disposed exactly once");
-  assert.equal(mod.HOST_RESOURCES_RUNTIME_API_VERSION, 2);
-  assert.equal(runtime.apiVersion, 2);
+  assert.equal(mod.HOST_RESOURCES_RUNTIME_API_VERSION, 3);
+  assert.equal(runtime.apiVersion, 3);
   for (const method of ["refreshOrchestratorView", "controlScheduler", "refresh", "getSnapshot", "subscribe", "getState"]) {
     assert.equal(typeof runtime[method], "function", `${method} must be present on healed runtime`);
   }
@@ -50,7 +50,7 @@ test("R168 runtime self-heal: throwing/broken legacy dispose never blocks recove
   const runtime = mod.getSharedHostResourcesRuntime({ root });
   assert.notEqual(runtime, legacy);
   assert.equal(root[mod.HOST_RESOURCES_RUNTIME_KEY], runtime);
-  assert.equal(runtime.apiVersion, 2);
+  assert.equal(runtime.apiVersion, 3);
   assert.equal(runtime.intervalSec, mod.DEFAULT_HOST_RESOURCES_INTERVAL_SEC);
   assert.equal(typeof runtime.refreshOrchestratorView, "function");
   assert.equal(typeof runtime.controlScheduler, "function");
@@ -58,12 +58,12 @@ test("R168 runtime self-heal: throwing/broken legacy dispose never blocks recove
   runtime.dispose();
 });
 
-test("R168 runtime self-heal: apiVersion 2 impostor missing a required method is still rejected", async () => {
+test("R168 runtime self-heal: current-API impostor missing a required method is still rejected", async () => {
   const mod = await loadStore();
   const root = {};
   let disposed = 0;
   const broken = {
-    apiVersion: 2,
+    apiVersion: mod.HOST_RESOURCES_RUNTIME_API_VERSION,
     intervalSec: 30,
     refresh: async () => {},
     controlScheduler: async () => true,
@@ -96,7 +96,7 @@ test("R168 style preference: generic PC/mobile aliases share one live store and 
   off();
 });
 
-test("R168 r3 runtime contract: REQUIRED_RUNTIME_METHODS enumerates all 17 actually invoked capabilities and rejects any apiVersion>=2 impostor missing exactly one", async () => {
+test("R168 r3 runtime contract: REQUIRED_RUNTIME_METHODS enumerates all 17 actually invoked capabilities and rejects any apiVersion>=3 impostor missing exactly one", async () => {
   const mod = await loadStore();
   const expected = [
     "refreshOrchestratorView", "controlScheduler", "refresh", "getSnapshot", "subscribe",
@@ -119,7 +119,7 @@ test("R168 r3 runtime contract: REQUIRED_RUNTIME_METHODS enumerates all 17 actua
     delete impostor[missing];
     root[mod.HOST_RESOURCES_RUNTIME_KEY] = impostor;
     const runtime = mod.getSharedHostResourcesRuntime({ root });
-    assert.notEqual(runtime, impostor, `missing ${missing} must invalidate the singleton even with apiVersion 2`);
+    assert.notEqual(runtime, impostor, `missing ${missing} must invalidate the singleton even with current apiVersion`);
     assert.equal(root[mod.HOST_RESOURCES_RUNTIME_KEY], runtime, `missing ${missing}: replacement written back`);
     assert.equal(disposed, missing === "dispose" ? 0 : 1, `missing ${missing}: old dispose is best-effort exactly once when available`);
     assert.ok(runtime.apiVersion >= mod.HOST_RESOURCES_RUNTIME_API_VERSION);

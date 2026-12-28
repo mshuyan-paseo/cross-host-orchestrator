@@ -333,7 +333,7 @@ export const getDshPolicyViewRpc = defineRpc({
   // R202: optional additive hint. Omitted/true keeps the original on-demand refresh semantics
   // (manual settings-page refresh bypasses the long absent-plugin cooldown); explicit false is
   // the 15s background poll, which respects the cooldown.
-  input: z.object({ forceRefresh: z.boolean().optional() }).strict(),
+  input: z.object({ forceRefresh: z.boolean().optional() }).strict().default({}),
   output: dshPolicyViewSchema,
 });
 

@@ -27,6 +27,76 @@ export type SchedulerControlInvoke = (input: SetSchedulerControlInput) => Promis
 /** R200 S5: DSH policy view/action executors registered by the same connected host client. */
 export type DshPolicyViewInvoke = (options?: { forceRefresh?: boolean }) => Promise<DshPolicyView>;
 export type DshPolicyActionInvoke = (input: DshPolicyActionInput) => Promise<DshPolicyView>;
+
+function dshPolicyErrorSignals(error: unknown): { text: string; codes: string[] } {
+  const texts: string[] = [];
+  const codes: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined; depth += 1) {
+    if (typeof current === "string") {
+      texts.push(current);
+      break;
+    }
+    if (typeof current !== "object") break;
+    if (seen.has(current)) break;
+    seen.add(current);
+    const record = current as Record<string, unknown>;
+    for (const key of ["message", "userMessage", "detail", "reason", "error"]) {
+      if (typeof record[key] === "string") texts.push(record[key] as string);
+    }
+    for (const key of ["code", "errorCode", "name"]) {
+      if (typeof record[key] === "string") codes.push(record[key] as string);
+    }
+    if (Array.isArray(record.issues)) {
+      for (const issue of record.issues) {
+        if (!issue || typeof issue !== "object") continue;
+        const item = issue as Record<string, unknown>;
+        if (typeof item.message === "string") texts.push(item.message);
+        if (typeof item.code === "string") codes.push(item.code);
+        if (Array.isArray(item.keys)) texts.push(item.keys.filter((key): key is string => typeof key === "string").join(" "));
+        if (Array.isArray(item.path)) texts.push(item.path.filter((part): part is string => typeof part === "string").join(" "));
+      }
+    }
+    current = record.cause;
+  }
+  return { text: texts.join(" "), codes };
+}
+
+/**
+ * Rework #1 S4: detect only the rolling-upgrade rejection from an old v0.13.0 server whose strict
+ * `{}` input does not know the additive `forceRefresh` field. Network/timeouts/unrelated
+ * validation errors are never retried.
+ */
+export function isLegacyDshPolicyForceRefreshRejection(error: unknown): boolean {
+  const { text, codes } = dshPolicyErrorSignals(error);
+  if (!/force[_-\s]?refresh/i.test(text)) return false;
+  const validationWords = /(?:unrecognized|unknown\s+key|unexpected\s+key|invalid\s+(?:input|params|parameters|arguments?|request)|validation|zod|not\s+allowed|additional\s+propert|too[_-]?(?:small|big)|参数[^\n]{0,12}(?:无效|错误)|校验)/i.test(text);
+  const validationCodes = codes.some((code) => /^(?:invalid|validation|unrecognized|unexpected|zod)/i.test(code));
+  const explicitlyUnrecognized = /unrecognized_keys|unrecognized\s+key/i.test(`${text} ${codes.join(" ")}`);
+  return explicitlyUnrecognized || validationWords || validationCodes;
+}
+
+/**
+ * Rework #1 S4: mixed-version DSH policy view caller. Manual/on-demand calls keep the legacy `{}`
+ * payload; the 15s background poll sends `{forceRefresh:false}` and falls back to `{}` exactly once
+ * only when an old server rejects the unknown additive field at input validation.
+ */
+export async function callDshPolicyViewCompat(
+  rpc: (input: { forceRefresh?: boolean }) => Promise<DshPolicyView>,
+  options?: { forceRefresh?: boolean },
+): Promise<DshPolicyView> {
+  if (options?.forceRefresh === false) {
+    try {
+      return await rpc({ forceRefresh: false });
+    } catch (error) {
+      if (!isLegacyDshPolicyForceRefreshRejection(error)) throw error;
+      return await rpc({});
+    }
+  }
+  return await rpc({});
+}
+
 export interface DshPolicyRpcBinding {
   readonly invokeView: DshPolicyViewInvoke;
   readonly invokeAction: DshPolicyActionInvoke;

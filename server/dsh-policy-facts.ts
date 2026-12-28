@@ -18,45 +18,106 @@ import { POLL_DIRECTORY_TIMEOUT_MS, runBounded, sanitizeLabel, withTimeout } fro
  * R202: transport-level classification only. It recognizes a target that explicitly says the
  * dsh-orchestrator plugin/capability is missing, never generic network, TLS, timeout or transient
  * disconnection errors (those keep the original bounded retry cadence and everReported warnings).
+ * Rework #1 (M2): classification is anchored to the innermost original error. Outer wrapper
+ * context (e.g. "dsh-orchestrator facts probe failed: ..."), other plugin identities and generic
+ * PLUGIN_* codes alone can never turn a transient/foreign-plugin failure into a long cooldown.
  */
-export function isDshOrchestratorAbsentError(error: unknown): boolean {
-  const messages: string[] = [];
-  const codes: string[] = [];
+const DSH_ORCHESTRATOR_ID = "dsh-orchestrator";
+const DSH_ABSENT_CODE_RE = /\b(?:PLUGIN_NOT_AVAILABLE|PLUGIN_NOT_INSTALLED|PLUGIN_NOT_FOUND|PLUGIN_UNAVAILABLE|PLUGIN_DISABLED|PLUGIN_NOT_ENABLED)\b/;
+const TRANSIENT_TRANSPORT_RE = /\b(?:timeout|timed\s*out|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|closed|unreachable|hang(?:ing)?\s*up|socket|websocket|disconnected|abort(?:ed)?|cancel(?:led|ed)?|network\s+(?:down|error|unreachable|timeout)|connection\s+(?:reset|refused|closed|lost))\b/i;
+
+function errorLayers(error: unknown): Array<{ texts: string[]; codes: string[] }> {
+  const layers: Array<{ texts: string[]; codes: string[] }> = [];
   const seen = new Set<unknown>();
   let current: unknown = error;
-  for (let depth = 0; depth < 6 && current !== null && current !== undefined; depth += 1) {
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined; depth += 1) {
     if (typeof current === "string") {
-      messages.push(current);
+      layers.push({ texts: [current], codes: [] });
       break;
     }
     if (typeof current !== "object") break;
     if (seen.has(current)) break;
     seen.add(current);
     const record = current as Record<string, unknown>;
+    const texts: string[] = [];
     for (const key of ["message", "userMessage", "detail", "reason", "error"]) {
-      if (typeof record[key] === "string") messages.push(record[key] as string);
+      if (typeof record[key] === "string" && (record[key] as string).trim().length > 0) texts.push(record[key] as string);
     }
+    const codes: string[] = [];
     for (const key of ["code", "errorCode", "name"]) {
-      if (typeof record[key] === "string") codes.push(record[key] as string);
+      if (typeof record[key] === "string" && (record[key] as string).trim().length > 0) codes.push(record[key] as string);
     }
+    layers.push({ texts, codes });
     current = record.cause;
   }
-  const codeBlob = codes.join(" ").toUpperCase();
-  if (/\b(?:PLUGIN_NOT_AVAILABLE|PLUGIN_NOT_INSTALLED|PLUGIN_NOT_FOUND|PLUGIN_UNAVAILABLE|PLUGIN_DISABLED|PLUGIN_NOT_ENABLED)\b/.test(codeBlob)) {
-    return true;
+  return layers;
+}
+
+/** Strip outer error labels and "... failed: " wrappers so only the original inner error remains. */
+function innermostMessageText(raw: string): string {
+  let text = raw.trim();
+  for (let i = 0; i < 4; i += 1) {
+    const before = text;
+    text = text.replace(/^[A-Za-z_$][\w$]*(?:Error|Exception)\s*:\s*/i, "").trim();
+    const separators = [...text.matchAll(/\bfailed\s*:\s*/gi)];
+    if (separators.length > 0) {
+      const last = separators[separators.length - 1];
+      text = text.slice((last.index ?? 0) + last[0].length).trim();
+    }
+    if (text === before) break;
   }
-  const text = messages.join("\n");
-  if (text.length === 0) return false;
-  if (/plugin\s+is\s+not\s+available\s*:\s*["'`]?dsh-orchestrator\b/i.test(text)) return true;
-  if (/dsh-orchestrator/i.test(text)) {
-    if (/\b(?:plugin|插件)\b[^\n]{0,80}\b(?:not\s+(?:available|installed|enabled|found)|unavailable|disabled|missing)\b/i.test(text)) return true;
-    if (/dsh-orchestrator\b[^\n]{0,80}\b(?:not\s+(?:available|installed|enabled|found)|unavailable|disabled|missing)\b/i.test(text)) return true;
-    if (/(?:未安装|未启用|不可用|未找到)/.test(text)) return true;
+  return text;
+}
+
+export function isDshOrchestratorAbsentError(error: unknown): boolean {
+  const layers = errorLayers(error);
+  if (layers.length === 0) return false;
+  // Innermost layer with an original message is authoritative; outer wrapper text is ignored.
+  const originalLayer = [...layers].reverse().find((layer) => layer.texts.length > 0) ?? layers[layers.length - 1];
+  const rawOriginal = originalLayer.texts[0] ?? "";
+  const original = innermostMessageText(rawOriginal);
+  if (original.length === 0) return false;
+  // Any transient transport wording disqualifies the error, even if it also mentions a plugin/code.
+  if (TRANSIENT_TRANSPORT_RE.test(original)) return false;
+  // If the innermost error explicitly names any other plugin-looking identity (kebab-case id such
+  // as session-workbench), it is pointing at a foreign plugin even if dsh-orchestrator also appears.
+  const foreignPluginToken = [...original.matchAll(/\b[a-z][a-z0-9]*(?:-[a-z0-9]+)+\b/gi)]
+    .map((match) => match[0].toLowerCase())
+    .find((token) => !(token === DSH_ORCHESTRATOR_ID || token.startsWith(`${DSH_ORCHESTRATOR_ID}.`) || token.includes("get-supplier-failure-facts")));
+  if (foreignPluginToken) return false;
+  const isDshId = (value: string): boolean => {
+    const id = value.toLowerCase();
+    return id === DSH_ORCHESTRATOR_ID || id.startsWith(`${DSH_ORCHESTRATOR_ID}.`);
+  };
+  const hasDshIdentity = /\bdsh-orchestrator\b/i.test(original);
+
+  // Explicit daemon phrases that name a plugin: the named identity decides true/false.
+  const explicitUnavailable = /plugin\s+is\s+not\s+available\s*:\s*["'`]?([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)/i.exec(original);
+  if (explicitUnavailable) return isDshId(explicitUnavailable[1]);
+  const namedPluginAbsent = /\bplugin\s+["'`]?([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)["'`]?\s+(?:is\s+|has\s+been\s+)?(?:not\s+(?:available|installed|enabled|found|present)|unavailable|disabled|missing)\b/i.exec(original);
+  if (namedPluginAbsent) return isDshId(namedPluginAbsent[1]);
+  const pluginFirstAbsent = /\b([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\s+plugin\s+(?:is\s+|has\s+been\s+)?(?:not\s+(?:available|installed|enabled|found|present)|unavailable|disabled|missing)\b/i.exec(original);
+  if (pluginFirstAbsent) return isDshId(pluginFirstAbsent[1]);
+
+  // Anchored dsh-orchestrator absence/disabled statements. A colon ends the anchor so wrapper
+  // context such as "dsh-orchestrator probe error: <other failure>" can never borrow the name.
+  if (hasDshIdentity) {
+    if (/\bdsh-orchestrator\b[^:\n]{0,100}?\b(?:not\s+(?:available|installed|enabled|found|present)|unavailable|disabled|missing)\b/i.test(original)) return true;
+    if (/\bdsh-orchestrator\b[^:\n]{0,60}(?:未安装|未启用|不可用|未找到|被停用)/.test(original)) return true;
   }
-  if (/^plugin\s+is\s+not\s+available\s*$/i.test(text.trim())) return true;
-  // Older dsh-orchestrator builds without the facts RPC: deterministic capability absence, not a blip.
-  if (/unknown\s+(?:rpc\s+)?method\b[^\n]*get-supplier-failure-facts/i.test(text)) return true;
-  if (/get-supplier-failure-facts[^\n]{0,80}\b(?:unknown|not\s+found|not\s+supported|unsupported)\b/i.test(text)) return true;
+
+  // Older dsh-orchestrator builds without the known facts RPC: deterministic capability absence.
+  const factsMethod = /(?:^|[^A-Za-z0-9_-])(?:dsh-orchestrator\.)?get-supplier-failure-facts\b/i;
+  if (factsMethod.test(original)) {
+    if (/\bunknown\s+(?:(?:rpc\s+)?method|rpc)\b[^\n]{0,120}?(?:dsh-orchestrator\.)?get-supplier-failure-facts\b/i.test(original)) return true;
+    if (/\bmethod\s+(?:not\s+found|does\s+not\s+exist|missing|unknown)\b[^\n]{0,120}?(?:dsh-orchestrator\.)?get-supplier-failure-facts\b/i.test(original)) return true;
+    if (/(?:dsh-orchestrator\.)?get-supplier-failure-facts\b[^\n]{0,120}?\b(?:unknown|not\s+found|not\s+supported|unsupported|does\s+not\s+exist|missing|not\s+implemented)\b/i.test(original)) return true;
+  }
+
+  // A generic absence code is accepted only when the innermost original message positively names
+  // dsh-orchestrator and has already passed the foreign-plugin/transient checks above.
+  const codeBlob = layers.flatMap((layer) => layer.codes).join(" ").toUpperCase();
+  if (hasDshIdentity && DSH_ABSENT_CODE_RE.test(codeBlob) && !/\bdsh-orchestrator\b\s*:/i.test(original)) return true;
   return false;
 }
 
@@ -106,11 +167,18 @@ export function installFacts(rt: DshPolicyRuntime): void {
   /** R202: serverId -> cooldown expiry for never-successful hosts explicitly lacking dsh-orchestrator. */
   const absentProbeBackoff = new Map<string, { until: number }>();
   let factsInFlightManual = false;
+  /** Rework #1 M1: monotonic reset generation invalidates any stale in-flight probe commit. */
+  let resetEpoch = 0;
 
   const resetFactsProbeBackoff = (): void => {
+    resetEpoch += 1;
     absentProbeBackoff.clear();
     // Settings changed: let the very next background tick run its normal refresh immediately.
     rt.lastFactsAttemptAt = 0;
+    // Detach a probe started under the old generation so the very next pass starts immediately;
+    // the old run's finally/commit guards use identity + captured epoch and cannot clear/overwrite it.
+    rt.factsInFlight = null;
+    factsInFlightManual = false;
   };
 
   /**
@@ -132,10 +200,11 @@ export function installFacts(rt: DshPolicyRuntime): void {
       if (rt.factsInFlight && factsInFlightManual) return rt.factsInFlight;
     }
     let run: Promise<void> = Promise.resolve();
+    const myResetEpoch = resetEpoch;
     run = (async () => {
       try {
         const resolved = await resolvePollTargets(api);
-        if (!resolved || rt.disposed) return;
+        if (!resolved || rt.disposed || resetEpoch !== myResetEpoch) return;
         const nowAtStart = nowFn();
         const online = resolved.targets.filter((target) => target.online);
         // Drop cooldowns for hosts that are no longer online targets: if they come back online
@@ -168,7 +237,7 @@ export function installFacts(rt: DshPolicyRuntime): void {
             results[index] = { target, ok: false, absent: isDshOrchestratorAbsentError(error) };
           }
         });
-        if (rt.disposed) return;
+        if (rt.disposed || resetEpoch !== myResetEpoch) return;
         const now = nowFn();
         const nextStatuses = new Map<string, HostFactsStatus>(carriedStatuses);
         let anyDirty = false;
