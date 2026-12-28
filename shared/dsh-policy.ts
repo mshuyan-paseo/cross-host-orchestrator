@@ -274,6 +274,9 @@ export const getDshPolicyViewRpc = defineRpc({
 export const dshPolicySyncOutputSchema = z
   .object({
     accepted: z.boolean(),
+    /** Tuple of the worker's current persisted mirror after applying/rejecting. Empty tuple = no mirror. */
+    authorityServerId: z.string().max(200),
+    authorityEpoch: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
     revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   })
   .strict();

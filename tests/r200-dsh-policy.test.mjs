@@ -1154,7 +1154,8 @@ test("R200-I6 index.server.ts wires exactly three new RPC handlers and separate 
       },
     };
     const syncOut = await handlers.get(policy.syncDshPolicyRpc.name).handler(doc, {});
-    assert.deepEqual(syncOut, { accepted: true, revision: 3 });
+    // Rework #1 A1: sync acknowledgement always carries the worker's current tuple.
+    assert.deepEqual(syncOut, { accepted: true, authorityServerId: "ctrl-home", authorityEpoch: now, revision: 3 });
     await assert.rejects(() => handlers.get(policy.dshPolicyActionRpc.name).handler({ action: "restore", supplier: "tokenplan" }, {}), /只读镜像/);
   } finally {
     try { dispose?.(); } catch { /* cleanup */ }

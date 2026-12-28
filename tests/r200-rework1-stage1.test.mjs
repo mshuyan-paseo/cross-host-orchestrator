@@ -21,11 +21,11 @@ function probe(classification, probedAt) { return { ok: classification === "avai
 function ag(id, parent) { return { id, provider: "antigravity/gemini-4-neon", status: "running", labels: { "paseo.parent-agent-id": parent } }; }
 function reader(handlers) { const calls = []; return { calls, count: (m) => calls.filter((c) => c.method === m).length, async invoke(serverId, pluginId, method, input = {}, options = {}) { calls.push({ serverId, pluginId, method, input: JSON.parse(JSON.stringify(input ?? {})), options }); const h = handlers[method]; if (!h) throw new Error(`no handler ${method}`); return h({ serverId, input, options }); } }; }
 function paseo(local = []) { const state = { local, hosts: [] }; return { state, api: { hosts: { list: async () => ({ self: { serverId: "home", label: "家-pc" }, hosts: [] }), client: async () => { throw new Error("no remote"); } }, agents: { list: async () => ({ entries: state.local.map((agent) => ({ agent })), pageInfo: { hasMore: false } }) } } }; }
-async function harness({ clock: ck = clock(), dir = mkdtempSync(join(tmpdir(), "cho-r1-")), kit = paseo(), handlers = {}, options = {}, role = "controller" } = {}) {
+async function harness({ clock: ck = clock(), dir = mkdtempSync(join(tmpdir(), "cho-r1-")), kit = paseo(), handlers = {}, options = {}, role = "controller", targets = [], authorityId = "ctrl-home" } = {}) {
   const { createDshPolicyService } = await loadService();
   const deliveries = []; const logs = [];
   const r = reader(handlers);
-  const service = createDshPolicyService({ getSettings: () => ({ targetHosts: [] }), getRole: () => role, hostFactsReader: r, delivery: { async sendQueuedNotice(a, t) { deliveries.push({ a, t }); return true; } }, now: () => ck.now(), dataDir: dir, authorityServerId: "ctrl-home", autoStart: false, log: (l) => logs.push(l), ...options });
+  const service = createDshPolicyService({ getSettings: () => ({ targetHosts: targets }), getRole: () => role, hostFactsReader: r, delivery: { async sendQueuedNotice(a, t) { deliveries.push({ a, t }); return true; } }, now: () => ck.now(), dataDir: dir, authorityServerId: authorityId, autoStart: false, log: (l) => logs.push(l), ...options });
   service.attachPaseo(kit.api);
   return { service, r, clock: ck, dir, kit, deliveries, logs, dispose() { service.dispose(); try { rmSync(dir, { recursive: true, force: true }); } catch {} } };
 }
@@ -176,4 +176,215 @@ test("R1-A2 worker mirror uses bounded holdUntil lease, falls back to cooldown u
     resolveProbe(probe("available", ck2.now()));
     await pending;
   } finally { a.dispose(); }
+});
+
+test("R1-A1 offline worker misses soft→hard retirement, receives retired on reconnect; fresh worker and controller restart catch up", async () => {
+  const ck = clock();
+  const workerDir = mkdtempSync(join(tmpdir(), "cho-r1-w-"));
+  const w = await harness({ role: "worker", dir: workerDir, clock: ck });
+  const online = { value: true };
+  const ctrlKit = { api: {
+    hosts: { list: async () => ({ self: { serverId: "ctrl-home" }, hosts: [{ serverId: "win-1", label: "公司-pc", enabled: true, status: online.value ? "online" : "offline" }, { serverId: "win-2", label: "新工作机", enabled: true, status: "online" }] }), client: async () => { throw new Error("unused"); } },
+    agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
+  } };
+  let localFacts = facts([row("tokenplan", failure("e1", "supplier_unavailable", T0 - 10))]);
+  const handlers = {
+    [FACT]: ({ serverId }) => serverId === "win-1" ? facts([]) : localFacts,
+    [PROBE]: () => { throw new Error("probe not expected"); },
+    ["cross-host-orchestrator.sync-dsh-policy"]: ({ serverId, input }) => { if (serverId !== "win-1" || !online.value) throw new Error("offline timeout"); return w.service.applySyncedPolicy(input); },
+  };
+  const c = await harness({ clock: ck, kit: ctrlKit, handlers, targets: [{ serverId: "win-1", label: "公司-pc" }] });
+  const w2Dir = mkdtempSync(join(tmpdir(), "cho-r1-w2-"));
+  const w2 = await harness({ role: "worker", dir: w2Dir, clock: ck });
+  try {
+    await c.service.refreshFacts();
+    assert.equal(w.service.getView().revision, 1);
+    assert.equal(w.service.getView().suppliers[0].state, "cooldown");
+    online.value = false;
+    localFacts = facts([row("tokenplan", failure("e2", "quota_exhausted", T0 + 1))]);
+    ck.set(T0 + 30_000);
+    await c.service.tick();
+    assert.equal(c.service.getView().suppliers[0].state, "retired");
+    assert.equal(c.service.getView().revision, 2);
+    assert.equal(w.service.getView().suppliers[0].state, "cooldown", "offline worker missed retirement");
+    online.value = true;
+    ck.advance(1_000);
+    await c.service.tick();
+    assert.equal(w.service.getView().suppliers[0].state, "retired", "reconnected worker converges to retired");
+    assert.equal(w.service.getView().revision, 2);
+    assert.equal(c.r.count(PROBE), 0);
+    // A brand-new worker cold-starts with no mirror; it receives the current retired policy without a new policy event.
+    handlers["cross-host-orchestrator.sync-dsh-policy"] = ({ serverId, input }) => serverId === "win-2" ? w2.service.applySyncedPolicy(input) : w.service.applySyncedPolicy(input);
+    const targets2 = [{ serverId: "win-1", label: "公司-pc" }, { serverId: "win-2", label: "新工作机" }];
+    c.dispose();
+    ck.advance(1_000);
+    const restarted = await harness({ clock: ck, kit: ctrlKit, handlers, targets: targets2 });
+    try {
+      assert.equal(w2.service.getView().revision, 0);
+      await restarted.service.tick();
+      assert.equal(w2.service.getView().suppliers[0]?.state, "retired", "new worker converges within background reconcile ticks");
+      assert.equal(w2.service.getView().revision, restarted.service.getView().revision);
+    } finally { restarted.dispose(); }
+  } finally { c.dispose(); w.dispose(); w2.dispose(); try { rmSync(workerDir, { recursive: true, force: true }); rmSync(w2Dir, { recursive: true, force: true }); } catch {} }
+});
+
+test("R1-A1 sync timeout retries with exponential backoff; accepted:false epoch conflict elevates epoch and converges", async () => {
+  const ck = clock();
+  const dir = mkdtempSync(join(tmpdir(), "cho-r1-flaky-"));
+  let mode = "timeout"; let syncCalls = 0;
+  let stored = { authorityServerId: "old-install", authorityEpoch: T0 + 100, revision: 9 };
+  const ctrlKit = { api: {
+    hosts: { list: async () => ({ self: { serverId: "ctrl-home" }, hosts: [{ serverId: "win-1", label: "w", enabled: true, status: "online" }] }), client: async () => { throw new Error("unused"); } },
+    agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
+  } };
+  const handlers = {
+    [FACT]: ({ serverId }) => serverId === "win-1" ? facts([]) : facts([row("tokenplan", failure("e1", "supplier_unavailable", T0 - 10))]),
+    ["cross-host-orchestrator.sync-dsh-policy"]: ({ input }) => {
+      syncCalls += 1;
+      if (mode === "timeout") throw new Error("sync timed out");
+      if (mode === "reject-old") {
+        if (input.authorityEpoch > stored.authorityEpoch) { stored = { authorityServerId: input.authorityServerId, authorityEpoch: input.authorityEpoch, revision: input.revision }; return { accepted: true, ...stored }; }
+        return { accepted: false, ...stored };
+      }
+      const incoming = { authorityServerId: input.authorityServerId, authorityEpoch: input.authorityEpoch, revision: input.revision };
+      if (incoming.authorityEpoch > stored.authorityEpoch || (incoming.authorityEpoch === stored.authorityEpoch && incoming.revision > stored.revision)) {
+        stored = incoming;
+        return { accepted: true, ...stored };
+      }
+      return { accepted: false, ...stored };
+    },
+  };
+  const h = await harness({ clock: ck, dir, kit: ctrlKit, handlers, targets: [{ serverId: "win-1", label: "w" }] });
+  try {
+    await h.service.refreshFacts();
+    // First sync timed out; a same-moment tick must not hammer again.
+    const afterFail = syncCalls;
+    assert.ok(afterFail >= 1);
+    await h.service.tick();
+    assert.equal(syncCalls, afterFail, "not due during backoff");
+    ck.advance(1_000);
+    mode = "reject-old";
+    await h.service.tick();
+    // Worker reports a higher epoch/rev. Controller durably raises epoch, bumps revision, and resends in the same reconcile.
+    assert.ok(stored.authorityEpoch > T0 + 100, "controller epoch elevated above worker");
+    assert.ok(syncCalls >= afterFail + 2, "conflict was resent immediately after elevation");
+    const view = h.service.getView();
+    assert.equal(view.authorityEpoch, stored.authorityEpoch);
+    assert.equal(view.revision, stored.revision);
+    assert.equal(view.revision, 2);
+    const disk = JSON.parse(readFileSync(join(dir, "dsh-policy-authority.json"), "utf8"));
+    assert.equal(disk.authorityEpoch, stored.authorityEpoch);
+    // Already acked: next cycle sends nothing.
+    const ackedCalls = syncCalls;
+    ck.advance(1_000); await h.service.tick();
+    assert.equal(syncCalls, ackedCalls);
+  } finally { h.dispose(); }
+});
+
+test("R1-S9 persistence failure never advances revision/state nor claims mirror acceptance; retry after recovery succeeds", async () => {
+  const ck = clock();
+  const dir = mkdtempSync(join(tmpdir(), "cho-r1-s9-"));
+  const blocked = join(dir, "dsh-policy-authority.json");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(blocked); // target path is a directory -> atomic rename must fail
+  const h = await harness({ clock: ck, dir, handlers: { [FACT]: () => facts([row("tokenplan", failure("e1", "supplier_unavailable", T0 - 1))]) } });
+  try {
+    await h.service.refreshFacts();
+    assert.equal(h.service.getView().revision, 0, "failed authority persist must not bump revision");
+    assert.equal(h.service.getView().suppliers.find((s) => s.canonicalSupplierId === "tokenplan")?.state, "available");
+    rmSync(blocked, { recursive: true, force: true });
+    await h.service.refreshFacts();
+    assert.equal(h.service.getView().revision, 1);
+    assert.equal(h.service.getView().suppliers[0].state, "cooldown");
+    assert.equal(JSON.parse(readFileSync(blocked, "utf8")).revision, 1);
+  } finally { h.dispose(); }
+  const wdir = mkdtempSync(join(tmpdir(), "cho-r1-s9w-"));
+  const mirrorBlocked = join(wdir, "dsh-policy-mirror.json");
+  mkdirSync(mirrorBlocked);
+  const w = await harness({ role: "worker", dir: wdir, clock: ck });
+  try {
+    const doc = { version: 1, authorityServerId: "ctrl", authorityEpoch: 1, revision: 1, updatedAt: T0, suppliers: {} };
+    const rejected = w.service.applySyncedPolicy(doc);
+    assert.equal(rejected.accepted, false);
+    assert.equal(rejected.revision, 0);
+    assert.equal(w.service.getView().revision, 0, "memory mirror unchanged on persistence failure");
+    rmSync(mirrorBlocked, { recursive: true, force: true });
+    assert.equal(w.service.applySyncedPolicy(doc).accepted, true);
+    assert.equal(w.service.getView().revision, 1);
+  } finally { w.dispose(); try { rmSync(wdir, { recursive: true, force: true }); } catch {} }
+});
+
+test("R1-M9 partial scans report failed/truncated hosts, never release naturally on partial evidence, and retry next cycle", async () => {
+  const ck = clock();
+  const dir = mkdtempSync(join(tmpdir(), "cho-r1-m9-"));
+  let scanOk = false; let scans = 0;
+  const options = { scanAgents: async () => { scans += 1; return scanOk ? { ok: true, scannedAt: ck.now(), sessions: [], failedHosts: [], truncatedHosts: [] } : { ok: false, scannedAt: ck.now(), sessions: [], failedHosts: ["win-1"], truncatedHosts: ["win-2"] }; } };
+  const h = await harness({ clock: ck, dir, options, handlers: { [FACT]: () => facts([row("tokenplan", failure("e1", "supplier_unavailable", T0 - 1))]) } });
+  try {
+    await h.service.refreshFacts();
+    ck.set(T0 + COOLDOWN);
+    await h.service.tick();
+    assert.ok(scans >= 1);
+    let view = h.service.getView();
+    assert.equal(view.suppliers[0].state, "cooldown", "partial scan cannot trigger natural release");
+    assert.equal(view.suppliers[0].holding, true);
+    assert.equal(view.degradedAgCount, null);
+    const revAfterPartial = view.revision;
+    // Repeated tick with the same partial evidence retries scan but must not keep bumping/broadcasting the lease.
+    await h.service.tick();
+    assert.equal(h.service.getView().revision, revAfterPartial, "idempotent hold while lease is fresh");
+    assert.ok(scans >= 2, "next cycle retries scan");
+    scanOk = true;
+    await h.service.tick();
+    view = h.service.getView();
+    assert.equal(view.suppliers[0].state, "available");
+    assert.ok(view.revision > revAfterPartial);
+  } finally { h.dispose(); }
+  // Default scanner: one client failure and one truncated pagination still discover local AG, report ok:false + hosts.
+  const kit = { api: {
+    hosts: { list: async () => ({ self: { serverId: "home", label: "家-pc" }, hosts: [{ serverId: "win-1", enabled: true, status: "online" }, { serverId: "win-2", enabled: true, status: "online" }] }), client: async (id) => {
+      if (id === "win-1") throw new Error("remote unreachable");
+      return { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: true, nextCursor: "same" } }) }, dispose: async () => {} };
+    } },
+    agents: { list: async () => ({ entries: [{ agent: ag("local-ag", "root-1") }], pageInfo: { hasMore: false } }) },
+  } };
+  const d = await harness({ clock: clock(), dir: mkdtempSync(join(tmpdir(), "cho-r1-m9b-")), kit, targets: [{ serverId: "win-1", label: "w1" }, { serverId: "win-2", label: "w2" }] });
+  try {
+    const inv = await d.service.refreshAgInventory();
+    assert.equal(inv.ok, false);
+    assert.deepEqual(inv.failedHosts, ["win-1"]);
+    assert.deepEqual(inv.truncatedHosts, ["win-2"]);
+    assert.deepEqual(inv.sessions.map((s) => s.agentId), ["local-ag"]);
+  } finally { d.dispose(); }
+});
+
+test("R1-M9 wake and 90s reminder are idempotent and retry after partial scan until complete", async () => {
+  const ck = clock();
+  const dir = mkdtempSync(join(tmpdir(), "cho-r1-wake-"));
+  const session = { agentId: "ag-1", serverId: "home", ownerAgentId: "root-1", requirement: "R1" };
+  let inventory = { ok: false, scannedAt: T0, sessions: [session], failedHosts: ["win-1"], truncatedHosts: [] };
+  const h = await harness({ clock: ck, dir, kit: paseo([session]), options: { scanAgents: async () => ({ ...inventory, scannedAt: ck.now() }) }, handlers: { [FACT]: () => facts([row("tokenplan", failure("e1", "supplier_unavailable", T0 - 1))]) } });
+  try {
+    await h.service.refreshFacts();
+    ck.set(T0 + COOLDOWN);
+    const restored = await h.service.handleAction({ action: "restore", supplier: "tokenplan" });
+    assert.equal(restored.suppliers[0].state, "available");
+    assert.equal(h.deliveries.length, 1, "known running AG woken once even though scan is partial");
+    assert.equal(restored.pendingReminders, 1);
+    // Repeated ordinary work while part of the inventory is missing cannot duplicate the wake.
+    await h.service.tick(); await h.service.refreshHotPath();
+    assert.equal(h.deliveries.length, 1);
+    ck.advance(90_000);
+    inventory = { ok: false, scannedAt: ck.now(), sessions: [session], failedHosts: ["win-1"], truncatedHosts: [] };
+    await h.service.tick();
+    assert.equal(h.deliveries.length, 1, "partial scan does not send reminder; reminder remains pending for retry");
+    assert.equal(h.service.getView().pendingReminders, 1);
+    inventory = { ok: true, scannedAt: ck.now(), sessions: [session], failedHosts: [], truncatedHosts: [] };
+    await h.service.tick();
+    assert.equal(h.deliveries.length, 2, "reminder sent exactly once after inventory becomes complete");
+    assert.match(h.deliveries[1].t, /DSH 恢复提醒/);
+    await h.service.tick(); ck.advance(1_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 2, "reminder never repeats");
+    assert.equal(h.service.getView().pendingReminders, 0);
+  } finally { h.dispose(); }
 });

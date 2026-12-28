@@ -134,6 +134,8 @@ export interface DegradedAgInventory {
   ok: boolean;
   scannedAt: number;
   sessions: DegradedAgSession[];
+  failedHosts: string[];
+  truncatedHosts: string[];
 }
 
 export interface DshPolicyWakeSink {
@@ -207,6 +209,19 @@ interface PollTarget {
   online: boolean;
 }
 
+interface AuthorityTuple {
+  authorityServerId: string;
+  authorityEpoch: number;
+  revision: number;
+}
+
+interface WorkerSyncState {
+  acked: AuthorityTuple | null;
+  attempts: number;
+  nextAttemptAt: number;
+  lastAttemptAt: number;
+}
+
 function sessionKey(session: Pick<DegradedAgSession, "serverId" | "agentId">): string {
   return `${session.serverId}\u0000${session.agentId}`;
 }
@@ -226,7 +241,13 @@ function normalizeInventory(raw: DegradedAgInventory, now: number): DegradedAgIn
     sessions.push({ agentId, serverId, ownerAgentId: owner, requirement });
   }
   sessions.sort((a, b) => (a.serverId === b.serverId ? a.agentId.localeCompare(b.agentId) : a.serverId.localeCompare(b.serverId)));
-  return { ok: raw?.ok === true, scannedAt: typeof raw?.scannedAt === "number" ? raw.scannedAt : now, sessions };
+  return {
+    ok: raw?.ok === true,
+    scannedAt: typeof raw?.scannedAt === "number" ? raw.scannedAt : now,
+    sessions,
+    failedHosts: Array.isArray(raw?.failedHosts) ? [...new Set(raw.failedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [],
+    truncatedHosts: Array.isArray(raw?.truncatedHosts) ? [...new Set(raw.truncatedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [],
+  };
 }
 
 export function createDshPolicyService(options: DshPolicyServiceOptions): DshPolicyService {
@@ -287,6 +308,8 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
   let lastAgInventory: DegradedAgInventory | null = null;
   let reminderBatches: ReminderBatch[] = [];
   let lastRecovery: DshPolicyRecoverySummary | null = null;
+  const workerSyncStates = new Map<string, WorkerSyncState>();
+  let lastWorkerDirectorySignature = "";
 
   const isAuthority = (): boolean => (options.getRole?.() ?? "controller") === "controller";
 
@@ -298,22 +321,35 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     try { log(line); } catch { /* logging must never break policy */ }
   };
 
-  const persistAuthority = (): void => {
+  /** S9: persistence is staged on a candidate document; state/revision/broadcast only advance on success. */
+  const persistAuthorityDocument = (candidate: DshPolicyDocument): boolean => {
     try {
-      atomicWriteJson(authorityFile, authority);
+      atomicWriteJson(authorityFile, candidate);
+      return true;
     } catch {
-      logThrottled("persist-authority", "[dsh-policy] authority persistence failed; in-memory policy remains active");
+      logThrottled("persist-authority", "[dsh-policy] authority persistence failed; state and revision unchanged");
+      return false;
     }
   };
 
-  const persistMirror = (): void => {
-    if (!mirror) return;
+  const commitAuthority = (candidate: DshPolicyDocument): boolean => {
+    if (!persistAuthorityDocument(candidate)) return false;
+    authority = candidate;
+    return true;
+  };
+
+  const persistMirrorDocument = (candidate: DshPolicyDocument): boolean => {
     try {
-      atomicWriteJson(mirrorFile, mirror);
+      atomicWriteJson(mirrorFile, candidate);
+      return true;
     } catch {
-      logThrottled("persist-mirror", "[dsh-policy] mirror persistence failed; in-memory mirror remains active");
+      logThrottled("persist-mirror", "[dsh-policy] mirror persistence failed; previous mirror remains active");
+      return false;
     }
   };
+
+  const tupleOf = (doc: DshPolicyDocument): AuthorityTuple => ({ authorityServerId: doc.authorityServerId, authorityEpoch: doc.authorityEpoch, revision: doc.revision });
+  const sameTuple = (a: AuthorityTuple | null | undefined, b: AuthorityTuple): boolean => !!a && a.authorityServerId === b.authorityServerId && a.authorityEpoch === b.authorityEpoch && a.revision === b.revision;
 
   const resolvePollTargets = async (api: PaseoApi): Promise<{ selfId: string; targets: PollTarget[] } | null> => {
     let directory: Awaited<ReturnType<PaseoApi["hosts"]["list"]>>;
@@ -352,26 +388,93 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     return { selfId, targets };
   };
 
-  const broadcastAuthority = async (api: PaseoApi): Promise<void> => {
-    if (!isAuthority()) return;
-    const snapshot = clonePolicyDocument(authority);
-    const resolved = await resolvePollTargets(api);
+  /**
+   * A1: push + ack + reconcile. Each worker has an in-memory ackedTuple. Only accepted:true with
+   * revision >= sent counts as delivered; failures retry with exponential backoff capped at 60s.
+   */
+  const reconcileAuthority = async (
+    api: PaseoApi,
+    now: number,
+    force: boolean,
+    preResolved?: { selfId: string; targets: PollTarget[] } | null,
+  ): Promise<void> => {
+    if (!isAuthority() || disposed) return;
+    const resolved = preResolved === undefined ? await resolvePollTargets(api) : preResolved;
     if (!resolved) return;
     const workers = resolved.targets.filter((target) => target.online && target.serverId !== resolved.selfId);
+    lastWorkerDirectorySignature = resolved.targets
+      .filter((target) => target.online && target.serverId !== resolved.selfId)
+      .map((target) => `${target.serverId}:${target.label}`)
+      .sort()
+      .join("|");
     await runBounded(workers, 4, async (target) => {
-      try {
-        const raw = await options.hostFactsReader.invoke(
-          target.serverId,
-          "cross-host-orchestrator",
-          DSH_POLICY_SYNC_RPC_NAME,
-          snapshot,
-          { timeoutMs: DSH_POLICY_SYNC_TIMEOUT_MS },
-        );
-        dshPolicySyncOutputSchema.safeParse(raw);
-      } catch {
-        // Old/v0.12.6 nodes and offline hosts simply do not receive the mirror; never fatal.
+      let state = workerSyncStates.get(target.serverId) ?? { acked: null, attempts: 0, nextAttemptAt: 0, lastAttemptAt: 0 };
+      workerSyncStates.set(target.serverId, state);
+      let snapshot = clonePolicyDocument(authority);
+      if (force) { state.nextAttemptAt = 0; }
+      for (let round = 0; round < 3; round += 1) {
+        const currentTuple = tupleOf(authority);
+        if (sameTuple(state.acked, currentTuple)) return;
+        if (!force && round === 0 && now < state.nextAttemptAt) return;
+        snapshot = clonePolicyDocument(authority);
+        const sentTuple = tupleOf(snapshot);
+        state.lastAttemptAt = now;
+        let raw: unknown;
+        try {
+          raw = await options.hostFactsReader.invoke(
+            target.serverId, "cross-host-orchestrator", DSH_POLICY_SYNC_RPC_NAME, snapshot, { timeoutMs: DSH_POLICY_SYNC_TIMEOUT_MS },
+          );
+        } catch {
+          state.attempts += 1;
+          state.nextAttemptAt = now + Math.min(60_000, 1_000 * 2 ** Math.min(6, state.attempts - 1));
+          return;
+        }
+        const parsed = dshPolicySyncOutputSchema.safeParse(raw);
+        if (parsed.success && (parsed.data.accepted && parsed.data.authorityEpoch === sentTuple.authorityEpoch && parsed.data.revision >= sentTuple.revision)) {
+          state.acked = sentTuple;
+          state.attempts = 0;
+          state.nextAttemptAt = 0;
+          return;
+        }
+        const workerTuple: AuthorityTuple | null = parsed.success && parsed.data.authorityEpoch > 0
+          ? { authorityServerId: parsed.data.authorityServerId, authorityEpoch: parsed.data.authorityEpoch, revision: parsed.data.revision }
+          : null;
+        if (parsed.success && workerTuple && sameTuple(workerTuple, sentTuple)) {
+          state.acked = sentTuple;
+          state.attempts = 0;
+          state.nextAttemptAt = 0;
+          return;
+        }
+        // A1: worker ahead (e.g. controller was reinstalled with a lower epoch). Elevate epoch and
+        // bump revision durably, then resend immediately so convergence never deadlocks.
+        const workerAhead = workerTuple !== null && (workerTuple.authorityEpoch > authority.authorityEpoch
+          || (workerTuple.authorityEpoch === authority.authorityEpoch && (workerTuple.revision > authority.revision
+            || (workerTuple.revision === authority.revision && workerTuple.authorityServerId > authority.authorityServerId))));
+        if (workerAhead) {
+          const elevated = clonePolicyDocument(authority);
+          elevated.authorityEpoch = Math.max(authority.authorityEpoch, workerTuple!.authorityEpoch) + 1;
+          elevated.revision = authority.revision + 1;
+          elevated.updatedAt = now;
+          if (!commitAuthority(elevated)) {
+            state.attempts += 1;
+            state.nextAttemptAt = now + Math.min(60_000, 1_000 * 2 ** Math.min(6, state.attempts - 1));
+            return;
+          }
+          state.acked = null;
+          state.attempts = 0;
+          state.nextAttemptAt = 0;
+          continue;
+        }
+        state.attempts += 1;
+        state.nextAttemptAt = now + Math.min(60_000, 1_000 * 2 ** Math.min(6, state.attempts - 1));
+        return;
       }
     });
+  };
+
+  const broadcastAuthority = async (api: PaseoApi): Promise<void> => {
+    if (!isAuthority()) return;
+    await reconcileAuthority(api, nowFn(), true);
   };
 
   const defaultScanAgents = async (api: PaseoApi): Promise<DegradedAgInventory> => {
@@ -380,7 +483,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     try {
       directory = await withTimeout(Promise.resolve().then(() => api.hosts.list()), POLL_DIRECTORY_TIMEOUT_MS, "host directory timeout");
     } catch {
-      return { ok: false, scannedAt, sessions: [] };
+      return { ok: false, scannedAt, sessions: [], failedHosts: ["<directory>"], truncatedHosts: [] };
     }
     const selfId = typeof directory?.self?.serverId === "string" ? directory.self.serverId.trim() : "";
     const onlineById = new Map<string, boolean>();
@@ -403,6 +506,8 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       targets.push({ serverId: id, label: id, online: onlineById.get(id) === true });
     }
     const sessions: DegradedAgSession[] = [];
+    const failedHosts: string[] = [];
+    const truncatedHosts: string[] = [];
     await runBounded(targets.filter((target) => target.online), 4, async (target) => {
       const isSelf = target.serverId === selfId;
       let client: PaseoApi | null = null;
@@ -420,9 +525,10 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
           }
           remote = true;
         }
-        if (!client || typeof client.agents?.list !== "function") return;
+        if (!client || typeof client.agents?.list !== "function") { failedHosts.push(target.serverId); return; }
         let cursor: string | undefined;
         const seenCursors = new Set<string>();
+        let completed = false;
         for (let page = 0; page < AG_MAX_PAGES; page += 1) {
           const requestCursor = cursor;
           const result = await withTimeout(
@@ -448,21 +554,23 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
             sessions.push({ agentId: agent.id.trim(), serverId: target.serverId, ownerAgentId: owner, requirement });
           }
           const pageInfo = (result as { pageInfo?: { hasMore?: boolean; nextCursor?: string | null } } | null)?.pageInfo;
-          if (pageInfo?.hasMore !== true) break;
+          if (pageInfo?.hasMore !== true) { completed = true; break; }
           const next = typeof pageInfo.nextCursor === "string" && pageInfo.nextCursor.length > 0 ? pageInfo.nextCursor : null;
           if (!next || seenCursors.has(next) || next === cursor) break;
           seenCursors.add(next);
           cursor = next;
         }
+        if (!completed) truncatedHosts.push(target.serverId);
       } catch {
-        // One unreachable host must not prevent discovering switchback candidates on others.
+        // M9: one unreachable host must not prevent scanning others, but it is reported honestly.
+        if (!failedHosts.includes(target.serverId)) failedHosts.push(target.serverId);
       } finally {
         if (remote && client) {
           try { await client.dispose(); } catch { /* exactly-once best effort */ }
         }
       }
     });
-    return normalizeInventory({ ok: true, scannedAt, sessions }, scannedAt);
+    return normalizeInventory({ ok: failedHosts.length === 0 && truncatedHosts.length === 0, scannedAt, sessions, failedHosts, truncatedHosts }, scannedAt);
   };
 
   const refreshAgInventory = async (apiArg?: PaseoApi | null): Promise<DegradedAgInventory | null> => {
@@ -474,7 +582,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       lastAgInventory = result;
       return result;
     } catch {
-      const failed: DegradedAgInventory = { ok: false, scannedAt: nowFn(), sessions: [] };
+      const failed: DegradedAgInventory = { ok: false, scannedAt: nowFn(), sessions: [], failedHosts: ["<scan>"], truncatedHosts: [] };
       lastAgInventory = failed;
       return failed;
     }
@@ -551,11 +659,12 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       record.until = now + (options.probeIntervalMs ?? 5 * 60_000);
     }
     record.nextProbeAt = now + (options.probeIntervalMs ?? 5 * 60_000);
-    authority.suppliers[canonical] = record;
-    authority.updatedAt = now;
-    authority.revision += 1;
+    const candidate = clonePolicyDocument(authority);
+    candidate.suppliers[canonical] = record;
+    candidate.updatedAt = now;
+    candidate.revision += 1;
+    if (!commitAuthority(candidate)) return false;
     bumpTransition(canonical);
-    persistAuthority();
     return true;
   };
 
@@ -584,19 +693,20 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     if (existing.state === "available") return;
     // Retired is left ONLY by an explicit human restore; a late probe result can never revive it.
     if (existing.state === "retired" && source !== "manual") return;
-    const restricted = existing.state === "retired" || existing.state === "cooldown" && (source === "natural" || isCooldownRestricted(existing, now) || probing.has(canonical));
+    const restricted = source === "manual" || existing.state === "retired" || existing.state === "cooldown" && (source === "natural" || isCooldownRestricted(existing, now) || probing.has(canonical));
     if (!restricted) return;
-    probing.delete(canonical);
-    bumpTransition(canonical);
     const record = markSupplierAvailable(existing, canonical, now);
     if (hints.probeResult) {
       record.lastProbeAt = Number.isFinite(hints.probeResult.probedAt) ? hints.probeResult.probedAt : now;
       record.lastProbeClassification = "available";
     }
-    authority.suppliers[canonical] = record;
-    authority.updatedAt = now;
-    authority.revision += 1;
-    persistAuthority();
+    const candidate = clonePolicyDocument(authority);
+    candidate.suppliers[canonical] = record;
+    candidate.updatedAt = now;
+    candidate.revision += 1;
+    if (!commitAuthority(candidate)) return;
+    probing.delete(canonical);
+    bumpTransition(canonical);
     if (api) {
       await broadcastAuthority(api);
       await clearBreakers(api);
@@ -605,7 +715,9 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     if (!inventory && api) inventory = (await refreshAgInventory(api)) ?? null;
     let woken = 0;
     let reminderScheduled = false;
-    if (inventory?.ok && inventory.sessions.length > 0 && api) {
+    // M9: a partial scan may still contain genuinely running sessions; notify only the known ones
+    // once. Re-entering recovery is impossible (state is already available), so repeats are idempotent.
+    if (inventory && inventory.sessions.length > 0 && api) {
       woken = await deliverNotice(api, inventory.sessions, { kind: "recovered", supplierId: record.supplierId, source });
       reminderScheduled = addReminderBatch(canonical, now, inventory.sessions);
     }
@@ -653,10 +765,11 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       if (!probeRecord || probeRecord.state !== "cooldown") return;
       const leased = JSON.parse(JSON.stringify(probeRecord)) as DshPolicySupplierRecord;
       leased.holdUntil = now + HOLD_LEASE_MS;
-      authority.suppliers[canonical] = leased;
-      authority.updatedAt = now;
-      authority.revision += 1;
-      persistAuthority();
+      const leasedCandidate = clonePolicyDocument(authority);
+      leasedCandidate.suppliers[canonical] = leased;
+      leasedCandidate.updatedAt = now;
+      leasedCandidate.revision += 1;
+      if (!commitAuthority(leasedCandidate)) return;
       await broadcastAuthority(api);
       const raw = await options.hostFactsReader.invoke(
         hostId,
@@ -691,11 +804,12 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
             cleared.holdUntil = null;
             cleared.lastProbeAt = finishedAt;
             cleared.lastProbeClassification = null;
-            authority.suppliers[canonical] = cleared;
-            authority.updatedAt = finishedAt;
-            authority.revision += 1;
+            const clearedCandidate = clonePolicyDocument(authority);
+            clearedCandidate.suppliers[canonical] = cleared;
+            clearedCandidate.updatedAt = finishedAt;
+            clearedCandidate.revision += 1;
+            if (!commitAuthority(clearedCandidate)) return;
             bumpTransition(canonical);
-            persistAuthority();
             await broadcastAuthority(api);
           }
         }
@@ -709,11 +823,12 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
         const reduced = applyProbeQuotaRetired(current, result, finishedAt);
         probing.delete(canonical);
         if (reduced.changed) {
-          authority.suppliers[canonical] = reduced.record;
-          authority.updatedAt = finishedAt;
-          authority.revision += 1;
+          const retiredCandidate = clonePolicyDocument(authority);
+          retiredCandidate.suppliers[canonical] = reduced.record;
+          retiredCandidate.updatedAt = finishedAt;
+          retiredCandidate.revision += 1;
+          if (!commitAuthority(retiredCandidate)) return;
           bumpTransition(canonical);
-          persistAuthority();
           await broadcastAuthority(api);
         }
         return;
@@ -721,11 +836,12 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       // non_quota / config_error / probe_protocol_error (including HTTP 400) never retire.
       const reduced = applyProbeInconclusive(current, result, finishedAt, options.probeIntervalMs ?? 5 * 60_000);
       if (reduced.changed) {
-        authority.suppliers[canonical] = reduced.record;
-        authority.updatedAt = finishedAt;
-        authority.revision += 1;
+        const retryCandidate = clonePolicyDocument(authority);
+        retryCandidate.suppliers[canonical] = reduced.record;
+        retryCandidate.updatedAt = finishedAt;
+        retryCandidate.revision += 1;
+        if (!commitAuthority(retryCandidate)) return;
         bumpTransition(canonical);
-        persistAuthority();
         await broadcastAuthority(api);
       }
     } finally {
@@ -740,8 +856,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     const dueKeys = cooldownKeys.filter((key) => {
       const record = authority.suppliers[key];
       if (probing.has(key) || now < (record.until ?? 0)) return false;
-      // A still-valid probing lease is left to finish (or expire) before a new transition.
-      if (record.holdUntil !== null && now < record.holdUntil) return false;
+      // In-flight probes are skipped above; an uncertainty lease from a partial scan is retried every cycle.
       return true;
     });
     if (dueKeys.length === 0) return;
@@ -752,7 +867,20 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       const record = authority.suppliers[key];
       if (!record || record.state !== "cooldown") continue;
       if (now < (record.until ?? 0)) continue;
-      if (!inventory.ok) continue;
+      if (!inventory.ok) {
+        // M9: never naturally release on partial/incomplete evidence. Hold a bounded lease while retrying next cycle.
+        const holdUntil = now + HOLD_LEASE_MS;
+        if (record.holdUntil === null || record.holdUntil - now <= HOLD_LEASE_MS / 2) {
+          const uncertain = clonePolicyDocument(authority);
+          const held = JSON.parse(JSON.stringify(record)) as DshPolicySupplierRecord;
+          held.holdUntil = holdUntil;
+          uncertain.suppliers[key] = held;
+          uncertain.updatedAt = now;
+          uncertain.revision += 1;
+          if (commitAuthority(uncertain)) await broadcastAuthority(api);
+        }
+        continue;
+      }
       const hasDegradedAg = inventory.sessions.length > 0;
       if (!hasDegradedAg) {
         // M1: natural expiry is an explicit durable transition through the single recovery exit.
@@ -772,10 +900,11 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       if (record.holdUntil !== null && nextHoldUntil <= record.holdUntil + 1_000) continue;
       const renewed = JSON.parse(JSON.stringify(record)) as DshPolicySupplierRecord;
       renewed.holdUntil = nextHoldUntil;
-      authority.suppliers[key] = renewed;
-      authority.updatedAt = now;
-      authority.revision += 1;
-      persistAuthority();
+      const renewedCandidate = clonePolicyDocument(authority);
+      renewedCandidate.suppliers[key] = renewed;
+      renewedCandidate.updatedAt = now;
+      renewedCandidate.revision += 1;
+      if (!commitAuthority(renewedCandidate)) continue;
       await broadcastAuthority(api);
     }
   };
@@ -810,6 +939,18 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
         if (start - lastFactsAttemptAt >= backgroundRefreshMs) {
           lastFactsAttemptAt = start;
           await Promise.allSettled([refreshFacts(api)]);
+        }
+        const resolved = await resolvePollTargets(api);
+        if (resolved) {
+          const signature = resolved.targets
+            .filter((target) => target.online && target.serverId !== resolved.selfId)
+            .map((target) => `${target.serverId}:${target.label}`)
+            .sort()
+            .join("|");
+          const directoryChanged = signature !== lastWorkerDirectorySignature;
+          lastWorkerDirectorySignature = signature;
+          // A1: every background cycle reconciles unacked online workers; directory changes force an immediate attempt.
+          await reconcileAuthority(api, nowFn(), directoryChanged, resolved);
         }
         await renewProbeLeases(api, nowFn());
         const afterFacts = nowFn();
@@ -849,6 +990,8 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
         const nextStatuses = new Map<string, HostFactsStatus>();
         let anyDirty = false;
         let anyPolicyChanged = false;
+        const candidate = clonePolicyDocument(authority);
+        const policyChangedKeys: string[] = [];
         for (const result of results) {
           if (!result) continue;
           const { target } = result;
@@ -894,7 +1037,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
               });
             }
             const reduced = reduceSupplierFactsObservation(
-              authority.suppliers[key],
+              candidate.suppliers[key],
               {
                 hostKey: target.serverId,
                 canonicalSupplierId: key,
@@ -905,11 +1048,11 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
               now,
             );
             if (reduced.dirty) {
-              authority.suppliers[key] = reduced.record;
+              candidate.suppliers[key] = reduced.record;
               anyDirty = true;
               if (reduced.policyChanged) {
                 anyPolicyChanged = true;
-                bumpTransition(key);
+                policyChangedKeys.push(key);
               }
             }
           }
@@ -917,10 +1060,12 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
         hostStatuses = nextStatuses;
         lastRefreshedAt = now;
         if (anyDirty) {
-          authority.updatedAt = now;
-          if (anyPolicyChanged) authority.revision += 1;
-          persistAuthority();
-          if (anyPolicyChanged) await broadcastAuthority(api);
+          candidate.updatedAt = now;
+          if (anyPolicyChanged) candidate.revision += 1;
+          if (commitAuthority(candidate)) {
+            for (const key of policyChangedKeys) bumpTransition(key);
+            if (anyPolicyChanged) await broadcastAuthority(api);
+          }
         }
       } catch {
         logThrottled("refresh-failed", "[dsh-policy] DSH facts refresh failed; keeping the last authoritative policy");
@@ -1136,15 +1281,23 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     tick,
     getView: getViewSafe,
     applySyncedPolicy(input: unknown): DshPolicySyncOutput {
-      if (disposed) return { accepted: false, revision: mirror?.revision ?? 0 };
-      if (isAuthority()) return { accepted: false, revision: authority.revision };
+      const rejected = (): DshPolicySyncOutput => ({
+        accepted: false,
+        authorityServerId: mirror?.authorityServerId ?? "",
+        authorityEpoch: mirror?.authorityEpoch ?? 0,
+        revision: mirror?.revision ?? 0,
+      });
+      if (disposed) return rejected();
+      if (isAuthority()) return { accepted: false, authorityServerId: authority.authorityServerId, authorityEpoch: authority.authorityEpoch, revision: authority.revision };
       const parsed = dshPolicyDocumentSchema.safeParse(input);
-      if (!parsed.success) return { accepted: false, revision: mirror?.revision ?? 0 };
+      if (!parsed.success) return rejected();
       const incoming = parsed.data;
-      if (!shouldAcceptMirror(mirror, incoming)) return { accepted: false, revision: mirror?.revision ?? 0 };
-      mirror = clonePolicyDocument(incoming);
-      persistMirror();
-      return { accepted: true, revision: mirror.revision };
+      if (!shouldAcceptMirror(mirror, incoming)) return rejected();
+      const next = clonePolicyDocument(incoming);
+      // S9: do not claim delivery/update memory unless the mirror is durably written.
+      if (!persistMirrorDocument(next)) return rejected();
+      mirror = next;
+      return { accepted: true, authorityServerId: next.authorityServerId, authorityEpoch: next.authorityEpoch, revision: next.revision };
     },
     async handleAction(input: DshPolicyActionInput, paseoArg?: PaseoApi | null): Promise<DshPolicyView> {
       if (!isAuthority()) throw new Error("当前节点是只读镜像，只有主控节点可以执行供应商策略操作");
