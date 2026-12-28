@@ -149,7 +149,12 @@ test("A4 loop breaker: fourth escalation within rolling 60s halts correction, lo
   const corrector = createAgTierCorrector({ now: () => ck.value, log: (l) => logs.push(l), setThinkingOption: async (id, tier) => { calls.push({ id, tier }); }, onCorrected: (id, at) => service.recordAgTierCorrection(id, at), onHalted: (id, at, until) => service.recordAgTierHalt(id, at, until) });
   try {
     await corrector.attachPaseo(fake.api);
-    const raise = async (tier, advance = 100) => { fake.emit({ type: "agent_update", payload: { kind: "upsert", agent: agent("ag-loop", tier) } }); await flush(); ck.value += advance; };
+    // Each real "again raised" is preceded by the host-confirmed high snapshot from the prior correction.
+    const raise = async (tier, advance = 100) => {
+      fake.emit({ type: "agent_update", payload: { kind: "upsert", agent: agent("ag-loop", "high") } }); await flush();
+      fake.emit({ type: "agent_update", payload: { kind: "upsert", agent: agent("ag-loop", tier) } }); await flush();
+      ck.value += advance;
+    };
     await raise("xhigh"); await raise("max"); await raise("turbo");
     assert.equal(calls.length, 3, "three corrections allowed inside 60s");
     assert.equal(service.getView().agTierCorrections.count, 3);
@@ -183,4 +188,30 @@ test("A4 loop breaker: fourth escalation within rolling 60s halts correction, lo
     await flush();
     assert.equal(calls.length, 4, "no corrections after unload/dispose");
   } finally { corrector.dispose(); service.dispose(); try { rmSync(dir, { recursive: true, force: true }); } catch {} }
+});
+
+test("A4 real-host regression: duplicate offending snapshots for one escalation while the corrected high snapshot has not arrived yet produce exactly one correction/log/count; a later fresh rise is corrected again", async () => {
+  const { createAgTierCorrector } = await loadCorrector();
+  const fake = fakePaseo();
+  const calls = []; const logs = [];
+  const corrector = createAgTierCorrector({ now: () => T0, log: (l) => logs.push(l), setThinkingOption: async (id, tier) => { calls.push({ id, tier }); } });
+  try {
+    await corrector.attachPaseo(fake.api);
+    const upsert = (tier) => fake.emit({ type: "agent_update", payload: { kind: "upsert", agent: agent("ag-real-dup", tier) } });
+    // An external update can deliver more than one xhigh snapshot before the provider returns high.
+    upsert("xhigh"); await flush();
+    assert.equal(calls.length, 1);
+    upsert("xhigh"); await flush();
+    upsert("xhigh"); await flush();
+    assert.equal(calls.length, 1, "pending correction suppresses duplicate offending snapshots");
+    assert.equal(logs.filter((l) => /corrected dispatched/.test(l)).length, 1, "one log per real correction");
+    // Host confirms high: pending window closes.
+    upsert("high"); await flush();
+    assert.equal(calls.length, 1);
+    // A later independent rise is corrected again, not ignored forever.
+    upsert("max"); await flush();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].tier, "high");
+    assert.equal(logs.filter((l) => /corrected dispatched/.test(l)).length, 2);
+  } finally { corrector.dispose(); }
 });

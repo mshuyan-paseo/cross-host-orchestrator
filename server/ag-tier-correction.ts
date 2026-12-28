@@ -39,6 +39,8 @@ export interface AgTierCorrector {
 interface AgentState {
   attemptTimes: number[];
   inFlight: boolean;
+  /** True from issuing a correction until the host confirms the session left every offending tier. */
+  awaitingCorrection: boolean;
   haltedUntil: number;
 }
 
@@ -100,20 +102,27 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
 
   const stateFor = (agentId: string): AgentState => {
     let state = states.get(agentId);
-    if (!state) { state = { attemptTimes: [], inFlight: false, haltedUntil: 0 }; states.set(agentId, state); }
+    if (!state) { state = { attemptTimes: [], inFlight: false, awaitingCorrection: false, haltedUntil: 0 }; states.set(agentId, state); }
     return state;
   };
 
   const processAgent = (agent: Record<string, unknown> | null): void => {
     if (disposed || !agent) return;
     const target = shouldCorrectAgTier(agent);
-    if (!target) return;
+    const existing = typeof agent.id === "string" ? states.get(agent.id.trim()) : undefined;
+    if (!target) {
+      // Host confirmed both requested/effective levels are safe again: arm for a future fresh rise.
+      if (existing) existing.awaitingCorrection = false;
+      return;
+    }
     const now = nowFn();
     const state = stateFor(target.agentId);
     state.attemptTimes = state.attemptTimes.filter((at) => now - at < windowMs);
     if (state.haltedUntil > now) return;
     if (state.haltedUntil !== 0) { state.haltedUntil = 0; state.attemptTimes = []; }
-    if (state.inFlight) return;
+    // One external escalation can surface as several agent_update snapshots (requested/effective/
+    // runtime state) before the provider confirms high. Only one correction per pending window.
+    if (state.inFlight || state.awaitingCorrection) return;
     const safe = safeAgentId(target.agentId);
     if (state.attemptTimes.length >= maxPerWindow) {
       state.haltedUntil = now + windowMs;
@@ -123,6 +132,7 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
     }
     state.attemptTimes.push(now);
     state.inFlight = true;
+    state.awaitingCorrection = true;
     void Promise.resolve()
       .then(() => options.setThinkingOption(target.agentId, AG_TIER_CORRECTION_TARGET))
       .then(() => {
@@ -131,6 +141,7 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
         log(`[R200-A4] corrected dispatched antigravity agent ${safe}: thinking option ${target.reason} -> ${AG_TIER_CORRECTION_TARGET}`);
         options.onCorrected?.(target.agentId, at);
       }, (error: unknown) => {
+        state.awaitingCorrection = false;
         if (disposed) return;
         const name = error instanceof Error ? error.name : "Error";
         log(`[R200-A4] auto-correction failed for dispatched antigravity agent ${safe}: ${name}`);
