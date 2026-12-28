@@ -1250,3 +1250,19 @@ if (R196_EDGE_CASES.length !== 2) throw new Error('R196 real Edge callback count
 test('R196 real Edge desktop+mobile light+dark: H1~H12 scenarios, >=40% never coloured, physical GB floor, true-remaining bars with reserved inside total, independent CPU/memory colours', R196_EDGE_CASES[0][1]);
 test('R196 real Edge 20s countdown & special states: H3 20s wait with neutral numbers, H9 paused & H11 backing_off with real-remaining colours, zero old copy', R196_EDGE_CASES[1][1]);
 after(closeR196Browser);
+
+// R200 stage 2 real Edge suite: DSH supplier policy section (available/cooldown/retired, restore,
+// native tokens, mobile 390 no overflow, facts-health neutral vs warning, real index.client RPCs).
+process.env.CHO_R200_VERIFY_HOST = '1';
+const { R200_EDGE_CASES, closeR200Browser } = await import('./r200-dsh-policy-ui.mjs');
+if (R200_EDGE_CASES.length !== 9) throw new Error('R200 real Edge callback count mismatch');
+test('R200 UI desktop 1280×900 light: available / cooldown / retired render with native status tones, 「恢复可用」 only on restricted rows, screenshots', R200_EDGE_CASES[0][1]);
+test('R200 UI desktop dark: same three states remain legible with dark host tokens, screenshot', R200_EDGE_CASES[1][1]);
+test('R200 UI restore click: real button invokes dsh-policy-action restore, flips row to available, removes its button and updates revision; failure keeps state', R200_EDGE_CASES[2][1]);
+test('R200 UI mobile 390×844 light: three states and 「恢复可用」 fit without horizontal overflow, screenshot', R200_EDGE_CASES[3][1]);
+test('R200 UI mobile 390×844 dark: same states legible, screenshot', R200_EDGE_CASES[4][1]);
+test('R200 UI contributes through real index.client.tsx: each host installation binds client.rpc, view call reaches get-dsh-policy-view and restore reaches dsh-policy-action', R200_EDGE_CASES[5][1]);
+test('R200 UI read-only worker mirror shows state but removes restore controls', R200_EDGE_CASES[6][1]);
+test('R200 UI facts health: cage without dsh-orchestrator + three healthy Windows hosts shows neutral text, no warning; one previously reporting host failing turns yellow', R200_EDGE_CASES[7][1]);
+test('R200 UI legacy host without the new RPC shows a graceful inline error instead of crashing', R200_EDGE_CASES[8][1]);
+after(closeR200Browser);

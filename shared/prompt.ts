@@ -141,7 +141,7 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
 2. **备选执行器：Antigravity（内置 \`antigravity\`，以目标主机 \`paseo provider ls\` 实际启用者为准）**
    - **触发条件**：仅当目标主机无可用 DSH，或实时目录没有可用 DeepSeek 模型，或该 DeepSeek 模型全部供应商均耗尽或不可用，或升级所用千问不可用、全部供应商失败或返工两轮仍不达标时启用。
    - **选型原则（硬性锁定 \`Gemini Neon\`）**：Antigravity 存在额度约束，**降级到 \`antigravity\` 时固定只允许使用 \`Gemini Neon\`（模型 ID：\`gemini-4-neon\`），即标准 Neon 模型**，与当前主控会话使用什么执行器或模型无关；**严禁**自行改选、降级、升级、按主控会话模型跟随切换，或按任务难度/性价比挑选其他 Antigravity 模型（包括任何混合/编排器类模型等其他 Neon 变体）。每次降级前须核实目标主机 \`paseo provider models antigravity --json\`（本机可用 \`list_models\`）包含 \`gemini-4-neon\`。若目标主机不存在 \`gemini-4-neon\`，或该模型额度耗尽/需人工验证/不可用，**立即停止并向用户说明，由用户指定替代模型，不得自行更换模型**。
-   - **调用契约**：\`create_agent\` 的 \`provider\` 固定传 \`antigravity/gemini-4-neon\`；一律显式设置 \`modeId: "full-access"\`（见第 4 条）。\`thinkingOptionId\` 必须从目标主机该模型实时实际声明的 \`thinkingOptions\` 中选取，按与 DSH 调度相同的任务复杂度分级原则：当前实测声明如 \`low\`/\`medium\`/\`high\`/\`xhigh\`，默认 \`high\`；范围明确的只读/检索/机械修改用 \`low\`/\`medium\`/\`high\`；常规实现/写测/排障用 \`high\`；根因未明的疑难排障/并发状态机/架构决策/高风险评审用 \`xhigh\`；拿不准用 \`high\`；若该模型 \`thinkingOptions\` 为空则不传，若实际声明档位与示例不同，以实时目录实际声明为准且只选已声明档位。
+   - **调用契约**：\`create_agent\` 的 \`provider\` 固定传 \`antigravity/gemini-4-neon\`；一律显式设置 \`modeId: "full-access"\`（见第 4 条）。\`thinkingOptionId\` 必须从目标主机该模型实时实际声明的 \`thinkingOptions\` 中选取，按与 DSH 调度相同的任务复杂度分级原则，但 Antigravity 是临时接替执行器，推理档位最高只允许 \`high\`，严禁写 \`xhigh\`/\`max\` 或更高档位：默认 \`high\`；只读/检索/机械修改用 \`low\`/\`medium\`/\`high\`；常规实现/写测/排障用 \`high\`；根因未明的疑难排障/并发状态机/架构决策/高风险评审在临时 Antigravity 会话中也只用 \`high\`（需要更高推理时切回 DSH 再升级），拿不准用 \`high\`；若该模型 \`thinkingOptions\` 为空则不传；若实际声明档位与示例不同，只选不高于 \`high\` 的已声明档位，绝不选 \`xhigh\`/\`max\`；带派发标签的 Antigravity 会话若传 \`xhigh\`/\`max\` 及以上会被宿主静态硬拒。
 
 3. **会话归属与复用**
    - 新任务新建会话；同一任务续做、返工、追问或后续，优先 \`send_agent_prompt\` 复用原会话保留上下文。
@@ -189,6 +189,11 @@ export function renderOrchestratorCoreRules(forceWaitLabel: string, options: Cro
     - 向同一目标主机派出多个独立会话时，**逐个单路调用 \`create_agent\`**，等上一个返回后再建下一个。
     - 调用超时或传输报错时**严禁直接盲目重试**：先调用 \`list_hosts\` 确认目标主机在线，再用 \`list_agents(serverId, workspaceId)\` 核实该工作区下会话是否已实际建出（**调用方超时不等于未创建**）。已建出则登记并复用该会话、不再重派；未建出且链路正常时再补建一次。
     - 同一配置**连续创建失败 2 次**，或目标主机离线、中继链路持续断连时，立即停手并向用户汇报链路层现象（报错原文、\`list_hosts\` 状态与已核实的结果），**不无限盲试**。
+5. **DSH 供应商冷却、停用与自动回切（R200）**：
+    - 平台自动从各在线主机的 dsh-orchestrator 采集供应商事实，并在「跨主机主控」设置页的「DSH 供应商策略」展示可用、冷却中、已停用；AI 不手工上报供应商故障，不抄写或猜测供应商错误正则，不接触凭据。
+    - 冷却中：约 5 分钟后自然到期恢复；若仍有临时改用 Antigravity 的派发子会话在运行，平台到期后保持暂停向该供应商派发，并由主控自动做健康检测，确认正常才恢复并通知切回。派发 \`dsh-managed\` 子会话被「冷却中」拦下时不要反复硬试同一供应商：可稍后重试，或按第三节第 2 条让新会话临时改用 Antigravity（最高 \`high\`）；手工会话与顶层主控永不被该拦截影响。
+    - 已停用（额度用完）：只能由用户在设置页充值或续期后点「恢复可用」，在此之前平台持续拦截向它派发新的 \`dsh-managed\` 子会话；不要假设它会自动恢复，也不要反复重试该供应商。
+    - 恢复回切：收到平台以排队方式送达的 \`[DSH 恢复可用]\` 或稍后至多一次的 \`[DSH 恢复提醒]\`（附全量运行中清单）时，按清单把仍由你负责且仍在运行的临时 Antigravity 派发子会话安全切回 DSH，保留上下文与交接说明，不粗暴中断或盲目重派；已结束的忽略。带 \`labels.ag_reason=explicit\` 或 \`escalation\` 的 Antigravity 会话永不自动回切，不在清单内；派发时确需保留 Antigravity 或主动升级的，才显式写该豁免标签。
 
 # 五、分工与子 agent
 1. **支持按任务复杂度进行多层树状分工**：不硬性限制子 agent 层级深度。只要当前任务仍明显复杂，能够继续清晰拆分为独立模块、并行只读检索、独立改动或并行验证（能有效隔离上下文、明确职责或提升质量与速度），各层执行会话均可继续向下派生子 agent；禁止把本层可直接完成的小任务原样转包给下层（避免无意义空转）。

@@ -740,11 +740,14 @@ test("R51: section three hard-locks standard Gemini Neon and grades reasoning fr
   assert.ok(section.includes('modeId: "full-access"'), "full-access stays mandatory");
   assert.ok(section.includes("按与 DSH 调度相同的任务复杂度分级原则"), "Antigravity thinking follows the same task-complexity principle as DSH");
   assert.ok(section.includes("必须从目标主机该模型实时实际声明的 `thinkingOptions` 中选取"), "thinkingOptionId must come from actually declared thinkingOptions");
-  assert.ok(section.includes("`low`/`medium`/`high`/`xhigh`"), "declared Antigravity levels are documented");
+  assert.ok(section.includes("推理档位最高只允许 `high`"), "R200: Antigravity is capped at high in every dispatch");
+  assert.ok(section.includes("严禁写 `xhigh`/`max` 或更高档位"), "R200: the prompt explicitly forbids xhigh/max");
   assert.ok(section.includes("默认 `high`"), "default thinking option is high");
   assert.ok(section.includes("只读/检索/机械修改用 `low`/`medium`/`high`"), "read-only/retrieval/mechanical edits map to low/medium/high");
   assert.ok(section.includes("常规实现/写测/排障用 `high`"), "routine implementation/tests/troubleshooting map to high");
-  assert.ok(section.includes("根因未明的疑难排障/并发状态机/架构决策/高风险评审用 `xhigh`"), "hard troubleshooting/concurrency/architecture/high-risk review map to xhigh");
+  assert.ok(section.includes("根因未明的疑难排障/并发状态机/架构决策/高风险评审在临时 Antigravity 会话中也只用 `high`"), "R200: hard work on a temporary Antigravity session also stays at high");
+  assert.ok(section.includes("只选不高于 `high` 的已声明档位，绝不选 `xhigh`/`max`"), "R200: only declared levels at or below high may be selected");
+  assert.ok(section.includes("带派发标签的 Antigravity 会话若传 `xhigh`/`max` 及以上会被宿主静态硬拒"), "R200: prompt documents the static host rejection");
   assert.ok(section.includes("拿不准用 `high`"), "when unsure use high");
   assert.ok(section.includes("若该模型 `thinkingOptions` 为空则不传"), "empty thinkingOptions means omit thinkingOptionId");
   assert.ok(!section.includes("gemini-pro-orchestrator-neon") && !section.includes("Orchestrator (Neon)"), "retired hybrid references are gone from section three");

@@ -54,10 +54,11 @@ const DISPATCH_207B_MAX_CORE_CHARS = 15096;
 // R151 requirement change: the injected prompt now carries the one-shot doorbell contract and the
 // anti-misuse red line. Re-pinned to the exact measured sizes on the final R178 Part 3 tree
 // (20s continuous linear virtual ledger + alert-zone dynamic cooling wording in the mounted rule).
-const BASELINE_231C_CORE_CHARS = 16317;
-const BASELINE_231C_RENDERED_CHARS = 16598;
-const BASELINE_231C_CORE_BYTES = 35754;
-const BASELINE_231C_RENDERED_BYTES = 36371;
+// R200 stage 2 re-pinned to the exact measured sizes (delta = Antigravity high cap + DSH policy).
+const BASELINE_231C_CORE_CHARS = 17149;
+const BASELINE_231C_RENDERED_CHARS = 17430;
+const BASELINE_231C_CORE_BYTES = 37622;
+const BASELINE_231C_RENDERED_BYTES = 38239;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
 /** 派单 240-L 追加/R105 扩展后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
@@ -302,8 +303,8 @@ test("R66/R50/207B/R151 长度：剔除已获批的R50规则单行后，核心�
   assert.equal(V073_RENDERED_CHARS, 15314);
   // R151 requirement change: the prompt gained the mandatory one-shot doorbell contract and red
   // line; these are the exact measured sizes of the final tree (not an open-ended upper bound).
-  const R151_CORE_WITHOUT_R50 = 16010;
-  const R151_RENDERED_WITHOUT_R50 = 16291;
+  const R151_CORE_WITHOUT_R50 = 16842;
+  const R151_RENDERED_WITHOUT_R50 = 17123;
   const ruleLine = r50RuleLineOf(ORCHESTRATOR_CORE_RULES);
   assert.equal(r50RuleLineOf(BASE_RENDERED), ruleLine, "基准渲染携带同一条 R50 规则行");
   const coreWithoutR50 = withoutR50Rule(ORCHESTRATOR_CORE_RULES);

@@ -19,6 +19,11 @@ import { HOST_ROLE_PROFILES } from "./capacity-signal.ts";
 export interface ListHostLoadToolOptions {
   service: HostLoadService;
   scheduler?: DoorbellScheduler;
+  /**
+   * R200: zero-delay DSH policy fact refresh on the list_host_load hot path. Purely additive
+   * side-channel: the tool input schema, output shape and text stay byte-for-byte v0.12.6.
+   */
+  onHotPath?: (paseo: AgentToolContext["paseo"]) => Promise<void> | void;
 }
 
 const RED_LINE = "严禁为了等自己派出的运行中子会话而传 waitKey";
@@ -65,7 +70,7 @@ function doorbellText(outcome: DoorbellToolResult): string {
   }
 }
 
-export function createListHostLoadTool({ service, scheduler }: ListHostLoadToolOptions) {
+export function createListHostLoadTool({ service, scheduler, onHotPath }: ListHostLoadToolOptions) {
   return defineAgentTool({
     name: "list_host_load",
     title: "查看跨主机实时负载并原子领锁 / 挂一次性空位门铃",
@@ -101,6 +106,9 @@ export function createListHostLoadTool({ service, scheduler }: ListHostLoadToolO
           hostPolicy: policy,
           requireZeroDsh,
         });
+        if (onHotPath) {
+          try { await onHotPath(context.paseo); } catch { /* policy refresh never blocks load results */ }
+        }
         if (snapshot.error !== undefined) {
           return { isError: true, text: snapshot.error, structuredContent: snapshot };
         }

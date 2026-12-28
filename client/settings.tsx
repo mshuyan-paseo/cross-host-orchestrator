@@ -25,6 +25,7 @@ import {
   setMobileResourceBarStyle,
   useMobileResourceBarStyle,
 } from "./mobile-resource-bar-style.ts";
+import { DshPolicySection } from "./dsh-policy-section.tsx";
 
 type TargetHost = CrossHostOrchestratorSettingsValues["targetHosts"][number];
 type PathMapping = CrossHostOrchestratorSettingsValues["pathMappings"][number];
@@ -95,7 +96,7 @@ function hasAnyKeyedError(next: KeyedSettingsErrors): boolean {
   return Boolean(next.general?.length || next.targetHosts.size > 0 || next.pathMappings.size > 0);
 }
 
-export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
+export function CrossHostOrchestratorSettings({ theme, host }: PluginSurfaceProps) {
   const settings = useSettings(crossHostOrchestratorSettings);
   const toast = useToast();
   // R164: per-device visual style for the mobile top resource bar. This preference lives in
@@ -315,6 +316,9 @@ export function CrossHostOrchestratorSettings({ theme }: PluginSurfaceProps) {
           disabled={settings.saving}
         />
       </SettingsCard>
+
+      {/* R200 stage 2: DSH supplier cooldown / retirement / probing / restore control plane. */}
+      <DshPolicySection theme={theme} hostId={host?.id ?? null} />
 
       <SettingsCard>
         <SettingsRow

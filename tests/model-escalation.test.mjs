@@ -351,7 +351,10 @@ test("派单166 长度（R151 重新计量）: 剔除已获批R50单行后，模
   // R178 Part 3 replaces the old pacing-lock wording in the mounted list_host_load sentence with
   // the 20s continuous linear virtual ledger + alert-zone dynamic cooling contract. Re-pinned to
   // the exact measured bytes/chars so any unplanned wording drift still fails this lock.
-  const R151_DOORBELL_BASELINE = Object.freeze({ coreChars: 16010, coreBytes: 34994, promptChars: 16291, promptBytes: 35611 });
+  // R200 stage 2 (v0.13.0) adds the dispatched-Antigravity high cap and the DSH supplier
+  // cooldown/retirement/switchback rules; re-pinned to the exact measured new sizes instead of
+  // loosening the lock (R151 doorbell + R178P3 text remains byte-identical inside).
+  const R151_DOORBELL_BASELINE = Object.freeze({ coreChars: 16842, coreBytes: 36862, promptChars: 17123, promptBytes: 37479 });
   assert.equal(coreChars, R151_DOORBELL_BASELINE.coreChars, `core chars drifted from the R151 measured baseline: ${coreChars}`);
   assert.ok(coreBytes <= R151_DOORBELL_BASELINE.coreBytes, `core bytes drifted from the R151 measured baseline: ${coreBytes}`);
   assert.equal(promptChars, R151_DOORBELL_BASELINE.promptChars, `full prompt chars drifted from the R151 measured baseline: ${promptChars}`);

@@ -116,6 +116,14 @@ export interface NotificationDelivery {
    * force deadline against the latest forceWaitMs (already past due → immediate interrupt).
    */
   settingsChanged(): void;
+  /**
+   * R200: queue a plain plugin notice to a controller without ever interrupting its current turn.
+   * Delivery uses Paseo's public `activeTurnBehavior: "queue"`; it is independent from the
+   * sub-result promote machinery above and from the notification-delivery saved on/off switch
+   * (supplier recovery notices are policy control-plane wakes, not child result notifications).
+   * Returns true only after the host accepted the queued message.
+   */
+  sendQueuedNotice(agentId: string, text: string, paseo?: PaseoApi): Promise<boolean>;
   dispose(): void;
 }
 
@@ -715,6 +723,22 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   return {
     trackController,
     settingsChanged,
+    async sendQueuedNotice(agentId: string, text: string, fallbackPaseo?: PaseoApi): Promise<boolean> {
+      if (disposed) return false;
+      const target = typeof agentId === "string" ? agentId.trim() : "";
+      const body = typeof text === "string" ? text : "";
+      if (!target || body.trim().length === 0) return false;
+      const state = controllers.get(target);
+      const api = state?.paseo ?? fallbackPaseo;
+      if (!api || typeof api.agents?.ref !== "function") return false;
+      try {
+        await api.agents.ref(target).send(body, { activeTurnBehavior: "queue" });
+        return true;
+      } catch (error) {
+        log(`[notification-delivery] queued policy notice failed agent=${target}: ${describeError(error)}`);
+        return false;
+      }
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

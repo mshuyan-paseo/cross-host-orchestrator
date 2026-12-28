@@ -573,7 +573,8 @@ test("R8-V2: every controller provider injects the identical fixed Neon lock wit
     assert.ok(injected.includes("固定切换至目标主机上的 `antigravity/gemini-4-neon`（`Gemini Neon`）"), "section four lock");
     assert.ok(injected.includes("固定只允许使用 `antigravity/gemini-4-neon`（`Gemini Neon`）"), "section five lock");
     assert.ok(injected.includes('modeId: "full-access"'), "full-access mode stays explicit");
-    assert.ok(injected.includes("根因未明的疑难排障/并发状态机/架构决策/高风险评审用 `xhigh`"), "injected fallback grades reasoning from declared thinkingOptions");
+    assert.ok(injected.includes("根因未明的疑难排障/并发状态机/架构决策/高风险评审在临时 Antigravity 会话中也只用 `high`"), "R200: injected fallback caps reasoning at high from declared thinkingOptions");
+    assert.ok(injected.includes("推理档位最高只允许 `high`，严禁写 `xhigh`/`max` 或更高档位"), "R200: injected fallback explicitly forbids xhigh/max");
     assert.ok(injected.includes("若该模型 `thinkingOptions` 为空则不传"), "empty thinkingOptions must omit thinkingOptionId");
     assert.ok(!injected.includes("gemini-pro-orchestrator-neon"), "retired hybrid model id must not be injected");
     assert.ok(!injected.includes("Orchestrator (Neon)"), "retired hybrid display name must not be injected");

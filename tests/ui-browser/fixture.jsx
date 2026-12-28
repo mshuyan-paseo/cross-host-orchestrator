@@ -14,12 +14,59 @@ import { createRoot } from 'react-dom/client';
 import { PageLayout, ThemeContext, CompactContext, lightTheme, darkTheme, controls, Platform, hostDirectoryStore } from 'browser-test-host';
 import { CrossHostOrchestratorSettings } from '../../client/settings.tsx';
 import contribute from '../../index.client.tsx';
+import { registerDshPolicyExecutor } from '../../client/dsh-policy-section.tsx';
 
 const host = { id: 'srv_local', label: '本机主控' };
 let root = null;
 let r144Cleanups = [];
+let directPolicyRegistration = null;
+let directPolicyView = null;
+let directPolicyFailure = false;
+const directPolicyActions = [];
 controls.lightTheme = lightTheme;
 controls.darkTheme = darkTheme;
+
+function cloneJson(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function emptyDshPolicyView() {
+  return {
+    version: 1, role: 'controller', generatedAt: Date.now(), authorityServerId: 'srv_local', authorityEpoch: 1, revision: 0,
+    suppliers: [], facts: { lastRefreshedAt: null, hosts: [] }, degradedAgCount: null, pendingReminders: 0, lastRecovery: null,
+  };
+}
+
+/** Mirrors the server's single manual-restore exit for browser click-flow assertions (mock only). */
+function applyMockPolicyAction(view, input) {
+  const next = cloneJson(view ?? emptyDshPolicyView());
+  if (input?.action === 'restore') {
+    const key = String(input.supplier ?? '').trim().toLowerCase();
+    const supplier = (next.suppliers ?? []).find((item) => item.canonicalSupplierId === key);
+    if (supplier && supplier.state !== 'available') {
+      supplier.state = 'available';
+      supplier.probing = false;
+      supplier.reason = null;
+      supplier.startedAt = null;
+      supplier.until = null;
+      supplier.nextProbeAt = null;
+      supplier.retiredAt = null;
+      supplier.holding = false;
+      supplier.remainingMs = 0;
+      supplier.remainingSeconds = 0;
+      next.revision = (next.revision ?? 0) + 1;
+      next.lastRecovery = { supplierId: supplier.canonicalSupplierId, at: next.generatedAt ?? Date.now(), source: 'manual', woken: 0, reminderScheduled: false };
+    }
+  }
+  return next;
+}
+
+controls.r200 = {
+  actions: directPolicyActions,
+  setView(view) { directPolicyView = cloneJson(view); },
+  setActionFailure(value) { directPolicyFailure = Boolean(value); },
+  getView() { return cloneJson(directPolicyView); },
+};
 
 const R144_RUNTIME_KEY = Symbol.for('paseo.plugin.cross-host-orchestrator.host-resources-runtime.v1');
 const R144_POOL_KEY = Symbol.for('paseo.plugin.cross-host-orchestrator.host-resources-pool.v1');
@@ -155,6 +202,9 @@ controls.r144 = {
   viewFailures: new Set(),
   controlFailures: false,
   controlCalls: [],
+  policyViews: new Map(),
+  policyActions: [],
+  policyActionFailures: false,
   failures: new Set(),
   delays: new Map(),
   cleanups: [],
@@ -193,6 +243,7 @@ controls.mountHostResources = async (options = {}) => {
     views = {}, viewFailures = [], controlFailures = false,
     selectedServerId = hosts[0]?.serverId, delays = {}, failures = [], sidebarWidth = 320,
     preserveStorage = false, showTopSlot = false, syncSettings = false,
+    policyViews = {}, policyActionFailures = false,
   } = options;
   const resolvedTheme = theme ?? (themeName === 'dark' ? darkTheme : lightTheme);
   try { globalThis[R144_RUNTIME_KEY]?.dispose?.(); } catch { /* best effort */ }
@@ -215,6 +266,9 @@ controls.mountHostResources = async (options = {}) => {
   r144.viewFailures = new Set(viewFailures);
   r144.controlFailures = Boolean(controlFailures);
   r144.controlCalls = [];
+  r144.policyViews = new Map(Object.entries(policyViews));
+  r144.policyActions = [];
+  r144.policyActionFailures = Boolean(policyActionFailures);
   r144.failures = new Set(failures);
   r144.delays = new Map(Object.entries(delays));
   r144.cleanups = [];
@@ -249,6 +303,19 @@ controls.mountHostResources = async (options = {}) => {
             if (value?.role === 'controller') r144.views.set(key, JSON.parse(JSON.stringify(next)));
           }
           return JSON.parse(JSON.stringify(next));
+        }
+        if (contractName === 'cross-host-orchestrator.get-dsh-policy-view') {
+          if (r144.failures.has(serverId)) throw new Error(`simulated failure for ${serverId}`);
+          const view = r144.policyViews.get(serverId) ?? [...r144.policyViews.values()].find((candidate) => candidate?.role === 'controller') ?? emptyDshPolicyView();
+          return cloneJson(view);
+        }
+        if (contractName === 'cross-host-orchestrator.dsh-policy-action') {
+          r144.policyActions.push({ serverId, input: cloneJson(input ?? null) });
+          if (r144.policyActionFailures) throw new Error('simulated dsh policy action failure');
+          const current = r144.policyViews.get(serverId) ?? [...r144.policyViews.values()].find((candidate) => candidate?.role === 'controller') ?? emptyDshPolicyView();
+          const next = applyMockPolicyAction(current, input);
+          r144.policyViews.set(serverId, cloneJson(next));
+          return cloneJson(next);
         }
         if (r144.failures.has(serverId)) throw new Error(`simulated failure for ${serverId}`);
         const delayMs = r144.delays.get(serverId) ?? 0;
@@ -308,6 +375,7 @@ controls.mountHostResources = async (options = {}) => {
 
 controls.r144SetSnapshot = (serverId, snapshot) => { controls.r144.setSnapshot(serverId, snapshot); };
 controls.r144SetView = (serverId, view) => { controls.r144.setView(serverId, view); };
+controls.r144SetPolicyView = (serverId, view) => { controls.r144.policyViews.set(serverId, cloneJson(view)); };
 controls.r144SetHosts = (hosts) => { controls.r144.setHosts(hosts); };
 controls.r144Unmount = () => { controls.unmount(); };
 controls.r144PoolEntries = () => {
@@ -326,12 +394,25 @@ controls.r144Invoke = async (serverId) => {
   return await entry.invoke();
 };
 
-controls.mount = ({ compact = false, theme = lightTheme } = {}) => {
+controls.mount = ({ compact = false, theme = lightTheme, policyView = null, policyActionFailure = false } = {}) => {
   // Unmount the previous root FIRST so its effects never leak into the next
   // scenario.
   controls.unmount();
   Platform.OS = 'web';
   hostDirectoryStore.set([]);
+  directPolicyView = policyView ? cloneJson(policyView) : emptyDshPolicyView();
+  directPolicyFailure = Boolean(policyActionFailure);
+  directPolicyActions.length = 0;
+  directPolicyRegistration = registerDshPolicyExecutor(
+    async () => cloneJson(directPolicyView ?? emptyDshPolicyView()),
+    async (input) => {
+      directPolicyActions.push({ serverId: host.id, input: cloneJson(input ?? null) });
+      if (directPolicyFailure) throw new Error('simulated dsh policy action failure');
+      directPolicyView = applyMockPolicyAction(directPolicyView ?? emptyDshPolicyView(), input);
+      return cloneJson(directPolicyView);
+    },
+  );
+  directPolicyRegistration.setServerId(host.id);
   // A FRESH container per mount: React 19 warns when createRoot() sees a node
   // that was already passed to createRoot() before, even after unmount().
   const container = document.createElement('div');
@@ -352,6 +433,7 @@ controls.mount = ({ compact = false, theme = lightTheme } = {}) => {
 };
 controls.unmount = () => {
   if (root) { root.unmount(); root = null; }
+  if (directPolicyRegistration) { directPolicyRegistration.unregister(); directPolicyRegistration = null; }
   for (const cleanup of r144Cleanups.splice(0)) {
     try { cleanup(); } catch { /* best effort */ }
   }

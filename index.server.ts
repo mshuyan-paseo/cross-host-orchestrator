@@ -17,6 +17,9 @@ import type { PaseoApiLike } from "./server/target-host-client.ts";
 import { createHostResourcesService, type HostResourcesPaseoLike } from "./server/host-resources.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
 import { getOrchestratorViewRpc, setSchedulerControlRpc, type OrchestratorRole } from "./shared/scheduler.ts";
+import { dshPolicyActionRpc, getDshPolicyViewRpc, syncDshPolicyRpc } from "./shared/dsh-policy.ts";
+import { createDshPolicyService } from "./server/dsh-policy-service.ts";
+import { registerAgTierGuard } from "./server/ag-tier-guard.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(crossHostOrchestratorSettings);
@@ -64,6 +67,19 @@ export default function contribute(server: PluginServerContext) {
     return values.enabled === true && (hasTargets || hasControllerConfig) ? "controller" : "worker";
   };
   const hostFactsReader = createHostFactsReader();
+  const notificationDelivery = createNotificationDelivery({
+    addHook: (name, handler) => server.addHook(name, handler),
+    // Dispatch 240-L: delivery is enabled ONLY once the saved settings are authoritative.
+    getSettings: () => (state.status === "ready" ? state.values : null),
+  });
+  // R200 stage 2: single-writer DSH supplier policy (controller) / read-only mirror (workers).
+  const dshPolicyService = createDshPolicyService({
+    getSettings: () => (state.status === "ready" ? state.values : null),
+    getRole: resolveRole,
+    hostFactsReader,
+    delivery: notificationDelivery,
+    addHook: (name, handler) => server.addHook(name, handler),
+  });
   const hostLoadService = createHostLoadService({
     getSettings: () => (state.status === "ready" ? state.values : null),
     getRole: resolveRole,
@@ -77,7 +93,15 @@ export default function contribute(server: PluginServerContext) {
     getRole: resolveRole,
   });
   // Still exactly ONE scheduler MCP tool: list_host_load. No second/third dispatch tool exists.
-  const listHostLoadTool = createListHostLoadTool({ service: hostLoadService, scheduler: doorbellScheduler });
+  const listHostLoadTool = createListHostLoadTool({
+    service: hostLoadService,
+    scheduler: doorbellScheduler,
+    // R200: list_host_load hot path refreshes DSH facts immediately; input schema untouched.
+    onHotPath: async (paseo) => {
+      dshPolicyService.attachPaseo(paseo);
+      await dshPolicyService.refreshHotPath(paseo);
+    },
+  });
   if (typeof server.handle === "function") {
     server.handle(getOrchestratorViewRpc, async (_input, context) => {
       await readyPromise;
@@ -91,17 +115,25 @@ export default function contribute(server: PluginServerContext) {
       doorbellScheduler.attachPaseo(paseo);
       return await applySchedulerControl(doorbellScheduler, input, paseo);
     });
+    server.handle(getDshPolicyViewRpc, async (_input, context) => {
+      await readyPromise;
+      const paseo = context?.paseo as PaseoApiLike | null | undefined;
+      dshPolicyService.attachPaseo(paseo);
+      if (paseo) await dshPolicyService.refreshFacts(paseo);
+      return dshPolicyService.getView();
+    });
+    server.handle(syncDshPolicyRpc, async (input) => dshPolicyService.applySyncedPolicy(input));
+    server.handle(dshPolicyActionRpc, async (input, context) => {
+      await readyPromise;
+      const paseo = context?.paseo as PaseoApiLike | null | undefined;
+      dshPolicyService.attachPaseo(paseo);
+      return await dshPolicyService.handleAction(input, paseo);
+    });
   }
 
   // Dispatch 106-B: native cross-host soft archive through the public SDK; no settings needed.
   const archiveRemoteAgentTool = createArchiveRemoteAgentTool();
   const archiveRemoteWorkspaceTool = createArchiveRemoteWorkspaceTool();
-
-  const notificationDelivery = createNotificationDelivery({
-    addHook: (name, handler) => server.addHook(name, handler),
-    // Dispatch 240-L: delivery is enabled ONLY once the saved settings are authoritative.
-    getSettings: () => (state.status === "ready" ? state.values : null),
-  });
 
   // R151 layer 2: controller turn lifecycle + local target-edge notifications feed the doorbell
   // state machine. Remote targets are covered by the bounded fresh probe detecting running-count
@@ -135,8 +167,13 @@ export default function contribute(server: PluginServerContext) {
 
   const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     schedulerLifecycle.onPaseo(paseo as PaseoApiLike);
+    dshPolicyService.attachPaseo(paseo as PaseoApiLike);
     await readyPromise;
     if (disposed || state.status !== "ready") return;
+    if (request.reason === "create") {
+      const dshBlocked = dshPolicyService.getCreateBlockedMessage(request.provider, request.labels);
+      if (dshBlocked) throw new Error(`[R200-DSH] ${dshBlocked}`);
+    }
     if (!shouldInjectCrossHostOrchestrator(request, state.values)) return;
     // CH-D1: only a refresh replay of an already-registered session attaches immediately (covers
     // the running turn after a plugin reload). A first open stays register-only until turn.before.
@@ -175,10 +212,15 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
+  // R200 I2: independent module, independent addHook("agent.create.before") registration.
+  const removeAgTierGuard = registerAgTierGuard(server);
+
   return () => {
     disposed = true;
     unsubscribe();
     removeHook();
+    removeAgTierGuard();
+    dshPolicyService.dispose();
     schedulerLifecycle.remove();
     doorbellScheduler.dispose();
     hostResourcesService.dispose();

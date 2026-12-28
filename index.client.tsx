@@ -7,6 +7,8 @@ import { createServerIdResolver } from "./client/server-id-resolver.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
 import { getOrchestratorViewRpc, setSchedulerControlRpc } from "./shared/scheduler.ts";
 import { registerSidebarTopSlot } from "./shared/sidebar-top-slot.ts";
+import { registerDshPolicyExecutor } from "./client/dsh-policy-section.tsx";
+import { dshPolicyActionRpc, getDshPolicyViewRpc } from "./shared/dsh-policy.ts";
 
 export default function contribute(client: PluginClientContext) {
   // R144: each connected host installation registers its own read-only getHostResources
@@ -19,12 +21,20 @@ export default function contribute(client: PluginClientContext) {
       invokeControl: async (input) => await client.rpc(setSchedulerControlRpc, input),
     },
   );
+  // R200 stage 2: bind this host installation's real RPCs for the DSH policy settings section.
+  const dshPolicyRegistration = registerDshPolicyExecutor(
+    async () => await client.rpc(getDshPolicyViewRpc, {}),
+    async (input) => await client.rpc(dshPolicyActionRpc, input),
+  );
   const serverIdResolver = createServerIdResolver({
     fetchSelfServerId: async () => {
       const directory = await client.paseo.hosts.list();
       return directory?.self?.serverId;
     },
-    onResolved: (selfId) => { resourcesRegistration.setServerId(selfId); },
+    onResolved: (selfId) => {
+      resourcesRegistration.setServerId(selfId);
+      dshPolicyRegistration.setServerId(selfId);
+    },
   });
   serverIdResolver.start();
 
@@ -48,7 +58,10 @@ export default function contribute(client: PluginClientContext) {
       const observation = hostsApi.observe();
       const onDirectory = (directory: unknown) => {
         const selfId = (directory as { self?: { serverId?: unknown } } | null | undefined)?.self?.serverId;
-        if (typeof selfId === "string" && selfId.trim().length > 0) resourcesRegistration.setServerId(selfId);
+        if (typeof selfId === "string" && selfId.trim().length > 0) {
+          resourcesRegistration.setServerId(selfId);
+          dshPolicyRegistration.setServerId(selfId);
+        }
         serverIdResolver.refresh();
       };
       let unsubscribe: (() => void) | void;
@@ -108,5 +121,6 @@ export default function contribute(client: PluginClientContext) {
     removeSidebar();
     serverIdResolver.cancel();
     resourcesRegistration.unregister();
+    dshPolicyRegistration.unregister();
   };
 }
