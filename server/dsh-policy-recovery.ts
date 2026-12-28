@@ -1,4 +1,6 @@
-// @ts-nocheck
+import type { DegradedAgSession, PaseoApi } from "./dsh-policy-service.ts";
+import type { DshPolicyRecoveryHints } from "./dsh-policy-runtime.ts";
+import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
   AG_REASON_LABEL,
@@ -41,7 +43,7 @@ import {
 } from "../shared/dsh-policy.ts";
 
 import { REMINDER_BATCH_MAX_AGE_MS, sessionKey } from "./dsh-policy-ag-scan.ts";
-export function installRecovery(rt: any): void {
+export function installRecovery(rt: DshPolicyRuntime): void {
   const { options, nowFn, log, logThrottled, isAuthority } = rt;
   const addReminderBatch = (canonical: string, recoveredAt: number, sessions: readonly DegradedAgSession[]): boolean => {
     const activeKeys = new Set<string>();
@@ -56,7 +58,7 @@ export function installRecovery(rt: any): void {
   };
 
   /** The ONE non-available → available exit. */
-  const onDshAvailable = async (canonical: string, now: number, source: string, api: any, hints: any = {}): Promise<void> => {
+  const onDshAvailable = async (canonical: string, now: number, source: "probe" | "manual" | "natural", api: PaseoApi | null, hints: DshPolicyRecoveryHints = {}): Promise<void> => {
     const existing = rt.authority.suppliers[canonical];
     if (!existing) return;
     if (existing.state === "available") return;
@@ -93,7 +95,7 @@ export function installRecovery(rt: any): void {
     rt.lastRecovery = { supplierId: canonical, at: now, source, woken, reminderScheduled };
   };
 
-  const processDueReminders = async (api: any, now: number): Promise<void> => {
+  const processDueReminders = async (api: PaseoApi, now: number): Promise<void> => {
     for (const batch of rt.reminderBatches) {
       if (batch.reminded) continue;
       if (now < batch.recoveredAt + rt.reminderDelayMs) continue;

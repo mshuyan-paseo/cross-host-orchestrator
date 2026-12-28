@@ -1,4 +1,5 @@
-// @ts-nocheck
+import type { PaseoApi } from "./dsh-policy-service.ts";
+import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
   AG_REASON_LABEL,
@@ -41,9 +42,9 @@ import {
 } from "../shared/dsh-policy.ts";
 import { runBounded } from "./dsh-policy-ag-scan.ts";
 
-export function installBreaker(rt: any): void {
+export function installBreaker(rt: DshPolicyRuntime): void {
   const { options, nowFn, log, logThrottled, isAuthority } = rt;
-  const clearBreakers = async (api: any): Promise<void> => {
+  const clearBreakers = async (api: PaseoApi): Promise<void> => {
     if (options.clearBreakers) {
       try { await options.clearBreakers(api); } catch { /* best effort */ }
       return;

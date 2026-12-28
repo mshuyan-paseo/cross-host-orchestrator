@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
   AG_REASON_LABEL,
@@ -40,11 +39,11 @@ import {
   type DshPolicyActionInput,
 } from "../shared/dsh-policy.ts";
 
-export function sessionKey(session: any): string {
+export function sessionKey(session: Pick<DegradedAgSession, "serverId" | "agentId">): string {
   return `${session.serverId}\u0000${session.agentId}`;
 }
 
-export function normalizeInventory(raw: any, now: number): any {
+export function normalizeInventory(raw: DegradedAgInventory, now: number): DegradedAgInventory {
   const seen = new Set<string>();
   const sessions: DegradedAgSession[] = [];
   for (const item of Array.isArray(raw?.sessions) ? raw.sessions : []) {
@@ -127,13 +126,15 @@ export function sanitizeLabel(value: unknown, fallback: string): string {
 
 
 
-export function installAgScan(rt: any): void {
+import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
+import type { DegradedAgInventory, DegradedAgSession, PaseoApi, PollTarget } from "./dsh-policy-service.ts";
+export function installAgScan(rt: DshPolicyRuntime): void {
   const { options, nowFn, logThrottled, isAuthority, log } = rt;
 
 
 
 
-  const defaultScanAgents = async (api: any): Promise<any> => {
+  const defaultScanAgents = async (api: PaseoApi): Promise<DegradedAgInventory> => {
     const scannedAt = nowFn();
     let directory: Awaited<ReturnType<PaseoApi["hosts"]["list"]>>;
     try {
@@ -230,7 +231,7 @@ export function installAgScan(rt: any): void {
   };
 
 
-  const refreshAgInventory = async (apiArg?: any): Promise<any> => {
+  const refreshAgInventory = async (apiArg?: PaseoApi | null): Promise<DegradedAgInventory | null> => {
     const api = apiArg ?? rt.paseo;
     if (!api || rt.disposed || !isAuthority()) return null;
     const scanner = options.scanAgents ?? defaultScanAgents;

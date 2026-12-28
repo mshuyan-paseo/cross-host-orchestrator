@@ -1,4 +1,5 @@
-// @ts-nocheck
+import type { DshPolicyState, DshPolicySupplierView, DshPolicyView } from "../shared/dsh-policy.ts";
+import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
   AG_REASON_LABEL,
@@ -41,9 +42,9 @@ import {
 } from "../shared/dsh-policy.ts";
 import { sanitizeLabel } from "./dsh-policy-ag-scan.ts";
 
-export function installView(rt: any): void {
+export function installView(rt: DshPolicyRuntime): void {
   const { options, nowFn, log, logThrottled, isAuthority } = rt;
-  const buildAuthorityView = (now: number): any => {
+  const buildAuthorityView = (now: number): DshPolicyView => {
     const keys = new Set<string>([...Object.keys(rt.authority.suppliers), ...rt.factsCache.keys()]);
     const suppliers: DshPolicySupplierView[] = [];
     for (const key of keys) {
@@ -101,7 +102,7 @@ export function installView(rt: any): void {
     };
   };
 
-  const buildWorkerView = (now: number): any => {
+  const buildWorkerView = (now: number): DshPolicyView => {
     const doc = rt.mirror;
     const suppliers: DshPolicySupplierView[] = [];
     for (const key of Object.keys(doc?.suppliers ?? {}).sort()) {

@@ -67,7 +67,7 @@ export { DSH_POLICY_AUTHORITY_FILE, DSH_POLICY_MIRROR_FILE, resolveDshPolicyData
  * classifies raw upstream errors.
  */
 
-type PaseoApi = AgentToolContext["paseo"];
+export type PaseoApi = AgentToolContext["paseo"];
 
 export interface DegradedAgSession {
   agentId: string;
@@ -126,14 +126,14 @@ export interface DshPolicyService {
   dispose(): void;
 }
 
-interface SupplierFactsCacheEntry {
+export interface SupplierFactsCacheEntry {
   supplierId: string;
   lastSuccessAt: number | null;
   activeFailure: DshSupplierFailureFact | null;
   hostKeys: Set<string>;
 }
 
-interface HostFactsStatus {
+export interface HostFactsStatus {
   serverId: string;
   label: string;
   status: "ok" | "unavailable";
@@ -141,7 +141,7 @@ interface HostFactsStatus {
   everReported: boolean;
 }
 
-interface ReminderBatch {
+export interface ReminderBatch {
   id: number;
   recoveredAt: number;
   supplierId: string;
@@ -149,19 +149,19 @@ interface ReminderBatch {
   reminded: boolean;
 }
 
-interface PollTarget {
+export interface PollTarget {
   serverId: string;
   label: string;
   online: boolean;
 }
 
-interface AuthorityTuple {
+export interface AuthorityTuple {
   authorityServerId: string;
   authorityEpoch: number;
   revision: number;
 }
 
-interface WorkerSyncState {
+export interface WorkerSyncState {
   acked: AuthorityTuple | null;
   attempts: number;
   nextAttemptAt: number;
@@ -205,6 +205,7 @@ import { installProbe } from "./dsh-policy-probe.ts";
 import { installFacts } from "./dsh-policy-facts.ts";
 import { installRecovery } from "./dsh-policy-recovery.ts";
 import { installView } from "./dsh-policy-view.ts";
+import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
 
 const RECOVERY_MAX_FACTS_AGE_LOG_MS = 60_000;
 
@@ -231,7 +232,9 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     return parsed.success ? parsed.data : null;
   };
   const isAuthority = (): boolean => (options.getRole?.() ?? "controller") === "controller";
-  const rt: any = {
+  // Module installers attach the shared methods below before any runtime use; until then the
+  // object intentionally holds only data + base closures. This single assertion records that contract.
+  const rt = {
     options, nowFn, log, isAuthority, disposed: false, paseo: null, timer: null as ReturnType<typeof setInterval> | null,
     authority: loadAuthority(), mirror: loadMirror(), probing: new Set<string>(), lastManualProbeAt: new Map<string, number>(),
     probeHostCursor: new Map<string, number>(), transitionGen: new Map<string, number>(), factsCache: new Map<string, SupplierFactsCacheEntry>(),
@@ -239,7 +242,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     lastAgInventory: null as DegradedAgInventory | null, reminderBatches: [] as ReminderBatch[], reminderSequence: 1, lastRecovery: null as DshPolicyRecoverySummary | null,
     workerSyncStates: new Map(), lastWorkerDirectorySignature: "", factsInFlight: null as Promise<void> | null, tickInFlight: null as Promise<void> | null,
     probeInFlight: false, reminderDelayMs, lastFactsAttemptAt: 0,
-  };
+  } as DshPolicyRuntime;
   rt.logThrottled = (key: string, line: string): void => {
     const now = nowFn();
     const previous = rt.lastLogAt.get(key);
@@ -248,7 +251,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     try { log(line); } catch { /* logging must never break policy */ }
   };
   rt.bumpTransition = (key: string): number => { const next = (rt.transitionGen.get(key) ?? 0) + 1; rt.transitionGen.set(key, next); return next; };
-  rt.sessionKey = (session: any): string => String(session.serverId) + "\u0000" + String(session.agentId);
+  rt.sessionKey = (session: Pick<DegradedAgSession, "serverId" | "agentId">): string => `${session.serverId}\u0000${session.agentId}`;
   rt.persistAuthorityDocument = (candidate: DshPolicyDocument): boolean => {
     try { atomicWriteJson(authorityFile, candidate); return true; } catch { rt.logThrottled("persist-authority", "[dsh-policy] authority persistence failed; state and revision unchanged"); return false; }
   };

@@ -1,4 +1,6 @@
-// @ts-nocheck
+import type { DshPolicySupplierRecord, DshSupplierHealthProbeResult } from "../shared/dsh-policy.ts";
+import type { PaseoApi } from "./dsh-policy-service.ts";
+import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
   AG_REASON_LABEL,
@@ -41,7 +43,7 @@ import {
 } from "../shared/dsh-policy.ts";
 import { HOLD_LEASE_MS } from "./dsh-policy-ag-scan.ts";
 
-export function installProbe(rt: any): void {
+export function installProbe(rt: DshPolicyRuntime): void {
   const { options, nowFn, log, logThrottled, isAuthority } = rt;
   const scheduleInconclusiveRetry = (canonical: string, now: number): boolean => {
     const current = rt.authority.suppliers[canonical];
@@ -62,7 +64,7 @@ export function installProbe(rt: any): void {
     return true;
   };
 
-  const pickProbeHost = async (canonical: string, api: any): Promise<any> => {
+  const pickProbeHost = async (canonical: string, api: PaseoApi): Promise<string | null> => {
     const resolved = await rt.resolvePollTargets(api);
     if (!resolved) return null;
     const known = rt.factsCache.get(canonical)?.hostKeys;
@@ -77,7 +79,7 @@ export function installProbe(rt: any): void {
     return chosen;
   };
 
-  const runProbe = async (canonical: string, api: any, now: number, manual: boolean): Promise<void> => {
+  const runProbe = async (canonical: string, api: PaseoApi | null, now: number, manual: boolean): Promise<void> => {
     if (rt.disposed || !api) return;
     // M8: reserve both single-flight flags SYNCHRONOUSLY before the first await.
     if (rt.probing.has(canonical) || rt.probeInFlight) return;
@@ -188,7 +190,7 @@ export function installProbe(rt: any): void {
     }
   };
 
-  const processDueCooldowns = async (api: any, now: number): Promise<void> => {
+  const processDueCooldowns = async (api: PaseoApi, now: number): Promise<void> => {
     const cooldownKeys = Object.keys(rt.authority.suppliers).filter((key) => rt.authority.suppliers[key]?.state === "cooldown");
     if (cooldownKeys.length === 0) return;
     const dueKeys = cooldownKeys.filter((key) => {
@@ -230,7 +232,7 @@ export function installProbe(rt: any): void {
   };
 
   /** A2: while a probe is genuinely in flight, each background cycle extends its lease. */
-  const renewProbeLeases = async (api: any, now: number): Promise<void> => {
+  const renewProbeLeases = async (api: PaseoApi, now: number): Promise<void> => {
     for (const key of [...rt.probing].sort()) {
       const record = rt.authority.suppliers[key];
       if (!record || record.state !== "cooldown") continue;

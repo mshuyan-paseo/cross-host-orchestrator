@@ -1,4 +1,5 @@
-// @ts-nocheck
+import type { HostFactsStatus, PaseoApi, PollTarget } from "./dsh-policy-service.ts";
+import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
   AG_REASON_LABEL,
@@ -41,9 +42,9 @@ import {
 } from "../shared/dsh-policy.ts";
 import { POLL_DIRECTORY_TIMEOUT_MS, runBounded, sanitizeLabel, withTimeout } from "./dsh-policy-ag-scan.ts";
 
-export function installFacts(rt: any): void {
+export function installFacts(rt: DshPolicyRuntime): void {
   const { options, nowFn, log, logThrottled, isAuthority } = rt;
-  const resolvePollTargets = async (api: any): Promise<any> => {
+  const resolvePollTargets = async (api: PaseoApi): Promise<{ selfId: string; targets: PollTarget[] } | null> => {
     let directory: Awaited<ReturnType<PaseoApi["hosts"]["list"]>>;
     try {
       directory = await withTimeout(Promise.resolve().then(() => api.hosts.list()), POLL_DIRECTORY_TIMEOUT_MS, "host directory timeout");
@@ -84,7 +85,7 @@ export function installFacts(rt: any): void {
    * A1: push + ack + reconcile. Each worker has an in-memory ackedTuple. Only accepted:true with
    * revision >= sent counts as delivered; failures retry with exponential backoff capped at 60s.
    */
-  const refreshFacts = async (apiArg?: any): Promise<void> => {
+  const refreshFacts = async (apiArg?: PaseoApi | null): Promise<void> => {
     const api = apiArg ?? rt.paseo;
     if (!api || rt.disposed || !isAuthority()) return;
     if (rt.factsInFlight) return rt.factsInFlight;
@@ -195,7 +196,7 @@ export function installFacts(rt: any): void {
     return run;
   };
 
-  const refreshHotPath = async (apiArg?: any): Promise<void> => {
+  const refreshHotPath = async (apiArg?: PaseoApi | null): Promise<void> => {
     const api = apiArg ?? rt.paseo;
     if (!api || rt.disposed || !isAuthority()) return;
     await Promise.allSettled([rt.refreshFacts(api), rt.refreshAgInventory(api)]);

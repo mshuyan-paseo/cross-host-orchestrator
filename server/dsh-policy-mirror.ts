@@ -1,4 +1,6 @@
-// @ts-nocheck
+import type { DshPolicyDocument } from "../shared/dsh-policy.ts";
+import type { AuthorityTuple, PaseoApi, PollTarget } from "./dsh-policy-service.ts";
+import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
   AG_REASON_LABEL,
@@ -39,9 +41,9 @@ import {
   shouldAcceptMirror,
   type DshPolicyActionInput,
 } from "../shared/dsh-policy.ts";
-import { runBounded } from "./dsh-policy-ag-scan.ts";
+import { POLL_DIRECTORY_TIMEOUT_MS, runBounded, sanitizeLabel, withTimeout } from "./dsh-policy-ag-scan.ts";
 
-export function installMirror(rt: any): void {
+export function installMirror(rt: DshPolicyRuntime): void {
   const { options, nowFn, log, logThrottled, isAuthority } = rt;
   const tupleOf = (doc: DshPolicyDocument): AuthorityTuple => ({ authorityServerId: doc.authorityServerId, authorityEpoch: doc.authorityEpoch, revision: doc.revision });
   const sameTuple = (a: AuthorityTuple | null | undefined, b: AuthorityTuple): boolean => !!a && a.authorityServerId === b.authorityServerId && a.authorityEpoch === b.authorityEpoch && a.revision === b.revision;
@@ -166,7 +168,7 @@ export function installMirror(rt: any): void {
       }
     });
   };
-  const broadcastAuthority = async (api: any): Promise<void> => {
+  const broadcastAuthority = async (api: PaseoApi): Promise<void> => {
     if (!isAuthority()) return;
     await reconcileAuthority(api, nowFn(), true);
   };
