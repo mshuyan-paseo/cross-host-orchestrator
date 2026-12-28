@@ -1,6 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { hostname } from "node:os";
+import { join } from "node:path";
 import type { AgentToolContext, PluginLifecycleRegistration } from "@getpaseo/plugin/server";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
 import {
@@ -52,6 +51,14 @@ import {
   type DshSupplierHealthProbeResult,
 } from "../shared/dsh-policy.ts";
 import type { HostFactsReader } from "./host-facts-client.ts";
+import {
+  DSH_POLICY_AUTHORITY_FILE,
+  DSH_POLICY_MIRROR_FILE,
+  atomicWriteJson,
+  readJsonFile,
+  resolveDshPolicyDataDir,
+} from "./dsh-policy-store.ts";
+export { DSH_POLICY_AUTHORITY_FILE, DSH_POLICY_MIRROR_FILE, resolveDshPolicyDataDir } from "./dsh-policy-store.ts";
 
 /**
  * R200 stage 2 — cross-host DSH supplier policy control plane (controller) and read-only mirror
@@ -62,8 +69,6 @@ import type { HostFactsReader } from "./host-facts-client.ts";
 
 type PaseoApi = AgentToolContext["paseo"];
 
-export const DSH_POLICY_AUTHORITY_FILE = "dsh-policy-authority.json";
-export const DSH_POLICY_MIRROR_FILE = "dsh-policy-mirror.json";
 const POLL_DIRECTORY_TIMEOUT_MS = 2_000;
 const AG_CLIENT_TIMEOUT_MS = 1_600;
 const AG_LIST_TIMEOUT_MS = 2_000;
@@ -73,36 +78,6 @@ const REMINDER_BATCH_MAX_AGE_MS = 10 * 60_000;
 const RECOVERY_MAX_FACTS_AGE_LOG_MS = 60_000;
 /** A2: probing hold lease = one probe timeout + 60s grace. Workers never block past this lease. */
 const HOLD_LEASE_MS = DSH_POLICY_PROBE_TIMEOUT_MS + 60_000;
-
-export function resolveDshPolicyDataDir(
-  env: Record<string, string | undefined> = process.env,
-  home: string = homedir(),
-): string {
-  const explicit = typeof env.PASEO_PLUGIN_DATA_DIR === "string" ? env.PASEO_PLUGIN_DATA_DIR.trim() : "";
-  if (explicit.length > 0) return resolve(explicit);
-  const paseoHome = typeof env.PASEO_HOME === "string" && env.PASEO_HOME.trim().length > 0 ? env.PASEO_HOME.trim() : join(home, ".paseo");
-  return join(paseoHome, "plugin-data", "cross-host-orchestrator");
-}
-
-function atomicWriteJson(file: string, value: unknown): void {
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(value), { encoding: "utf8" });
-    renameSync(tmp, file);
-  } catch (error) {
-    try { unlinkSync(tmp); } catch { /* already gone */ }
-    throw error;
-  }
-}
-
-function readJsonFile(file: string): unknown {
-  try {
-    return JSON.parse(readFileSync(file, "utf8")) as unknown;
-  } catch {
-    return undefined;
-  }
-}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolvePromise, reject) => {
