@@ -497,18 +497,22 @@ test("R1-M9 follow-up: reachability recovery wakes only newly discovered AG sess
     ck.advance(1_000); await h.service.tick();
     ck.advance(1_000); await h.service.tick();
     assert.equal(h.deliveries.length, 2, "already-woken agentId is not sent again on later scans");
-    // At the original batch deadline the newly discovered session is included in that same reminder.
+    // R2-03: each session has its own 90s clock from its successful recovered notification.
+    // root-known was notified at T0+1000 → due at T0+91000; root-late at T0+4000 → due at T0+94000.
     ck.set(T0 + 1_000 + 90_000); await h.service.tick();
-    const reminders = h.deliveries.slice(2);
-    assert.equal(reminders.length, 2, "one reminder per owning controller for the merged batch");
-    assert.deepEqual(reminders.map((d) => d.a).sort(), ["root-known", "root-late"]);
-    for (const reminder of reminders) {
-      assert.match(reminder.t, /^\[DSH 恢复提醒\]/);
-      assert.match(reminder.t, /ag-known/);
-      assert.match(reminder.t, /ag-late/);
-    }
+    assert.equal(h.deliveries.length, 3, "at T0+91000 only the initial session is due");
+    assert.equal(h.deliveries[2].a, "root-known");
+    assert.match(h.deliveries[2].t, /^\[DSH 恢复提醒\][\s\S]*ag-known/);
+    assert.doesNotMatch(h.deliveries[2].t, /ag-late/, "late session is not on its own reminder early");
+    ck.set(T0 + 93_999); await h.service.tick();
+    assert.equal(h.deliveries.length, 3, "late session not reminded before notifiedAt+90s");
+    ck.set(T0 + 94_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 4, "late session gets one independent reminder at its own notifiedAt+90s");
+    assert.equal(h.deliveries[3].a, "root-late");
+    assert.match(h.deliveries[3].t, /^\[DSH 恢复提醒\][\s\S]*ag-late/);
+    assert.doesNotMatch(h.deliveries[3].t, /ag-known/);
     ck.advance(1_000); await h.service.tick();
-    assert.equal(h.deliveries.length, 4, "reminder is never repeated");
+    assert.equal(h.deliveries.length, 4, "each session reminder is never repeated");
   } finally { h.dispose(); }
 });
 
@@ -556,13 +560,15 @@ test("R1-M9 follow-up: pending recovery expires after 15 minutes, logs unscanned
     assert.equal(h.deliveries.length, 2);
     assert.equal(h.deliveries[1].a, "root-new");
     assert.match(h.deliveries[1].t, /ag-new/);
-    // Batch 1 reminds at T0+90s only about its own session; batch 2 reminds one second later only about its own.
+    // R2-03 per-session clocks: old notified at T0+2000 → due T0+92000; new at T0+4000 → due T0+94000.
     ck.set(T0 + 90_000); await h.service.tick();
+    assert.equal(h.deliveries.length, 2, "old batch recoveredAt+90s alone no longer triggers reminders");
+    ck.set(T0 + 92_000); await h.service.tick();
     assert.equal(h.deliveries.length, 3);
     assert.equal(h.deliveries[2].a, "root-old");
     assert.match(h.deliveries[2].t, /^\[DSH 恢复提醒\][\s\S]*ag-old/);
     assert.doesNotMatch(h.deliveries[2].t, /ag-new/);
-    ck.set(T0 + 91_000); await h.service.tick();
+    ck.set(T0 + 94_000); await h.service.tick();
     assert.equal(h.deliveries.length, 4);
     assert.equal(h.deliveries[3].a, "root-new");
     assert.match(h.deliveries[3].t, /^\[DSH 恢复提醒\][\s\S]*ag-new/);

@@ -1,42 +1,9 @@
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
-  AG_REASON_LABEL,
-  DSH_CLEAR_BREAKER_RPC_NAME,
-  DSH_FACTS_PLUGIN_ID,
-  DSH_FACTS_RPC_NAME,
-  DSH_POLICY_BACKGROUND_REFRESH_MS,
-  DSH_POLICY_FACTS_TIMEOUT_MS,
-  DSH_POLICY_MANUAL_PROBE_THROTTLE_MS,
-  DSH_POLICY_PROBE_RPC_TIMEOUT_MS,
   DSH_POLICY_PROBE_TIMEOUT_MS,
-  DSH_POLICY_REMINDER_DELAY_MS,
-  DSH_POLICY_SYNC_RPC_NAME,
-  DSH_POLICY_SYNC_TIMEOUT_MS,
-  DSH_POLICY_VERSION,
-  DSH_PROBE_RPC_NAME,
   PARENT_AGENT_LABEL,
   REQUIREMENT_LABEL,
-  applyProbeInconclusive,
-  applyProbeQuotaRetired,
-  canonicalSupplierId,
-  clonePolicyDocument,
-  createAvailableSupplierRecord,
-  dshPolicyActionInputSchema,
-  dshPolicyDocumentSchema,
-  dshPolicySyncOutputSchema,
-  dshSupplierFailureFactsSchema,
-  dshSupplierHealthProbeResultSchema,
-  effectiveSupplierState,
-  formatRemainingSeconds,
-  hasDispatchLabel,
-  isAntigravityProvider,
-  isCooldownRestricted,
   isDegradedAntigravitySession,
-  markSupplierAvailable,
-  parseDshManagedProvider,
-  reduceSupplierFactsObservation,
-  shouldAcceptMirror,
-  type DshPolicyActionInput,
 } from "../shared/dsh-policy.ts";
 
 export function sessionKey(session: Pick<DegradedAgSession, "serverId" | "agentId">): string {
@@ -58,12 +25,16 @@ export function normalizeInventory(raw: DegradedAgInventory, now: number): Degra
     sessions.push({ agentId, serverId, ownerAgentId: owner, requirement });
   }
   sessions.sort((a, b) => (a.serverId === b.serverId ? a.agentId.localeCompare(b.agentId) : a.serverId.localeCompare(b.serverId)));
+  const failedHosts = Array.isArray(raw?.failedHosts) ? [...new Set(raw.failedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [];
+  const truncatedHosts = Array.isArray(raw?.truncatedHosts) ? [...new Set(raw.truncatedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [];
+  const offlineHosts = Array.isArray(raw?.offlineHosts) ? [...new Set(raw.offlineHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [];
   return {
-    ok: raw?.ok === true,
+    ok: raw?.ok === true && failedHosts.length === 0 && truncatedHosts.length === 0 && offlineHosts.length === 0,
     scannedAt: typeof raw?.scannedAt === "number" ? raw.scannedAt : now,
     sessions,
-    failedHosts: Array.isArray(raw?.failedHosts) ? [...new Set(raw.failedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [],
-    truncatedHosts: Array.isArray(raw?.truncatedHosts) ? [...new Set(raw.truncatedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [],
+    failedHosts,
+    truncatedHosts,
+    offlineHosts,
   };
 }
 
@@ -140,13 +111,16 @@ export function installAgScan(rt: DshPolicyRuntime): void {
     try {
       directory = await withTimeout(Promise.resolve().then(() => api.hosts.list()), POLL_DIRECTORY_TIMEOUT_MS, "host directory timeout");
     } catch {
-      return { ok: false, scannedAt, sessions: [], failedHosts: onlyHosts ? [...onlyHosts] : ["<directory>"], truncatedHosts: [] };
+      return { ok: false, scannedAt, sessions: [], failedHosts: onlyHosts ? [...onlyHosts] : ["<directory>"], truncatedHosts: [], offlineHosts: [] };
     }
     const selfId = typeof directory?.self?.serverId === "string" ? directory.self.serverId.trim() : "";
     const onlineById = new Map<string, boolean>();
+    const directoryEnabled = new Map<string, boolean>();
     for (const item of directory?.hosts ?? []) {
       if (typeof item?.serverId !== "string" || item.serverId.length === 0) continue;
-      onlineById.set(item.serverId, item.enabled === true && item.status === "online");
+      const id = item.serverId.trim();
+      directoryEnabled.set(id, item.enabled === true);
+      onlineById.set(id, item.enabled === true && item.status === "online");
     }
     const settings = options.getSettings();
     const configured = Array.isArray(settings?.targetHosts) ? settings.targetHosts : [];
@@ -159,13 +133,31 @@ export function installAgScan(rt: DshPolicyRuntime): void {
     for (const item of configured) {
       const id = typeof item?.serverId === "string" ? item.serverId.trim() : "";
       if (!id || seen.has(id)) continue;
+      // Explicitly disabled directory registrations are not expected targets. Configured hosts
+      // absent from the directory remain expected (and offline) per R2-02.
+      if (directoryEnabled.get(id) === false) continue;
       seen.add(id);
       targets.push({ serverId: id, label: id, online: onlineById.get(id) === true });
+    }
+    // R2-02: every enabled directory registration is an expected scan target, even when it is
+    // offline at this instant (or configured but absent from the directory → online:false above).
+    for (const item of directory?.hosts ?? []) {
+      if (typeof item?.serverId !== "string" || item.serverId.length === 0 || item.enabled !== true) continue;
+      const id = item.serverId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      targets.push({ serverId: id, label: sanitizeLabel(item.label, id), online: item.status === "online" });
     }
     const sessions: DegradedAgSession[] = [];
     const failedHosts: string[] = [];
     const truncatedHosts: string[] = [];
-    await runBounded(targets.filter((target) => target.online && (!onlyHosts || onlyHosts.has(target.serverId))), 4, async (target) => {
+    const eligibleTargets = targets.filter((target) => !onlyHosts || onlyHosts.has(target.serverId));
+    const offlineHosts = eligibleTargets.filter((target) => !target.online).map((target) => target.serverId);
+    if (onlyHosts) {
+      // A previously registered catch-up host that vanished from the directory must stay pending.
+      for (const id of onlyHosts) if (!targets.some((target) => target.serverId === id)) offlineHosts.push(id);
+    }
+    await runBounded(eligibleTargets.filter((target) => target.online), 4, async (target) => {
       const isSelf = target.serverId === selfId;
       let client: PaseoApi | null = null;
       let remote = false;
@@ -227,7 +219,7 @@ export function installAgScan(rt: DshPolicyRuntime): void {
         }
       }
     });
-    return normalizeInventory({ ok: failedHosts.length === 0 && truncatedHosts.length === 0, scannedAt, sessions, failedHosts, truncatedHosts }, scannedAt);
+    return normalizeInventory({ ok: failedHosts.length === 0 && truncatedHosts.length === 0 && offlineHosts.length === 0, scannedAt, sessions, failedHosts, truncatedHosts, offlineHosts }, scannedAt);
   };
 
   /** M9 follow-up: rescan only the unfinished hosts of one recovery batch (never a full-network scan). */
@@ -237,18 +229,19 @@ export function installAgScan(rt: DshPolicyRuntime): void {
       if (options.scanAgHosts) {
         const raw = await options.scanAgHosts(api, [...wanted]);
         const normalized = normalizeInventory(raw, nowFn());
-        return { ...normalized, sessions: normalized.sessions.filter((session) => wanted.has(session.serverId)), failedHosts: normalized.failedHosts.filter((id) => wanted.has(id)), truncatedHosts: normalized.truncatedHosts.filter((id) => wanted.has(id)) };
+        return { ...normalized, sessions: normalized.sessions.filter((session) => wanted.has(session.serverId)), failedHosts: normalized.failedHosts.filter((id) => wanted.has(id)), truncatedHosts: normalized.truncatedHosts.filter((id) => wanted.has(id)), offlineHosts: normalized.offlineHosts.filter((id) => wanted.has(id)) };
       }
       if (options.scanAgents) {
         // Test seam returns a whole inventory; keep only targeted hosts and their honest status.
         const normalized = normalizeInventory(await options.scanAgents(api), nowFn());
         const failedHosts = normalized.failedHosts.filter((id) => wanted.has(id));
         const truncatedHosts = normalized.truncatedHosts.filter((id) => wanted.has(id));
-        return { ok: failedHosts.length === 0 && truncatedHosts.length === 0, scannedAt: normalized.scannedAt, sessions: normalized.sessions.filter((session) => wanted.has(session.serverId)), failedHosts, truncatedHosts };
+        const offlineHosts = normalized.offlineHosts.filter((id) => wanted.has(id));
+        return { ok: failedHosts.length === 0 && truncatedHosts.length === 0 && offlineHosts.length === 0, scannedAt: normalized.scannedAt, sessions: normalized.sessions.filter((session) => wanted.has(session.serverId)), failedHosts, truncatedHosts, offlineHosts };
       }
       return await defaultScanAgents(api, wanted);
     } catch {
-      return { ok: false, scannedAt: nowFn(), sessions: [], failedHosts: [...wanted], truncatedHosts: [] };
+      return { ok: false, scannedAt: nowFn(), sessions: [], failedHosts: [...wanted], truncatedHosts: [], offlineHosts: [] };
     }
   };
 
@@ -262,7 +255,7 @@ export function installAgScan(rt: DshPolicyRuntime): void {
       rt.lastAgInventory = result;
       return result;
     } catch {
-      const failed: DegradedAgInventory = { ok: false, scannedAt: nowFn(), sessions: [], failedHosts: ["<scan>"], truncatedHosts: [] };
+      const failed: DegradedAgInventory = { ok: false, scannedAt: nowFn(), sessions: [], failedHosts: ["<scan>"], truncatedHosts: [], offlineHosts: [] };
       rt.lastAgInventory = failed;
       return failed;
     }
@@ -272,7 +265,7 @@ export function installAgScan(rt: DshPolicyRuntime): void {
   const deliverNotice = async (
     api: PaseoApi,
     sessions: readonly DegradedAgSession[],
-    input: { kind: "recovered" | "reminder"; supplierId: string; source?: "probe" | "manual" | "natural" },
+    input: { kind: "recovered" | "reminder"; supplierId: string; source?: "probe" | "manual" | "natural"; onOwnerDelivered?: (ownerAgentId: string) => void },
   ): Promise<number> => {
     const delivery = options.delivery;
     if (!delivery || sessions.length === 0) return 0;
@@ -309,7 +302,12 @@ export function installAgScan(rt: DshPolicyRuntime): void {
       } catch {
         ok = false;
       }
-      if (ok) woken += owned.length;
+      if (ok) {
+        woken += owned.length;
+        if (input.onOwnerDelivered) {
+          try { input.onOwnerDelivered(owner); } catch { /* receipt observers must not affect delivery */ }
+        }
+      }
     }
     return woken;
   };

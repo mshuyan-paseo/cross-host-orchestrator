@@ -82,6 +82,8 @@ export interface DegradedAgInventory {
   sessions: DegradedAgSession[];
   failedHosts: string[];
   truncatedHosts: string[];
+  /** R2-02: expected/registered hosts that could not be attempted because the directory says offline or they are absent. */
+  offlineHosts: string[];
 }
 
 export interface DshPolicyWakeSink {
@@ -110,6 +112,8 @@ export interface DshPolicyServiceOptions {
   backgroundRefreshMs?: number;
   probeIntervalMs?: number;
   reminderDelayMs?: number;
+  /** R2-S2 capability cache TTL, default 5 minutes. */
+  breakerCapabilityTtlMs?: number;
   manualProbeThrottleMs?: number;
 }
 
@@ -147,11 +151,20 @@ export interface HostFactsStatus {
   everReported: boolean;
 }
 
+/** R2-03: each notified session owns its own 90s reminder clock and at-most-once send latch. */
+export interface ReminderBatchSession extends DegradedAgSession {
+  /** Timestamp when this session first SUCCESSFULLY received [DSH 恢复可用]. */
+  notifiedAt: number;
+  /** True once its single [DSH 恢复提醒] was sent, skipped as finished, or expired. */
+  reminderSent: boolean;
+}
+
 export interface ReminderBatch {
   id: number;
   recoveredAt: number;
   supplierId: string;
-  sessions: DegradedAgSession[];
+  sessions: ReminderBatchSession[];
+  /** True only when the batch is closed: no pending recovery task and no unresolved session reminder. */
   reminded: boolean;
 }
 
@@ -186,39 +199,10 @@ export interface WorkerSyncState {
   lastAttemptAt: number;
 }
 
-function sessionKey(session: Pick<DegradedAgSession, "serverId" | "agentId">): string {
-  return `${session.serverId}\u0000${session.agentId}`;
-}
-
-function normalizeInventory(raw: DegradedAgInventory, now: number): DegradedAgInventory {
-  const seen = new Set<string>();
-  const sessions: DegradedAgSession[] = [];
-  for (const item of Array.isArray(raw?.sessions) ? raw.sessions : []) {
-    const agentId = typeof item?.agentId === "string" ? item.agentId.trim() : "";
-    const serverId = typeof item?.serverId === "string" ? item.serverId.trim() : "";
-    if (!agentId || !serverId) continue;
-    const key = `${serverId}\u0000${agentId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const owner = typeof item.ownerAgentId === "string" && item.ownerAgentId.trim().length > 0 ? item.ownerAgentId.trim() : null;
-    const requirement = typeof item.requirement === "string" && item.requirement.trim().length > 0 ? item.requirement.trim().slice(0, 200) : null;
-    sessions.push({ agentId, serverId, ownerAgentId: owner, requirement });
-  }
-  sessions.sort((a, b) => (a.serverId === b.serverId ? a.agentId.localeCompare(b.agentId) : a.serverId.localeCompare(b.serverId)));
-  return {
-    ok: raw?.ok === true,
-    scannedAt: typeof raw?.scannedAt === "number" ? raw.scannedAt : now,
-    sessions,
-    failedHosts: Array.isArray(raw?.failedHosts) ? [...new Set(raw.failedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [],
-    truncatedHosts: Array.isArray(raw?.truncatedHosts) ? [...new Set(raw.truncatedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [],
-  };
-}
-
-
 import { installAgScan } from "./dsh-policy-ag-scan.ts";
 import { sanitizeLabel } from "./dsh-policy-ag-scan.ts";
 import { installMirror } from "./dsh-policy-mirror.ts";
-import { installBreaker } from "./dsh-policy-breaker.ts";
+import { BREAKER_CAPABILITY_TTL_MS, installBreaker } from "./dsh-policy-breaker.ts";
 import { installProbe } from "./dsh-policy-probe.ts";
 import { installFacts } from "./dsh-policy-facts.ts";
 import { installRecovery } from "./dsh-policy-recovery.ts";
@@ -256,10 +240,10 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     options, nowFn, log, isAuthority, disposed: false, paseo: null, timer: null as ReturnType<typeof setInterval> | null,
     authority: loadAuthority(), mirror: loadMirror(), probing: new Set<string>(), lastManualProbeAt: new Map<string, number>(),
     probeHostCursor: new Map<string, number>(), transitionGen: new Map<string, number>(), factsCache: new Map<string, SupplierFactsCacheEntry>(),
-    lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), everReportedSupplierHosts: new Map<string, Set<string>>(), breakerCapabilities: new Map<string, boolean>(), manualClearHosts: new Map(), agTierCorrectionCount: 0, agTierCorrectionLastAt: null as number | null, agTierHaltedAgents: new Map<string, { haltedAt: number; until: number }>(), lastRefreshedAt: null as number | null,
+    lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), everReportedSupplierHosts: new Map<string, Set<string>>(), breakerCapabilities: new Map(), lastTargetOnline: new Map(), manualClearHosts: new Map(), agTierCorrectionCount: 0, agTierCorrectionLastAt: null as number | null, agTierHaltedAgents: new Map<string, { haltedAt: number; until: number }>(), lastRefreshedAt: null as number | null,
     lastAgInventory: null as DegradedAgInventory | null, reminderBatches: [] as ReminderBatch[], reminderSequence: 1, pendingRecoveryTasks: [] as PendingRecoveryTask[], pendingRecoverySequence: 1, lastRecovery: null as DshPolicyRecoverySummary | null,
     workerSyncStates: new Map(), lastWorkerDirectorySignature: "", factsInFlight: null as Promise<void> | null, tickInFlight: null as Promise<void> | null,
-    probeInFlight: false, reminderDelayMs, lastFactsAttemptAt: 0,
+    probeInFlight: false, reminderDelayMs, breakerCapabilityTtlMs: options.breakerCapabilityTtlMs ?? BREAKER_CAPABILITY_TTL_MS, lastFactsAttemptAt: 0,
   } as DshPolicyRuntime;
   rt.logThrottled = (key: string, line: string): void => {
     const now = nowFn();
@@ -294,6 +278,13 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
           const directoryChanged = signature !== rt.lastWorkerDirectorySignature;
           rt.lastWorkerDirectorySignature = signature;
           if (directoryChanged) rt.breakerCapabilities.clear();
+          // R2-S2: even with identical id/label/directory signature, an offline→online transition
+          // (or going offline) invalidates cached capability knowledge for that host.
+          for (const target of resolved.targets) {
+            const previous = rt.lastTargetOnline.get(target.serverId);
+            if (previous !== undefined && previous !== target.online) rt.breakerCapabilities.delete(target.serverId);
+            rt.lastTargetOnline.set(target.serverId, target.online);
+          }
           await rt.reconcileAuthority(api, nowFn(), directoryChanged, resolved);
         }
         await rt.renewProbeLeases(api, nowFn());
@@ -337,7 +328,9 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     if (!request || typeof request !== "object") return null;
     const req = request as Record<string, unknown>; const out: Record<string, unknown> = {};
     const pick = (source: unknown): void => { if (!source || typeof source !== "object" || Array.isArray(source)) return; const record = source as Record<string, unknown>; for (const key of [PARENT_AGENT_LABEL, REQUIREMENT_LABEL, AG_REASON_LABEL]) if (typeof record[key] === "string" && typeof out[key] !== "string") out[key] = record[key]; };
-    pick(req.labels); const config = req.config as Record<string, unknown> | undefined; pick(config?.labels); const metadata = req.metadata as Record<string, unknown> | undefined; pick(metadata?.labels); pick(metadata);
+    // S8 / R2-S1: only explicit authoritative label containers count. `metadata` is arbitrary
+    // plugin-owned data and must never be interpreted as CHO dispatch identity (I1).
+    pick(req.labels); const config = req.config as Record<string, unknown> | undefined; pick(config?.labels);
     return Object.keys(out).length > 0 ? out : null;
   };
   const removeHooks: Array<() => void> = [];

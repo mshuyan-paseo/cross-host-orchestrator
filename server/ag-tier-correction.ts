@@ -59,6 +59,11 @@ export function agentFromAgentUpdate(update: PaseoAgentUpdate): Record<string, u
   return asRecord(rec.agent);
 }
 
+function isTerminalAgent(agent: Record<string, unknown>): boolean {
+  if (agent.status === "closed") return true;
+  return agent.archivedAt !== undefined && agent.archivedAt !== null && agent.archivedAt !== "";
+}
+
 /**
  * Pure scope check: only dispatched Antigravity sessions whose effective (or requested) thinking
  * level is outside the A4 whitelist need correction. Manual/top-level sessions never qualify.
@@ -106,10 +111,28 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
     return state;
   };
 
+  /** R2-S4: release a closed/archived/removed session's handle listener and per-agent state now. */
+  const cleanupAgent = (rawId: unknown): void => {
+    const agentId = typeof rawId === "string" ? rawId.trim() : "";
+    if (!agentId) return;
+    const unsubscribe = handleUnsubscribers.get(agentId);
+    if (unsubscribe) {
+      handleUnsubscribers.delete(agentId);
+      try { unsubscribe(); } catch { /* handle already gone */ }
+    }
+    states.delete(agentId);
+  };
+
   const processAgent = (agent: Record<string, unknown> | null): void => {
     if (disposed || !agent) return;
+    const agentId = typeof agent.id === "string" ? agent.id.trim() : "";
+    if (!agentId) return;
+    if (isTerminalAgent(agent)) {
+      cleanupAgent(agentId);
+      return;
+    }
     const target = shouldCorrectAgTier(agent);
-    const existing = typeof agent.id === "string" ? states.get(agent.id.trim()) : undefined;
+    const existing = states.get(agentId);
     if (!target) {
       // Host confirmed both requested/effective levels are safe again: arm for a future fresh rise.
       if (existing) existing.awaitingCorrection = false;
@@ -156,6 +179,11 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
       const handle = paseo.agents.ref(agentId);
       const unsubscribe = handle.subscribe((update) => {
         if (disposed) return;
+        const rec = asRecord(update);
+        if (rec?.kind === "remove") {
+          cleanupAgent(rec.agentId);
+          return;
+        }
         const agent = agentFromAgentUpdate(update);
         if (agent) processAgent(agent);
       });
@@ -178,19 +206,21 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
       // is registered through the official PaseoAgentHandle.subscribe API.
       const discovery = paseo.agents.subscribe((update) => {
         if (disposed || token !== attachToken) return;
-        async function discover(): Promise<void> {
-          const agent = agentFromAgentUpdate(update);
-          if (!agent) return;
-          const id = typeof agent.id === "string" ? agent.id.trim() : "";
-          if (!id) return;
-          if (!handleUnsubscribers.has(id)) {
-            if (!isAntigravityProvider(agent.provider)) return;
-            // Register the handle BEFORE processing this first update; later updates flow through it.
-            ensureHandle(paseo, id);
-          }
-          processAgent(agent);
+        const rec = asRecord(update);
+        if (rec?.kind === "remove") {
+          cleanupAgent(rec.agentId);
+          return;
         }
-        void discover();
+        const agent = agentFromAgentUpdate(update);
+        if (!agent) return;
+        const id = typeof agent.id === "string" ? agent.id.trim() : "";
+        if (!id) return;
+        if (!handleUnsubscribers.has(id) && !isTerminalAgent(agent)) {
+          if (!isAntigravityProvider(agent.provider)) return;
+          // Register the handle BEFORE processing this first update; later updates flow through it.
+          ensureHandle(paseo, id);
+        }
+        processAgent(agent);
       });
       streamUnsubscribe = discovery;
       // Official way to start the daemon agent_update stream; its release closes the stream.
@@ -204,7 +234,7 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
         const rec = asRecord(entry);
         const agent = asRecord(rec?.agent ?? entry);
         if (!agent || typeof agent.id !== "string") continue;
-        if (!isAntigravityProvider(agent.provider)) continue;
+        if (!isAntigravityProvider(agent.provider) || isTerminalAgent(agent)) continue;
         ensureHandle(paseo, agent.id);
         processAgent(agent);
       }

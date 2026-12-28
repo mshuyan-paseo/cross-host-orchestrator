@@ -215,3 +215,64 @@ test("A4 real-host regression: duplicate offending snapshots for one escalation 
     assert.equal(logs.filter((l) => /corrected dispatched/.test(l)).length, 2);
   } finally { corrector.dispose(); }
 });
+
+test("R2-S4 A4 session cleanup: closed/archived/removed sessions release handle subscription and per-session state; long-running churn stays bounded and reopen starts fresh", async () => {
+  const { createAgTierCorrector } = await loadCorrector();
+  const fake = fakePaseo();
+  const calls = []; const logs = [];
+  let now = T0;
+  const corrector = createAgTierCorrector({ now: () => now, log: (l) => logs.push(l), setThinkingOption: async (id, tier) => { calls.push({ id, tier }); } });
+  const upsert = async (id, tier, extra = {}) => {
+    fake.emit({ type: "agent_update", payload: { kind: "upsert", agent: { ...agent(id, tier), ...extra } } });
+    await flush();
+  };
+  try {
+    await corrector.attachPaseo(fake.api);
+    assert.equal(fake.handleListenerCount, 0);
+    // Long-running churn: every session gets a handle only while it is live; closed snapshots reclaim both listener and state.
+    for (let i = 0; i < 24; i += 1) {
+      const id = `ag-churn-${i}`;
+      await upsert(id, "xhigh");
+      assert.equal(calls.length, i + 1, `${id} corrected on first observation`);
+      assert.equal(fake.handleListenerCount, 1, "only the current live session retains a handle listener");
+      await upsert(id, "high", { status: "closed" });
+      assert.equal(fake.handleListenerCount, 0, `${id} closed snapshot releases its handle subscription`);
+      await upsert(id, "xhigh", { status: "closed" });
+      assert.equal(calls.length, i + 1, "closed sessions are never corrected or re-subscribed");
+      assert.equal(fake.handleListenerCount, 0);
+      now += 1_000;
+    }
+    assert.equal(calls.length, 24);
+    assert.equal(fake.handleListenerCount, 0, "no per-session handles leaked after churn");
+    // Archived snapshots (even if otherwise idle and still over the whitelist) reclaim resources and are never touched.
+    await upsert("ag-arch", "high");
+    assert.equal(fake.handleListenerCount, 1);
+    await upsert("ag-arch", "xhigh", { status: "idle", archivedAt: "2026-12-28T04:00:00.000Z" });
+    assert.equal(fake.handleListenerCount, 0, "archived snapshot releases its handle subscription");
+    assert.equal(calls.length, 24, "archived session was not corrected");
+    // Remove events release listeners without requiring an upsert snapshot.
+    await upsert("ag-remove", "xhigh");
+    assert.equal(calls.length, 25);
+    assert.equal(fake.handleListenerCount, 1);
+    fake.emit({ kind: "remove", agentId: "ag-remove" }); await flush();
+    assert.equal(fake.handleListenerCount, 0, "remove event releases the handle subscription");
+    fake.emit({ kind: "remove", agentId: "ag-never-seen" }); await flush();
+    // Reopen after close: state was deleted, so old correction attempts do not trip the loop breaker.
+    for (let i = 0; i < 3; i += 1) {
+      await upsert("ag-loop", "xhigh");
+      await upsert("ag-loop", "high");
+    }
+    const beforeReopen = calls.length;
+    assert.equal(beforeReopen, 28);
+    assert.equal(fake.handleListenerCount, 1);
+    await upsert("ag-loop", "high", { status: "closed" });
+    assert.equal(fake.handleListenerCount, 0);
+    await upsert("ag-loop", "xhigh");
+    assert.equal(calls.length, beforeReopen + 1, "reopened session gets a fresh state record and is corrected again");
+    assert.equal(fake.handleListenerCount, 1);
+    assert.equal(calls.at(-1).id, "ag-loop");
+    assert.equal(calls.at(-1).tier, "high");
+    corrector.dispose();
+    assert.equal(fake.handleListenerCount, 0);
+  } finally { corrector.dispose(); }
+});

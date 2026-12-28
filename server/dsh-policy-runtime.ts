@@ -24,6 +24,8 @@ export interface DshPolicyNoticeInput {
   kind: "recovered" | "reminder";
   supplierId: string;
   source?: "probe" | "manual" | "natural";
+  /** R2-03: internal receipt hook invoked only when that owner's queued notice was accepted. */
+  onOwnerDelivered?: (ownerAgentId: string) => void;
 }
 
 export interface DshPolicyRecoveryHints {
@@ -38,6 +40,7 @@ export interface DshPolicyRuntime {
   readonly log: (line: string) => void;
   readonly isAuthority: () => boolean;
   readonly reminderDelayMs: number;
+  readonly breakerCapabilityTtlMs: number;
   disposed: boolean;
   paseo: PaseoApi | null;
   timer: ReturnType<typeof setInterval> | null;
@@ -52,8 +55,10 @@ export interface DshPolicyRuntime {
   hostStatuses: Map<string, HostFactsStatus>;
   /** A3: supplier key -> host ids that have EVER successfully reported that supplier in facts. */
   everReportedSupplierHosts: Map<string, Set<string>>;
-  /** A3: per-host capability cache; cleared whenever the Paseo host directory signature changes. */
-  breakerCapabilities: Map<string, boolean>;
+  /** A3/R2-S2: per-host capability cache with probe timestamp; TTL and reconnect/failure invalidation. */
+  breakerCapabilities: Map<string, { supported: boolean; checkedAt: number }>;
+  /** Last online state seen per target, so offline→online reconnect can invalidate capability knowledge. */
+  lastTargetOnline: Map<string, boolean>;
   /** A3: controller-side hosts/suppliers whose breaker could not be cleared automatically. */
   manualClearHosts: Map<string, { label: string; suppliers: Set<string> }>;
   agTierCorrectionCount: number;

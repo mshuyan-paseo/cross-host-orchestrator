@@ -2,43 +2,9 @@ import type { DshPolicyState, DshPolicySupplierView, DshPolicyView } from "../sh
 import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
 // Pure extraction from dsh-policy-service.ts (R200 rework #1 stage 2b). Behavior is unchanged.
 import {
-  AG_REASON_LABEL,
-  DSH_CLEAR_BREAKER_RPC_NAME,
-  DSH_FACTS_PLUGIN_ID,
-  DSH_FACTS_RPC_NAME,
-  DSH_POLICY_BACKGROUND_REFRESH_MS,
-  DSH_POLICY_FACTS_TIMEOUT_MS,
-  DSH_POLICY_MANUAL_PROBE_THROTTLE_MS,
-  DSH_POLICY_PROBE_RPC_TIMEOUT_MS,
-  DSH_POLICY_PROBE_TIMEOUT_MS,
-  DSH_POLICY_REMINDER_DELAY_MS,
-  DSH_POLICY_SYNC_RPC_NAME,
-  DSH_POLICY_SYNC_TIMEOUT_MS,
   DSH_POLICY_VERSION,
-  DSH_PROBE_RPC_NAME,
-  PARENT_AGENT_LABEL,
-  REQUIREMENT_LABEL,
-  applyProbeInconclusive,
-  applyProbeQuotaRetired,
   canonicalSupplierId,
-  clonePolicyDocument,
-  createAvailableSupplierRecord,
-  dshPolicyActionInputSchema,
-  dshPolicyDocumentSchema,
-  dshPolicySyncOutputSchema,
-  dshSupplierFailureFactsSchema,
-  dshSupplierHealthProbeResultSchema,
   effectiveSupplierState,
-  formatRemainingSeconds,
-  hasDispatchLabel,
-  isAntigravityProvider,
-  isCooldownRestricted,
-  isDegradedAntigravitySession,
-  markSupplierAvailable,
-  parseDshManagedProvider,
-  reduceSupplierFactsObservation,
-  shouldAcceptMirror,
-  type DshPolicyActionInput,
 } from "../shared/dsh-policy.ts";
 import { sanitizeLabel } from "./dsh-policy-ag-scan.ts";
 
@@ -97,7 +63,7 @@ export function installView(rt: DshPolicyRuntime): void {
           })),
       },
       degradedAgCount: rt.lastAgInventory?.ok ? rt.lastAgInventory.sessions.length : null,
-      pendingReminders: rt.reminderBatches.filter((batch) => !batch.reminded).length,
+      pendingReminders: rt.reminderBatches.filter((batch) => !batch.reminded && (batch.sessions.length === 0 || batch.sessions.some((session) => !session.reminderSent))).length,
       lastRecovery: rt.lastRecovery ? { ...rt.lastRecovery } : null,
       manualClearHosts: [...rt.manualClearHosts.entries()]
         .map(([serverId, entry]) => ({ serverId, label: sanitizeLabel(entry.label, serverId), suppliers: [...entry.suppliers].sort() }))

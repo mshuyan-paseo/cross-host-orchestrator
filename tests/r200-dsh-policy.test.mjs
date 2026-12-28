@@ -978,7 +978,7 @@ test("R200-I6 I6 frozen files are byte-identical to v0.12.6 (SHA-256)", async ()
 test("R200-I6 cage controller without local dsh-orchestrator degrades gracefully: remote facts still work, no throw, log throttled, old nodes ignored", async () => {
   const kit = makePaseo({
     selfId: "cage",
-    hosts: [{ serverId: "home", label: "家-pc" }, { serverId: "old-node", label: "旧节点" }, { serverId: "offline", label: "离线机", status: "offline", enabled: true }],
+    hosts: [{ serverId: "home", label: "家-pc" }, { serverId: "old-node", label: "旧节点" }, { serverId: "offline", label: "离线机", status: "offline", enabled: false }],
   });
   const reader = makeReader({
     ["cage|" + FACT]: () => { throw new Error("plugin dsh-orchestrator is not installed"); },
