@@ -147,12 +147,14 @@ export function installRecovery(rt: DshPolicyRuntime): void {
           }
         }
       }
-      if (inventory.ok) {
+      // R3-01: inventory.ok certifies online targets only. For catch-up tasks an offline target is
+      // still unfinished work until it returns or the bounded task expires, while a successful
+      // targeted scan with no failed/truncated/offline hosts completes the task.
+      const stillUnfinished = new Set([...inventory.failedHosts, ...inventory.truncatedHosts, ...inventory.offlineHosts]);
+      if (stillUnfinished.size > 0) {
+        task.pendingHosts = task.pendingHosts.filter((host) => stillUnfinished.has(host));
+      } else if (inventory.ok) {
         task.pendingHosts = [];
-      } else {
-        const stillUnfinished = new Set([...inventory.failedHosts, ...inventory.truncatedHosts, ...inventory.offlineHosts]);
-        // Only remove hosts that completed; if the scanner gave no per-host detail for this task, keep all hosts.
-        if (task.pendingHosts.some((host) => stillUnfinished.has(host))) task.pendingHosts = task.pendingHosts.filter((host) => stillUnfinished.has(host));
       }
     }
     rt.pendingRecoveryTasks = rt.pendingRecoveryTasks.filter((task) => task.pendingHosts.length > 0);

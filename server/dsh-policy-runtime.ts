@@ -33,6 +33,22 @@ export interface DshPolicyRecoveryHints {
   inventory?: DegradedAgInventory;
 }
 
+/** R3-S1: bounded-backoff state for one supported host whose targeted breaker clear failed. */
+export interface ManualClearRetryState {
+  failedAt: number;
+  /** Total targeted clear placements including the initial failure (1..4 = initial + 3 retries). */
+  attempts: number;
+  /** Due time for the next retry, or null once the 3-retry budget is exhausted. */
+  nextRetryAt: number | null;
+}
+
+export interface ManualClearHostEntry {
+  label: string;
+  suppliers: Set<string>;
+  /** Per-supplier retry records; absent for legacy/unsupported entries (manual-only, never retried with {}). */
+  failures: Map<string, ManualClearRetryState>;
+}
+
 /** Shared runtime assembled once by dsh-policy-service.ts; modules only touch these explicit members. */
 export interface DshPolicyRuntime {
   readonly options: DshPolicyServiceOptions;
@@ -59,8 +75,8 @@ export interface DshPolicyRuntime {
   breakerCapabilities: Map<string, { supported: boolean; checkedAt: number }>;
   /** Last online state seen per target, so offline→online reconnect can invalidate capability knowledge. */
   lastTargetOnline: Map<string, boolean>;
-  /** A3: controller-side hosts/suppliers whose breaker could not be cleared automatically. */
-  manualClearHosts: Map<string, { label: string; suppliers: Set<string> }>;
+  /** A3/R3-S1: controller-side hosts/suppliers whose breaker still needs clearing, with failed retry state. */
+  manualClearHosts: Map<string, ManualClearHostEntry>;
   agTierCorrectionCount: number;
   agTierCorrectionLastAt: number | null;
   agTierHaltedAgents: Map<string, { haltedAt: number; until: number }>;
@@ -92,6 +108,7 @@ export interface DshPolicyRuntime {
   reconcileAuthority: (api: PaseoApi, now: number, force: boolean, preResolved?: { selfId: string; targets: PollTarget[] } | null) => Promise<void>;
   broadcastAuthority: (api: PaseoApi) => Promise<void>;
   clearBreakers: (api: PaseoApi, supplierId: string) => Promise<void>;
+  retryManualBreakerClears: (api: PaseoApi, now: number, targets?: readonly PollTarget[]) => Promise<void>;
   scheduleInconclusiveRetry: (canonical: string, now: number) => boolean;
   pickProbeHost: (canonical: string, api: PaseoApi) => Promise<string | null>;
   runProbe: (canonical: string, api: PaseoApi | null, now: number, manual: boolean) => Promise<void>;

@@ -238,6 +238,13 @@ export const dshManualClearHostSchema = z
     serverId: z.string().min(1).max(200),
     label: z.string().max(120),
     suppliers: z.array(z.string().min(1).max(128)).max(DSH_POLICY_MAX_SUPPLIERS),
+    // R3-S1: present on entries whose supported targeted clear failed and is scheduled for bounded
+    // background retries. Legacy/unsupported entries omit these fields.
+    failedAt: z.number().int().nonnegative().optional(),
+    /** Total targeted placements made: 1 after the initial failure, up to 4 (initial + 3 retries). */
+    attempts: z.number().int().min(1).max(4).optional(),
+    /** Next bounded retry deadline, or null when retries are exhausted (manual clearing remains). */
+    nextRetryAt: z.number().int().nonnegative().nullable().optional(),
   })
   .strict();
 export type DshManualClearHost = z.output<typeof dshManualClearHostSchema>;

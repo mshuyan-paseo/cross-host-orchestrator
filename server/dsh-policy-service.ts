@@ -286,6 +286,9 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
             rt.lastTargetOnline.set(target.serverId, target.online);
           }
           await rt.reconcileAuthority(api, nowFn(), directoryChanged, resolved);
+          // R3-S1: reuse this existing reconcile tick for bounded background retries of failed
+          // targeted breaker clears; no independent timer is created.
+          await rt.retryManualBreakerClears(api, nowFn(), resolved.targets);
         }
         await rt.renewProbeLeases(api, nowFn());
         const afterFacts = nowFn();

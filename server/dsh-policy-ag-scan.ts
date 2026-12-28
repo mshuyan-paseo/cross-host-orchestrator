@@ -29,7 +29,10 @@ export function normalizeInventory(raw: DegradedAgInventory, now: number): Degra
   const truncatedHosts = Array.isArray(raw?.truncatedHosts) ? [...new Set(raw.truncatedHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [];
   const offlineHosts = Array.isArray(raw?.offlineHosts) ? [...new Set(raw.offlineHosts.filter((x: unknown): x is string => typeof x === "string" && x.length > 0))] : [];
   return {
-    ok: raw?.ok === true && failedHosts.length === 0 && truncatedHosts.length === 0 && offlineHosts.length === 0,
+    // R3-01: inventory.ok certifies only ONLINE target completeness. Offline targets are unknown,
+    // not failed: they must never veto I4 natural expiry or renew hold leases. They are carried
+    // separately in offlineHosts for the recovery exit's catch-up tasks only.
+    ok: raw?.ok === true && failedHosts.length === 0 && truncatedHosts.length === 0,
     scannedAt: typeof raw?.scannedAt === "number" ? raw.scannedAt : now,
     sessions,
     failedHosts,
@@ -133,20 +136,13 @@ export function installAgScan(rt: DshPolicyRuntime): void {
     for (const item of configured) {
       const id = typeof item?.serverId === "string" ? item.serverId.trim() : "";
       if (!id || seen.has(id)) continue;
-      // Explicitly disabled directory registrations are not expected targets. Configured hosts
-      // absent from the directory remain expected (and offline) per R2-02.
+      // R3-01: only CHO settings.targetHosts (+self) can carry this controller's dispatched AG.
+      // Unconfigured directory entries are never scanned or treated as recovery obligations.
+      // Explicitly disabled registrations are excluded; configured hosts absent from the directory
+      // or offline are opportunities for recovery catch-up (offlineHosts), never global blockers.
       if (directoryEnabled.get(id) === false) continue;
       seen.add(id);
       targets.push({ serverId: id, label: id, online: onlineById.get(id) === true });
-    }
-    // R2-02: every enabled directory registration is an expected scan target, even when it is
-    // offline at this instant (or configured but absent from the directory → online:false above).
-    for (const item of directory?.hosts ?? []) {
-      if (typeof item?.serverId !== "string" || item.serverId.length === 0 || item.enabled !== true) continue;
-      const id = item.serverId.trim();
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      targets.push({ serverId: id, label: sanitizeLabel(item.label, id), online: item.status === "online" });
     }
     const sessions: DegradedAgSession[] = [];
     const failedHosts: string[] = [];
@@ -219,7 +215,7 @@ export function installAgScan(rt: DshPolicyRuntime): void {
         }
       }
     });
-    return normalizeInventory({ ok: failedHosts.length === 0 && truncatedHosts.length === 0 && offlineHosts.length === 0, scannedAt, sessions, failedHosts, truncatedHosts, offlineHosts }, scannedAt);
+    return normalizeInventory({ ok: failedHosts.length === 0 && truncatedHosts.length === 0, scannedAt, sessions, failedHosts, truncatedHosts, offlineHosts }, scannedAt);
   };
 
   /** M9 follow-up: rescan only the unfinished hosts of one recovery batch (never a full-network scan). */
@@ -237,7 +233,7 @@ export function installAgScan(rt: DshPolicyRuntime): void {
         const failedHosts = normalized.failedHosts.filter((id) => wanted.has(id));
         const truncatedHosts = normalized.truncatedHosts.filter((id) => wanted.has(id));
         const offlineHosts = normalized.offlineHosts.filter((id) => wanted.has(id));
-        return { ok: failedHosts.length === 0 && truncatedHosts.length === 0 && offlineHosts.length === 0, scannedAt: normalized.scannedAt, sessions: normalized.sessions.filter((session) => wanted.has(session.serverId)), failedHosts, truncatedHosts, offlineHosts };
+        return { ok: failedHosts.length === 0 && truncatedHosts.length === 0, scannedAt: normalized.scannedAt, sessions: normalized.sessions.filter((session) => wanted.has(session.serverId)), failedHosts, truncatedHosts, offlineHosts };
       }
       return await defaultScanAgents(api, wanted);
     } catch {

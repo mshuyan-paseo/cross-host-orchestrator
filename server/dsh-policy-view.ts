@@ -66,7 +66,17 @@ export function installView(rt: DshPolicyRuntime): void {
       pendingReminders: rt.reminderBatches.filter((batch) => !batch.reminded && (batch.sessions.length === 0 || batch.sessions.some((session) => !session.reminderSent))).length,
       lastRecovery: rt.lastRecovery ? { ...rt.lastRecovery } : null,
       manualClearHosts: [...rt.manualClearHosts.entries()]
-        .map(([serverId, entry]) => ({ serverId, label: sanitizeLabel(entry.label, serverId), suppliers: [...entry.suppliers].sort() }))
+        .map(([serverId, entry]) => {
+          const retries = [...entry.failures.values()];
+          const retrySummary = retries.length === 0 ? {} : {
+            failedAt: Math.min(...retries.map((retry) => retry.failedAt)),
+            attempts: Math.max(...retries.map((retry) => retry.attempts)),
+            nextRetryAt: retries.some((retry) => retry.nextRetryAt !== null)
+              ? Math.min(...retries.map((retry) => retry.nextRetryAt ?? Number.POSITIVE_INFINITY))
+              : null,
+          };
+          return { serverId, label: sanitizeLabel(entry.label, serverId), suppliers: [...entry.suppliers].sort(), ...retrySummary };
+        })
         .sort((a, b) => a.serverId.localeCompare(b.serverId)),
       agTierCorrections: {
         count: rt.agTierCorrectionCount,

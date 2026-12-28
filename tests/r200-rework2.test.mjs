@@ -52,7 +52,7 @@ function offlineWorkerKit() {
 test("R2-02 M9: registered offline host is included in pending recovery; when it returns online its running dispatched AG gets one catch-up wakeup and its own per-session reminder", async () => {
   const ck = clock();
   const kit = offlineWorkerKit();
-  const h = await harness({ clock: ck, kit, handlers: { [FACT]: () => facts([row("tokenplan", failure("q-offline", "quota_exhausted", T0 - 1))]) } });
+  const h = await harness({ clock: ck, kit, targets: [{ serverId: "worker-1", label: "公司-pc" }], handlers: { [FACT]: () => facts([row("tokenplan", failure("q-offline", "quota_exhausted", T0 - 1))]) } });
   try {
     await h.service.refreshFacts();
     const restored = await h.service.handleAction({ action: "restore", supplier: "tokenplan" });
@@ -220,7 +220,7 @@ test("R2-S2 A3: supported-host clear failure enters manualClearHosts and invalid
     await h.service.refreshFacts();
     let view = await h.service.handleAction({ action: "restore", supplier: "tokenplan" });
     assert.deepEqual(view.manualClearHosts.map((x) => x.serverId), ["win-fail", "win-upgrade"]);
-    assert.deepEqual(view.manualClearHosts.find((x) => x.serverId === "win-fail"), { serverId: "win-fail", label: "清除失败主机", suppliers: ["tokenplan"] });
+    assert.deepEqual(view.manualClearHosts.find((x) => x.serverId === "win-fail"), { serverId: "win-fail", label: "清除失败主机", suppliers: ["tokenplan"], failedAt: T0, attempts: 1, nextRetryAt: T0 + 30_000 });
     assert.ok(h.logs.some((line) => /targeted breaker clear failed/.test(line)));
     assert.ok(h.logs.some((line) => /entered manual-clear fallback/.test(line)));
     assert.deepEqual(clearCalls.map((c) => c.serverId).sort(), ["home", "win-fail"]);
