@@ -14,7 +14,7 @@
     "verify:ui": "node --test tests/ui-browser/verify-ui.mjs"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.22.4",
+    "@getpaseo/plugin": "0.23.0",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.3.1",
@@ -27,7 +27,7 @@
     "zod": "4.6.7"
   },
   "dependencies": {
-    "@getpaseo/client": "0.22.4"
+    "@getpaseo/client": "0.23.0"
   },
   "paseoGates": {
     "sanitizers": [

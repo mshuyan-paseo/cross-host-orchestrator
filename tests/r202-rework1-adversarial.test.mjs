@@ -131,6 +131,7 @@ async function makePolicyHarness(options = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "cho-r202-r1-"));
   const logs = [];
   const service = createDshPolicyService({
+    paseo,
     getSettings: () => ({ targetHosts }),
     getRole: () => "controller",
     hostFactsReader: reader,
@@ -141,7 +142,6 @@ async function makePolicyHarness(options = {}) {
     log: (line) => logs.push(line),
     ...(options.serviceOptions ?? {}),
   });
-  service.attachPaseo(paseo);
   return {
     service,
     clock,

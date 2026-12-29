@@ -143,7 +143,7 @@ async function harness({ role = "worker", initialFacts = {}, agents = [], now = 
     getRole: () => role,
     readHostFacts: async () => facts({ sampledAt: clock.now, ...factOverrides }),
   });
-  const scheduler = createDoorbellScheduler({ service, now: () => clock.now, getRole: () => role, dataDir: null, setTimer: () => null, clearTimer: () => {} });
+  const scheduler = createDoorbellScheduler({ service, paseo, now: () => clock.now, getRole: () => role, dataDir: null, setTimer: () => null, clearTimer: () => {} });
   const tool = createListHostLoadTool({ service, scheduler: undefined });
   const ctx = () => ({ agent: { id: "ctrl-agent", title: "主控", provider: "claude", workspaceId: null, parentAgentId: null, cwd: "E:\\", background: false, metadata: {} }, paseo, signal: new AbortController().signal });
   return {
@@ -153,7 +153,7 @@ async function harness({ role = "worker", initialFacts = {}, agents = [], now = 
       assert.notEqual(result.isError, true, result.text);
       return result.structuredContent;
     },
-    view: async () => await scheduler.buildView(paseo),
+    view: async () => await scheduler.buildView(),
     dispose: () => { scheduler.dispose(); service.dispose(); },
   };
 }

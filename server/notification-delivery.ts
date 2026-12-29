@@ -1,7 +1,6 @@
 import type { AgentToolContext, PluginLifecycleRegistration } from "@getpaseo/plugin/server";
 import type { CrossHostOrchestratorSettingsValues } from "../shared/settings.ts";
 import { describeError } from "./sanitize.ts";
-import type { ServicePaseoSource } from "./service-paseo.ts";
 
 // 派单 134-D：原 relay-recovery 补发模块已退役（宿主 0.22.2 原生恢复补发），不再产生该前缀的新消息。
 // 此常量原从该模块导入，现内联同值保留，使升级窗口内已排队补发消息的候选过滤与全部既有测试零变化。
@@ -99,11 +98,11 @@ export interface NotificationDeliveryDeps {
   /** Sanitized stderr line for attach/promote/subscription failures; throttled by failure streak. */
   logError?: (line: string) => void;
   /**
-   * r217 (S-A1): host-bound service-identity resolver. When provided, hook-observed and fallback
-   * APIs resolve to the long-lived service identity (0.23.0+ server.paseo / 0.22.4 legacy
-   * singleton) so subscriptions, timers and queued notices never depend on a caller-scoped API.
+   * R226 (S-A1): fixed long-lived `server.paseo` service identity. When provided, hook-observed and
+   * fallback APIs resolve to it so subscriptions, timers and queued notices never depend on a
+   * caller-scoped API. Standalone tests may omit it and pass explicit APIs.
    */
-  paseoSource?: ServicePaseoSource;
+  paseo?: PaseoApi;
 }
 
 export interface NotificationDelivery {
@@ -249,9 +248,8 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
   const now = deps.now ?? (() => Date.now());
   const setTimer = deps.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
   const clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
-  const paseoSource = deps.paseoSource;
   const resolveServicePaseo = (observed: PaseoApi | null | undefined): PaseoApi | null | undefined =>
-    paseoSource ? paseoSource.captureLongLived(observed) ?? observed ?? paseoSource.get() : observed;
+    deps.paseo ?? observed;
 
   const controllers = new Map<string, ControllerState>();
   const hookRemovers: Array<() => void> = [];

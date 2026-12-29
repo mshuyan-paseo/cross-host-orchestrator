@@ -328,6 +328,7 @@ test("R144 server RPC: handler is registered regardless of settings enabled stat
     subscribe: (listener) => { settingsListeners.push(listener); return () => {}; },
   };
   const server = {
+    paseo: {},
     registerSettings: () => settings,
     addHook: () => () => {},
     handle: (contract, handler) => { handled.push({ contract, handler }); },

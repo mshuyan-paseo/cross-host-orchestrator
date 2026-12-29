@@ -2,6 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import contribute from "../index.server.ts";
 
+function createFixedServicePaseo() {
+  return {
+    hosts: {
+      list: async () => ({ self: { serverId: "srv-local", label: "local" }, hosts: [] }),
+      client: async () => { throw new Error("remote client unused by server-hook tests"); },
+    },
+    agents: {
+      subscribe: () => () => {},
+      list: async () => ({ entries: [], pageInfo: { hasMore: false }, subscription: { release: async () => {} } }),
+      ref: () => ({ subscribe: () => () => {}, applyConfig: async () => ({ notice: null }) }),
+    },
+  };
+}
+
 function createMockServer() {
   const hooks = [];
   const settingsListeners = [];
@@ -40,6 +54,7 @@ function createMockServer() {
       }
     },
     server: {
+      paseo: createFixedServicePaseo(),
       registerSettings: () => settings,
       addHook: (name, handler) => {
         hooks.push({ name, handler });
@@ -170,6 +185,7 @@ test("server hook safely handles settings.read() rejection", async () => {
     subscribe: () => () => {},
   };
   const server = {
+    paseo: createFixedServicePaseo(),
     registerSettings: () => settings,
     addHook: (name, handler) => {
       hooks.push({ name, handler });
@@ -354,9 +370,10 @@ function makeDeliveryPaseo() {
 
 test("CH-D1: a refresh open attaches the delivery subscriptions immediately", async () => {
   const mock = createMockServer();
+  const { counters, paseo } = makeDeliveryPaseo();
+  mock.server.paseo = paseo;
   contribute(mock.server);
   const hook = mock.hooks.find((h) => h.name === "agent.open.before");
-  const { counters, paseo } = makeDeliveryPaseo();
   const request = {
     agentId: "agent-1", provider: "antigravity", background: false, purpose: "interactive",
     labels: {}, reason: "refresh",
@@ -370,9 +387,10 @@ test("CH-D1: a refresh open attaches the delivery subscriptions immediately", as
 
 test("CH-D1: a first open (reason=create) never attaches before turn.before", async () => {
   const mock = createMockServer();
+  const { counters, paseo } = makeDeliveryPaseo();
+  mock.server.paseo = paseo;
   contribute(mock.server);
   const hook = mock.hooks.find((h) => h.name === "agent.open.before");
-  const { counters, paseo } = makeDeliveryPaseo();
   const request = {
     agentId: "agent-1", provider: "antigravity", background: false, purpose: "interactive",
     labels: {}, reason: "create",
@@ -392,9 +410,10 @@ test("CH-D1: a first open (reason=create) never attaches before turn.before", as
 
 test("CH-D1: an open without a reason field stays deferred (strictly opt-in refresh)", async () => {
   const mock = createMockServer();
+  const { counters, paseo } = makeDeliveryPaseo();
+  mock.server.paseo = paseo;
   contribute(mock.server);
   const hook = mock.hooks.find((h) => h.name === "agent.open.before");
-  const { counters, paseo } = makeDeliveryPaseo();
   const request = {
     agentId: "agent-1", provider: "antigravity", background: false, purpose: "interactive", labels: {},
   };
@@ -407,10 +426,11 @@ test("CH-D1: an open without a reason field stays deferred (strictly opt-in refr
 
 test("CH-L2 wiring: saving a smaller force wait recomputes via settings.subscribe and interrupts once", async (t) => {
   const mock = createMockServer(); // defaults: delivery enabled, force wait 600s
+  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
+  mock.server.paseo = paseo;
   const cleanup = contribute(mock.server);
   t.after(() => cleanup()); // dispose clears every real timer even if an assertion fails
   const openHook = mock.hooks.find((h) => h.name === "agent.open.before");
-  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
   // A refresh replay attaches immediately; the mock agent is registered and running.
   const request = {
     agentId: "agent-1", provider: "antigravity", background: false, purpose: "interactive",
@@ -532,9 +552,10 @@ test("W5: the full default capabilities attach the tool and the complete rules",
 
 test("W5: with both capabilities off nothing is attached, but the controller is still tracked", async () => {
   const mock = createMockServer();
+  const { counters, paseo } = makeDeliveryPaseo();
+  mock.server.paseo = paseo;
   contribute(mock.server);
   const hook = mock.hooks.find((h) => h.name === "agent.open.before");
-  const { counters, paseo } = makeDeliveryPaseo();
   const request = { ...openCapabilityRequest({ tools: false, disabledTools: [], appendSystemPrompt: false }), reason: "refresh" };
   const result = await hook.handler({ request }, { paseo });
   assert.equal(result, undefined);

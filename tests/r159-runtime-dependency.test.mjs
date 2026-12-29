@@ -19,7 +19,7 @@ import { WebSocketServer } from "ws";
  * app.asar and no @getpaseo/client, so every remote host fact read failed.
  *
  * These tests lock the real contract:
- *  1. @getpaseo/client 0.22.4 is the single exact production dependency, synced in the lockfile,
+ *  1. @getpaseo/client 0.23.0 is the single exact production dependency, synced in the lockfile,
  *     and paseo-plugin.json declares the managed build [["npm","ci","--omit=dev"]].
  *  2. loadHostClientSdk()/createHostFactsReader() prefer the plugin-owned runtime anchored at
  *     import.meta.url even when process.argv[1] is a host copy; real loopback WS RPC succeeds.
@@ -31,7 +31,7 @@ import { WebSocketServer } from "ws";
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const LOCAL = "srv_r159_local";
 const REMOTE = "srv_r159_remote";
-const SDK_PIN = "0.22.4";
+const SDK_PIN = "0.23.0";
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
 
 function facts(serverId, label) {
@@ -58,7 +58,7 @@ function facts(serverId, label) {
   };
 }
 
-/** Minimal real loopback WebSocket peer speaking the actual Paseo 0.22.4 wire protocol. */
+/** Minimal real loopback WebSocket peer speaking the actual Paseo 0.23.0 wire protocol. */
 class RealWsPaseoPeer {
   constructor() {
     this.wss = null;
@@ -108,7 +108,7 @@ class RealWsPaseoPeer {
         protocolVersion: 1,
         serverId,
         hostname,
-        version: "0.22.4",
+        version: "0.23.0",
         features: { connectedHosts: true, hostMultiplexing: true, backgroundAgents: true, backgroundWorkspaces: true },
         capabilities: {},
       },
@@ -188,15 +188,15 @@ function runManifestCommand(command, cwd) {
   return spawnSync(command[0], command.slice(1), { ...options, shell: false });
 }
 
-test("R159 runtime dependency contract: exact @getpaseo/client 0.22.4 production dependency, synced lockfile, and managed npm ci --omit=dev build", () => {
+test("R159 runtime dependency contract: exact @getpaseo/client 0.23.0 production dependency, synced lockfile, and managed npm ci --omit=dev build", () => {
   const pkg = readJson(path.join(REPO_ROOT, "package.json"));
   const lock = readJson(path.join(REPO_ROOT, "package-lock.json"));
   const manifest = readJson(path.join(REPO_ROOT, "paseo-plugin.json"));
-  assert.deepEqual(pkg.dependencies, { "@getpaseo/client": SDK_PIN }, "package.json dependencies 只声明官方同版 @getpaseo/client 0.22.4");
-  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], SDK_PIN, "@getpaseo/plugin remains exact devDependency 0.22.4");
+  assert.deepEqual(pkg.dependencies, { "@getpaseo/client": SDK_PIN }, "package.json dependencies 只声明官方同版 @getpaseo/client 0.23.0");
+  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], SDK_PIN, "@getpaseo/plugin remains exact devDependency 0.23.0");
   assert.deepEqual(lock.packages?.[""]?.dependencies, { "@getpaseo/client": SDK_PIN }, "lockfile root dependencies synced with package.json");
   const lockedClient = lock.packages?.["node_modules/@getpaseo/client"];
-  assert.equal(lockedClient?.version, SDK_PIN, "lockfile installs @getpaseo/client 0.22.4");
+  assert.equal(lockedClient?.version, SDK_PIN, "lockfile installs @getpaseo/client 0.23.0");
   assert.equal(lockedClient?.resolved, `https://registry.npmjs.org/@getpaseo/client/-/client-${SDK_PIN}.tgz`);
   assert.match(lockedClient?.integrity ?? "", /^sha512-/);
   assert.notEqual(lockedClient?.dev, true, "@getpaseo/client must be a production dependency in the lockfile (npm ci --omit=dev installs it)");

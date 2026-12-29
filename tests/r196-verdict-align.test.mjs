@@ -147,6 +147,7 @@ function createMultiHostHarness(hostSpecs, initialNow = T0, extraSettings = {}) 
   const wakes = [];
   const scheduler = createDoorbellScheduler({
     service,
+    paseo,
     now: () => clock.now,
     getRole: () => "controller",
     dataDir: null,
@@ -180,7 +181,7 @@ function createMultiHostHarness(hostSpecs, initialNow = T0, extraSettings = {}) 
       assert.notEqual(result.isError, true, result.text);
       return result;
     },
-    view: () => scheduler.buildView(paseo),
+    view: () => scheduler.buildView(),
     dispose: () => {
       scheduler.dispose();
       service.dispose();
@@ -738,8 +739,8 @@ test("R196-06 single verdict authority across UI, list_host_load, claim:true, do
       waitLabel: "等重任务空位",
     });
     assert.equal(armHeavy.structuredContent.doorbell.action, "armed");
-    await h.scheduler.beat(h.paseo);
-    await h.scheduler.beat(h.paseo);
+    await h.scheduler.beat();
+    await h.scheduler.beat();
     assert.equal(h.wakes.length, 0, "doorbell must NOT fire for heavy on small_only or wait hosts");
 
     // Arm a light bell scoped to srv-wait (wait) => arms; once srv-wait recovers to 35% (small_only), light bell fires.
@@ -753,9 +754,9 @@ test("R196-06 single verdict authority across UI, list_host_load, claim:true, do
     h.scheduler.noteControllerTurnEnded("ctrl-light");
     h.setFacts("srv-wait", { cpuAvg60s: 0.65, cpuUsageRatio: 0.65 });
     h.clock.now = T0 + 3_000;
-    await h.scheduler.beat(h.paseo);
+    await h.scheduler.beat();
     h.clock.now = T0 + 6_000;
-    await h.scheduler.beat(h.paseo);
+    await h.scheduler.beat();
     assert.equal(h.wakes.length, 1, "light doorbell fires once srv-wait enters small_only (light admitted)");
     assert.equal(h.wakes[0].controllerAgentId, "ctrl-light");
     assert.deepEqual(h.wakes[0].waitKeys, ["r196-light"]);

@@ -162,6 +162,7 @@ async function makeHarness(overrides = {}) {
     : overrides.delivery;
   const targets = overrides.targets ?? [];
   const service = serviceMod.createDshPolicyService({
+    paseo: paseoKit.api,
     getSettings: () => ({ targetHosts: targets }),
     getRole: () => overrides.role ?? "controller",
     hostFactsReader: reader,
@@ -173,7 +174,6 @@ async function makeHarness(overrides = {}) {
     log: (line) => logs.push(line),
     ...(overrides.options ?? {}),
   });
-  service.attachPaseo(paseoKit.api);
   return {
     policy,
     serviceMod,
@@ -444,10 +444,10 @@ test("R200-I3 network/transport errors never become quota_exhausted (even if raw
       const reader = makeReader({ [FACT]: facts([row("tokenplan", { activeFailure: event })]) });
       const dataDir = tempDir();
       const service = (await loadService()).createDshPolicyService({
+        paseo: kit.api,
         getSettings: () => ({ targetHosts: [] }), getRole: () => "controller", hostFactsReader: reader,
         now: () => clock.now(), dataDir, authorityServerId: "ctrl-home", autoStart: false,
       });
-      service.attachPaseo(kit.api);
       try {
         await service.refreshFacts();
         const supplier = service.getView().suppliers[0];
@@ -480,6 +480,7 @@ test("R200-I3 cold-restart mirror is effective at the first millisecond; tuple o
     assert.equal(doc1.revision, 1);
     assert.equal(doc1.suppliers.tokenplan.state, "cooldown");
     worker = serviceMod.createDshPolicyService({
+      paseo: hA.paseoKit.api,
       getSettings: () => ({ targetHosts: [] }), getRole: () => "worker", hostFactsReader: reader,
       now: () => clock.now(), dataDir: dirW, autoStart: false,
     });
@@ -496,6 +497,7 @@ test("R200-I3 cold-restart mirror is effective at the first millisecond; tuple o
     worker.dispose();
     // Cold restart at the very first millisecond: new instance reads the mirror synchronously.
     worker = serviceMod.createDshPolicyService({
+      paseo: hA.paseoKit.api,
       getSettings: () => ({ targetHosts: [] }), getRole: () => "worker", hostFactsReader: reader,
       now: () => T0 + 1, dataDir: dirW, autoStart: false,
     });
@@ -958,24 +960,31 @@ test("R200-I6 list_host_load input schema is exactly the v0.12.6 frozen key set 
 
 test("R200-I6 I6 frozen files keep their audited SHA-256 locks (R202 re-pins host-load + doorbell-scheduler)", async () => {
   const expected = {
-    "shared/host-resources.ts": "db786e00569578aae95f802e3083af7cff53c5024babe633fcef4746ac2d7ae3",
+    // R226 (Wave 2B): getHostResourcesRpc explicitly declares permissions:["daemon.manage"]
+    // (same default Owner-only boundary as before, no widening); fields/snapshot behavior unchanged.
+    "shared/host-resources.ts": "024f769ecf968b3ad9fc599fbd8add5ab80f59434115f3a40b150832caacbeed",
     "server/host-resources.ts": "a1d6e882587e26745f403f06ed2018775d33a97cb325f64d2b10194e11138b95",
     // R202: default raw-scan TTL 2.5s -> 4s for read-only orchestrator views; capacity/reservations
     // are still derived fresh on every call (no derived-snapshot caching). Rework #1 adds the
     // invalidate()/epoch commit guard for cache+lastRaw+observationMemory and fresh:true bypasses
     // any existing non-fresh in-flight scan.
     "server/host-load.ts": "4d9bd128392ed12c747ca5e75e5c718e30811470f7b66a85f5b5df9c83bc4fcd",
-    "shared/scheduler.ts": "a58ec9284c00e20c820ca6ed9e7ca81858ef014cef0bea52e9cb7d4c79ee24f8",
+    // R226 (Wave 2B): both management RPC contracts explicitly declare permissions:["daemon.manage"]
+    // (same default Owner-only boundary as before, no widening).
+    "shared/scheduler.ts": "91d1cb276412c9add6237d64981911e65113f5eec365cc308cc3063fe6ea48c4",
     // R202: read-only buildView single-flight + non-fresh HostLoadService caching, fresh control
     // path, live doorbell/pause assembly, mutation invalidation (frozen R200 semantics unchanged).
     // R217 (Wave 2A, D-A2/D-A4/S-A1): single service-identity PaseoApi resolver (0.23.0
     // server.paseo / 0.22.4 lazy legacy fallback, no RPC-scoped background handle) + transient
     // delivery failure log throttle with reset; frozen R200/R202 semantics unchanged.
-    "server/doorbell-scheduler.ts": "e0ac4a1c3818b26dce9828c8c81a21e3b17aead14a6e47eedb19a87efd3540dc",
+    // R226 (Wave 2B): 0.22.4 fallback and caller-API capture seams are removed; the scheduler takes
+    // the fixed server.paseo identity at construction. Frozen R200/R202 delivery semantics unchanged.
+    "server/doorbell-scheduler.ts": "2ad98d9d3ca8c7e4d38d4b7a5d3cb322ef628989a22de8b8fd9298552f4e0f37",
   };
-  // R200 originally pinned all five to v0.12.6; R202 intentionally re-pins the two scheduler/view
-  // files it changes. shared/host-resources.ts, server/host-resources.ts and shared/scheduler.ts
-  // stay byte-identical to v0.12.6.
+  // R200 originally pinned all five to v0.12.6; R202 re-pinned the two scheduler/view files.
+  // R226 re-pins only shared/host-resources.ts and shared/scheduler.ts for explicit daemon.manage
+  // and server/doorbell-scheduler.ts for strict 0.23.0 service identity cleanup. The other two
+  // files (server/host-resources.ts, server/host-load.ts) stay byte-identical to v0.12.6.
   for (const [file, hash] of Object.entries(expected)) {
     const actual = createHash("sha256").update(readFileSync(new URL(`../${file}`, import.meta.url))).digest("hex");
     if (hash.startsWith("__HASH_")) {
@@ -1134,6 +1143,14 @@ test("R200-I6 index.server.ts wires exactly three new RPC handlers and separate 
   const previousPluginDataDir = process.env.PASEO_PLUGIN_DATA_DIR;
   process.env.PASEO_PLUGIN_DATA_DIR = isolatedDataDir;
   const server = {
+    paseo: {
+      hosts: { list: async () => ({ self: { serverId: "home", label: "家-pc" }, hosts: [] }), client: async () => { throw new Error("unused"); } },
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
+        subscribe: () => () => {},
+        ref: () => ({ subscribe: () => () => {}, applyConfig: async () => ({ notice: null }) }),
+      },
+    },
     registerSettings: () => ({
       read: async () => ({ status: "ready", revision: "1", values }),
       subscribe: () => () => {},

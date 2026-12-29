@@ -93,7 +93,7 @@ test("A4 correction: dispatched AG raised to xhigh/max/unknown is immediately se
   const { createDshPolicyService } = await loadService();
   const ck = { value: T0 };
   const dir = mkdtempSync(join(tmpdir(), "cho-a4-"));
-  const service = createDshPolicyService({ getSettings: () => ({ targetHosts: [] }), getRole: () => "controller", hostFactsReader: { async invoke() { throw new Error("unused"); } }, now: () => ck.value, dataDir: dir, autoStart: false });
+  const service = createDshPolicyService({ paseo: {}, getSettings: () => ({ targetHosts: [] }), getRole: () => "controller", hostFactsReader: { async invoke() { throw new Error("unused"); } }, now: () => ck.value, dataDir: dir, autoStart: false });
   const fake = fakePaseo([agent("ag-initial", "max")]);
   const calls = []; const logs = [];
   const corrector = createAgTierCorrector({
@@ -143,7 +143,7 @@ test("A4 loop breaker: fourth escalation within rolling 60s halts correction, lo
   const { createDshPolicyService } = await loadService();
   const ck = { value: T0 };
   const dir = mkdtempSync(join(tmpdir(), "cho-a4-loop-"));
-  const service = createDshPolicyService({ getSettings: () => ({ targetHosts: [] }), getRole: () => "worker", hostFactsReader: { async invoke() { throw new Error("unused"); } }, now: () => ck.value, dataDir: dir, autoStart: false });
+  const service = createDshPolicyService({ paseo: {}, getSettings: () => ({ targetHosts: [] }), getRole: () => "worker", hostFactsReader: { async invoke() { throw new Error("unused"); } }, now: () => ck.value, dataDir: dir, autoStart: false });
   const fake = fakePaseo();
   const calls = []; const logs = [];
   const corrector = createAgTierCorrector({ now: () => ck.value, log: (l) => logs.push(l), setThinkingOption: async (id, tier) => { calls.push({ id, tier }); }, onCorrected: (id, at) => service.recordAgTierCorrection(id, at), onHalted: (id, at, until) => service.recordAgTierHalt(id, at, until) });

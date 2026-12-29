@@ -70,6 +70,7 @@ export type HostResourcesSnapshot = z.output<typeof hostResourcesSnapshotSchema>
 /** Public read-only plugin RPC: every installed host serves its own in-memory snapshot. */
 export const getHostResourcesRpc = defineRpc({
   name: "cross-host-orchestrator.get-host-resources",
+  permissions: ["daemon.manage"],
   input: z.object({}).strict(),
   output: hostResourcesSnapshotSchema,
 });

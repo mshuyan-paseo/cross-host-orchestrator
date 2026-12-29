@@ -85,6 +85,13 @@ test("派单188 R50: 发卡后不依赖用户回复的任务可继续并行推�
 test("派单188 R50: 真实 agent.open.before 注入到顶层交互根会话的系统提示词携带完整 R50 规则", async () => {
   const hooks = [];
   const server = {
+    paseo: {
+      agents: {
+        subscribe: () => () => {},
+        list: async () => ({ entries: [], pageInfo: { hasMore: false }, subscription: { release: async () => {} } }),
+        ref: () => ({ subscribe: () => () => {}, applyConfig: async () => ({ notice: null }) }),
+      },
+    },
     registerSettings: () => ({
       read: async () => ({ status: "ready", revision: "1", values: { ...baseValues, notificationDeliveryEnabled: true, notificationForceWaitSeconds: 120 } }),
       subscribe: () => () => {},

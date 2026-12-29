@@ -40,7 +40,9 @@ function createDeferredSettingsServer() {
       };
     },
   };
+  const delivery = makeDeliveryPaseo();
   const server = {
+    paseo: delivery.paseo,
     registerSettings: () => settings,
     addHook: (name, handler) => {
       hooks.push({ name, handler });
@@ -52,6 +54,7 @@ function createDeferredSettingsServer() {
   };
   return {
     server,
+    delivery,
     hooks,
     listeners,
     resolveRead: (state) => readGate.resolve(state),
@@ -128,7 +131,7 @@ test("240-L loading: an overdue queued result cannot interrupt before settings a
   const mock = createDeferredSettingsServer();
   const cleanup = contribute(mock.server);
   t.after(() => cleanup());
-  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
+  const { counters, paseo, emitQueue, promoteCalls } = mock.delivery;
 
   await enterTurn(mock.hooks, paseo);
   assert.equal(counters.queueSubscribe, 1, "registration/attach continues while settings are still loading");
@@ -147,7 +150,7 @@ test("240-L loading: a saved 3600s wait is not replaced by the default 120s befo
   const mock = createDeferredSettingsServer();
   const cleanup = contribute(mock.server);
   t.after(() => cleanup());
-  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
+  const { counters, paseo, emitQueue, promoteCalls } = mock.delivery;
 
   await enterTurn(mock.hooks, paseo);
   assert.equal(counters.queueSubscribe, 1);
@@ -164,7 +167,7 @@ test("240-L invalid: a corrupted saved settings state never falls back to defaul
   const mock = createDeferredSettingsServer();
   const cleanup = contribute(mock.server);
   t.after(() => cleanup());
-  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
+  const { counters, paseo, emitQueue, promoteCalls } = mock.delivery;
 
   mock.resolveRead({ status: "invalid", revision: "1", error: "saved settings failed validation" });
   await sleep(10);
@@ -185,7 +188,7 @@ test("240-L invalid: a rejected initial read is treated as invalid and never ena
   const mock = createDeferredSettingsServer();
   const cleanup = contribute(mock.server);
   t.after(() => cleanup());
-  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
+  const { counters, paseo, emitQueue, promoteCalls } = mock.delivery;
 
   mock.rejectRead(new Error("settings read failed"));
   await sleep(10);
@@ -201,7 +204,7 @@ test("240-L ready+disabled: a saved delivery-off switch never interrupts an over
   const mock = createDeferredSettingsServer();
   const cleanup = contribute(mock.server);
   t.after(() => cleanup());
-  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
+  const { counters, paseo, emitQueue, promoteCalls } = mock.delivery;
 
   mock.resolveRead(ready({ notificationDeliveryEnabled: false, notificationForceWaitSeconds: 30 }));
   await sleep(10);
@@ -217,7 +220,7 @@ test("240-L ready+3600s: a saved 3600s wait does not interrupt a 200s-old item u
   const mock = createDeferredSettingsServer();
   const cleanup = contribute(mock.server);
   t.after(() => cleanup());
-  const { counters, paseo, emitQueue, promoteCalls } = makeDeliveryPaseo();
+  const { counters, paseo, emitQueue, promoteCalls } = mock.delivery;
 
   mock.resolveRead(ready({ notificationDeliveryEnabled: true, notificationForceWaitSeconds: 3600 }));
   await sleep(10);

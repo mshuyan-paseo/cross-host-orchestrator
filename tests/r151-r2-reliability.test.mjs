@@ -111,6 +111,7 @@ async function schedulerHarness(options = {}) {
   });
   const scheduler = mod.createDoorbellScheduler({
     service,
+    paseo,
     now: () => clock.now,
     dataDir: options.dataDir === undefined ? null : options.dataDir,
     setTimer,
@@ -128,7 +129,6 @@ async function schedulerHarness(options = {}) {
           },
         }),
   });
-  scheduler.attachPaseo(paseo);
   const tool = mod.createListHostLoadTool({ service, scheduler });
   const ctx = (agentId, title = agentId === A ? "主控A" : "主控B") => ({
     agent: { id: agentId, title, provider: "claude", workspaceId: null, parentAgentId: null, cwd: "/e", background: false, metadata: {} },
@@ -145,8 +145,7 @@ async function schedulerHarness(options = {}) {
       clock.now = at + 2_000;
     },
     beat: async () => {
-      scheduler.attachPaseo(paseo);
-      await scheduler.beat(paseo);
+      await scheduler.beat();
     },
     dispose: () => {
       scheduler.dispose();
@@ -430,7 +429,7 @@ test("R151 r2 M-04: restored persisted owner is silently cleaned immediately by 
     });
     try {
       assert.equal(second.scheduler.getDoorbells().length, 1, "bell restored from disk before lifecycle hooks");
-      await second.scheduler.restore(second.paseo);
+      await second.scheduler.restore();
       assert.equal(second.scheduler.getDoorbells().length, 1);
 
       const hooks = new Map();
@@ -676,13 +675,13 @@ test("R151 r2 M-01 real SDK: createHostFactsReader uses real DaemonClient.invoke
     const wakes = [];
     const scheduler = mod.createDoorbellScheduler({
       service: service2,
+      paseo,
       now: () => clock.now,
       dataDir: null,
       getRole: () => "controller",
       sendWake: async (input) => { wakes.push({ ...input }); return { ok: true }; },
       inspectController: async (_paseo, agentId) => ({ alive: true, archived: false, status: "idle", title: `controller-${agentId}` }),
     });
-    scheduler.attachPaseo(paseo);
     const tool = mod.createListHostLoadTool({ service: service2, scheduler });
     try {
       const ctx = {
@@ -699,7 +698,7 @@ test("R151 r2 M-01 real SDK: createHostFactsReader uses real DaemonClient.invoke
       clock.now += 2_000;
       daemon.remoteFacts = { ...remoteAvailable, runningCount: 0, sampledAt: clock.now };
       const callsBeforeBeat = daemon.rpcCalls.filter((call) => call.scope === "remote").length;
-      await scheduler.beat(paseo);
+      await scheduler.beat();
       assert.ok(daemon.rpcCalls.filter((call) => call.scope === "remote").length > callsBeforeBeat, "beat re-read remote facts over real plugin.rpc wire");
       assert.equal(wakes.length, 1, "real remote facts edge triggers exactly one doorbell wake");
       assert.equal(wakes[0].kind, "capacity");

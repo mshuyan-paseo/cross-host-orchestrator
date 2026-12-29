@@ -230,6 +230,7 @@ export type OrchestratorRole = OrchestratorView["role"];
 
 export const getOrchestratorViewRpc = defineRpc({
   name: "cross-host-orchestrator.get-orchestrator-view",
+  permissions: ["daemon.manage"],
   input: z.object({}).strict(),
   output: orchestratorViewSchema,
 });
@@ -254,6 +255,7 @@ export const schedulerControlInputSchema = setSchedulerControlInputSchema;
 
 export const setSchedulerControlRpc = defineRpc({
   name: "cross-host-orchestrator.set-scheduler-control",
+  permissions: ["daemon.manage"],
   input: setSchedulerControlInputSchema,
   output: orchestratorViewSchema,
 });

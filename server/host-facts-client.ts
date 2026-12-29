@@ -12,7 +12,7 @@ import {
 /**
  * R151 r2/r3 — real remote plugin-RPC transport.
  *
- * `createPaseoApi()` is only the high-level action facade: in @getpaseo/client 0.22.4 its returned
+ * `createPaseoApi()` is only the high-level action facade: in @getpaseo/client 0.23.0 its returned
  * object has no `invokePluginRpc`. That method lives on `DaemonClient`. We therefore keep a real
  * `DaemonClient` (created by the public `@getpaseo/client/node` `createHostClient`) connected to
  * this machine's daemon, and for each remote server open the same host route the SDK uses:
@@ -40,7 +40,7 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 2_500;
 const DEFAULT_READ_TIMEOUT_MS = 30_000;
 const READER_CLOSED_MESSAGE = "主机资源事实读取器已关闭";
 
-/** Structural subset of the real @getpaseo/client 0.22.4 DaemonClient used here. */
+/** Structural subset of the real @getpaseo/client 0.23.0 DaemonClient used here. */
 export interface HostFactsDaemonClient {
   invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
   getConnectionState(): { status: string };
@@ -475,7 +475,7 @@ export function createHostFactsReader(options: HostFactsReaderOptions = {}): Hos
       routed = createHostClient("ws://routed-host/ws", {
         clientId: scopeId,
         clientType: "cli",
-        appVersion: "0.22.4",
+        appVersion: "0.23.0",
         connectTimeoutMs,
         livenessHeartbeat: false,
         reconnect: { enabled: false },

@@ -23,8 +23,7 @@ function reader(handlers) { const calls = []; return { calls, count: (m) => call
 async function harness({ clock: ck = clock(), dir = mkdtempSync(join(tmpdir(), "cho-r3-")), kit = paseo(), handlers = {}, options = {}, role = "controller", targets = [], authorityId = "ctrl-home" } = {}) {
   const { createDshPolicyService } = await loadService();
   const deliveries = []; const logs = []; const r = reader(handlers);
-  const service = createDshPolicyService({ getSettings: () => ({ targetHosts: targets }), getRole: () => role, hostFactsReader: r, delivery: { async sendQueuedNotice(a, t) { deliveries.push({ a, t, at: ck.now() }); return true; } }, now: () => ck.now(), dataDir: dir, authorityServerId: authorityId, autoStart: false, log: (l) => logs.push(l), ...options });
-  service.attachPaseo(kit.api);
+  const service = createDshPolicyService({ paseo: kit.api, getSettings: () => ({ targetHosts: targets }), getRole: () => role, hostFactsReader: r, delivery: { async sendQueuedNotice(a, t) { deliveries.push({ a, t, at: ck.now() }); return true; } }, now: () => ck.now(), dataDir: dir, authorityServerId: authorityId, autoStart: false, log: (l) => logs.push(l), ...options });
   return { service, r, clock: ck, dir, kit, deliveries, logs, dispose() { service.dispose(); try { rmSync(dir, { recursive: true, force: true }); } catch {} } };
 }
 

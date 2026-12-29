@@ -26,8 +26,7 @@ async function harness({ clock: ck = clock(), dir = mkdtempSync(join(tmpdir(), "
   const deliveries = []; const logs = [];
   const r = reader(handlers);
   const delivery = { async sendQueuedNotice(a, t) { const ok = deliver ? await deliver(a, t) : true; deliveries.push({ a, t, at: ck.now(), ok }); return ok; } };
-  const service = createDshPolicyService({ getSettings: () => ({ targetHosts: targets }), getRole: () => role, hostFactsReader: r, delivery, now: () => ck.now(), dataDir: dir, authorityServerId: authorityId, autoStart: false, log: (l) => logs.push(l), ...options });
-  service.attachPaseo(kit.api);
+  const service = createDshPolicyService({ paseo: kit.api, getSettings: () => ({ targetHosts: targets }), getRole: () => role, hostFactsReader: r, delivery, now: () => ck.now(), dataDir: dir, authorityServerId: authorityId, autoStart: false, log: (l) => logs.push(l), ...options });
   return { service, r, clock: ck, dir, kit, deliveries, logs, dispose() { service.dispose(); try { rmSync(dir, { recursive: true, force: true }); } catch {} } };
 }
 

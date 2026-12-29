@@ -143,6 +143,7 @@ async function harness(options = {}) {
   });
   const scheduler = mod.createDoorbellScheduler({
     service,
+    paseo,
     now: () => clock.now,
     // Unit tests never touch the real plugin data dir unless they explicitly opt into a temp dir.
     dataDir: options.dataDir === undefined ? null : options.dataDir,
@@ -164,7 +165,6 @@ async function harness(options = {}) {
             },
           }),
   });
-  scheduler.attachPaseo(paseo);
   const tool = mod.createListHostLoadTool({ service, scheduler });
   const ctx = (agentId, title = agentId === A ? "主控A" : "主控B") => ({
     agent: { id: agentId, title, provider: "claude", workspaceId: null, parentAgentId: null, cwd: "/e", background: false, metadata: {} },
@@ -180,8 +180,7 @@ async function harness(options = {}) {
     clock.now = at + 2_000;
   };
   const beat = async () => {
-    scheduler.attachPaseo(paseo);
-    await scheduler.beat(paseo);
+    await scheduler.beat();
   };
   return {
     mod, clock, timers, sends, defaultSends, errors, inspections, factsByServer, agentsByServer,
@@ -462,7 +461,7 @@ test("R151 debounce: pure hardware recovery requires two consecutive beats, whil
     const pending = h.scheduler.getDoorbells();
     assert.equal(pending.length, 1);
     // Non-beat evaluations must not count as extra consecutive beats.
-    await h.scheduler.evaluateNow(h.paseo);
+    await h.scheduler.evaluateNow();
     assert.equal(h.sends.length, 0);
     await h.beat();
     assert.equal(h.sends.length, 1, "second consecutive satisfied beat rings");
@@ -739,6 +738,7 @@ test("R151 persistence: paused + active bells survive restart through atomic tmp
     const sends = [];
     const scheduler = mod.createDoorbellScheduler({
       service,
+      paseo,
       now: () => now,
       dataDir: dir,
       setTimer: () => 1,
@@ -753,8 +753,7 @@ test("R151 persistence: paused + active bells survive restart through atomic tmp
     Object.assign(second, { scheduler, service, dispose() { scheduler.dispose(); service.dispose(); } });
     assert.equal(scheduler.getDoorbells().length, 2, "restored from disk before any new tool call");
     assert.equal(scheduler.isPaused(), true);
-    scheduler.attachPaseo(paseo);
-    await scheduler.restore(paseo);
+    await scheduler.restore();
     assert.deepEqual(scheduler.getDoorbells().map((bell) => `${bell.controllerAgentId}:${bell.waitKey}`), [`${B}:R153`], "archived controller is pruned on restore");
     const afterPrune = JSON.parse(readFileSync(join(dir, "scheduler-state.json"), "utf8"));
     assert.equal(afterPrune.doorbells.length, 1);
@@ -764,12 +763,12 @@ test("R151 persistence: paused + active bells survive restart through atomic tmp
     scheduler.setPaused(false);
     scheduler.noteControllerTurnEnded(B);
     now += 2_000;
-    await scheduler.beat(paseo);
+    await scheduler.beat();
     // Restored runtime has no local memory of earlier hardware beats: pure hardware admission
     // still earns its two consecutive beats after restart.
     if (sends.length === 0) {
       now += 1_000;
-      await scheduler.beat(paseo);
+      await scheduler.beat();
     }
     assert.equal(sends.length, 1, "restored bell becomes live after resume");
     assert.equal(sends[0].agentId ?? sends[0].controllerAgentId, B);
@@ -781,7 +780,7 @@ test("R151 persistence: paused + active bells survive restart through atomic tmp
 
     // Corrupt state degrades to a clean empty state instead of crashing plugin startup.
     writeFileSync(join(dir, "scheduler-state.json"), "{not json", "utf8");
-    const recovered = mod.createDoorbellScheduler({ service, now: () => now, dataDir: dir, setTimer: () => 1, clearTimer: () => {}, logError: () => {} });
+    const recovered = mod.createDoorbellScheduler({ service, paseo, now: () => now, dataDir: dir, setTimer: () => 1, clearTimer: () => {}, logError: () => {} });
     assert.equal(recovered.getDoorbells().length, 0);
     assert.equal(recovered.isPaused(), false);
     recovered.dispose();
@@ -823,7 +822,7 @@ test("R151 view: server single source returns deterministic role, full physical 
   try {
     h.mutate(COMPANY, { runningCount: 2, dshRunningCount: 1, cpuAvg60s: 0.22 });
     h.mutate(HOME, { runningCount: 0, dshRunningCount: 0 });
-    const view = await h.scheduler.buildView(h.paseo);
+    const view = await h.scheduler.buildView();
     assert.equal(view.version, 1);
     assert.equal(view.role, "controller");
     assert.equal(view.doorbellPaused, false);
@@ -866,7 +865,7 @@ test("R151 view: server single source returns deterministic role, full physical 
 
   const zero = await harness({ sendWake: capturedWake });
   try {
-    const view = await zero.scheduler.buildView(zero.paseo);
+    const view = await zero.scheduler.buildView();
     assert.equal(view.summaryLine, "当前无任务被主机资源卡住 · 暂无运行中会话");
     assert.equal(view.hosts.every((host) => host.runningCount === 0), true);
   } finally {
@@ -882,12 +881,12 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
     cool.mutate(HOME, { runningCount: 0 });
     const claimed = await cool.call({ claim: true, hostPolicy: { include: [COMPANY] } });
     assert.equal(claimed.structuredContent.claim.granted, true);
-    const view = await cool.scheduler.buildView(cool.paseo);
+    const view = await cool.scheduler.buildView();
     const company = view.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(company.statusText, "稍后再派 · 2 在跑");
     assert.equal(company.statusTone, "cool");
     cool.clock.now += 1_234;
-    const again = await cool.scheduler.buildView(cool.paseo);
+    const again = await cool.scheduler.buildView();
     assert.equal(again.hosts.find((host) => host.serverId === COMPANY).statusText, company.statusText, "status phrase never counts down");
     assert.doesNotMatch(company.statusText, /剩|秒|s\b/);
   } finally {
@@ -898,7 +897,7 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
   const cpu = await harness({ sendWake: capturedWake });
   try {
     cpu.mutate(COMPANY, { runningCount: 2, cpuAvg60s: 0.72, cpuPercent: 72, cpuUsageRatio: 0.72 });
-    const view = await cpu.scheduler.buildView(cpu.paseo);
+    const view = await cpu.scheduler.buildView();
     const company = view.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(company.statusText, "稍后再派 · 2 在跑");
     assert.equal(company.statusTone, "cool");
@@ -911,7 +910,7 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
   const mem = await harness({ sendWake: capturedWake });
   try {
     mem.mutate(COMPANY, { runningCount: 3, availMemMB: 2800, usedMemMB: 62736, memPercent: 96 });
-    const view = await mem.scheduler.buildView(mem.paseo);
+    const view = await mem.scheduler.buildView();
     const company = view.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(company.statusText, "不可承接 · 3 在跑");
     assert.equal(company.statusTone, "busy");
@@ -925,7 +924,7 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
     err.setFactsFailure(COMPANY, true);
     // R202: default read-only views are short-TTL cached; this regression explicitly forces fresh
     // scans to exercise the per-host facts backoff while healthy hosts keep being sampled.
-    const first = await err.scheduler.buildView(err.paseo, { fresh: true });
+    const first = await err.scheduler.buildView({ fresh: true });
     const failed = first.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(failed.statusText, "报错退避中");
     assert.equal(failed.statusTone, "warn");
@@ -935,14 +934,14 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
     const readsAfterFirst = err.factsReadsFor(COMPANY);
     const homeReadsAfterFirst = err.factsReadsFor(HOME);
     err.clock.now += 1_000;
-    const second = await err.scheduler.buildView(err.paseo, { fresh: true });
+    const second = await err.scheduler.buildView({ fresh: true });
     assert.equal(second.hosts.find((host) => host.serverId === COMPANY).statusText, "报错退避中");
     assert.equal(err.factsReadsFor(COMPANY), readsAfterFirst, "host in backoff is not queried again before its deadline");
     assert.equal(err.factsReadsFor(HOME), homeReadsAfterFirst + 1, "healthy hosts keep being sampled normally");
     assert.equal(second.hosts.find((host) => host.serverId === HOME).statusText, "可承接 · 空闲", "other hosts keep working");
     err.setFactsFailure(COMPANY, false);
     err.clock.now += 6_000;
-    const recovered = await err.scheduler.buildView(err.paseo, { fresh: true });
+    const recovered = await err.scheduler.buildView({ fresh: true });
     assert.equal(recovered.hosts.find((host) => host.serverId === COMPANY).statusText, "可承接 · 空闲");
   } finally {
     err.dispose();
@@ -951,7 +950,7 @@ test("R151 view status: cooling after claim, memory safety line, high CPU, RPC b
   // Offline host.
   const offline = await harness({ sendWake: capturedWake, offline: [COMPANY] });
   try {
-    const view = await offline.scheduler.buildView(offline.paseo);
+    const view = await offline.scheduler.buildView();
     const company = view.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(company.online, false);
     assert.equal(company.statusText, "离线");
@@ -975,7 +974,7 @@ test("R151 view summary + doorbells: pending count and FIFO rows with filterSumm
     assert.equal(labelOf(await h.call({ waitKey: "K-ZERO", waitLabel: "零DSH窗口", requireZeroDsh: true }, B, "主控B"))?.action, "armed");
     h.clock.now += 10;
     assert.equal(labelOf(await h.call({ waitKey: "K-COMBO", waitLabel: "组合过滤", hostPolicy: { include: ["公司-pc"] }, requireZeroDsh: true }, B, "主控B"))?.action, "armed");
-    const view = await h.scheduler.buildView(h.paseo);
+    const view = await h.scheduler.buildView();
     assert.equal(view.summaryLine, "5 项任务正等主机空位 · 2 个会话在跑");
     assert.equal(view.doorbells.length, 5);
     assert.deepEqual(view.doorbells.map((bell) => bell.waitKey), ["K-ANY", "K-ONLY", "K-EXCL", "K-ZERO", "K-COMBO"]);
@@ -1011,7 +1010,7 @@ test("R151 view summary + doorbells: pending count and FIFO rows with filterSumm
     paused.mutate(HOME, { availMemMB: 3000 });
     await paused.call({ waitKey: "P1" });
     paused.scheduler.setPaused(true);
-    const view = await paused.scheduler.buildView(paused.paseo);
+    const view = await paused.scheduler.buildView();
     assert.equal(view.doorbellPaused, true);
     assert.equal(view.summaryLine, "自动唤醒已暂停 · 共 2 个会话在跑 · 1 项等待空位");
     assert.equal(view.doorbells.length, 1, "pausing never drops armed bells");
@@ -1023,7 +1022,7 @@ test("R151 view summary + doorbells: pending count and FIFO rows with filterSumm
   try {
     pausedEmpty.mutate(COMPANY, { runningCount: 3 });
     pausedEmpty.scheduler.setPaused(true);
-    const view = await pausedEmpty.scheduler.buildView(pausedEmpty.paseo);
+    const view = await pausedEmpty.scheduler.buildView();
     assert.equal(view.summaryLine, "自动唤醒已暂停 · 共 3 个会话在跑");
   } finally {
     pausedEmpty.dispose();
@@ -1036,7 +1035,7 @@ test("R151 role + control RPCs through index.server: deterministic controller/wo
   const previous = process.env.CHO_SCHEDULER_STATE_DIR;
   process.env.CHO_SCHEDULER_STATE_DIR = dir;
   const contribute = (await import("../index.server.ts")).default;
-  const makeServer = (values) => {
+  const makeServer = (values, paseo) => {
     const handlers = new Map();
     const hooks = [];
     let listener = null;
@@ -1048,6 +1047,7 @@ test("R151 role + control RPCs through index.server: deterministic controller/wo
     return {
       handlers, hooks,
       server: {
+        paseo,
         registerSettings: () => settings,
         addHook: (name, handler) => { hooks.push({ name, handler }); return () => {}; },
         handle: (contract, handler) => { handlers.set(contract.name, handler); },
@@ -1074,7 +1074,8 @@ test("R151 role + control RPCs through index.server: deterministic controller/wo
       controllerLabel: "本机主控",
       targetHosts: [{ label: "本机主控", serverId: LOCAL, os: "windows" }],
     });
-    const c = makeServer(controllerSettings);
+    const paseo = makePaseo(LOCAL);
+    const c = makeServer(controllerSettings, paseo);
     cleanupController = contribute(c.server);
     for (const name of [
       "cross-host-orchestrator.get-host-resources",
@@ -1083,7 +1084,6 @@ test("R151 role + control RPCs through index.server: deterministic controller/wo
     ]) {
       assert.equal(typeof c.handlers.get(name), "function", `RPC ${name} is registered`);
     }
-    const paseo = makePaseo(LOCAL);
     const viewHandler = c.handlers.get("cross-host-orchestrator.get-orchestrator-view");
     const controlHandler = c.handlers.get("cross-host-orchestrator.set-scheduler-control");
     const view = await viewHandler({}, { paseo });
@@ -1117,9 +1117,10 @@ test("R151 role + control RPCs through index.server: deterministic controller/wo
 
     // A pure execution host with no controller configuration reports role worker deterministically.
     const workerSettings = mod.crossHostOrchestratorSettingsSchema.parse({ enabled: false, targetHosts: [] });
-    const w = makeServer(workerSettings);
+    const workerPaseo = makePaseo("srv-worker");
+    const w = makeServer(workerSettings, workerPaseo);
     cleanupWorker = contribute(w.server);
-    const workerView = await w.handlers.get("cross-host-orchestrator.get-orchestrator-view")({}, { paseo: makePaseo("srv-worker") });
+    const workerView = await w.handlers.get("cross-host-orchestrator.get-orchestrator-view")({}, { paseo: workerPaseo });
     assert.equal(workerView.version, 1);
     assert.equal(workerView.role, "worker");
     assert.deepEqual(workerView.doorbells, []);

@@ -62,48 +62,51 @@ export function installProbe(rt: DshPolicyRuntime): void {
     rt.probing.add(canonical);
     const startedGen = rt.bumpTransition(canonical);
     let result: DshSupplierHealthProbeResult | null = null;
+    // R226: one outer try/finally owns the single-flight flags. Every early return below
+    // (disposed, no eligible host, supplier left cooldown, failed lease commit, ...) must release
+    // them; only the transport/parse section is caught, exactly as before.
     try {
-      const hostId = await pickProbeHost(canonical, api);
-      if (rt.disposed || !hostId) {
-        if (rt.disposed) return;
-        if (manual) rt.lastManualProbeAt.delete(canonical);
-        // No online host that reported this supplier: bounded cooldown, retry next interval.
-        const changed = scheduleInconclusiveRetry(canonical, now);
-        if (changed) await rt.broadcastAuthority(api);
-        return;
-      }
-      // A2: probing hold is a bounded, persisted, broadcast lease starting at probe start.
-      const probeRecord = rt.authority.suppliers[canonical];
-      if (!probeRecord || probeRecord.state !== "cooldown") return;
-      const leased = JSON.parse(JSON.stringify(probeRecord)) as DshPolicySupplierRecord;
-      leased.holdUntil = now + HOLD_LEASE_MS;
-      const leasedCandidate = clonePolicyDocument(rt.authority);
-      leasedCandidate.suppliers[canonical] = leased;
-      leasedCandidate.updatedAt = now;
-      leasedCandidate.revision += 1;
-      if (!rt.commitAuthority(leasedCandidate)) return;
-      await rt.broadcastAuthority(api);
-      const raw = await options.hostFactsReader.invoke(
-        hostId,
-        DSH_FACTS_PLUGIN_ID,
-        DSH_PROBE_RPC_NAME,
-        { supplierId: canonical, timeoutMs: DSH_POLICY_PROBE_TIMEOUT_MS },
-        { timeoutMs: DSH_POLICY_PROBE_RPC_TIMEOUT_MS },
-      );
-      const parsed = dshSupplierHealthProbeResultSchema.safeParse(raw);
-      if (parsed.success) {
-        if (isDshProbeResultConsistent(parsed.data, canonical)) {
-          result = parsed.data;
-        } else {
-          // S7: malformed cross-field results are neither success nor quota evidence. Treat them
-          // exactly like an inconclusive probe (bounded retry, never restore/retire on bad data).
-          log(`[dsh-policy] inconsistent probe result for supplier ${canonical} ignored as inconclusive: ok=${String(parsed.data.ok)} classification=${parsed.data.classification}`);
+      try {
+        const hostId = await pickProbeHost(canonical, api);
+        if (rt.disposed || !hostId) {
+          if (rt.disposed) return;
+          if (manual) rt.lastManualProbeAt.delete(canonical);
+          // No online host that reported this supplier: bounded cooldown, retry next interval.
+          const changed = scheduleInconclusiveRetry(canonical, now);
+          if (changed) await rt.broadcastAuthority(api);
+          return;
         }
+        // A2: probing hold is a bounded, persisted, broadcast lease starting at probe start.
+        const probeRecord = rt.authority.suppliers[canonical];
+        if (!probeRecord || probeRecord.state !== "cooldown") return;
+        const leased = JSON.parse(JSON.stringify(probeRecord)) as DshPolicySupplierRecord;
+        leased.holdUntil = now + HOLD_LEASE_MS;
+        const leasedCandidate = clonePolicyDocument(rt.authority);
+        leasedCandidate.suppliers[canonical] = leased;
+        leasedCandidate.updatedAt = now;
+        leasedCandidate.revision += 1;
+        if (!rt.commitAuthority(leasedCandidate)) return;
+        await rt.broadcastAuthority(api);
+        const raw = await options.hostFactsReader.invoke(
+          hostId,
+          DSH_FACTS_PLUGIN_ID,
+          DSH_PROBE_RPC_NAME,
+          { supplierId: canonical, timeoutMs: DSH_POLICY_PROBE_TIMEOUT_MS },
+          { timeoutMs: DSH_POLICY_PROBE_RPC_TIMEOUT_MS },
+        );
+        const parsed = dshSupplierHealthProbeResultSchema.safeParse(raw);
+        if (parsed.success) {
+          if (isDshProbeResultConsistent(parsed.data, canonical)) {
+            result = parsed.data;
+          } else {
+            // S7: malformed cross-field results are neither success nor quota evidence. Treat them
+            // exactly like an inconclusive probe (bounded retry, never restore/retire on bad data).
+            log(`[dsh-policy] inconsistent probe result for supplier ${canonical} ignored as inconclusive: ok=${String(parsed.data.ok)} classification=${parsed.data.classification}`);
+          }
+        }
+      } catch {
+        result = null;
       }
-    } catch {
-      result = null;
-    }
-    try {
       if (rt.disposed) return;
       const finishedAt = nowFn();
       // M2/M8: any state transition since probe start invalidates this late result.

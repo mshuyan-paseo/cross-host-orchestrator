@@ -8,9 +8,9 @@ import { createDoorbellScheduler, DOORBELL_DELIVERY_RETRY_MS } from "../server/d
 import { crossHostOrchestratorSettingsSchema } from "../shared/settings.ts";
 
 /**
- * R217 (Wave 2A) — cross-host-orchestrator v0.13.4 development:
- *   D-A2/D-A3/S-A1: service-identity PaseoApi (0.23.0 `server.paseo`, 0.22.4 lazy legacy fallback),
- *                   no RPC caller-scoped API may ever become the background scheduler/policy handle.
+ * R217 (Wave 2A) — cross-host-orchestrator v0.13.4 development; R226 (Wave 2B) made this strict:
+ *   D-A2/D-A3/S-A1: fixed 0.23.0 `server.paseo` is required (missing -> fail closed at contribute),
+ *                   no RPC/hook/tool caller-scoped API may ever become a background handle.
  *   D-A4:           transient doorbell delivery failure log throttling.
  *
  * The RPC double below mirrors @getpaseo/server@0.23.0 `openScopedPaseo` + `dispose()`: once the
@@ -111,7 +111,7 @@ function createMockServer(values, serviceApi, { exposeServerPaseo = true } = {})
       handlers.set(contract.name, handler);
     },
   };
-  // 0.23.0+: PluginServerContext.paseo (plugin-scope service account). 0.22.4: absent.
+  // Paseo 0.23.0+: PluginServerContext.paseo (plugin-scope service account).
   if (exposeServerPaseo) server.paseo = serviceApi;
   return {
     server,
@@ -238,10 +238,10 @@ test("R217-01 0.23.0: armed doorbell keeps beating and delivers after get-orches
 });
 
 /* ================================================================================================ */
-/* R217-02 · D-A2 capacity wake: a caller-scoped attach after arming must not replace the service API. */
+/* R217-02 · D-A2 capacity wake: fixed service API; no caller-scoped attach/capture seam remains.    */
 /* ================================================================================================ */
 
-test("R217-02 0.23.0 service identity: capacity beat + wake still succeed after a caller-scoped attachPaseo was disposed", async () => {
+test("R217-02 0.23.0 service identity: capacity beat + wake use only the fixed server.paseo after a caller-scoped API is disposed", async () => {
   const clock = { now: 1_800_000_000_000 };
   const sends = [];
   let backingListCalls = 0;
@@ -261,13 +261,6 @@ test("R217-02 0.23.0 service identity: capacity beat + wake still succeed after 
       }),
     },
   };
-  // Fixed service-identity source: equivalent to the 0.23.0 `server.paseo` binding.
-  const paseoSource = {
-    fromServer: true,
-    get: () => serviceApi,
-    captureLongLived: () => serviceApi,
-    captureLegacyRpc: () => serviceApi,
-  };
   const service = {
     async getSnapshot(paseo) {
       try {
@@ -286,13 +279,13 @@ test("R217-02 0.23.0 service identity: capacity beat + wake still succeed after 
   const errors = [];
   const scheduler = createDoorbellScheduler({
     service,
+    paseo: serviceApi,
     now: () => clock.now,
     dataDir: null,
     setTimer: () => 1,
     clearTimer: () => {},
     beatIntervalMs: 1_000,
     getRole: () => "controller",
-    paseoSource,
     inspectController: async (_paseo, agentId) => ({ alive: true, archived: false, status: "idle", title: agentId }),
     randomId: (() => {
       let next = 0;
@@ -301,6 +294,7 @@ test("R217-02 0.23.0 service identity: capacity beat + wake still succeed after 
     logError: (line) => errors.push(line),
   });
   try {
+    assert.equal("attachPaseo" in scheduler, false, "legacy caller-API attach seam is retired");
     const armed = scheduler.applyToolDoorbell({
       controllerAgentId: "ctrl-cap",
       controllerTitle: "主控",
@@ -312,9 +306,8 @@ test("R217-02 0.23.0 service identity: capacity beat + wake still succeed after 
     assert.equal(armed.action, "armed");
     scheduler.noteControllerTurnEnded("ctrl-cap");
     clock.now += 2_500;
-    // Simulate the RPC-scoped API being handed to the scheduler and then disposed, as old RPC handlers did.
+    // A caller-scoped API is created and disposed; the fixed scheduler handle must be unaffected.
     const scoped = createScopedPaseo(serviceApi);
-    scheduler.attachPaseo(scoped.proxy);
     scoped.dispose();
     await scheduler.beat();
     await scheduler.beat();
@@ -330,76 +323,41 @@ test("R217-02 0.23.0 service identity: capacity beat + wake still succeed after 
 });
 
 /* ================================================================================================ */
-/* R217-03 · 0.22.4 transitional fallback: no server.paseo → single lazy legacy capture.             */
+/* R226 · strict 0.23.0: missing server.paseo fails closed; there is no legacy capture.              */
 /* ================================================================================================ */
 
-test("R217-03 0.22.4 fallback (no server.paseo): first RPC captures the plugin-level API once; later RPC API objects cannot replace it", async () => {
+test("R226 strict: contribute without server.paseo fails closed synchronously and registers nothing", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cho-r217-legacy-"));
   const restoreEnv = withTempEnv(dir);
-  seedTimeoutBell(dir);
-  const { state, api: legacyApi } = makeTimeoutServiceDouble();
   const values = crossHostOrchestratorSettingsSchema.parse({ enabled: true, controllerLabel: "本机主控", targetHosts: [] });
   const mock = createMockServer(values, undefined, { exposeServerPaseo: false });
-  const otherApi = new Proxy({}, {
-    get() {
-      throw new Error("a later RPC API object must never replace the captured 0.22.4 legacy singleton");
-    },
-  });
-  let cleanup;
   try {
-    cleanup = contribute(mock.server);
-    const first = await mock.invoke(VIEW_RPC, {}, legacyApi);
-    assert.equal(first.version, 1);
-    assert.equal(first.doorbells.length, 1);
-    // Real 0.22.4 hands out the same plugin-level singleton every time; a distinct object proves the
-    // capture latch ignores later RPC hand-ins instead of overwriting the background handle.
-    const second = await mock.invoke(VIEW_RPC, {}, otherApi);
-    assert.equal(second.version, 1);
-    const delivered = await waitFor(() => state.wakes.length > 0 && state.wakes[0], 8000, "legacy-captured background wake");
-    assert.match(delivered.text, /\[一次性门铃\] 超时撤回/);
-    assert.equal(delivered.options.activeTurnBehavior, "queue");
+    assert.throws(() => contribute(mock.server), /requires Paseo >= 0\.23\.0.*server\.paseo/);
+    assert.equal(mock.handlers.size, 0, "no RPC handler is registered when the service identity is missing");
+    assert.equal(mock.hooks.length, 0, "no lifecycle hook is registered when the service identity is missing");
   } finally {
-    try { cleanup?.(); } catch { /* best effort */ }
     restoreEnv();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 /* ================================================================================================ */
-/* R217-04 · Resolver unit contract (0.23.0 fixed service identity vs 0.22.4 lazy legacy capture).   */
+/* R217-04/R226 · Resolver unit contract: fixed 0.23.0 service identity only; missing -> fail closed. */
 /* ================================================================================================ */
 
-test("R217-04 service resolver: server.paseo is fixed and uncapturable; legacy mode prefers hook/tool API and latches the first RPC API", async () => {
+test("R226 service resolver: server.paseo is fixed, has no capture methods, and missing identity throws", async () => {
   const mod = await import("../server/service-paseo.ts");
   assert.equal(typeof mod.createServicePaseoSource, "function");
   const serverApi = { tag: "server.paseo" };
   const modern = mod.createServicePaseoSource({ paseo: serverApi });
   assert.equal(modern.fromServer, true);
   assert.equal(modern.get(), serverApi);
-  const rpcScoped = { tag: "rpc-scoped" };
-  const hookApi = { tag: "hook" };
-  assert.equal(modern.captureLegacyRpc(rpcScoped), serverApi);
-  assert.equal(modern.captureLongLived(hookApi), serverApi);
-  assert.equal(modern.get(), serverApi, "0.23.0+ never stores any caller/hook API in place of server.paseo");
-
-  const legacy = mod.createServicePaseoSource({});
-  assert.equal(legacy.fromServer, false);
-  assert.equal(legacy.get(), null, "0.22.4 has no server.paseo until the first context.paseo is observed");
-  const firstRpc = { tag: "first-rpc" };
-  const secondRpc = { tag: "second-rpc" };
-  assert.equal(legacy.captureLegacyRpc(firstRpc), firstRpc);
-  assert.equal(legacy.captureLegacyRpc(secondRpc), firstRpc, "only the first legacy RPC API is adopted");
-  assert.equal(legacy.get(), firstRpc);
-  const longLived = { tag: "hook-long-lived" };
-  assert.equal(legacy.captureLongLived(longLived), longLived, "a hook/tool long-lived API is preferred over the RPC fallback");
-  assert.equal(legacy.captureLegacyRpc(secondRpc), longLived);
-  assert.equal(legacy.captureLongLived({ tag: "later-hook" }), longLived, "first long-lived capture remains stable");
-  assert.equal(legacy.get(), longLived);
-
-  const legacyFromHook = mod.createServicePaseoSource({});
-  assert.equal(legacyFromHook.captureLongLived(longLived), longLived);
-  assert.equal(legacyFromHook.captureLegacyRpc(firstRpc), longLived, "RPC fallback never overwrites an owned legacy handle");
-  assert.equal(legacyFromHook.get(), longLived);
+  assert.equal("captureLongLived" in modern, false, "no lazy hook/tool capture remains");
+  assert.equal("captureLegacyRpc" in modern, false, "no lazy RPC fallback capture remains");
+  for (const missing of [undefined, null, {}, { paseo: null }, { paseo: "not-an-api" }]) {
+    assert.throws(() => mod.createServicePaseoSource(missing), /requires Paseo >= 0\.23\.0.*server\.paseo/);
+    assert.throws(() => mod.requireServerPaseo(missing), /requires Paseo >= 0\.23\.0.*server\.paseo/);
+  }
 });
 
 /* ================================================================================================ */
@@ -509,6 +467,7 @@ function createThrottleHarness() {
   };
   const scheduler = createDoorbellScheduler({
     service,
+    paseo: fakePaseo,
     now: () => clock.now,
     dataDir: null,
     setTimer: () => 1,
@@ -531,7 +490,6 @@ function createThrottleHarness() {
     })(),
     logError: (line) => errors.push(line),
   });
-  scheduler.attachPaseo(fakePaseo);
   const arm = (waitKey) => {
     const armed = scheduler.applyToolDoorbell({
       controllerAgentId: "ctrl-1",

@@ -5,10 +5,12 @@ import { hasDispatchLabel, isAntigravityProvider, isAntigravityThinkingRejected,
 /**
  * R200 A4 — run-time correction for dispatched Antigravity sessions.
  *
- * Paseo v0.22.4 has no pre-update hook: creation/open are hard-rejected by ag-tier-guard.ts, while
+ * Paseo 0.23.0 has no pre-update hook: creation/open are hard-rejected by ag-tier-guard.ts, while
  * post-create changes are observed through the official agent_update stream (started with
  * paseo.agents.list({subscribe:{}})) and each session's official PaseoAgentHandle.subscribe().
- * The injected official DaemonClient.setAgentThinkingOption(agentId,"high") writes the cap back.
+ * R226 (S-A3): the fixed long-lived `server.paseo.agents.ref(agentId).applyConfig({ thinkingOptionId })`
+ * writes the cap back through the same live AgentManager.applyAgentConfig path as the retired
+ * loopback setter, without reopening the runtime.
  * Only dispatched Antigravity sessions on THIS host are touched; manual/top-level sessions never.
  */
 
@@ -16,10 +18,6 @@ export const AG_TIER_CORRECTION_WINDOW_MS = 60_000;
 export const AG_TIER_CORRECTION_MAX_PER_WINDOW = 3;
 export const AG_TIER_CORRECTION_TARGET = "high";
 const AGENT_ID_MAX = 160;
-
-export interface AgTierSetter {
-  setAgentThinkingOption(agentId: string, thinkingOptionId: string): Promise<void>;
-}
 
 export interface AgTierCorrectorOptions {
   setThinkingOption: (agentId: string, thinkingOptionId: string) => Promise<void>;

@@ -330,6 +330,7 @@ export type DshPolicyView = z.output<typeof dshPolicyViewSchema>;
 
 export const getDshPolicyViewRpc = defineRpc({
   name: DSH_POLICY_VIEW_RPC_NAME,
+  permissions: ["daemon.manage"],
   // R202: optional additive hint. Omitted/true keeps the original on-demand refresh semantics
   // (manual settings-page refresh bypasses the long absent-plugin cooldown); explicit false is
   // the 15s background poll, which respects the cooldown.
@@ -351,6 +352,7 @@ export type DshPolicySyncOutput = z.output<typeof dshPolicySyncOutputSchema>;
 /** Authority → worker: the worker only validates the tuple and atomically stores the mirror. */
 export const syncDshPolicyRpc = defineRpc({
   name: DSH_POLICY_SYNC_RPC_NAME,
+  permissions: ["daemon.manage"],
   input: dshPolicyDocumentSchema,
   output: dshPolicySyncOutputSchema,
 });
@@ -373,6 +375,7 @@ export type DshPolicyActionInput = z.output<typeof dshPolicyActionInputSchema>;
 
 export const dshPolicyActionRpc = defineRpc({
   name: DSH_POLICY_ACTION_RPC_NAME,
+  permissions: ["daemon.manage"],
   input: dshPolicyActionInputSchema,
   output: dshPolicyViewSchema,
 });

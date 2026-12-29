@@ -160,7 +160,7 @@ test("R151/R159/R164/R168 version and gate-shape lock: package version is a stab
   assert.equal(lock.version, pkg.version, "package-lock.json version must mirror package.json");
   assert.equal(lock.packages?.[""]?.version, pkg.version, "package-lock.json root package version must mirror package.json");
   assert.ok(manifest.description.startsWith(`v${pkg.version} · `), `paseo-plugin.json description must start with v${pkg.version} · `);
-  assert.equal(pkg.devDependencies["@getpaseo/plugin"], "0.22.4");
+  assert.equal(pkg.devDependencies["@getpaseo/plugin"], "0.23.0");
   assert.ok(existsSync(join(root, "shared/private-text-redaction.ts")));
   assert.ok(existsSync(join(root, "tests/fixtures/path-redaction-vectors.json")));
   assert.ok(existsSync(join(root, "scripts/release.mjs")));

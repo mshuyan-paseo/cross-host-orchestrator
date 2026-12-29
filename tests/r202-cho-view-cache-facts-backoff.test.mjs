@@ -169,16 +169,16 @@ async function fakeScheduler(options = {}) {
       return await options.getSnapshot(calls.length, opts, clock);
     },
   };
+  const paseo = makePaseo().api;
   const scheduler = mod.createDoorbellScheduler({
     service,
+    paseo,
     now: () => clock.now,
     dataDir: null,
     getRole: () => "controller",
     logError: () => {},
     ...(options.schedulerOptions ?? {}),
   });
-  const paseo = makePaseo().api;
-  scheduler.attachPaseo(paseo);
   return { mod, scheduler, calls, clock, paseo };
 }
 
@@ -186,9 +186,9 @@ test("R202 server: concurrent read-only buildView calls share ONE in-flight getS
   const gate = deferred();
   const h = await fakeScheduler({ getSnapshot: async () => await gate.promise });
   try {
-    const p1 = h.scheduler.buildView(h.paseo);
-    const p2 = h.scheduler.buildView(h.paseo);
-    const p3 = h.scheduler.buildView(h.paseo);
+    const p1 = h.scheduler.buildView();
+    const p2 = h.scheduler.buildView();
+    const p3 = h.scheduler.buildView();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(h.calls.length, 1, "three concurrent read-only views must coalesce into one scan");
     assert.equal(h.calls[0].fresh === true, false, "read-only view must not force fresh scans");
@@ -213,20 +213,20 @@ test("R202 server: control mutations use a fresh scan and views always assemble 
     getSnapshot: async () => snapshotWith(version === 1 ? 1 : 3),
   });
   try {
-    const warm = await h.scheduler.buildView(h.paseo);
+    const warm = await h.scheduler.buildView();
     assert.equal(warm.doorbellPaused, false);
     assert.equal(h.calls.length, 1);
 
     h.clock.now += 1_000;
     version = 2;
-    const controlled = await mod.applySchedulerControl(h.scheduler, { action: "set_paused", paused: true }, h.paseo);
+    const controlled = await mod.applySchedulerControl(h.scheduler, { action: "set_paused", paused: true });
     assert.equal(controlled.doorbellPaused, true, "pause is visible immediately");
     assert.equal(controlled.summaryLine, "自动唤醒已暂停 · 共 3 个会话在跑");
     assert.equal(controlled.hosts[0].runningCount, 3, "control path reads a fresh host snapshot");
     assert.equal(h.calls.length, 2);
     assert.equal(h.calls[1].fresh, true, "control path bypasses the read cache with fresh:true");
 
-    const afterControl = await h.scheduler.buildView(h.paseo);
+    const afterControl = await h.scheduler.buildView();
     assert.equal(h.calls.length, 3, "a later read-only view still re-derives capacity from the raw cache");
     assert.equal(h.calls[2].fresh === true, false, "read-only views never force a fresh network scan");
     assert.equal(afterControl.doorbellPaused, true);
@@ -246,7 +246,7 @@ test("R202 server: control mutations use a fresh scan and views always assemble 
     });
     assert.equal(armedResult.ok, true);
     assert.equal(armedResult.action, "armed");
-    const withBell = await h.scheduler.buildView(h.paseo);
+    const withBell = await h.scheduler.buildView();
     assert.equal(h.calls.length, 4);
     assert.equal(h.calls[3].fresh === true, false);
     assert.equal(withBell.doorbells.length, 1);
@@ -255,18 +255,18 @@ test("R202 server: control mutations use a fresh scan and views always assemble 
     assert.equal(withBell.doorbells[0].filterSummary, "任意执行机");
 
     // A second read immediately afterwards reflects the same live bell list.
-    const againWithBell = await h.scheduler.buildView(h.paseo);
+    const againWithBell = await h.scheduler.buildView();
     assert.equal(h.calls.length, 5);
     assert.equal(againWithBell.doorbells.length, 1);
 
     // cancelDoorbell and setPaused are live immediately as well.
     h.clock.now += 100;
     assert.equal(h.scheduler.cancelDoorbell("ctrl-a", "R202"), true);
-    const afterCancel = await h.scheduler.buildView(h.paseo);
+    const afterCancel = await h.scheduler.buildView();
     assert.equal(h.calls.length, 6);
     assert.equal(afterCancel.doorbells.length, 0);
     assert.equal(h.scheduler.setPaused(false), true);
-    const resumed = await h.scheduler.buildView(h.paseo);
+    const resumed = await h.scheduler.buildView();
     assert.equal(h.calls.length, 7);
     assert.equal(resumed.doorbellPaused, false);
     assert.equal(resumed.summaryLine, "当前无任务被主机资源卡住 · 3 个会话在跑（其余受前置/同仓约束，见需求胶囊）");
@@ -287,11 +287,11 @@ test("R202 server: state mutations invalidate the in-flight single-flight slot s
     },
   });
   try {
-    const firstRead = h.scheduler.buildView(h.paseo);
+    const firstRead = h.scheduler.buildView();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(h.calls.length, 1);
     h.scheduler.setPaused(true);
-    const secondRead = h.scheduler.buildView(h.paseo);
+    const secondRead = h.scheduler.buildView();
     const second = await secondRead;
     assert.equal(h.calls.length, 2, "read started after the mutation never joins the pre-mutation in-flight request");
     assert.equal(second.hosts[0].runningCount, 7);
@@ -326,14 +326,14 @@ test("R202 server integration: raw facts are cached for 4s while derived reserva
   const paseo = makePaseo({ targets, offline: [] }).api;
   const scheduler = schedulerMod.createDoorbellScheduler({
     service,
+    paseo,
     now: () => clock.now,
     dataDir: null,
     getRole: () => "controller",
     logError: () => {},
   });
-  scheduler.attachPaseo(paseo);
   try {
-    const first = await scheduler.buildView(paseo);
+    const first = await scheduler.buildView();
     const firstHost = first.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(firstHost.runningCount, 1);
     assert.equal(firstHost.capacity.verdict.reservedCores, 0);
@@ -343,7 +343,7 @@ test("R202 server integration: raw facts are cached for 4s while derived reserva
     clock.now += 1_000;
     const claim = service.tryClaimDispatch(COMPANY, "heavy");
     assert.equal(claim.granted, true, claim.reason);
-    const second = await scheduler.buildView(paseo);
+    const second = await scheduler.buildView();
     assert.equal(reads.get(COMPANY), readsAfterFirst, "second read-only view inside TTL does not touch the host facts RPC");
     const secondHost = second.hosts.find((host) => host.serverId === COMPANY);
     assert.equal(secondHost.runningCount, 1);
@@ -351,13 +351,13 @@ test("R202 server integration: raw facts are cached for 4s while derived reserva
     assert.equal(secondHost.capacity.evaluations.heavy.pendingBufferMB, 1024);
 
     // Explicit fresh bypasses the warm raw cache immediately for control/on-demand reads.
-    const forced = await scheduler.buildView(paseo, { fresh: true });
+    const forced = await scheduler.buildView({ fresh: true });
     assert.equal(reads.get(COMPANY), readsAfterFirst + 1, "explicit fresh forces a new host facts scan");
     assert.equal(forced.hosts.find((host) => host.serverId === COMPANY).runningCount, 1);
 
     // After the 4s raw-cache TTL the next read-only view refreshes its host facts normally.
     clock.now += loadMod.DEFAULT_HOST_LOAD_CACHE_TTL_MS;
-    const afterTtl = await scheduler.buildView(paseo);
+    const afterTtl = await scheduler.buildView();
     assert.equal(reads.get(COMPANY), readsAfterFirst + 2, "after TTL the view rescans host facts");
     assert.equal(afterTtl.hosts.find((host) => host.serverId === COMPANY).runningCount, 1);
   } finally {
@@ -590,6 +590,7 @@ async function makePolicyHarness(options = {}) {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), "cho-r202-facts-"));
   const logs = [];
   const service = createDshPolicyService({
+    paseo,
     getSettings: () => ({ targetHosts }),
     getRole: () => "controller",
     hostFactsReader: reader,
@@ -600,7 +601,6 @@ async function makePolicyHarness(options = {}) {
     log: (line) => logs.push(line),
     ...(options.serviceOptions ?? {}),
   });
-  service.attachPaseo(paseo);
   return {
     service,
     clock,

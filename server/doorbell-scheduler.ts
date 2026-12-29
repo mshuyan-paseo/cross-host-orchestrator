@@ -5,7 +5,6 @@ import { join } from "node:path";
 import type { PaseoApiLike } from "./target-host-client.ts";
 import { sanitizeErrorText, describeError } from "./sanitize.ts";
 import { HOST_ROLE_PROFILES } from "./capacity-signal.ts";
-import { createServicePaseoSource, type ServicePaseoSource } from "./service-paseo.ts";
 import {
   capReminderText,
   hostMatchesPolicy,
@@ -138,11 +137,12 @@ export interface DoorbellToolRequest {
   hostPolicy?: NormalizedHostPolicy;
   requireZeroDsh?: boolean;
   hasAcceptableHosts: boolean;
-  paseo?: PaseoApiLike | null;
 }
 
 export interface DoorbellSchedulerOptions {
   service: Pick<HostLoadService, "getSnapshot">;
+  /** R226: fixed `server.paseo` identity. Used for every restore/inspect/snapshot/wake. */
+  paseo: PaseoApiLike;
   now?: () => number;
   /** Explicit private data directory; undefined resolves the plugin data dir, null disables disk. */
   dataDir?: string | null;
@@ -154,13 +154,6 @@ export interface DoorbellSchedulerOptions {
   inspectController?: (paseo: PaseoApiLike | null, agentId: string) => Promise<ControllerInspection | null | undefined>;
   logError?: (line: string) => void;
   randomId?: () => string;
-  /**
-   * r217 (D-A2/S-A1): single long-lived service-identity API source. Production wires the
-   * resolver built from `server.paseo` (0.23.0+) with its lazy legacy fallback (0.22.4). All
-   * background evaluation, restore, and wake use only this handle. Omitted means a standalone
-   * legacy source seeded by the existing explicit/attach parameters (direct embedders/tests).
-   */
-  paseoSource?: ServicePaseoSource;
 }
 
 export interface OrchestratorViewBuildOptions {
@@ -169,12 +162,6 @@ export interface OrchestratorViewBuildOptions {
 }
 
 export interface DoorbellScheduler {
-  /**
-   * r217: legacy/seed capture only. Routes through the single service-identity source: on 0.23.0+
-   * it can never replace `server.paseo`; RPC handlers no longer call it. Kept for the lifecycle
-   * hook capture seam and direct embedders/tests.
-   */
-  attachPaseo(paseo: PaseoApiLike | null | undefined): void;
   noteControllerSeen(agentId: string, title?: string | null): void;
   noteControllerTurnStarted(agentId: string, title?: string | null): void;
   noteControllerTurnEnded(agentId: string, title?: string | null): void;
@@ -187,15 +174,15 @@ export interface DoorbellScheduler {
   observeSnapshot(snapshot: HostLoadSnapshot): void;
   /** R202: drop the read-only view in-flight single-flight slot immediately (settings/role changes). */
   invalidateViewCache(): void;
-  restore(paseo?: PaseoApiLike | null): Promise<void>;
+  restore(): Promise<void>;
   applyToolDoorbell(request: DoorbellToolRequest): DoorbellToolResult;
   setPaused(paused: boolean): boolean;
   isPaused(): boolean;
   cancelDoorbell(controllerAgentId: string, waitKey: string): boolean;
   getDoorbells(): DoorbellRecord[];
-  beat(paseo?: PaseoApiLike | null): Promise<void>;
-  evaluateNow(paseo?: PaseoApiLike | null): Promise<void>;
-  buildView(paseo?: PaseoApiLike | null, options?: OrchestratorViewBuildOptions): Promise<OrchestratorView>;
+  beat(): Promise<void>;
+  evaluateNow(): Promise<void>;
+  buildView(options?: OrchestratorViewBuildOptions): Promise<OrchestratorView>;
   dispose(): void;
 }
 
@@ -397,13 +384,9 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   const randomId = options.randomId ?? randomUUID;
   const dataDir = options.dataDir === null ? null : options.dataDir ?? resolveSchedulerDataDir();
   const stateFilePath = dataDir ? join(dataDir, SCHEDULER_STATE_FILE) : null;
-  /**
-   * r217 D-A2: the ONLY PaseoApi handle used by background work. On 0.23.0+ this is fixed to the
-   * plugin-scope `server.paseo`; on 0.22.4 it lazily captures the plugin-level singleton once.
-   * No RPC-scoped `context.paseo` is ever stored as the scheduler's service handle.
-   */
-  const paseoSource = options.paseoSource ?? createServicePaseoSource(null);
-  const servicePaseo = (): PaseoApiLike | null => paseoSource.get();
+  // R226 D-A2: the ONLY PaseoApi handle used by background work, fixed at construction to the
+  // plugin-scope `server.paseo`. No hook/tool/RPC context handle is captured or stored.
+  const servicePaseo = (): PaseoApiLike => options.paseo;
   let persistCounter = 0;
 
   let disposed = false;
@@ -560,7 +543,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   }
 
   function armTimer(delayMs: number): void {
-    if (disposed || doorbellPaused || bells.length === 0 || !servicePaseo()) {
+    if (disposed || doorbellPaused || bells.length === 0) {
       clearScheduledTimer();
       return;
     }
@@ -676,7 +659,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     } else {
       bumpEdge(explicit ?? LOCAL_EDGE_KEY);
     }
-    if (bells.length > 0 && !doorbellPaused && servicePaseo()) void runEvaluation("event");
+    if (bells.length > 0 && !doorbellPaused) void runEvaluation("event");
   }
 
   function observeSnapshot(snapshot: HostLoadSnapshot): void {
@@ -962,13 +945,10 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     return last === undefined || at - last >= DOORBELL_COOLDOWN_MS;
   }
 
-  async function evaluateInternal(mode: "beat" | "event", explicitPaseo?: PaseoApiLike | null): Promise<void> {
+  async function evaluateInternal(mode: "beat" | "event"): Promise<void> {
     if (disposed) return;
-    // r217: an explicit argument is only a legacy/standalone seed (direct embedders/tests); it can
-    // never overwrite a 0.23.0+ `server.paseo` binding.
-    if (explicitPaseo) paseoSource.captureLongLived(explicitPaseo);
     const paseo = servicePaseo();
-    if (!paseo || bells.length === 0) return;
+    if (bells.length === 0) return;
     if (doorbellPaused) return;
     const weights = Array.from(new Set(bells.map((bell) => bell.weight)));
     const snapshots = new Map<SchedulerWeight, HostLoadSnapshot>();
@@ -1185,13 +1165,13 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     armTimer(nextRetryDelay(beatIntervalMs));
   }
 
-  async function runEvaluation(mode: "beat" | "event", explicitPaseo?: PaseoApiLike | null): Promise<void> {
+  async function runEvaluation(mode: "beat" | "event"): Promise<void> {
     if (disposed) return;
     if (runningPromise) {
       rerunRequested = true;
       return runningPromise;
     }
-    const run = evaluateInternal(mode, explicitPaseo).finally(() => {
+    const run = evaluateInternal(mode).finally(() => {
       runningPromise = null;
       if (rerunRequested && !disposed) {
         rerunRequested = false;
@@ -1206,11 +1186,10 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   /* Restore validation, tool-facing mutations, control RPC mutations                           */
   /* ------------------------------------------------------------------------------------------ */
 
-  async function restore(paseo?: PaseoApiLike | null): Promise<void> {
+  async function restore(): Promise<void> {
     if (disposed) return;
-    if (paseo) paseoSource.captureLongLived(paseo);
     const activePaseo = servicePaseo();
-    if (!activePaseo || bells.length === 0) return;
+    if (bells.length === 0) return;
     const owners = Array.from(new Set(bells.map((bell) => bell.controllerAgentId)));
     let changed = false;
     for (const agentId of owners) {
@@ -1260,7 +1239,6 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   function applyToolDoorbell(request: DoorbellToolRequest): DoorbellToolResult {
     if (disposed) return toolError("DISPOSED", "调度器已停用");
     invalidateViewSnapshotCache();
-    if (request.paseo) paseoSource.captureLongLived(request.paseo);
     const controllerId = typeof request.controllerAgentId === "string" ? request.controllerAgentId.trim().slice(0, 200) : "";
     const wantsWait = request.waitKey !== undefined && request.waitKey !== null;
     const wantsClear = request.clearWaitKey !== undefined && request.clearWaitKey !== null;
@@ -1382,7 +1360,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     doorbellPaused = next;
     if (changed) persist();
     if (next) clearScheduledTimer();
-    else if (bells.length > 0 && servicePaseo()) armTimer(0);
+    else if (bells.length > 0) armTimer(0);
     return changed;
   }
 
@@ -1486,19 +1464,16 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     return await startViewSnapshot(activePaseo, false);
   }
 
-  async function buildView(paseo?: PaseoApiLike | null, viewOptions: OrchestratorViewBuildOptions = {}): Promise<OrchestratorView> {
-    if (paseo) paseoSource.captureLongLived(paseo);
+  async function buildView(viewOptions: OrchestratorViewBuildOptions = {}): Promise<OrchestratorView> {
     const activePaseo = servicePaseo();
     const role: OrchestratorRole = options.getRole?.() === "worker" ? "worker" : "controller";
     let snapshot: HostLoadSnapshot | null = null;
-    if (activePaseo) {
-      try {
-        await restore(activePaseo);
-      } catch {
-        // Restore validation is best-effort; a stale provider never blocks the view.
-      }
-      snapshot = await viewSnapshotFor(activePaseo, viewOptions?.fresh === true);
+    try {
+      await restore();
+    } catch {
+      // Restore validation is best-effort; a stale provider never blocks the view.
     }
+    snapshot = await viewSnapshotFor(activePaseo, viewOptions?.fresh === true);
     const entries = snapshot?.hosts ?? [];
     const hosts = entries.map((entry) => hostView(entry, role));
     const running = entries.reduce((sum, entry) => sum + (entry.status === "ok" && typeof entry.runningCount === "number" ? Math.max(0, entry.runningCount) : 0), 0);
@@ -1527,15 +1502,10 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     };
   }
 
-  // r217: restored/doorbell-persisted bells on a 0.23.0+ host need no hook/tool/RPC to start the
-  // 1s beat — server.paseo is already fixed at construction. Legacy hosts start on first capture.
-  if (servicePaseo() && bells.length > 0 && !doorbellPaused && !disposed) armTimer(beatIntervalMs);
+  // R226: restored/doorbell-persisted bells start their 1s beat immediately; server.paseo is fixed.
+  if (bells.length > 0 && !doorbellPaused && !disposed) armTimer(beatIntervalMs);
 
   return {
-    attachPaseo(paseo) {
-      if (paseo) paseoSource.captureLongLived(paseo);
-      if (servicePaseo() && bells.length > 0 && !doorbellPaused && !disposed) armTimer(beatIntervalMs);
-    },
     noteControllerSeen,
     noteControllerTurnStarted,
     noteControllerTurnEnded,
@@ -1554,11 +1524,11 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     getDoorbells() {
       return [...bells].sort((left, right) => left.seq - right.seq || left.armedAt - right.armedAt).map((bell) => cloneDoorbell(bell));
     },
-    async beat(paseo) {
-      await runEvaluation("beat", paseo ?? null);
+    async beat() {
+      await runEvaluation("beat");
     },
-    async evaluateNow(paseo) {
-      await runEvaluation("event", paseo ?? null);
+    async evaluateNow() {
+      await runEvaluation("event");
     },
     buildView,
     dispose() {
@@ -1580,7 +1550,6 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
 export async function applySchedulerControl(
   scheduler: DoorbellScheduler,
   input: SetSchedulerControlInput,
-  paseo?: PaseoApiLike | null,
 ): Promise<OrchestratorView> {
   if (input.action === "set_paused") {
     scheduler.setPaused(input.paused === true);
@@ -1588,5 +1557,5 @@ export async function applySchedulerControl(
     scheduler.cancelDoorbell(input.controllerAgentId, input.waitKey);
   }
   // Control mutations return a fresh authoritative view immediately (never a pre-mutation snapshot).
-  return await scheduler.buildView(paseo ?? null, { fresh: true });
+  return await scheduler.buildView({ fresh: true });
 }
