@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { PaseoApiLike } from "./target-host-client.ts";
 import { sanitizeErrorText, describeError } from "./sanitize.ts";
 import { HOST_ROLE_PROFILES } from "./capacity-signal.ts";
+import { createServicePaseoSource, type ServicePaseoSource } from "./service-paseo.ts";
 import {
   capReminderText,
   hostMatchesPolicy,
@@ -54,6 +55,9 @@ export const DOORBELL_BEAT_INTERVAL_MS = 1_000;
 export const DOORBELL_WAKE_MAX_CHARS = 400;
 /** r2 M-03: bounded per-controller retry delays after a transient queued-send failure. */
 export const DOORBELL_DELIVERY_RETRY_MS: readonly number[] = Object.freeze([1_000, 2_000, 5_000, 15_000, 30_000]);
+/** r217 D-A4: transient delivery failures log the first line, then every Nth or >=60s apart. */
+export const DOORBELL_FAILURE_LOG_EVERY = 10;
+export const DOORBELL_FAILURE_LOG_INTERVAL_MS = 60_000;
 export const SCHEDULER_STATE_FILE = "scheduler-state.json";
 const PERSISTED_VERSION = 1 as const;
 const LOCAL_EDGE_KEY = "\u0000local-host";
@@ -150,6 +154,13 @@ export interface DoorbellSchedulerOptions {
   inspectController?: (paseo: PaseoApiLike | null, agentId: string) => Promise<ControllerInspection | null | undefined>;
   logError?: (line: string) => void;
   randomId?: () => string;
+  /**
+   * r217 (D-A2/S-A1): single long-lived service-identity API source. Production wires the
+   * resolver built from `server.paseo` (0.23.0+) with its lazy legacy fallback (0.22.4). All
+   * background evaluation, restore, and wake use only this handle. Omitted means a standalone
+   * legacy source seeded by the existing explicit/attach parameters (direct embedders/tests).
+   */
+  paseoSource?: ServicePaseoSource;
 }
 
 export interface OrchestratorViewBuildOptions {
@@ -158,6 +169,11 @@ export interface OrchestratorViewBuildOptions {
 }
 
 export interface DoorbellScheduler {
+  /**
+   * r217: legacy/seed capture only. Routes through the single service-identity source: on 0.23.0+
+   * it can never replace `server.paseo`; RPC handlers no longer call it. Kept for the lifecycle
+   * hook capture seam and direct embedders/tests.
+   */
   attachPaseo(paseo: PaseoApiLike | null | undefined): void;
   noteControllerSeen(agentId: string, title?: string | null): void;
   noteControllerTurnStarted(agentId: string, title?: string | null): void;
@@ -381,6 +397,13 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   const randomId = options.randomId ?? randomUUID;
   const dataDir = options.dataDir === null ? null : options.dataDir ?? resolveSchedulerDataDir();
   const stateFilePath = dataDir ? join(dataDir, SCHEDULER_STATE_FILE) : null;
+  /**
+   * r217 D-A2: the ONLY PaseoApi handle used by background work. On 0.23.0+ this is fixed to the
+   * plugin-scope `server.paseo`; on 0.22.4 it lazily captures the plugin-level singleton once.
+   * No RPC-scoped `context.paseo` is ever stored as the scheduler's service handle.
+   */
+  const paseoSource = options.paseoSource ?? createServicePaseoSource(null);
+  const servicePaseo = (): PaseoApiLike | null => paseoSource.get();
   let persistCounter = 0;
 
   let disposed = false;
@@ -389,13 +412,18 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   let bells: InternalDoorbell[] = [];
   let timer: TimerHandle | null = null;
   let timerArmed = false;
-  let lastPaseo: PaseoApiLike | null = null;
   let runningPromise: Promise<void> | null = null;
   let rerunRequested = false;
   /** r2 M-03: delivery attempts are locked per planned group until the awaited send settles. */
   const inFlightGroups = new Set<string>();
   /** r2 M-03: controller -> transient send failure count and next retry instant. */
   const deliveryBackoff = new Map<string, { failures: number; until: number }>();
+  /**
+   * r217 D-A4: per-(controller, kind) transient delivery failure log throttle state. Logs the
+   * first failure immediately, then every 10th cumulative failure or once >=60s since the last
+   * logged line. Reset on successful delivery and whenever that controller's bells are cleaned.
+   */
+  const deliveryFailureLog = new Map<string, { failures: number; lastLoggedAt: number }>();
   const runtime = new Map<string, ControllerRuntime>();
   const edgeRevisions = new Map<string, number>();
   const lastRangAt = new Map<string, number>();
@@ -532,7 +560,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   }
 
   function armTimer(delayMs: number): void {
-    if (disposed || doorbellPaused || bells.length === 0 || !lastPaseo) {
+    if (disposed || doorbellPaused || bells.length === 0 || !servicePaseo()) {
       clearScheduledTimer();
       return;
     }
@@ -614,7 +642,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     state.running = false;
     state.idleSince = null;
     state.turnKnown = true;
-    deliveryBackoff.delete(id);
+    resetDeliveryFailure(id);
     // r2 M-04: gone/archived owners are cleaned immediately and silently from authoritative
     // storage. This never depends on lifecycle `roots`: restored owners are found here too.
     const before = bells.length;
@@ -648,7 +676,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     } else {
       bumpEdge(explicit ?? LOCAL_EDGE_KEY);
     }
-    if (bells.length > 0 && !doorbellPaused && lastPaseo) void runEvaluation("event", lastPaseo);
+    if (bells.length > 0 && !doorbellPaused && servicePaseo()) void runEvaluation("event");
   }
 
   function observeSnapshot(snapshot: HostLoadSnapshot): void {
@@ -794,6 +822,54 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     return delay;
   }
 
+  /**
+   * r217 D-A4: bounded, sanitized diagnostics for the 30s transient-retry exit. The first failure
+   * of a streak logs immediately; afterwards only every 10th cumulative failure or when at least
+   * 60s passed since the last emitted line. Every emitted line carries the cumulative count.
+   */
+  function noteTransientDeliveryFailure(controllerAgentId: string, kind: "capacity" | "timeout", at: number, delay: number, error: unknown): void {
+    const key = `${controllerAgentId}\u0000${kind}`;
+    const previous = deliveryFailureLog.get(key);
+    const failures = (previous?.failures ?? 0) + 1;
+    const lastLoggedAt = previous?.lastLoggedAt ?? null;
+    const shouldLog =
+      failures === 1 ||
+      failures % DOORBELL_FAILURE_LOG_EVERY === 0 ||
+      lastLoggedAt === null ||
+      at - lastLoggedAt >= DOORBELL_FAILURE_LOG_INTERVAL_MS;
+    if (!shouldLog) {
+      deliveryFailureLog.set(key, { failures, lastLoggedAt: lastLoggedAt as number });
+      return;
+    }
+    deliveryFailureLog.set(key, { failures, lastLoggedAt: at });
+    // describeError keeps the full existing redaction pipeline for tokens, paths and secrets.
+    logError(`[doorbell] 唤醒投递失败（${kind}，累计第 ${failures} 次）：${describeError(error)}；保留门铃，${delay}ms 后重试`);
+  }
+
+  /** r217 D-A4: reset failure-log counters for one controller (all kinds), or everything. */
+  function clearDeliveryFailureLog(controllerAgentId?: string): void {
+    if (controllerAgentId === undefined) {
+      deliveryFailureLog.clear();
+      return;
+    }
+    const prefix = `${controllerAgentId}\u0000`;
+    for (const key of Array.from(deliveryFailureLog.keys())) {
+      if (key.startsWith(prefix)) deliveryFailureLog.delete(key);
+    }
+  }
+
+  /** Successful delivery / doorbell cleanup: drop both backoff and cumulative failure counters. */
+  function resetDeliveryFailure(controllerAgentId: string): void {
+    deliveryBackoff.delete(controllerAgentId);
+    clearDeliveryFailureLog(controllerAgentId);
+  }
+
+  /** A bell was explicitly cleared/removed: reset its log streak; drop backoff once no bell remains. */
+  function noteDoorbellCleanupFor(controllerAgentId: string): void {
+    clearDeliveryFailureLog(controllerAgentId);
+    if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) deliveryBackoff.delete(controllerAgentId);
+  }
+
   function deliveryBlockedUntil(controllerAgentId: string, at: number): number {
     const backoff = deliveryBackoff.get(controllerAgentId);
     if (!backoff || backoff.until <= at) return 0;
@@ -805,7 +881,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     const at = now();
     for (const [controllerAgentId, backoff] of deliveryBackoff) {
       if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) {
-        deliveryBackoff.delete(controllerAgentId);
+        resetDeliveryFailure(controllerAgentId);
         continue;
       }
       const remaining = backoff.until - at;
@@ -888,8 +964,10 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
 
   async function evaluateInternal(mode: "beat" | "event", explicitPaseo?: PaseoApiLike | null): Promise<void> {
     if (disposed) return;
-    if (explicitPaseo) lastPaseo = explicitPaseo;
-    const paseo = lastPaseo;
+    // r217: an explicit argument is only a legacy/standalone seed (direct embedders/tests); it can
+    // never overwrite a 0.23.0+ `server.paseo` binding.
+    if (explicitPaseo) paseoSource.captureLongLived(explicitPaseo);
+    const paseo = servicePaseo();
     if (!paseo || bells.length === 0) return;
     if (doorbellPaused) return;
     const weights = Array.from(new Set(bells.map((bell) => bell.weight)));
@@ -1006,7 +1084,10 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     if (toRemove.size > 0) {
       bells = bells.filter((bell) => !toRemove.has(bell));
       for (const controllerAgentId of Array.from(deliveryBackoff.keys())) {
-        if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) deliveryBackoff.delete(controllerAgentId);
+        if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) resetDeliveryFailure(controllerAgentId);
+      }
+      for (const controllerAgentId of Array.from(deliveryFailureLog.keys()).map((key) => key.split("\u0000")[0])) {
+        if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) clearDeliveryFailureLog(controllerAgentId);
       }
       persist();
       if (bells.length === 0) clearScheduledTimer();
@@ -1059,7 +1140,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
           deliveredSeqs.set(bell.controllerAgentId, set);
         }
         bells = bells.filter((bell) => !(deliveredSeqs.get(bell.controllerAgentId)?.has(bell.seq) ?? false));
-        deliveryBackoff.delete(controllerAgentId);
+        resetDeliveryFailure(controllerAgentId);
         // Prune stale cooldown entries opportunistically (kept in memory only, never persisted).
         for (const [key, last] of lastRangAt) if (completedAt - last >= DOORBELL_COOLDOWN_MS * 2) lastRangAt.delete(key);
         persist();
@@ -1068,7 +1149,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
         if (disposed) break;
         if (isTerminalOwnerDeliveryError(error)) {
           // Explicit archived/missing owner: silently clean, never retry a dead recipient.
-          deliveryBackoff.delete(controllerAgentId);
+          resetDeliveryFailure(controllerAgentId);
           const before = bells.length;
           bells = bells.filter((bell) => bell.controllerAgentId !== controllerAgentId);
           const gone = ensureRuntime(controllerAgentId);
@@ -1084,9 +1165,10 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
         } else {
           // Transient failure: keep every bell of this group (no cooldown, no deletion), record a
           // sanitized diagnostic and bounded backoff. Other groups may still proceed this round.
-          const delay = recordDeliveryFailure(controllerAgentId, now());
-          logError(`[doorbell] 唤醒投递失败（${delivery.kind}）：${describeError(error)}；保留门铃，${delay}ms 后重试`);
-          if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) deliveryBackoff.delete(controllerAgentId);
+          const failedAt = now();
+          const delay = recordDeliveryFailure(controllerAgentId, failedAt);
+          noteTransientDeliveryFailure(controllerAgentId, delivery.kind, failedAt, delay, error);
+          if (!bells.some((bell) => bell.controllerAgentId === controllerAgentId)) resetDeliveryFailure(controllerAgentId);
         }
       } finally {
         inFlightGroups.delete(groupKey);
@@ -1126,8 +1208,8 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
 
   async function restore(paseo?: PaseoApiLike | null): Promise<void> {
     if (disposed) return;
-    if (paseo) lastPaseo = paseo;
-    const activePaseo = lastPaseo;
+    if (paseo) paseoSource.captureLongLived(paseo);
+    const activePaseo = servicePaseo();
     if (!activePaseo || bells.length === 0) return;
     const owners = Array.from(new Set(bells.map((bell) => bell.controllerAgentId)));
     let changed = false;
@@ -1139,7 +1221,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       if (info.alive === false || info.archived === true) {
         const before = bells.length;
         bells = bells.filter((bell) => bell.controllerAgentId !== agentId);
-        deliveryBackoff.delete(agentId);
+        resetDeliveryFailure(agentId);
         if (bells.length !== before) changed = true;
         const gone = ensureRuntime(agentId, info.title);
         gone.alive = false;
@@ -1178,7 +1260,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   function applyToolDoorbell(request: DoorbellToolRequest): DoorbellToolResult {
     if (disposed) return toolError("DISPOSED", "调度器已停用");
     invalidateViewSnapshotCache();
-    if (request.paseo) lastPaseo = request.paseo;
+    if (request.paseo) paseoSource.captureLongLived(request.paseo);
     const controllerId = typeof request.controllerAgentId === "string" ? request.controllerAgentId.trim().slice(0, 200) : "";
     const wantsWait = request.waitKey !== undefined && request.waitKey !== null;
     const wantsClear = request.clearWaitKey !== undefined && request.clearWaitKey !== null;
@@ -1200,6 +1282,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
         if (bells.length !== before) changed = true;
         clearOutcome = { ok: true, action: bells.length !== before ? "cleared" : "none", waitKey: raw, activeCount: bells.length };
       }
+      if (changed) noteDoorbellCleanupFor(controllerId);
       if (!wantsWait) {
         if (changed) {
           persist();
@@ -1213,6 +1296,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       if (changed) {
         persist();
         if (bells.length === 0) clearScheduledTimer();
+        if (controllerId.length > 0) noteDoorbellCleanupFor(controllerId);
       }
       return { ok: true, action: changed ? "cleared" : "none", activeCount: bells.length };
     }
@@ -1237,12 +1321,16 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       changed = bells.length !== before || changed;
       if (changed) persist();
       if (bells.length === 0) clearScheduledTimer();
+      if (changed) noteDoorbellCleanupFor(controllerId);
       return { ok: true, action: "not_needed", waitKey, label, activeCount: bells.length, ...(clearOutcome ? { previousCleared: true } as Record<string, unknown> : {}) } as DoorbellToolResult;
     }
 
     const existing = bells.find((bell) => bell.controllerAgentId === controllerId && bell.waitKey === waitKey);
     const at = now();
     if (existing) {
+      // Refreshing re-arms this doorbell as a fresh streak: reset its delivery failure counters.
+      clearDeliveryFailureLog(controllerId);
+      if (!bells.some((bell) => bell.controllerAgentId === controllerId && bell !== existing)) deliveryBackoff.delete(controllerId);
       existing.label = label;
       existing.weight = weight;
       existing.hostPolicy = policy;
@@ -1294,7 +1382,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     doorbellPaused = next;
     if (changed) persist();
     if (next) clearScheduledTimer();
-    else if (bells.length > 0 && lastPaseo) armTimer(0);
+    else if (bells.length > 0 && servicePaseo()) armTimer(0);
     return changed;
   }
 
@@ -1310,6 +1398,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     if (changed) {
       persist();
       if (bells.length === 0) clearScheduledTimer();
+      noteDoorbellCleanupFor(controllerId);
     }
     return changed;
   }
@@ -1398,8 +1487,8 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
   }
 
   async function buildView(paseo?: PaseoApiLike | null, viewOptions: OrchestratorViewBuildOptions = {}): Promise<OrchestratorView> {
-    if (paseo) lastPaseo = paseo;
-    const activePaseo = lastPaseo;
+    if (paseo) paseoSource.captureLongLived(paseo);
+    const activePaseo = servicePaseo();
     const role: OrchestratorRole = options.getRole?.() === "worker" ? "worker" : "controller";
     let snapshot: HostLoadSnapshot | null = null;
     if (activePaseo) {
@@ -1438,10 +1527,14 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
     };
   }
 
+  // r217: restored/doorbell-persisted bells on a 0.23.0+ host need no hook/tool/RPC to start the
+  // 1s beat — server.paseo is already fixed at construction. Legacy hosts start on first capture.
+  if (servicePaseo() && bells.length > 0 && !doorbellPaused && !disposed) armTimer(beatIntervalMs);
+
   return {
     attachPaseo(paseo) {
-      if (paseo) lastPaseo = paseo;
-      if (lastPaseo && bells.length > 0 && !doorbellPaused && !disposed) armTimer(beatIntervalMs);
+      if (paseo) paseoSource.captureLongLived(paseo);
+      if (servicePaseo() && bells.length > 0 && !doorbellPaused && !disposed) armTimer(beatIntervalMs);
     },
     noteControllerSeen,
     noteControllerTurnStarted,
@@ -1475,6 +1568,7 @@ export function createDoorbellScheduler(options: DoorbellSchedulerOptions): Door
       invalidateViewSnapshotCache();
       inFlightGroups.clear();
       deliveryBackoff.clear();
+      deliveryFailureLog.clear();
       runtime.clear();
       lastRunningByHost.clear();
       lastProbeHosts = [];

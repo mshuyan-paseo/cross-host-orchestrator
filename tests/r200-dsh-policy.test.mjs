@@ -968,7 +968,10 @@ test("R200-I6 I6 frozen files keep their audited SHA-256 locks (R202 re-pins hos
     "shared/scheduler.ts": "a58ec9284c00e20c820ca6ed9e7ca81858ef014cef0bea52e9cb7d4c79ee24f8",
     // R202: read-only buildView single-flight + non-fresh HostLoadService caching, fresh control
     // path, live doorbell/pause assembly, mutation invalidation (frozen R200 semantics unchanged).
-    "server/doorbell-scheduler.ts": "fe822787a99b9eda92f40dcb1be93d9f2d87893345c5d76de6db5102c076a204",
+    // R217 (Wave 2A, D-A2/D-A4/S-A1): single service-identity PaseoApi resolver (0.23.0
+    // server.paseo / 0.22.4 lazy legacy fallback, no RPC-scoped background handle) + transient
+    // delivery failure log throttle with reset; frozen R200/R202 semantics unchanged.
+    "server/doorbell-scheduler.ts": "e0ac4a1c3818b26dce9828c8c81a21e3b17aead14a6e47eedb19a87efd3540dc",
   };
   // R200 originally pinned all five to v0.12.6; R202 intentionally re-pins the two scheduler/view
   // files it changes. shared/host-resources.ts, server/host-resources.ts and shared/scheduler.ts

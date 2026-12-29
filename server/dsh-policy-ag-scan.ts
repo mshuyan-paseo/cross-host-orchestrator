@@ -243,7 +243,7 @@ export function installAgScan(rt: DshPolicyRuntime): void {
 
 
   const refreshAgInventory = async (apiArg?: PaseoApi | null): Promise<DegradedAgInventory | null> => {
-    const api = apiArg ?? rt.paseo;
+    const api = apiArg ?? rt.servicePaseo();
     if (!api || rt.disposed || !isAuthority()) return null;
     const scanner = options.scanAgents ?? defaultScanAgents;
     try {

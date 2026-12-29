@@ -13,7 +13,6 @@ import { createHostFactsReader } from "./server/host-facts-client.ts";
 import { createListHostLoadTool } from "./server/host-load-tool.ts";
 import { applySchedulerControl, createDoorbellScheduler } from "./server/doorbell-scheduler.ts";
 import { registerSchedulerLifecycle } from "./server/scheduler-lifecycle.ts";
-import type { PaseoApiLike } from "./server/target-host-client.ts";
 import { createHostResourcesService, type HostResourcesPaseoLike } from "./server/host-resources.ts";
 import { getHostResourcesRpc } from "./shared/host-resources.ts";
 import { getOrchestratorViewRpc, setSchedulerControlRpc, type OrchestratorRole } from "./shared/scheduler.ts";
@@ -22,8 +21,15 @@ import { createDshPolicyService } from "./server/dsh-policy-service.ts";
 import { registerAgTierGuard } from "./server/ag-tier-guard.ts";
 import { createAgTierCorrector } from "./server/ag-tier-correction.ts";
 import { createOfficialAgTierSetter, type OfficialAgTierSetter } from "./server/ag-tier-official-client.ts";
+import { createServicePaseoSource } from "./server/service-paseo.ts";
 
 export default function contribute(server: PluginServerContext) {
+  // R217 (D-A2/D-A3/S-A1): resolve the long-lived service-identity PaseoApi ONCE at the outermost
+  // boundary. 0.23.0+ exposes `server.paseo` (plugin-scope service account) for the whole plugin
+  // lifetime; RPC handler `context.paseo` is caller-scoped and is disposed as soon as that handler
+  // returns, so it must never become a background scheduler/policy handle. On 0.22.4 (no
+  // server.paseo) the resolver keeps a single lazy legacy capture of the plugin-level singleton.
+  const servicePaseo = createServicePaseoSource(server);
   const settings = server.registerSettings(crossHostOrchestratorSettings);
   let state:
     | { status: "ready"; values: CrossHostOrchestratorSettingsValues }
@@ -54,7 +60,12 @@ export default function contribute(server: PluginServerContext) {
         : null,
   });
   if (typeof server.handle === "function") {
-    server.handle(getHostResourcesRpc, async (_input, context) => await hostResourcesService.getSnapshot(context?.paseo as unknown as HostResourcesPaseoLike | null));
+    server.handle(getHostResourcesRpc, async (_input, context) => {
+      // R217: this handler uses the caller API only inside its own awaited snapshot read. On a
+      // 0.22.4 host it may also seed the lazy legacy fallback; on 0.23.0+ that capture is a no-op.
+      servicePaseo.captureLegacyRpc(context?.paseo);
+      return await hostResourcesService.getSnapshot(context?.paseo as unknown as HostResourcesPaseoLike | null);
+    });
   }
 
   // R151 layer 3: the controller aggregates pure facts (local direct read, remote bounded RPC with
@@ -73,6 +84,7 @@ export default function contribute(server: PluginServerContext) {
     addHook: (name, handler) => server.addHook(name, handler),
     // Dispatch 240-L: delivery is enabled ONLY once the saved settings are authoritative.
     getSettings: () => (state.status === "ready" ? state.values : null),
+    paseoSource: servicePaseo,
   });
   // R200 stage 2: single-writer DSH supplier policy (controller) / read-only mirror (workers).
   const dshPolicyService = createDshPolicyService({
@@ -81,6 +93,7 @@ export default function contribute(server: PluginServerContext) {
     hostFactsReader,
     delivery: notificationDelivery,
     addHook: (name, handler) => server.addHook(name, handler),
+    paseoSource: servicePaseo,
   });
   // R200 A4: runtime correction uses the official local DaemonClient setter lazily (only after a
   // dispatched Antigravity session actually rises above the whitelist) and official subscriptions.
@@ -114,45 +127,47 @@ export default function contribute(server: PluginServerContext) {
   const doorbellScheduler = createDoorbellScheduler({
     service: hostLoadService,
     getRole: resolveRole,
+    paseoSource: servicePaseo,
   });
   // Still exactly ONE scheduler MCP tool: list_host_load. No second/third dispatch tool exists.
   const listHostLoadTool = createListHostLoadTool({
     service: hostLoadService,
     scheduler: doorbellScheduler,
+    paseoSource: servicePaseo,
     // R200: list_host_load hot path refreshes DSH facts immediately; input schema untouched.
     onHotPath: async (paseo) => {
-      dshPolicyService.attachPaseo(paseo);
       await dshPolicyService.refreshHotPath(paseo);
     },
   });
   if (typeof server.handle === "function") {
     server.handle(getOrchestratorViewRpc, async (_input, context) => {
       await readyPromise;
-      const paseo = context?.paseo as PaseoApiLike | null | undefined;
-      doorbellScheduler.attachPaseo(paseo);
-      return await doorbellScheduler.buildView(paseo);
+      // R217: never attach/overwrite the background handle with the caller-scoped API. On a
+      // 0.22.4 host the first RPC may seed the single legacy capture; on 0.23.0+ it is a no-op
+      // and buildView() resolves the fixed server.paseo service identity itself.
+      servicePaseo.captureLegacyRpc(context?.paseo);
+      return await doorbellScheduler.buildView();
     });
     server.handle(setSchedulerControlRpc, async (input, context) => {
       await readyPromise;
-      const paseo = context?.paseo as PaseoApiLike | null | undefined;
-      doorbellScheduler.attachPaseo(paseo);
-      return await applySchedulerControl(doorbellScheduler, input, paseo);
+      servicePaseo.captureLegacyRpc(context?.paseo);
+      return await applySchedulerControl(doorbellScheduler, input);
     });
     server.handle(getDshPolicyViewRpc, async (input, context) => {
       await readyPromise;
-      const paseo = context?.paseo as PaseoApiLike | null | undefined;
-      dshPolicyService.attachPaseo(paseo);
+      // R217: the manual refresh is awaited inside this handler on the long-lived service API.
+      // No attachPaseo and no unawaited background tick is derived from this read-only view RPC.
+      const api = servicePaseo.captureLegacyRpc(context?.paseo);
       // R202: omitted/true keeps on-demand refresh semantics (manual policy-page refresh bypasses
       // the long absent-plugin cooldown); the settings page's 15s background poll sends false.
-      if (paseo) await dshPolicyService.refreshFacts(paseo, { manual: input?.forceRefresh !== false });
+      if (api) await dshPolicyService.refreshFacts(api, { manual: input?.forceRefresh !== false });
       return dshPolicyService.getView();
     });
     server.handle(syncDshPolicyRpc, async (input) => dshPolicyService.applySyncedPolicy(input));
     server.handle(dshPolicyActionRpc, async (input, context) => {
       await readyPromise;
-      const paseo = context?.paseo as PaseoApiLike | null | undefined;
-      dshPolicyService.attachPaseo(paseo);
-      return await dshPolicyService.handleAction(input, paseo);
+      servicePaseo.captureLegacyRpc(context?.paseo);
+      return await dshPolicyService.handleAction(input);
     });
   }
 
@@ -163,9 +178,7 @@ export default function contribute(server: PluginServerContext) {
   // R151 layer 2: controller turn lifecycle + local target-edge notifications feed the doorbell
   // state machine. Remote targets are covered by the bounded fresh probe detecting running-count
   // drops (edge) on each beat. No old telemetry publisher/lifecycle exists here anymore.
-  const schedulerLifecycle = registerSchedulerLifecycle(server, doorbellScheduler, (paseo) => {
-    doorbellScheduler.attachPaseo(paseo as PaseoApiLike);
-  });
+  const schedulerLifecycle = registerSchedulerLifecycle(server, doorbellScheduler);
 
   const unsubscribe = settings.subscribe((next) => {
     seenSubscribeUpdate = true;
@@ -193,9 +206,12 @@ export default function contribute(server: PluginServerContext) {
   );
 
   const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    schedulerLifecycle.onPaseo(paseo as PaseoApiLike);
-    dshPolicyService.attachPaseo(paseo as PaseoApiLike);
-    void agTierCorrector.attachPaseo(paseo as PaseoApiLike).catch(() => undefined);
+    // R217: hooks receive the plugin-scope service API on every host version. Route it through
+    // the single service-identity resolver (no-op on 0.23.0+ where server.paseo is already fixed;
+    // the preferred lazy legacy capture on 0.22.4). All stored/subscribed services use that handle.
+    const serviceApi = servicePaseo.captureLongLived(paseo) ?? paseo;
+    schedulerLifecycle.onPaseo(serviceApi);
+    void agTierCorrector.attachPaseo(serviceApi).catch(() => undefined);
     await readyPromise;
     if (disposed || state.status !== "ready") return;
     if (request.reason === "create") {
@@ -205,7 +221,7 @@ export default function contribute(server: PluginServerContext) {
     if (!shouldInjectCrossHostOrchestrator(request, state.values)) return;
     // CH-D1: only a refresh replay of an already-registered session attaches immediately (covers
     // the running turn after a plugin reload). A first open stays register-only until turn.before.
-    notificationDelivery.trackController(request.agentId, paseo, { immediateAttach: request.reason === "refresh" });
+    notificationDelivery.trackController(request.agentId, serviceApi, { immediateAttach: request.reason === "refresh" });
     schedulerLifecycle.noteControllerRoot(request.agentId, request.title);
     const disabled = new Set(request.capabilities?.disabledTools ?? []);
     const toolsEnabled = request.capabilities?.tools ?? true;

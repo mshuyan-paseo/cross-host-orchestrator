@@ -7,6 +7,7 @@ import type { DoorbellScheduler, DoorbellToolResult } from "./doorbell-scheduler
 import { hostPolicyInputSchema, schedulerWeightSchema, type SchedulerWeight } from "../shared/scheduler.ts";
 import { HOST_RESERVATION_TTL_MS, HOST_WARMUP_MS, TASK_CPU_CORES_BUFFER, TASK_MEMORY_BUFFER_MB, type TaskWeight } from "./elastic-scheduler.ts";
 import { HOST_ROLE_PROFILES } from "./capacity-signal.ts";
+import type { ServicePaseoSource } from "./service-paseo.ts";
 
 /**
  * R151 — the ONE atomic dispatch scheduler tool `list_host_load`.
@@ -24,6 +25,13 @@ export interface ListHostLoadToolOptions {
    * side-channel: the tool input schema, output shape and text stay byte-for-byte v0.12.6.
    */
   onHotPath?: (paseo: AgentToolContext["paseo"]) => Promise<void> | void;
+  /**
+   * r217 (S-A1): host-bound service-identity resolver. Production passes the resolver built from
+   * `server.paseo` (0.23.0+) / lazy legacy capture (0.22.4); the tool then uses that long-lived
+   * API for snapshots, the DSH hot path, and the doorbell instead of `context.paseo`. Omitted
+   * (standalone tests) keeps using the tool's own context API.
+   */
+  paseoSource?: ServicePaseoSource;
 }
 
 const RED_LINE = "严禁为了等自己派出的运行中子会话而传 waitKey";
@@ -70,7 +78,7 @@ function doorbellText(outcome: DoorbellToolResult): string {
   }
 }
 
-export function createListHostLoadTool({ service, scheduler, onHotPath }: ListHostLoadToolOptions) {
+export function createListHostLoadTool({ service, scheduler, onHotPath, paseoSource }: ListHostLoadToolOptions) {
   return defineAgentTool({
     name: "list_host_load",
     title: "查看跨主机实时负载并原子领锁 / 挂一次性空位门铃",
@@ -93,11 +101,14 @@ export function createListHostLoadTool({ service, scheduler, onHotPath }: ListHo
       const signal = context.signal;
       if (signal?.aborted) return cancelledText();
       try {
+        // r217: 0.23.0+ tools receive the plugin-scope service API; prefer the host-bound resolver
+        // (server.paseo) and never let a tool/RPC context API become a background handle.
+        const paseo = paseoSource ? paseoSource.captureLongLived(context.paseo) ?? context.paseo : context.paseo;
         const weightRaw: unknown = input.weight ?? input.taskWeight ?? "heavy";
         const weight = (schedulerWeightSchema.safeParse(weightRaw).success ? weightRaw : "heavy") as SchedulerWeight;
         const requireZeroDsh = input.requireZeroDsh === true;
         const policy = normalizeHostPolicy(input.hostPolicy);
-        const snapshot = await service.getSnapshot(context.paseo, {
+        const snapshot = await service.getSnapshot(paseo, {
           controllerAgentId: context.agent?.id ?? null,
           fresh: true,
           signal,
@@ -107,7 +118,7 @@ export function createListHostLoadTool({ service, scheduler, onHotPath }: ListHo
           requireZeroDsh,
         });
         if (onHotPath) {
-          try { await onHotPath(context.paseo); } catch { /* policy refresh never blocks load results */ }
+          try { await onHotPath(paseo); } catch { /* policy refresh never blocks load results */ }
         }
         if (snapshot.error !== undefined) {
           return { isError: true, text: snapshot.error, structuredContent: snapshot };
@@ -135,9 +146,9 @@ export function createListHostLoadTool({ service, scheduler, onHotPath }: ListHo
           if (!scheduler) {
             doorbellOutcome = { ok: false, action: "error", code: "SCHEDULER_UNAVAILABLE", message: "一次性门铃调度器未启用" };
           } else {
-            scheduler.attachPaseo(context.paseo);
+            scheduler.attachPaseo(paseo);
             try {
-              await scheduler.restore(context.paseo);
+              await scheduler.restore(paseo);
             } catch {
               // Restore validation is best-effort; never block the caller's own request.
             }
@@ -151,7 +162,7 @@ export function createListHostLoadTool({ service, scheduler, onHotPath }: ListHo
               hostPolicy: { include: policy.include, exclude: policy.exclude },
               requireZeroDsh,
               hasAcceptableHosts: snapshot.recommendedOrder.length > 0,
-              paseo: context.paseo,
+              paseo,
             });
           }
         }

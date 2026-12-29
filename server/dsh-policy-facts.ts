@@ -222,7 +222,7 @@ export function installFacts(rt: DshPolicyRuntime): void {
    * manual policy-page refreshes bypass it for one pass, and settings changes clear it.
    */
   const refreshFacts = async (apiArg?: PaseoApi | null, refreshOptions: { manual?: boolean } = {}): Promise<void> => {
-    const api = apiArg ?? rt.paseo;
+    const api = apiArg ?? rt.servicePaseo();
     if (!api || rt.disposed || !isAuthority()) return;
     const manual = refreshOptions?.manual === true;
     if (rt.factsInFlight) {
@@ -402,7 +402,7 @@ export function installFacts(rt: DshPolicyRuntime): void {
   };
 
   const refreshHotPath = async (apiArg?: PaseoApi | null): Promise<void> => {
-    const api = apiArg ?? rt.paseo;
+    const api = apiArg ?? rt.servicePaseo();
     if (!api || rt.disposed || !isAuthority()) return;
     await Promise.allSettled([rt.refreshFacts(api), rt.refreshAgInventory(api)]);
   };

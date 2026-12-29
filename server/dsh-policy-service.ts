@@ -117,6 +117,12 @@ export interface DshPolicyServiceOptions {
   manualProbeThrottleMs?: number;
   /** R202: long cooldown for never-reported hosts explicitly missing dsh-orchestrator (default 10 minutes). */
   pluginAbsentBackoffMs?: number;
+  /**
+   * r217 (D-A3/S-A1): single long-lived service-identity API source. Production wires the resolver
+   * built from `server.paseo` (0.23.0+) with its lazy legacy fallback (0.22.4). Every background
+   * tick/refresh/recovery/reminder/action uses only this handle, never an RPC caller scope.
+   */
+  paseoSource?: ServicePaseoSource;
 }
 
 export interface DshFactsRefreshOptions {
@@ -125,6 +131,11 @@ export interface DshFactsRefreshOptions {
 }
 
 export interface DshPolicyService {
+  /**
+   * r217: legacy/seed capture only. Routes through the single service-identity source: on 0.23.0+
+   * it can never replace `server.paseo`; RPC handlers no longer call it. Kept for direct
+   * embedders/tests that construct the service without a host-bound source.
+   */
   attachPaseo(paseo: PaseoApi | null | undefined): void;
   /** 15s fallback + list_host_load hot path: pull DSH facts from every online host now. */
   refreshFacts(paseo?: PaseoApi | null, options?: DshFactsRefreshOptions): Promise<void>;
@@ -217,6 +228,7 @@ import { installFacts } from "./dsh-policy-facts.ts";
 import { installRecovery } from "./dsh-policy-recovery.ts";
 import { installView } from "./dsh-policy-view.ts";
 import type { DshPolicyRuntime } from "./dsh-policy-runtime.ts";
+import { createServicePaseoSource, type ServicePaseoSource } from "./service-paseo.ts";
 
 const RECOVERY_MAX_FACTS_AGE_LOG_MS = 60_000;
 
@@ -224,6 +236,8 @@ const RECOVERY_MAX_FACTS_AGE_LOG_MS = 60_000;
 export function createDshPolicyService(options: DshPolicyServiceOptions): DshPolicyService {
   const nowFn = options.now ?? (() => Date.now());
   const autoStart = options.autoStart !== false;
+  // r217 D-A3: the only long-lived API authority for background policy work.
+  const paseoSource = options.paseoSource ?? createServicePaseoSource(null);
   const backgroundRefreshMs = options.backgroundRefreshMs ?? DSH_POLICY_BACKGROUND_REFRESH_MS;
   const reminderDelayMs = options.reminderDelayMs ?? DSH_POLICY_REMINDER_DELAY_MS;
   const manualProbeThrottleMs = options.manualProbeThrottleMs ?? DSH_POLICY_MANUAL_PROBE_THROTTLE_MS;
@@ -246,7 +260,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
   // Module installers attach the shared methods below before any runtime use; until then the
   // object intentionally holds only data + base closures. This single assertion records that contract.
   const rt = {
-    options, nowFn, log, isAuthority, disposed: false, paseo: null, timer: null as ReturnType<typeof setInterval> | null,
+    options, nowFn, log, isAuthority, servicePaseo: () => paseoSource.get(), disposed: false, timer: null as ReturnType<typeof setInterval> | null,
     authority: loadAuthority(), mirror: loadMirror(), probing: new Set<string>(), lastManualProbeAt: new Map<string, number>(),
     probeHostCursor: new Map<string, number>(), transitionGen: new Map<string, number>(), factsCache: new Map<string, SupplierFactsCacheEntry>(),
     lastLogAt: new Map<string, number>(), hostStatuses: new Map<string, HostFactsStatus>(), everReportedSupplierHosts: new Map<string, Set<string>>(), breakerCapabilities: new Map(), lastTargetOnline: new Map(), manualClearHosts: new Map(), agTierCorrectionCount: 0, agTierCorrectionLastAt: null as number | null, agTierHaltedAgents: new Map<string, { haltedAt: number; until: number }>(), lastRefreshedAt: null as number | null,
@@ -274,7 +288,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
 
   const tick = async (apiArg?: PaseoApi | null): Promise<void> => {
     if (rt.disposed) return;
-    const api = apiArg ?? rt.paseo;
+    const api = apiArg ?? rt.servicePaseo();
     if (!api || !isAuthority()) return;
     if (rt.tickInFlight) return rt.tickInFlight;
     const run = (async () => {
@@ -356,7 +370,13 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
       }));
     } catch { /* Registration failures surface through the host; policy view still works. */ }
   }
-  const attachPaseo = (next: PaseoApi | null | undefined): void => { if (!next || rt.disposed) return; rt.paseo = next; if (autoStart && isAuthority()) void tick().catch(() => undefined); };
+  // r217: capture-only legacy/seed seam. On 0.23.0+ `paseoSource` is fixed to server.paseo and this
+  // capture is a no-op; index.server.ts never calls it from any RPC handler.
+  const attachPaseo = (next: PaseoApi | null | undefined): void => {
+    if (!next || rt.disposed) return;
+    paseoSource.captureLongLived(next);
+    if (autoStart && isAuthority()) void tick().catch(() => undefined);
+  };
   if (autoStart) { rt.timer = setInterval(() => { void tick().catch(() => undefined); }, 1_000); (rt.timer as { unref?: () => void }).unref?.(); }
   const service: DshPolicyService = {
     attachPaseo, refreshFacts: rt.refreshFacts, refreshAgInventory: rt.refreshAgInventory, refreshHotPath: rt.refreshHotPath, tick, getView: getViewSafe,
@@ -373,7 +393,7 @@ export function createDshPolicyService(options: DshPolicyServiceOptions): DshPol
     async handleAction(input: DshPolicyActionInput, paseoArg?: PaseoApi | null): Promise<DshPolicyView> {
       if (!isAuthority()) throw new Error("当前节点是只读镜像，只有主控节点可以执行供应商策略操作");
       let action: DshPolicyActionInput; try { action = dshPolicyActionInputSchema.parse(input); } catch { throw new Error("供应商策略操作参数无效"); }
-      const api = paseoArg ?? rt.paseo; const key = canonicalSupplierId(action.supplier); const now = nowFn();
+      const api = paseoArg ?? rt.servicePaseo(); const key = canonicalSupplierId(action.supplier); const now = nowFn();
       if (action.action === "restore") { const existing = rt.authority.suppliers[key]; if (existing && existing.state !== "available") await rt.onDshAvailable(key, now, "manual", api); return getViewSafe(); }
       const existing = rt.authority.suppliers[key];
       if (existing && existing.state === "cooldown" && api && !rt.probing.has(key) && !rt.probeInFlight) {

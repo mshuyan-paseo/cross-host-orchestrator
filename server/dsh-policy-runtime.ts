@@ -57,8 +57,13 @@ export interface DshPolicyRuntime {
   readonly isAuthority: () => boolean;
   readonly reminderDelayMs: number;
   readonly breakerCapabilityTtlMs: number;
+  /**
+   * r217 D-A3: the only PaseoApi used by policy work (background tick, facts refresh, AG inventory,
+   * cooldown recovery, reminders/actions). Resolves the plugin-scope service identity: fixed
+   * `server.paseo` on 0.23.0+, single lazy legacy capture on 0.22.4. Never an RPC caller scope.
+   */
+  readonly servicePaseo: () => PaseoApi | null;
   disposed: boolean;
-  paseo: PaseoApi | null;
   timer: ReturnType<typeof setInterval> | null;
   authority: DshPolicyDocument;
   mirror: DshPolicyDocument | null;
