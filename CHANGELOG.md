@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.14.0（2026-12-30）
 
 - **R226（Wave 2B）`cross-host-orchestrator` 纯 Paseo 0.23.0 收敛、精简与 `dsh-policy-probe` 锁死根治（目标版本 `v0.14.0`，本轮仅开发/测试/推送特性分支 `feat/r226-0230-simplify`，不发版、不打 tag、不改版本号，保持 `"0.13.4"`）**
   - **探针单飞锁死根治（`server/dsh-policy-probe.ts`）**：`runProbe` 原先两个平级 `try` 块导致 `pickProbeHost -> null`、供应商已离开 cooldown、`commitAuthority(leasedCandidate) -> false` 等第一段提前 `return` 跳过第二段 `finally`，永久遗留 `probing.has(supplier)` 与 `probeInFlight=true`。现合并为单一外层 `try/finally` 释放单飞标志，仅 RPC 调用/解析段保留原 `catch` 语义。新增 `tests/r226-probe-lock-release.test.mjs` 两条先红后绿：未修基线 `da8660d7` 上 **tests 2 / pass 0 / fail 2 / exit 1**（`pickProbeHost=null` 与 lease `commitAuthority=false` 均观测到 `probing=true` 锁死），修复后 **2/2 绿**；后续手动探测/恢复的主机可真实收到健康探测并恢复 `available`。
