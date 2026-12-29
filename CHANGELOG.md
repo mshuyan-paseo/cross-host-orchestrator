@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.13.4（2026-12-29）
 
 - **R217（Wave 2A）`cross-host-orchestrator` 0.23.0 `server.paseo` 服务身份收口与门铃瞬时投递失败日志节流（面向下一版 `v0.13.4`；基线 `origin/main`=`v0.13.3`=`2281d273ddfb695e43603b352a27fff1b99c4c2f`，仓外独立 worktree `artifacts/work-r217-cho/repo`，分支 `feat/r217-0230-service-paseo`，版本保持 `0.13.3`，本轮仅开发、测试、推送分支，不发版、不打 tag、不推 `main`、不安装或重载插件）**
   - **统一服务身份 `PaseoApi` 取用器（D-A2/D-A3/S-A1）**：新增 `server/service-paseo.ts`（`createServicePaseoSource`/`readServerPaseo`/`ServicePaseoSource`），在 `contribute(server)` 最外层解析一次。Paseo 0.23.0+ 固定使用插件生命周期内的 `server.paseo`（插件级服务账号 API），`captureLongLived`/`captureLegacyRpc` 均为 no-op，任何 RPC/hook/tool 传入的 API 都不能替换它。仅当 `server.paseo` 缺失（0.22.4 过渡回退）保留单点惰性捕获：优先 hook/tool 的长命 `context.paseo`，否则采用首次旧 RPC API；一旦拥有任何 API 后后续 RPC 绝不覆写；四机统一 0.23.0 后可删除该旧宿主分支。
