@@ -330,6 +330,35 @@ export class HostResourcesController {
     summary: readonly HostResourcesHostSummary[] = this.hostsSummary,
   ): { online: boolean; serverId: string | null; entryExists: boolean } {
     const summaryHasOnline = summary.some((host) => host.status === "online");
+    const entryId = this.orchestratorControllerEntryId;
+    // R250-R3 R2-M1: whenever a source entry is tracked, verify pool survival and the real bound
+    // serverId FIRST — even when a controller view host already yielded a non-null derived id.
+    if (entryId !== null) {
+      const entry = getHostResourcesPoolEntries(this.root).find((candidate) => candidate.id === entryId);
+      if (!entry) return { online: false, serverId: null, entryExists: false };
+      if (entry.serverId !== null) {
+        const boundOnline = summary.some((host) => host.serverId === entry.serverId && host.status === "online");
+        // The real bound id overrides any derived id once the entry resolves.
+        if (boundOnline) this.orchestratorControllerServerId = entry.serverId;
+        return {
+          online: boundOnline,
+          serverId: entry.serverId,
+          entryExists: true,
+        };
+      }
+      // Entry is alive but still unbound: only now may a derived id (from the view's
+      // isController/isLocal host) be used for the directory online check.
+      if (this.orchestratorControllerServerId !== null) {
+        const derivedServerId = this.orchestratorControllerServerId;
+        return {
+          online: summary.some((host) => host.serverId === derivedServerId && host.status === "online"),
+          serverId: derivedServerId,
+          entryExists: true,
+        };
+      }
+      // No id derivable at all: a non-empty directory with at least one online host is provisional.
+      return { online: summary.length > 0 && summaryHasOnline, serverId: null, entryExists: true };
+    }
     if (this.orchestratorControllerServerId !== null) {
       const serverId = this.orchestratorControllerServerId;
       return {
@@ -338,19 +367,7 @@ export class HostResourcesController {
         entryExists: true,
       };
     }
-    const entryId = this.orchestratorControllerEntryId;
-    if (entryId === null) return { online: false, serverId: null, entryExists: false };
-    const entry = getHostResourcesPoolEntries(this.root).find((candidate) => candidate.id === entryId);
-    if (!entry) return { online: false, serverId: null, entryExists: false };
-    if (entry.serverId !== null) {
-      return {
-        online: summary.some((host) => host.serverId === entry.serverId && host.status === "online"),
-        serverId: entry.serverId,
-        entryExists: true,
-      };
-    }
-    // Unresolved controller identity: only the presence of at least one online host keeps it provisional.
-    return { online: summaryHasOnline, serverId: null, entryExists: true };
+    return { online: false, serverId: null, entryExists: false };
   }
 
   hasOrchestratorIdentity(): boolean {
@@ -519,6 +536,7 @@ export class HostResourcesController {
     if (!entry) return false;
     const timeoutMs = this.timeoutMs ?? DEFAULT_ORCHESTRATOR_VIEW_TIMEOUT_MS;
     const controlEpoch = this.orchestratorControllerEpoch;
+    const controlGeneration = this.generation;
     this.orchestratorControlPending = true;
     // R202: a control mutation supersedes older read-only view generations, so a slow pre-control
     // response can never overwrite the authoritative post-control state.
@@ -530,7 +548,9 @@ export class HostResourcesController {
       const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokeControl!(input)), timeoutMs);
       const parsed = orchestratorViewSchema.safeParse(raw);
       if (this.disposed) return false;
-      if (controlEpoch !== this.orchestratorControllerEpoch) return false;
+      // R250-R3 R2-M2: a control response is valid only if neither the controller epoch nor the
+      // foreground/background generation changed while it was in flight.
+      if (controlEpoch !== this.orchestratorControllerEpoch || controlGeneration !== this.generation) return false;
       if (parsed.success) {
         const controllerServerId = controllerServerIdFromView(entry.serverId, parsed.data);
         if (!this.canAcceptControllerResponse(controllerServerId, entry.id)) return false;
@@ -643,8 +663,8 @@ export class HostResourcesController {
    * snapshots older than the freshness grace window. Online stale hosts go back to pending so old
    * numbers are never flashed on return from background while the fresh sample is in flight.
    */
-  pruneStaleForegroundState(nowMs: number = this.now()): void {
-    this.retainOrClearOrchestratorView();
+  pruneStaleForegroundState(nowMs: number = this.now()): boolean {
+    let pruned = this.retainOrClearOrchestratorView();
     for (const [id, view] of [...this.hostViews.entries()]) {
       if (view.status !== "ready" || !view.snapshot) continue;
       const receivedAt = this.snapshotReceivedAt.get(id) ?? view.snapshotReceivedAt;
@@ -654,7 +674,9 @@ export class HostResourcesController {
       this.hostViews.set(id, { serverId: id, label, status: "pending" });
       this.snapshotReceivedAt.delete(id);
       this.consecutiveHostFailures.delete(id);
+      pruned = true;
     }
+    return pruned;
   }
 
   updateForeground(): void {
@@ -664,7 +686,9 @@ export class HostResourcesController {
     this.foreground = next;
     if (next) {
       // R250-R2 S-1: prune before emitting/refreshing so foreground never shows stale readings.
-      this.pruneStaleForegroundState(this.now());
+      // R250-R3 R2-M2: if anything was pruned, invalidate in-flight view/control work so a
+      // response started before background can never revive the overage view or advance timestamps.
+      if (this.pruneStaleForegroundState(this.now())) this.invalidateOrchestratorRequests();
       this.emit();
       this.startTimer();
       void this.refresh();

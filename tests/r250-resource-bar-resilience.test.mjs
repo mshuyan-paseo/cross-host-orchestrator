@@ -1493,3 +1493,232 @@ test("R250-R2-S1 dispose clears orchestrator view/identity, hostViews and failur
     registration.unregister();
   }
 });
+
+/* ---------------------------------------------------------------------------------------------- */
+/* R250 Round 3 — remaining boundary races in client/host-resources-store.ts only                  */
+/* ---------------------------------------------------------------------------------------------- */
+
+test("R250-R3-R2-M1a real controller view with a derived id clears immediately when its source entry unregisters (same-signature setHosts and failed refresh)", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+  const hosts = [{ serverId: "srv-b", label: "主控 B", status: "online" }];
+
+  // (a) Unregister + same-signature setHosts must clear despite the derived non-null serverId.
+  {
+    const root = {};
+    const clock = { now: T0 };
+    const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-b"), root, {
+      // Real controller view: hosts[] carries isController:true and isLocal:true, so the store
+      // derives a non-null serverId even while the executor itself is still unbound.
+      invokeView: async () => controllerViewWithHost("srv-b", "主控 B", "view-B", { isController: true, isLocal: true }),
+    });
+    const entryId = pool.getHostResourcesPoolEntries(root).find((entry) => entry.serverId === null)?.id ?? null;
+    assert.ok(entryId);
+    const controller = new HostResourcesController({ root, now: () => clock.now, timeoutMs: 25 });
+    try {
+      controller.setHosts(hosts);
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.getState().orchestratorView?.summaryLine, "view-B");
+      assert.equal(controller.orchestratorControllerServerId, "srv-b", "derived from the real isController/isLocal host");
+      assert.equal(controller.orchestratorControllerEntryId, entryId);
+      registration.unregister();
+      assert.equal(controller.controllerDirectoryStatus().entryExists, false, "unregistered source entry is never reported alive");
+      controller.setHosts(hosts); // identical directory signature
+      assert.equal(controller.orchestratorView, null, "same-signature setHosts clears when the derived-id source entry vanished");
+      assert.equal(controller.orchestratorViewUpdatedAt, null);
+      assert.equal(controller.orchestratorControllerServerId, null);
+      assert.equal(controller.orchestratorControllerEntryId, null);
+      assert.equal(controller.getState().orchestratorView, null);
+      // A subsequent failed refresh must also keep it cleared.
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.orchestratorView, null);
+      assert.equal(controller.orchestratorViewUpdatedAt, null);
+    } finally {
+      controller.dispose();
+      registration.unregister();
+    }
+  }
+
+  // (b) Unregister + failed refresh directly (no intermediate setHosts) must clear inside the 60s window.
+  {
+    const root = {};
+    const clock = { now: T0 };
+    const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-b"), root, {
+      invokeView: async () => controllerViewWithHost("srv-b", "主控 B", "view-B-direct", { isController: true, isLocal: true }),
+    });
+    const entryId = pool.getHostResourcesPoolEntries(root).find((entry) => entry.serverId === null)?.id ?? null;
+    assert.ok(entryId);
+    const controller = new HostResourcesController({ root, now: () => clock.now, timeoutMs: 25 });
+    try {
+      controller.setHosts(hosts);
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.getState().orchestratorView?.summaryLine, "view-B-direct");
+      assert.equal(controller.orchestratorControllerServerId, "srv-b");
+      assert.equal(controller.orchestratorControllerEntryId, entryId);
+      registration.unregister();
+      clock.now = T0 + 1_000; // well inside the 60s freshness grace
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.orchestratorView, null, "failed refresh clears immediately when the derived-id source entry is unregistered");
+      assert.equal(controller.orchestratorViewUpdatedAt, null);
+      assert.equal(controller.orchestratorControllerServerId, null);
+      assert.equal(controller.orchestratorControllerEntryId, null);
+      assert.equal(controller.getState().orchestratorView, null);
+    } finally {
+      controller.dispose();
+      registration.unregister();
+    }
+  }
+});
+
+test("R250-R3-R2-M1b real controller view with a derived id lets the entry's real bound serverId override verification and clears when that bound host is non-online", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+
+  // (a) Derived srv-b is online, but the entry binds to non-online srv-x -> authoritative bound id wins and clears.
+  {
+    const root = {};
+    const clock = { now: T0 };
+    const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-b"), root, {
+      invokeView: async () => controllerViewWithHost("srv-b", "主控 B", "view-B", { isController: true, isLocal: true }),
+    });
+    const entryId = pool.getHostResourcesPoolEntries(root).find((entry) => entry.serverId === null)?.id ?? null;
+    assert.ok(entryId);
+    const controller = new HostResourcesController({ root, now: () => clock.now, timeoutMs: 25 });
+    try {
+      controller.setHosts([
+        { serverId: "srv-b", label: "视图内派生主机", status: "online" },
+        { serverId: "srv-x", label: "真实绑定但异常的主机", status: "error" },
+      ]);
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.getState().orchestratorView?.summaryLine, "view-B");
+      assert.equal(controller.orchestratorControllerServerId, "srv-b");
+      assert.equal(controller.orchestratorControllerEntryId, entryId);
+      // Binding notifies handleExecutorBound synchronously and must re-verify against srv-x, not srv-b.
+      registration.setServerId("srv-x");
+      assert.equal(controller.orchestratorView, null, "binding the source entry to a non-online serverId clears immediately even when the derived id is online");
+      assert.equal(controller.orchestratorViewUpdatedAt, null);
+      assert.equal(controller.orchestratorControllerServerId, null);
+      assert.equal(controller.orchestratorControllerEntryId, null);
+      assert.equal(controller.getState().orchestratorView, null);
+    } finally {
+      controller.dispose();
+      registration.unregister();
+    }
+  }
+
+  // (b) When the entry's real bound host is online, that authoritative id replaces the derived one.
+  {
+    const root = {};
+    const clock = { now: T0 };
+    const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-b"), root, {
+      invokeView: async () => controllerViewWithHost("srv-b", "主控 B", "view-B-promote", { isController: true, isLocal: true }),
+    });
+    const controller = new HostResourcesController({ root, now: () => clock.now, timeoutMs: 25 });
+    try {
+      controller.setHosts([
+        { serverId: "srv-b", label: "视图内派生主机", status: "online" },
+        { serverId: "srv-real-bound", label: "真实绑定在线主机", status: "online" },
+      ]);
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.getState().orchestratorView?.summaryLine, "view-B-promote");
+      assert.equal(controller.orchestratorControllerServerId, "srv-b");
+      registration.setServerId("srv-real-bound");
+      assert.equal(controller.getState().orchestratorView?.summaryLine, "view-B-promote", "online real bound host keeps the view");
+      assert.equal(controller.orchestratorControllerServerId, "srv-real-bound", "real entry.serverId overrides the derived controller id");
+      // Now the authoritative bound host goes offline while the old derived host stays online -> clears.
+      controller.setHosts([
+        { serverId: "srv-b", label: "视图内派生主机", status: "online" },
+        { serverId: "srv-real-bound", label: "真实绑定在线主机", status: "offline" },
+      ]);
+      assert.equal(controller.orchestratorView, null, "bound real host offline clears even though the old derived host is online");
+      assert.equal(controller.orchestratorViewUpdatedAt, null);
+      assert.equal(controller.orchestratorControllerServerId, null);
+      assert.equal(controller.orchestratorControllerEntryId, null);
+    } finally {
+      controller.dispose();
+      registration.unregister();
+    }
+  }
+});
+
+test("R250-R3-R2-M2 foreground overage prune invalidates in-flight control from before background; old response returns false and never revives, normal foreground control still works", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+  const root = {};
+  const clock = { now: T0 };
+  let viewHandler = async () => clientView(false, "seed-r3");
+  const controlGate = deferred();
+  let controlHandler = async () => await controlGate.promise;
+  const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-home", { sampledAt: clock.now }), root, {
+    invokeView: async () => await viewHandler(),
+    invokeControl: async (input) => await controlHandler(input),
+  });
+  registration.setServerId("srv-home");
+  const controller = new HostResourcesController({
+    root,
+    now: () => clock.now,
+    timeoutMs: 5_000,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  const token = Symbol("consumer");
+  try {
+    controller.setHosts([{ serverId: "srv-home", label: "家-pc 主控", status: "online" }]);
+    controller.attachConsumer(token);
+    controller.setConsumerForeground(token, true);
+    await controller.refresh();
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "seed-r3");
+    assert.equal(controller.orchestratorViewUpdatedAt, T0);
+    const generationBefore = controller.generation;
+
+    // T0: control mutation is in flight (deferred response).
+    const pendingControl = controller.controlScheduler({ action: "set_paused", paused: true });
+    await flush(6);
+    assert.equal(controller.getState().orchestratorControlPending, true);
+    const epochBeforePrune = controller.orchestratorControllerEpoch;
+    const seqBeforePrune = controller.orchestratorRequestSeq;
+
+    // Background, then return at T0+120000 with the view and snapshot both overage.
+    controller.setConsumerForeground(token, false);
+    assert.equal(controller.generation, generationBefore + 1, "background bumps generation");
+    clock.now = T0 + 120_000;
+    controller.setConsumerForeground(token, true);
+    const stateAfterPrune = controller.getState();
+    assert.equal(stateAfterPrune.orchestratorView, null, "overage view pruned on foreground return");
+    assert.equal(stateAfterPrune.orchestratorViewUpdatedAt, null);
+    assert.equal(stateAfterPrune.orchestratorControlPending, false, "prune invalidates the pending control state");
+    assert.ok(controller.orchestratorControllerEpoch > epochBeforePrune, "prune bumps controller epoch");
+    assert.ok(controller.orchestratorRequestSeq > seqBeforePrune, "prune bumps request seq");
+    assert.equal(controller.orchestratorInFlight, null);
+    assert.equal(controller.orchestratorLoading, false);
+
+    // The pre-background deferred control response resolves after prune: rejected, no revival, no timestamps advanced.
+    controlGate.resolve(clientView(true, "revived-control-after-background"));
+    assert.equal(await pendingControl, false, "stale pre-background control response returns false");
+    const afterOldControl = controller.getState();
+    assert.equal(afterOldControl.orchestratorView, null, "old control response never revives the pruned view");
+    assert.equal(afterOldControl.orchestratorViewUpdatedAt, null, "old control never advances receipt time");
+    assert.equal(controller.orchestratorControllerServerId, null);
+    assert.equal(controller.orchestratorControllerEntryId, null);
+    assert.equal(afterOldControl.orchestratorControlPending, false);
+
+    // Ordinary foreground control (generation unchanged) still works exactly as before.
+    await controller.refresh();
+    clock.now = T0 + 121_000;
+    viewHandler = async () => clientView(false, "fresh-after-prune");
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "fresh-after-prune");
+    assert.equal(controller.orchestratorViewUpdatedAt, T0 + 121_000);
+    const generationBeforeNormalControl = controller.generation;
+    controlHandler = async (input) => clientView(input?.paused === true, "control-foreground-ok");
+    assert.equal(await controller.controlScheduler({ action: "set_paused", paused: true }), true, "normal foreground control still returns true");
+    assert.equal(controller.generation, generationBeforeNormalControl, "foreground control keeps generation unchanged");
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "control-foreground-ok");
+    assert.equal(controller.orchestratorViewUpdatedAt, T0 + 121_000);
+  } finally {
+    controller.detachConsumer(token);
+    controller.dispose();
+    registration.unregister();
+  }
+});
