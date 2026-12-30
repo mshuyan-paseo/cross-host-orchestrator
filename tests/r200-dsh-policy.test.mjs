@@ -968,7 +968,10 @@ test("R200-I6 I6 frozen files keep their audited SHA-256 locks (R202 re-pins hos
     // are still derived fresh on every call (no derived-snapshot caching). Rework #1 adds the
     // invalidate()/epoch commit guard for cache+lastRaw+observationMemory and fresh:true bypasses
     // any existing non-fresh in-flight scan.
-    "server/host-load.ts": "4d9bd128392ed12c747ca5e75e5c718e30811470f7b66a85f5b5df9c83bc4fcd",
+    // R250: measureRemote/measureSelf now run the agents list and physical facts RPC concurrently
+    // inside one per-host budget; default budgets raised to 4500ms per host / 9000ms overall.
+    // Frozen R200/R202/R188 semantics (single authority, caching, backoff, release) unchanged.
+    "server/host-load.ts": "76a69cd57c4b1adec51df0805440b36c81c7fe26e1059a4f186b2d14c79da3ab",
     // R226 (Wave 2B): both management RPC contracts explicitly declare permissions:["daemon.manage"]
     // (same default Owner-only boundary as before, no widening).
     "shared/scheduler.ts": "91d1cb276412c9add6237d64981911e65113f5eec365cc308cc3063fe6ea48c4",
@@ -983,8 +986,9 @@ test("R200-I6 I6 frozen files keep their audited SHA-256 locks (R202 re-pins hos
   };
   // R200 originally pinned all five to v0.12.6; R202 re-pinned the two scheduler/view files.
   // R226 re-pins only shared/host-resources.ts and shared/scheduler.ts for explicit daemon.manage
-  // and server/doorbell-scheduler.ts for strict 0.23.0 service identity cleanup. The other two
-  // files (server/host-resources.ts, server/host-load.ts) stay byte-identical to v0.12.6.
+  // and server/doorbell-scheduler.ts for strict 0.23.0 service identity cleanup. R250 re-pins
+  // server/host-load.ts for parallel agents+facts measurement and the 4.5s/9s budgets; the other
+  // four files keep their previous locks.
   for (const [file, hash] of Object.entries(expected)) {
     const actual = createHash("sha256").update(readFileSync(new URL(`../${file}`, import.meta.url))).digest("hex");
     if (hash.startsWith("__HASH_")) {

@@ -17,7 +17,17 @@ const HOST_RESOURCES_POOL_BINDING_LISTENERS_KEY: symbol = Symbol.for(
   "paseo.plugin.cross-host-orchestrator.host-resources-pool.binding-listeners.v1",
 );
 
-export const DEFAULT_HOST_RESOURCES_TIMEOUT_MS = 4_000;
+/** R250: generous per-host direct snapshot budget (was 4s). */
+export const DEFAULT_HOST_RESOURCES_TIMEOUT_MS = 6_000;
+/**
+ * R250: the orchestrator view has its own longer budget, above the server's 9s overall scan budget.
+ * Keeping it independent from the direct per-host read eliminates the old 4s client / 8s server inversion.
+ */
+export const DEFAULT_ORCHESTRATOR_VIEW_TIMEOUT_MS = 10_000;
+/** R250: controller state freshness window (retained view + retained ready snapshots). */
+export const HOST_RESOURCES_STALE_GRACE_MS = 60_000;
+/** R250: consecutive transient host failures tolerated while a fresh ready snapshot still exists. */
+export const HOST_RESOURCES_MAX_CONSECUTIVE_TRANSIENT_FAILURES = 2;
 
 export type HostResourcesInvoke = () => Promise<HostResourcesSnapshot>;
 /** R151: each connected host installation also exposes its read-only orchestrator view RPC. */
@@ -137,6 +147,8 @@ interface MutablePoolEntry {
   invokeControl?: SchedulerControlInvoke;
   invokeDshPolicyView?: DshPolicyViewInvoke;
   invokeDshPolicyAction?: DshPolicyActionInvoke;
+  /** R250: woken immediately when the directory knows an online host has no bound executor. */
+  onWake?: () => void;
 }
 
 type PoolMap = Map<symbol, MutablePoolEntry>;
@@ -193,13 +205,23 @@ export function registerHostResourcesExecutor(
     invokeControl?: SchedulerControlInvoke;
     invokeDshPolicyView?: DshPolicyViewInvoke;
     invokeDshPolicyAction?: DshPolicyActionInvoke;
+    /** Wakes a still-unbound serverId resolver as soon as an online host lacks a bound executor. */
+    onWake?: () => void;
+    /** Alias for onWake (same single callback slot, never called twice). */
+    refreshResolver?: () => void;
   } = {},
 ): HostResourcesPoolRegistration {
   const pool = ensurePool(root);
   const id = Symbol("host-resources-rpc-executor");
+  const onWake = typeof options.onWake === "function"
+    ? options.onWake
+    : typeof options.refreshResolver === "function"
+      ? options.refreshResolver
+      : undefined;
   const entry: MutablePoolEntry = {
     serverId: null,
     invoke,
+    ...(onWake ? { onWake } : {}),
     ...(typeof options.invokeView === "function" ? { invokeView: options.invokeView } : {}),
     ...(typeof options.invokeControl === "function" ? { invokeControl: options.invokeControl } : {}),
     ...(typeof options.invokeDshPolicyView === "function" ? { invokeDshPolicyView: options.invokeDshPolicyView } : {}),
@@ -217,6 +239,29 @@ export function registerHostResourcesExecutor(
       pool.delete(id);
     },
   };
+}
+
+/**
+ * R250: broadcast a directory-driven wake to every still-unbound resource executor that registered
+ * an onWake/refreshResolver callback. Bound executors are skipped (their resolver already finished),
+ * and a throwing observer can never break directory updates. Returns the number woken.
+ */
+export function wakeUnboundHostResourcesExecutors(
+  root: RootObject = globalThis as unknown as RootObject,
+): number {
+  const pool = root[HOST_RESOURCES_POOL_KEY] as PoolMap | undefined;
+  if (!pool) return 0;
+  let woken = 0;
+  for (const entry of [...pool.values()]) {
+    if (entry.serverId !== null || typeof entry.onWake !== "function") continue;
+    woken += 1;
+    try {
+      entry.onWake();
+    } catch {
+      /* wake observers must never break directory updates */
+    }
+  }
+  return woken;
 }
 
 /** Binds an existing executor id to a serverId (used by the bounded identity resolver). */

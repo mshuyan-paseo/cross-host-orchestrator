@@ -191,23 +191,80 @@ function clamp01(value: number): number {
   return value;
 }
 
+/** True when a capacity metrics record carries at least one real, displayable CPU or memory value. */
+function hasDisplayableCapacityMetrics(metrics: CapacityMetrics | null | undefined): boolean {
+  if (!metrics) return false;
+  const cpuUsable = typeof metrics.remainingCpuPercent === "number" && Number.isFinite(metrics.remainingCpuPercent);
+  const memUsable =
+    typeof metrics.totalMemMB === "number"
+    && Number.isFinite(metrics.totalMemMB)
+    && metrics.totalMemMB > 0
+    && typeof metrics.availMemMB === "number"
+    && Number.isFinite(metrics.availMemMB)
+    && metrics.availMemMB >= 0;
+  return cpuUsable || memUsable;
+}
+
+/**
+ * R250: an `unknown` scheduler capacity with no metrics is only a backoff/failure placeholder,
+ * never authoritative display data. Offline and every concrete verdict stay authoritative, as do
+ * `unknown` records that still carry real CPU or memory numbers.
+ */
+function isAuthoritativeSchedulerCapacity(capacity: CapacityHostView | null): boolean {
+  if (!capacity || !capacity.verdict) return false;
+  const code = capacity.verdict.code;
+  if (code === "offline" || code !== "unknown") return true;
+  return hasDisplayableCapacityMetrics(capacity.metrics);
+}
+
+/** R250: concise, honest reasons for a non-offline host that has no displayable data yet. */
+const UNKNOWN_VIEW_STATUS_REASONS: Readonly<Record<string, string>> = Object.freeze({
+  pending: "正在获取主机数据",
+  unavailable: "暂未建立主机资源连接",
+  timeout: "获取主机资源超时，稍后重试",
+  error: "获取主机资源失败，稍后重试",
+});
+
+function withUnknownReason(capacity: CapacityHostView, reasonText: string): CapacityHostView {
+  return {
+    ...capacity,
+    verdict: { ...capacity.verdict, reasonText },
+  };
+}
+
 export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel {
   const view = input.view;
   const schedulerHost = input.schedulerHost ?? null;
-  const schedulerCapacity = schedulerHost?.capacity ?? null;
+  const schedulerCapacity = (schedulerHost?.capacity ?? null) as CapacityHostView | null;
   let capacity: CapacityHostView;
   let label = view.label || schedulerHost?.label || view.serverId;
-  if (schedulerCapacity) {
-    capacity = schedulerCapacity as unknown as CapacityHostView;
+  let schedulerFallbackNote: string | null = null;
+  const explicitOffline = view.status === "offline" || schedulerHost?.online === false;
+  if (explicitOffline) {
+    // R250 red line: an explicitly offline host is never shown with stale healthy metrics.
+    capacity = schedulerCapacity && schedulerCapacity.verdict?.code === "offline"
+      ? schedulerCapacity
+      : buildCapacityHostView({ offline: true, facts: {} });
+  } else if (schedulerCapacity && isAuthoritativeSchedulerCapacity(schedulerCapacity)) {
+    capacity = schedulerCapacity;
   } else if (view.status === "ready" && view.snapshot) {
     capacity = deriveCapacityFromSnapshot(view.snapshot, { now: input.now });
+    if (schedulerCapacity && schedulerCapacity.verdict?.code === "unknown") {
+      const schedulerReason = typeof schedulerCapacity.verdict.reasonText === "string"
+        ? schedulerCapacity.verdict.reasonText.trim()
+        : "";
+      schedulerFallbackNote = schedulerReason.length > 0
+        ? `调度视图暂未同步（${schedulerReason}），以下为直连实时读数`
+        : "调度视图暂未同步，以下为直连实时读数";
+    }
   } else {
-    const offline = view.status === "offline" || schedulerHost?.online === false;
     capacity = buildCapacityHostView({
-      offline,
-      unknown: !offline,
+      offline: false,
+      unknown: true,
       facts: {},
     });
+    const statusReason = UNKNOWN_VIEW_STATUS_REASONS[view.status];
+    if (statusReason) capacity = withUnknownReason(capacity, statusReason);
   }
   const verdict = capacity.verdict;
   const metrics = capacity.metrics;
@@ -284,6 +341,7 @@ export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel
 
   const supplementalParts: string[] = [];
   if (verdict.code !== "ok" && verdict.reasonText) supplementalParts.push(verdict.reasonText);
+  if (schedulerFallbackNote) supplementalParts.push(schedulerFallbackNote);
   if (cpu.star && metrics.cpuStarReason) supplementalParts.push(metrics.cpuStarReason);
   const supplementalText = supplementalParts.length > 0 ? supplementalParts.join("；") : null;
 
@@ -296,6 +354,7 @@ export function buildCapacityRowModel(input: CapacityRowInput): CapacityRowModel
 
   const segments: string[] = [`${label}，结论：${verdict.label}`];
   if (verdict.code !== "ok" && verdict.reasonText) segments.push(`原因：${verdict.reasonText}`);
+  if (schedulerFallbackNote) segments.push(`说明：${schedulerFallbackNote}`);
   if (!cpuKnown) {
     segments.push("CPU 数据不可用");
   } else {

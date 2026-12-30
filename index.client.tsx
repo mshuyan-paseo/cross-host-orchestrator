@@ -13,12 +13,16 @@ import { dshPolicyActionRpc, getDshPolicyViewRpc } from "./shared/dsh-policy.ts"
 export default function contribute(client: PluginClientContext) {
   // R144: each connected host installation registers its own read-only getHostResources
   // executor in the shared pool, bound to its own daemon serverId (best-effort self lookup).
+  // R250: the directory-driven wake callback below stays a stable closure over the resolver
+  // created a few lines later, so registration order never blocks wiring.
+  let wakeServerIdResolver = () => {};
   const resourcesRegistration = registerHostResourcesExecutor(
     async () => await client.rpc(getHostResourcesRpc, {}),
     undefined,
     {
       invokeView: async () => await client.rpc(getOrchestratorViewRpc, {}),
       invokeControl: async (input) => await client.rpc(setSchedulerControlRpc, input),
+      onWake: () => { wakeServerIdResolver(); },
     },
   );
   // R200 stage 2: bind this host installation's real RPCs for the DSH policy settings section.
@@ -39,6 +43,7 @@ export default function contribute(client: PluginClientContext) {
       dshPolicyRegistration.setServerId(selfId);
     },
   });
+  wakeServerIdResolver = () => { serverIdResolver.refresh(); };
   serverIdResolver.start();
 
   // R144 r2 M-06: host-directory changes wake the bounded retry immediately; if the directory

@@ -1270,3 +1270,12 @@ test('R200 UI S2 light warning/secondary small text reaches 4.5 contrast with ho
 test('R200 UI S3 while one supplier restores every other restore button is visibly disabled with a reason', R200_EDGE_CASES[11][1]);
 test('R200 UI A4 corrections and A3 legacy manual-clear cards expose count, latest correction time, halt warning', R200_EDGE_CASES[12][1]);
 after(closeR200Browser);
+
+// R250 real Edge suite: resource-bar resilience — unknown scheduler capacity never masks live direct
+// snapshots; non-ready unknown rows expose concrete Chinese reasons in mobile expansion and desktop tooltip.
+process.env.CHO_R250_VERIFY_HOST = '1';
+const { R250_EDGE_CASES, closeR250Browser } = await import('./r250-resource-bar-resilience-ui.mjs');
+if (R250_EDGE_CASES.length !== 2) throw new Error('R250 real Edge callback count mismatch');
+test('R250 real Edge desktop+mobile: an empty unknown scheduler capacity never masks the live direct snapshot; real CPU/memory, bars and honest fallback note render', R250_EDGE_CASES[0][1]);
+test('R250 real Edge mobile drawer + desktop tooltip: pending/unavailable/timeout/error rows keep dashes but expand and expose their concrete reason', R250_EDGE_CASES[1][1]);
+after(closeR250Browser);

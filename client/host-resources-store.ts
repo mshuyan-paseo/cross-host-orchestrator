@@ -1,8 +1,11 @@
 import {
-  DEFAULT_HOST_RESOURCES_TIMEOUT_MS,
+  DEFAULT_ORCHESTRATOR_VIEW_TIMEOUT_MS,
+  HOST_RESOURCES_MAX_CONSECUTIVE_TRANSIENT_FAILURES,
+  HOST_RESOURCES_STALE_GRACE_MS,
   getHostResourcesPoolEntries,
   pollHostResources,
   subscribeHostResourcesExecutorBinding,
+  wakeUnboundHostResourcesExecutors,
   withHostResourcesTimeout,
   type HostResourcesHostResult,
   type HostResourcesHostStatus,
@@ -11,6 +14,12 @@ import {
 import type { HostResourcesSnapshot } from "../shared/host-resources.ts";
 import { orchestratorViewSchema, type OrchestratorView, type SetSchedulerControlInput } from "../shared/scheduler.ts";
 export type { HostResourcesHostStatus } from "./host-resources-pool.ts";
+export {
+  DEFAULT_HOST_RESOURCES_TIMEOUT_MS,
+  DEFAULT_ORCHESTRATOR_VIEW_TIMEOUT_MS,
+  HOST_RESOURCES_MAX_CONSECUTIVE_TRANSIENT_FAILURES,
+  HOST_RESOURCES_STALE_GRACE_MS,
+} from "./host-resources-pool.ts";
 export {
   DEFAULT_MOBILE_RESOURCE_BAR_STYLE,
   LEGACY_RWS_MOBILE_RESOURCE_BAR_STORAGE_KEYS,
@@ -100,6 +109,8 @@ export interface HostResourcesView {
   readonly label: string;
   readonly status: HostResourcesHostStatus;
   readonly snapshot?: HostResourcesSnapshot;
+  /** R250: controller receipt time of the last real ready snapshot (retained views keep the original). */
+  readonly snapshotReceivedAt?: number;
 }
 
 export interface HostResourcesState {
@@ -116,6 +127,8 @@ export interface HostResourcesState {
   readonly foreground: boolean;
   /** R151: authoritative controller view (null => old endpoint or unavailable, render fallback). */
   readonly orchestratorView: OrchestratorView | null;
+  /** R250: receipt time of the last authoritative controller view (null before first success/after clear). */
+  readonly orchestratorViewUpdatedAt: number | null;
   readonly orchestratorLoading: boolean;
   readonly orchestratorControlPending: boolean;
 }
@@ -174,12 +187,18 @@ export class HostResourcesController {
   listeners: Set<() => void>;
   unsubscribeExecutorBinding: () => void;
   orchestratorView: OrchestratorView | null;
+  /** R250: freshness timestamp of the last valid controller view; retained across transient failures. */
+  orchestratorViewUpdatedAt: number | null;
   orchestratorLoading: boolean;
   orchestratorControlPending: boolean;
   orchestratorControllerServerId: string | null;
   orchestratorRequestSeq: number;
   /** R202: single-flight record for read-only orchestrator view fan-out (generation-scoped). */
   orchestratorInFlight: { generation: number; promise: Promise<void> } | null;
+  /** R250: per-host receipt time of the last real ready snapshot. */
+  snapshotReceivedAt: Map<string, number>;
+  /** R250: consecutive transient failures since the last real ready snapshot. */
+  consecutiveHostFailures: Map<string, number>;
   state: HostResourcesState;
 
   constructor(options: HostResourcesControllerOptions = {}) {
@@ -224,11 +243,14 @@ export class HostResourcesController {
     this.disposed = false;
     this.listeners = new Set();
     this.orchestratorView = null;
+    this.orchestratorViewUpdatedAt = null;
     this.orchestratorLoading = false;
     this.orchestratorControlPending = false;
     this.orchestratorControllerServerId = null;
     this.orchestratorRequestSeq = 0;
     this.orchestratorInFlight = null;
+    this.snapshotReceivedAt = new Map();
+    this.consecutiveHostFailures = new Map();
     this.unsubscribeExecutorBinding = subscribeHostResourcesExecutorBinding((serverId) => {
       this.handleExecutorBound(serverId);
     }, this.root);
@@ -278,9 +300,38 @@ export class HostResourcesController {
       refreshCompletedSeq: this.refreshCompletedSeq,
       foreground: this.foreground,
       orchestratorView: this.orchestratorView,
+      orchestratorViewUpdatedAt: this.orchestratorViewUpdatedAt,
       orchestratorLoading: this.orchestratorLoading,
       orchestratorControlPending: this.orchestratorControlPending,
     };
+  }
+
+  /**
+   * R250: on a failed/timed-out view refresh keep the last valid controller view while it is still
+   * inside the freshness window and the controller host is not explicitly offline. Beyond the
+   * window, or when the directory explicitly marks the controller offline, clear everything.
+   * Returns whether state was cleared.
+   */
+  retainOrClearOrchestratorView(): boolean {
+    const nowMs = this.now();
+    if (this.orchestratorView !== null && this.orchestratorViewUpdatedAt !== null) {
+      const ageMs = nowMs - this.orchestratorViewUpdatedAt;
+      const controllerSummary = this.orchestratorControllerServerId === null
+        ? undefined
+        : this.hostsSummary.find((host) => host.serverId === this.orchestratorControllerServerId);
+      const controllerExplicitlyOffline = controllerSummary?.status === "offline";
+      if (!controllerExplicitlyOffline && ageMs >= 0 && ageMs <= HOST_RESOURCES_STALE_GRACE_MS) {
+        return false;
+      }
+    }
+    const changed =
+      this.orchestratorView !== null
+      || this.orchestratorControllerServerId !== null
+      || this.orchestratorViewUpdatedAt !== null;
+    this.orchestratorView = null;
+    this.orchestratorControllerServerId = null;
+    this.orchestratorViewUpdatedAt = null;
+    return changed;
   }
 
   /**
@@ -300,15 +351,14 @@ export class HostResourcesController {
     if (entries.length === 0) {
       this.orchestratorRequestSeq += 1;
       this.orchestratorInFlight = null;
-      if (this.orchestratorView !== null || this.orchestratorLoading) {
-        this.orchestratorView = null;
-        this.orchestratorLoading = false;
-        this.emit();
-      }
+      const wasLoading = this.orchestratorLoading;
+      this.orchestratorLoading = false;
+      const cleared = this.retainOrClearOrchestratorView();
+      if (wasLoading || cleared) this.emit();
       return Promise.resolve();
     }
     const seq = ++this.orchestratorRequestSeq;
-    const timeoutMs = this.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS;
+    const timeoutMs = this.timeoutMs ?? DEFAULT_ORCHESTRATOR_VIEW_TIMEOUT_MS;
     if (!this.orchestratorLoading) {
       this.orchestratorLoading = true;
       this.emit();
@@ -338,9 +388,9 @@ export class HostResourcesController {
       if (controller?.view) {
         this.orchestratorView = controller.view;
         this.orchestratorControllerServerId = controller.entry.serverId ?? this.orchestratorControllerServerId;
+        this.orchestratorViewUpdatedAt = this.now();
       } else {
-        this.orchestratorView = null;
-        this.orchestratorControllerServerId = null;
+        this.retainOrClearOrchestratorView();
       }
       this.emit();
     })().finally(() => {
@@ -357,7 +407,7 @@ export class HostResourcesController {
     const entries = getHostResourcesPoolEntries(this.root).filter((entry) => typeof entry.invokeControl === "function");
     const entry = entries.find((candidate) => candidate.serverId !== null && candidate.serverId === this.orchestratorControllerServerId) ?? (entries.length === 1 ? entries[0] : undefined);
     if (!entry) return false;
-    const timeoutMs = this.timeoutMs ?? DEFAULT_HOST_RESOURCES_TIMEOUT_MS;
+    const timeoutMs = this.timeoutMs ?? DEFAULT_ORCHESTRATOR_VIEW_TIMEOUT_MS;
     this.orchestratorControlPending = true;
     // R202: a control mutation supersedes older read-only view generations, so a slow pre-control
     // response can never overwrite the authoritative post-control state.
@@ -375,6 +425,7 @@ export class HostResourcesController {
         this.orchestratorLoading = false;
         this.orchestratorView = parsed.data;
         this.orchestratorControllerServerId = entry.serverId ?? this.orchestratorControllerServerId;
+        this.orchestratorViewUpdatedAt = this.now();
         return true;
       }
       return false;
@@ -598,10 +649,25 @@ export class HostResourcesController {
       if (host.status !== "online") {
         nextViews.set(host.serverId, { serverId: host.serverId, label: host.label, status: "offline" });
       } else if (existing && existing.status === "ready" && existing.snapshot) {
-        nextViews.set(host.serverId, { serverId: host.serverId, label: host.label, status: "ready", snapshot: existing.snapshot });
+        const receivedAt = this.snapshotReceivedAt.get(host.serverId) ?? existing.snapshotReceivedAt;
+        if (typeof receivedAt === "number" && Number.isFinite(receivedAt)) this.snapshotReceivedAt.set(host.serverId, receivedAt);
+        nextViews.set(host.serverId, {
+          serverId: host.serverId,
+          label: host.label,
+          status: "ready",
+          snapshot: existing.snapshot,
+          ...(typeof receivedAt === "number" && Number.isFinite(receivedAt) ? { snapshotReceivedAt: receivedAt } : {}),
+        });
       } else {
         nextViews.set(host.serverId, { serverId: host.serverId, label: host.label, status: "pending" });
       }
+    }
+    const onlineIds = new Set(normalized.filter((host) => host.status === "online").map((host) => host.serverId));
+    for (const id of [...this.snapshotReceivedAt.keys()]) {
+      if (!onlineIds.has(id)) this.snapshotReceivedAt.delete(id);
+    }
+    for (const id of [...this.consecutiveHostFailures.keys()]) {
+      if (!onlineIds.has(id)) this.consecutiveHostFailures.delete(id);
     }
     this.hostsSummary = normalized;
     this.hostOrder = nextOrder;
@@ -615,7 +681,27 @@ export class HostResourcesController {
       }
     }
     this.hostEpochs = nextEpochs;
+    const controllerHost = this.orchestratorControllerServerId === null
+      ? undefined
+      : normalized.find((host) => host.serverId === this.orchestratorControllerServerId);
+    if (
+      controllerHost?.status === "offline"
+      && (this.orchestratorView !== null || this.orchestratorControllerServerId !== null || this.orchestratorViewUpdatedAt !== null)
+    ) {
+      this.orchestratorView = null;
+      this.orchestratorControllerServerId = null;
+      this.orchestratorViewUpdatedAt = null;
+    }
     this.emit();
+    // R250: directory-driven self-heal. When an online host has no bound executor yet, wake every
+    // still-unbound resolver immediately instead of waiting for its 5s capped retry cadence.
+    const boundServerIds = new Set<string>();
+    for (const entry of getHostResourcesPoolEntries(this.root)) {
+      if (entry.serverId !== null) boundServerIds.add(entry.serverId);
+    }
+    if (normalized.some((host) => host.status === "online" && !boundServerIds.has(host.serverId))) {
+      wakeUnboundHostResourcesExecutors(this.root);
+    }
     if (this.foreground) {
       for (const id of [...this.pendingIncremental]) {
         const stillOnline = normalized.some((host) => host.serverId === id && host.status === "online");
@@ -642,6 +728,8 @@ export class HostResourcesController {
     // Re-check the live directory at write-back time: a late response from a host that has
     // gone offline (or been removed) must never resurrect it as ready or count it online.
     if (currentHost.status !== "online") {
+      this.snapshotReceivedAt.delete(result.serverId);
+      this.consecutiveHostFailures.delete(result.serverId);
       const existing = this.hostViews.get(result.serverId);
       if (!existing || existing.status !== "offline" || existing.label !== currentHost.label) {
         this.hostViews.set(result.serverId, { serverId: result.serverId, label: currentHost.label, status: "offline" });
@@ -650,15 +738,58 @@ export class HostResourcesController {
       return;
     }
     const label = currentHost.label || result.label;
+    const nowMs = this.now();
     if (result.status === "ready" && result.snapshot) {
+      this.consecutiveHostFailures.delete(result.serverId);
+      this.snapshotReceivedAt.set(result.serverId, nowMs);
       this.hostViews.set(result.serverId, {
         serverId: result.serverId,
         label,
         status: "ready",
         snapshot: result.snapshot,
+        snapshotReceivedAt: nowMs,
       });
-      this.lastUpdatedAt = this.now();
+      this.lastUpdatedAt = nowMs;
+    } else if (result.status === "timeout" || result.status === "error" || result.status === "unavailable") {
+      const failures = (this.consecutiveHostFailures.get(result.serverId) ?? 0) + 1;
+      this.consecutiveHostFailures.set(result.serverId, failures);
+      const existing = this.hostViews.get(result.serverId);
+      const receivedAt = this.snapshotReceivedAt.get(result.serverId) ?? existing?.snapshotReceivedAt;
+      const ageMs = typeof receivedAt === "number" && Number.isFinite(receivedAt) ? nowMs - receivedAt : Number.NaN;
+      const hasFreshReadySnapshot =
+        existing?.status === "ready"
+        && existing.snapshot !== undefined
+        && typeof receivedAt === "number"
+        && Number.isFinite(receivedAt)
+        && ageMs >= 0
+        && ageMs <= HOST_RESOURCES_STALE_GRACE_MS;
+      if (
+        hasFreshReadySnapshot
+        && existing
+        && existing.snapshot
+        && failures <= HOST_RESOURCES_MAX_CONSECUTIVE_TRANSIENT_FAILURES
+      ) {
+        // R250: retain the last real ready snapshot for up to two consecutive transient failures
+        // inside the freshness window. Its original receipt time is never faked forward.
+        this.snapshotReceivedAt.set(result.serverId, receivedAt as number);
+        this.hostViews.set(result.serverId, {
+          serverId: result.serverId,
+          label,
+          status: "ready",
+          snapshot: existing.snapshot,
+          snapshotReceivedAt: receivedAt as number,
+        });
+      } else {
+        this.snapshotReceivedAt.delete(result.serverId);
+        this.hostViews.set(result.serverId, {
+          serverId: result.serverId,
+          label,
+          status: result.status,
+        });
+      }
     } else {
+      this.snapshotReceivedAt.delete(result.serverId);
+      this.consecutiveHostFailures.delete(result.serverId);
       this.hostViews.set(result.serverId, {
         serverId: result.serverId,
         label,
@@ -759,6 +890,8 @@ export class HostResourcesController {
     this.refreshing = false;
     this.consumers.clear();
     this.foreground = false;
+    this.snapshotReceivedAt.clear();
+    this.consecutiveHostFailures.clear();
     this.listeners.clear();
   }
 }

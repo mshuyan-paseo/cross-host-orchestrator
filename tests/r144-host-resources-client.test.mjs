@@ -34,7 +34,8 @@ function snapshot(serverId, overrides = {}) {
 test("R144 pool: globalThis Symbol.for key, per-host executor registration, serverId binding and unregistration", async () => {
   const pool = await loadPool();
   assert.equal(pool.HOST_RESOURCES_POOL_KEY, Symbol.for("paseo.plugin.cross-host-orchestrator.host-resources-pool.v1"));
-  assert.equal(pool.DEFAULT_HOST_RESOURCES_TIMEOUT_MS, 4000);
+  // R250: direct per-host budget raised 4s -> 6s; the orchestrator view has its own 10s budget.
+  assert.equal(pool.DEFAULT_HOST_RESOURCES_TIMEOUT_MS, 6000);
   const root = {};
   assert.deepEqual(pool.getHostResourcesPoolEntries(root), []);
   const first = pool.registerHostResourcesExecutor(async () => snapshot("srv-a"), root);

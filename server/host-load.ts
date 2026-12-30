@@ -248,9 +248,9 @@ export interface HostLoadService {
 
 /** R202: short raw-facts cache for read-only views; derived reservations/capacity stay per-call fresh. */
 export const DEFAULT_HOST_LOAD_CACHE_TTL_MS = 4_000;
-export const DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS = 2500;
+export const DEFAULT_HOST_LOAD_PER_HOST_TIMEOUT_MS = 4500;
 export const DEFAULT_HOST_LOAD_DIRECTORY_TIMEOUT_MS = 1500;
-export const DEFAULT_HOST_LOAD_OVERALL_TIMEOUT_MS = 8000;
+export const DEFAULT_HOST_LOAD_OVERALL_TIMEOUT_MS = 9000;
 export const DEFAULT_HOST_LOAD_MAX_CONCURRENCY = 4;
 /** R151: bounded error backoff for a remote facts RPC failure; success resets the streak. */
 export const DEFAULT_HOST_FACTS_BACKOFF_MS: readonly number[] = Object.freeze([5_000, 15_000, 30_000, 60_000]);
@@ -348,6 +348,23 @@ class HostFactsReadError extends Error {
     super(message);
     this.name = "HostFactsReadError";
   }
+}
+
+/** R250: prefer cancellation, then the facts failure (it owns backoff accounting), then agents. */
+function throwConcurrentMeasurementFailure(
+  agents: PromiseSettledResult<MeasuredAgents>,
+  facts: PromiseSettledResult<HostResourcesSnapshot>,
+): never {
+  const reasons: unknown[] = [];
+  if (agents.status === "rejected") reasons.push(agents.reason);
+  if (facts.status === "rejected") reasons.push(facts.reason);
+  for (const reason of reasons) {
+    if (reason instanceof QueryCancelled) throw reason;
+  }
+  if (facts.status === "rejected" && facts.reason instanceof HostFactsReadError) throw facts.reason;
+  if (agents.status === "rejected") throw agents.reason;
+  if (facts.status === "rejected") throw facts.reason;
+  throw new Error("并发采集失败但未记录原因");
 }
 
 type FactsReader = (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string; timeoutMs: number; signal: AbortSignal }) => Promise<HostResourcesSnapshot | unknown>;
@@ -533,9 +550,17 @@ async function measureSelf(
 ): Promise<MeasuredAgents> {
   const deadline = new QueryDeadline(Math.max(1, budgetMs), signal);
   try {
-    const measured = await measureAgents(paseo, deadline, pageLimit, maxPages);
-    measured.facts = await readValidatedFacts(readFacts, deadline, { serverId, api: paseo, isSelf: true, label });
+    // R250: the agents listing and physical facts RPC share the same deadline and run in
+    // parallel, so a slow agents page never consumes the facts budget (and vice versa).
+    const agentsTask = measureAgents(paseo, deadline, pageLimit, maxPages);
+    const factsTask = readValidatedFacts(readFacts, deadline, { serverId, api: paseo, isSelf: true, label });
+    const [agentsResult, factsResult] = await Promise.allSettled([agentsTask, factsTask]);
     if (signal?.aborted) throw new QueryCancelled();
+    if (agentsResult.status === "rejected" || factsResult.status === "rejected") {
+      throwConcurrentMeasurementFailure(agentsResult, factsResult);
+    }
+    const measured = agentsResult.value;
+    measured.facts = factsResult.value;
     return measured;
   } finally {
     deadline.dispose();
@@ -580,9 +605,18 @@ async function measureRemote(
       }
       throw error;
     }
-    const measured = await measureAgents(client, deadline, pageLimit, maxPages);
-    measured.facts = await readValidatedFacts(readFacts, deadline, { serverId, api: client, isSelf: serverId === selfServerId, label });
+    // R250: run both independent RPC families concurrently inside the one per-host deadline.
+    // Promise.allSettled handles a rejection from either branch, and the finally block below
+    // still disposes the remote client exactly once on every success/failure/cancellation path.
+    const agentsTask = measureAgents(client, deadline, pageLimit, maxPages);
+    const factsTask = readValidatedFacts(readFacts, deadline, { serverId, api: client, isSelf: serverId === selfServerId, label });
+    const [agentsResult, factsResult] = await Promise.allSettled([agentsTask, factsTask]);
     if (signal?.aborted) throw new QueryCancelled();
+    if (agentsResult.status === "rejected" || factsResult.status === "rejected") {
+      throwConcurrentMeasurementFailure(agentsResult, factsResult);
+    }
+    const measured = agentsResult.value;
+    measured.facts = factsResult.value;
     return measured;
   } finally {
     deadline.dispose();

@@ -209,14 +209,24 @@ test("R247-03 文档同步：OVERVIEW 现行摘要同步 R247 新例外②且不
   const changelog = readFileSync(resolve(repoRoot, "CHANGELOG.md"), "utf8").replace(/\r\n/g, "\n");
   // release.mjs promotes "## Unreleased" to "## v0.14.2（…）" in its temporary target tree before
   // running tests; accept either heading while still requiring the R247 records inside this section
-  // and before the previous released section ## v0.14.1.
-  const releaseNotesHeading = /^## (?:Unreleased|v0\.14\.2(?:（[^）\r\n]+）)?)[ \t]*$/m.exec(changelog);
-  assert.ok(releaseNotesHeading, "CHANGELOG.md 须包含独立二级标题 ## Unreleased 或 ## v0.14.2（可带发布日期）");
+  // and before the previous released section ## v0.14.1. A newer development `## Unreleased`
+  // section may sit above the released `## v0.14.2` (R247) notes, so select the matching heading
+  // whose own section actually carries the R247 record.
+  let releaseNotesIndex = -1;
+  let releaseNotesSection = null;
+  for (const headingMatch of changelog.matchAll(/^## (?:Unreleased|v0\.14\.2(?:（[^）\r\n]+）)?)[ \t]*$/gm)) {
+    const afterHeading = changelog.slice(headingMatch.index + headingMatch[0].length);
+    const nextHeading = afterHeading.search(/^## /m);
+    const section = nextHeading === -1 ? afterHeading : afterHeading.slice(0, nextHeading);
+    if (section.includes("R247")) {
+      releaseNotesIndex = headingMatch.index;
+      releaseNotesSection = section;
+      break;
+    }
+  }
+  assert.ok(releaseNotesSection !== null, "CHANGELOG.md 须包含独立二级标题 ## Unreleased 或 ## v0.14.2（可带发布日期）并记录 R247");
   const priorReleaseIndex = changelog.search(/^## v0\.14\.1(?:[ \t（]|$)/m);
-  assert.ok(priorReleaseIndex > releaseNotesHeading.index, "CHANGELOG.md 的 R247 发布记录标题须位于上一已发布版本 ## v0.14.1 之前");
-  const afterReleaseNotesHeading = changelog.slice(releaseNotesHeading.index + releaseNotesHeading[0].length);
-  const nextHeading = afterReleaseNotesHeading.search(/^## /m);
-  const releaseNotesSection = nextHeading === -1 ? afterReleaseNotesHeading : afterReleaseNotesHeading.slice(0, nextHeading);
+  assert.ok(priorReleaseIndex > releaseNotesIndex, "CHANGELOG.md 的 R247 发布记录标题须位于上一已发布版本 ## v0.14.1 之前");
   assert.ok(releaseNotesSection.includes("R247"), "CHANGELOG.md ## Unreleased 或 ## v0.14.2 段须记录 R247");
   assert.ok(releaseNotesSection.includes("不中途加塞进原发布流"), "CHANGELOG.md R247 记录须写明“不中途加塞进原发布流”");
   for (const clause of REQUIRED_NEW_CLAUSES) {
