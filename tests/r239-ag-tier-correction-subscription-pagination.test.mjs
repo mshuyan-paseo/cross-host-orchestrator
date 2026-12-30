@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
 /**
@@ -557,4 +558,100 @@ test("R239 single global subscription: one live agent_update reaches processAgen
   assert.equal(bus.listenerCount, 0);
   assert.equal(bus.metrics.releaseCalls, 1);
   assert.equal(bus.metrics.discoveryUnsubscribes, 1);
+});
+
+test("R239 R2 M-1: after attach succeeds, tens of thousands of unrelated/non-AG live events retain O(1) memory (baseline liveSeen released)", () => {
+  const moduleUrl = new URL("../server/ag-tier-correction.ts", import.meta.url).href;
+  const script = `
+import { createAgTierCorrector } from ${JSON.stringify(moduleUrl)};
+let handler = null;
+let releaseCalls = 0;
+const api = {
+  agents: {
+    subscribe(h) {
+      handler = h;
+      return () => { handler = null; };
+    },
+    async list() {
+      return {
+        entries: [],
+        pageInfo: { hasMore: false, nextCursor: null },
+        subscription: { release: async () => { releaseCalls += 1; } },
+      };
+    },
+  },
+};
+const corrector = createAgTierCorrector({
+  setThinkingOption: async () => { throw new Error("unrelated events must never trigger correction"); },
+  log: () => {},
+});
+await corrector.attachPaseo(api);
+if (typeof handler !== "function") throw new Error("global listener was not registered");
+if (typeof global.gc !== "function") throw new Error("--expose-gc unavailable");
+global.gc();
+global.gc();
+const before = process.memoryUsage().heapUsed;
+const total = 40000;
+const padding = "x".repeat(1024);
+for (let i = 0; i < total; i += 1) {
+  handler({
+    kind: "upsert",
+    agent: {
+      id: "unrelated-" + i + "-" + padding,
+      provider: "claude/opus",
+      status: "running",
+      labels: {},
+      thinkingOptionId: "max",
+      effectiveThinkingOptionId: "max",
+    },
+  });
+}
+global.gc();
+global.gc();
+const after = process.memoryUsage().heapUsed;
+const deltaMiB = (after - before) / (1024 * 1024);
+process.stdout.write(JSON.stringify({ deltaMiB, releaseCalls, listenerActive: typeof handler === "function" }) + "\\n");
+corrector.dispose();
+`;
+  const run = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "--eval", script], {
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  assert.equal(run.status, 0, `memory probe failed: ${run.stderr || run.stdout}`);
+  const lines = run.stdout.trim().split(/\r?\n/).filter(Boolean);
+  const result = JSON.parse(lines.at(-1));
+  assert.equal(result.listenerActive, true, "the steady-state global listener remains active");
+  assert.equal(result.releaseCalls, 0, "probe did not dispose before measuring");
+  assert.ok(
+    result.deltaMiB < 8,
+    `after baseline success, 40,000 non-AG live events retained ${result.deltaMiB.toFixed(2)} MiB heap; expected O(1) growth (< 8 MiB) with liveSeen released`,
+  );
+});
+
+test("R239 R2 S-3: pageLimit above the 0.23.1 protocol wire maximum of 200 is clamped to 200 on every page request", async () => {
+  for (const requested of [201, 500, 999]) {
+    const bus = createBusPaseo(async (options, metrics) => {
+      assert.deepEqual(options?.subscribe, {});
+      metrics.subscriptionsCreated += 1;
+      return pageResult([], {
+        subscription: {
+          release: async () => {
+            metrics.releaseCalls += 1;
+          },
+        },
+      });
+    });
+    const { corrector } = makeCorrector({ pageLimit: requested });
+    try {
+      await corrector.attachPaseo(bus.api);
+      assert.equal(bus.metrics.listCalls.length, 1);
+      assert.equal(
+        bus.metrics.listCalls[0].page.limit,
+        200,
+        `pageLimit ${requested} must clamp to the protocol maximum 200`,
+      );
+    } finally {
+      corrector.dispose();
+    }
+  }
 });

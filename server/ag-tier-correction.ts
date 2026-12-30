@@ -42,7 +42,7 @@ export interface AgTierCorrectorOptions {
   /** Initial retry delay after a transient observation failure; doubles up to retryMaxMs. */
   retryBaseMs?: number;
   retryMaxMs?: number;
-  /** Bounded baseline subscription scan: page size (daemon maximum 500) and page cap. */
+  /** Bounded baseline subscription scan: page size (protocol wire maximum 200) and page cap. */
   pageLimit?: number;
   maxPages?: number;
   /** Timer seam for tests; production defaults to setTimeout/clearTimeout. */
@@ -139,7 +139,8 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
   const maxPerWindow = options.maxPerWindow ?? AG_TIER_CORRECTION_MAX_PER_WINDOW;
   const retryBaseMs = positiveDuration(options.retryBaseMs, AG_TIER_CORRECTION_RETRY_BASE_MS);
   const retryMaxMs = Math.max(retryBaseMs, positiveDuration(options.retryMaxMs, AG_TIER_CORRECTION_RETRY_MAX_MS));
-  const pageLimit = boundedInteger(options.pageLimit, AG_TIER_CORRECTION_PAGE_LIMIT, 1, 500);
+  // R239 R2 S-3: @getpaseo/protocol@0.23.1 fetch_agents_request.page.limit is max(200).
+  const pageLimit = boundedInteger(options.pageLimit, AG_TIER_CORRECTION_PAGE_LIMIT, 1, 200);
   const maxPages = boundedInteger(options.maxPages, AG_TIER_CORRECTION_MAX_PAGES, 1, 1_000);
   const scheduleRetryImpl = options.scheduleRetry ?? ((callback: () => void, delayMs: number) => {
     const timer: ReturnType<typeof setTimeout> = setTimeout(callback, delayMs);
@@ -254,10 +255,12 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
     const token = ++generation;
     let discoveryUnsubscribe: (() => void) | null = null;
     let ownedSubscription: OwnedStreamSubscription | null = null;
-    // Live updates observed during this baseline round are fresher than any listed snapshot for
-    // the same id; never replay an older page snapshot over them.
-    const liveSeen = new Set<string>();
+    // R239 R2 M-1: live updates observed ONLY while baseline pagination is in flight are fresher
+    // than listed snapshots for the same id. This set is released (set to null) as soon as this
+    // attach round succeeds or aborts; the steady-state listener never writes to any cache.
+    let liveSeen: Set<string> | null = new Set<string>();
     const cleanup = (): void => {
+      liveSeen = null;
       if (discoveryUnsubscribe) {
         const unsubscribe = discoveryUnsubscribe;
         discoveryUnsubscribe = null;
@@ -280,7 +283,7 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
         const agent = asRecord(rec?.agent ?? entry);
         if (!agent || typeof agent.id !== "string") continue;
         const id = agent.id.trim();
-        if (!id || liveSeen.has(id)) continue;
+        if (!id || !liveSeen || liveSeen.has(id)) continue;
         if (!isAntigravityProvider(agent.provider) || isTerminalAgent(agent)) continue;
         processAgent(agent);
       }
@@ -308,14 +311,14 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
           const rec = asRecord(update);
           if (rec?.kind === "remove") {
             const removedId = typeof rec.agentId === "string" ? rec.agentId.trim() : "";
-            if (removedId) liveSeen.add(removedId);
+            if (removedId && liveSeen) liveSeen.add(removedId);
             cleanupAgent(rec.agentId);
             return;
           }
           const agent = agentFromAgentUpdate(update);
           if (!agent) return;
           const id = typeof agent.id === "string" ? agent.id.trim() : "";
-          if (id) liveSeen.add(id);
+          if (id && liveSeen) liveSeen.add(id);
           processAgent(agent);
         });
         // Official way to start the daemon agent_update stream; its release closes the stream.
@@ -373,6 +376,9 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
           cleanup();
           return;
         }
+        // Baseline pagination is complete: release the temporary dedupe set. From here on the
+        // single global listener is steady-state and must retain O(1) memory for unrelated events.
+        liveSeen = null;
         // Only a fully established subscription + bounded baseline marks this API as attached.
         attempt.settled = true;
         attached = paseo;
