@@ -5,18 +5,30 @@ import { hasDispatchLabel, isAntigravityProvider, isAntigravityThinkingRejected,
 /**
  * R200 A4 — run-time correction for dispatched Antigravity sessions.
  *
- * Paseo 0.23.0 has no pre-update hook: creation/open are hard-rejected by ag-tier-guard.ts, while
+ * Paseo 0.23.x has no pre-update hook: creation/open are hard-rejected by ag-tier-guard.ts, while
  * post-create changes are observed through the official agent_update stream (started with
- * paseo.agents.list({subscribe:{}})) and each session's official PaseoAgentHandle.subscribe().
+ * paseo.agents.list({includeBackground:true, subscribe:{}, sort, page})) plus ONE global local
+ * `paseo.agents.subscribe()` listener. Per-session `agents.ref(id).subscribe()` is intentionally not
+ * used: in @getpaseo/client 0.23.1 it only registers another callback on the same agentListeners
+ * registry, so N observed AG sessions turned every upsert into N+1 processAgent invocations.
  * R226 (S-A3): the fixed long-lived `server.paseo.agents.ref(agentId).applyConfig({ thinkingOptionId })`
  * writes the cap back through the same live AgentManager.applyAgentConfig path as the retired
  * loopback setter, without reopening the runtime.
+ * R239: attach is single-flight and only becomes `attached` after the first subscription + full
+ * baseline scan succeeds. Transient failures release partial resources and retry with bounded
+ * exponential backoff (and an explicit later attachPaseo() can re-enter immediately). Baseline
+ * pagination is bounded and pins `created_at` ascending so a live `updated_at DESC` keyset cannot
+ * drift while pages are being read.
  * Only dispatched Antigravity sessions on THIS host are touched; manual/top-level sessions never.
  */
 
 export const AG_TIER_CORRECTION_WINDOW_MS = 60_000;
 export const AG_TIER_CORRECTION_MAX_PER_WINDOW = 3;
 export const AG_TIER_CORRECTION_TARGET = "high";
+export const AG_TIER_CORRECTION_PAGE_LIMIT = 200;
+export const AG_TIER_CORRECTION_MAX_PAGES = 50;
+export const AG_TIER_CORRECTION_RETRY_BASE_MS = 1_000;
+export const AG_TIER_CORRECTION_RETRY_MAX_MS = 30_000;
 const AGENT_ID_MAX = 160;
 
 export interface AgTierCorrectorOptions {
@@ -27,6 +39,14 @@ export interface AgTierCorrectorOptions {
   onHalted?: (agentId: string, haltedAt: number, until: number) => void;
   windowMs?: number;
   maxPerWindow?: number;
+  /** Initial retry delay after a transient observation failure; doubles up to retryMaxMs. */
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  /** Bounded baseline subscription scan: page size (daemon maximum 500) and page cap. */
+  pageLimit?: number;
+  maxPages?: number;
+  /** Timer seam for tests; production defaults to setTimeout/clearTimeout. */
+  scheduleRetry?: (callback: () => void, delayMs: number) => () => void;
 }
 
 export interface AgTierCorrector {
@@ -42,8 +62,39 @@ interface AgentState {
   haltedUntil: number;
 }
 
+interface OwnedStreamSubscription {
+  release: () => Promise<void>;
+}
+
+interface CurrentAttachment {
+  target: PaseoApi;
+  token: number;
+  settled: boolean;
+  promise: Promise<void>;
+  cleanup: () => void;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function positiveDuration(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function boundedInteger(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+function releaseOwnedSubscription(subscription: OwnedStreamSubscription | null | undefined): void {
+  if (!subscription) return;
+  try {
+    const release = subscription.release;
+    void Promise.resolve(release.call(subscription)).catch(() => undefined);
+  } catch {
+    /* already released */
+  }
 }
 
 function safeAgentId(value: string): string {
@@ -86,21 +137,41 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
   const log = options.log ?? (() => {});
   const windowMs = options.windowMs ?? AG_TIER_CORRECTION_WINDOW_MS;
   const maxPerWindow = options.maxPerWindow ?? AG_TIER_CORRECTION_MAX_PER_WINDOW;
+  const retryBaseMs = positiveDuration(options.retryBaseMs, AG_TIER_CORRECTION_RETRY_BASE_MS);
+  const retryMaxMs = Math.max(retryBaseMs, positiveDuration(options.retryMaxMs, AG_TIER_CORRECTION_RETRY_MAX_MS));
+  const pageLimit = boundedInteger(options.pageLimit, AG_TIER_CORRECTION_PAGE_LIMIT, 1, 500);
+  const maxPages = boundedInteger(options.maxPages, AG_TIER_CORRECTION_MAX_PAGES, 1, 1_000);
+  const scheduleRetryImpl = options.scheduleRetry ?? ((callback: () => void, delayMs: number) => {
+    const timer: ReturnType<typeof setTimeout> = setTimeout(callback, delayMs);
+    // A pending observation retry must never keep a short-lived Node process alive by itself;
+    // the plugin host remains alive for the timer to fire and dispose() still cancels it.
+    (timer as unknown as { unref?: () => void }).unref?.();
+    return () => clearTimeout(timer);
+  });
   const states = new Map<string, AgentState>();
-  const handleUnsubscribers = new Map<string, () => void>();
   let disposed = false;
-  let attachToken = 0;
+  let generation = 0;
+  let current: CurrentAttachment | null = null;
   let attached: PaseoApi | null = null;
-  let streamUnsubscribe: (() => void) | null = null;
-  let streamRelease: { release: () => Promise<void> } | null = null;
+  let retryCancel: (() => void) | null = null;
+  let retryTarget: PaseoApi | null = null;
+  let retryAttempt = 0;
+
+  const clearRetryTimer = (): void => {
+    retryTarget = null;
+    const cancel = retryCancel;
+    retryCancel = null;
+    if (!cancel) return;
+    try { cancel(); } catch { /* timer already fired or was cancelled */ }
+  };
 
   const detach = (): void => {
-    attachToken += 1;
-    if (streamUnsubscribe) { try { streamUnsubscribe(); } catch { /* already released */ } streamUnsubscribe = null; }
-    if (streamRelease) { const release = streamRelease.release; streamRelease = null; try { void Promise.resolve(release.call(streamRelease)).catch(() => undefined); } catch { /* already released */ } }
-    for (const unsubscribe of handleUnsubscribers.values()) { try { unsubscribe(); } catch { /* handle already gone */ } }
-    handleUnsubscribers.clear();
+    generation += 1;
+    clearRetryTimer();
     attached = null;
+    const previous = current;
+    current = null;
+    previous?.cleanup();
   };
 
   const stateFor = (agentId: string): AgentState => {
@@ -109,15 +180,10 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
     return state;
   };
 
-  /** R2-S4: release a closed/archived/removed session's handle listener and per-agent state now. */
+  /** R2-S4: reclaim a closed/archived/removed session's per-agent state now. */
   const cleanupAgent = (rawId: unknown): void => {
     const agentId = typeof rawId === "string" ? rawId.trim() : "";
     if (!agentId) return;
-    const unsubscribe = handleUnsubscribers.get(agentId);
-    if (unsubscribe) {
-      handleUnsubscribers.delete(agentId);
-      try { unsubscribe(); } catch { /* handle already gone */ }
-    }
     states.delete(agentId);
   };
 
@@ -170,76 +236,184 @@ export function createAgTierCorrector(options: AgTierCorrectorOptions): AgTierCo
       .finally(() => { state.inFlight = false; });
   };
 
-  const ensureHandle = (paseo: PaseoApi, rawId: unknown): string | null => {
-    const agentId = typeof rawId === "string" ? rawId.trim() : "";
-    if (!agentId || handleUnsubscribers.has(agentId)) return agentId || null;
-    try {
-      const handle = paseo.agents.ref(agentId);
-      const unsubscribe = handle.subscribe((update) => {
-        if (disposed) return;
-        const rec = asRecord(update);
-        if (rec?.kind === "remove") {
-          cleanupAgent(rec.agentId);
+  const scheduleRetry = (paseo: PaseoApi, delayMs: number): void => {
+    if (disposed) return;
+    clearRetryTimer();
+    retryTarget = paseo;
+    retryCancel = scheduleRetryImpl(() => {
+      retryCancel = null;
+      const target = retryTarget;
+      retryTarget = null;
+      if (disposed || !target || attached === target) return;
+      if (current && !current.settled && current.target === target) return;
+      void attachPaseo(target).catch(() => undefined);
+    }, delayMs);
+  };
+
+  const startAttempt = (paseo: PaseoApi): Promise<void> => {
+    const token = ++generation;
+    let discoveryUnsubscribe: (() => void) | null = null;
+    let ownedSubscription: OwnedStreamSubscription | null = null;
+    // Live updates observed during this baseline round are fresher than any listed snapshot for
+    // the same id; never replay an older page snapshot over them.
+    const liveSeen = new Set<string>();
+    const cleanup = (): void => {
+      if (discoveryUnsubscribe) {
+        const unsubscribe = discoveryUnsubscribe;
+        discoveryUnsubscribe = null;
+        try { unsubscribe(); } catch { /* already released */ }
+      }
+      if (ownedSubscription) {
+        const subscription = ownedSubscription;
+        ownedSubscription = null;
+        releaseOwnedSubscription(subscription);
+      }
+    };
+    const attempt: CurrentAttachment = { target: paseo, token, settled: false, promise: Promise.resolve(), cleanup };
+    current = attempt;
+    const isCurrent = (): boolean => !disposed && token === generation && current === attempt;
+
+    const processListed = (entries: unknown): void => {
+      if (!Array.isArray(entries)) return;
+      for (const entry of entries) {
+        const rec = asRecord(entry);
+        const agent = asRecord(rec?.agent ?? entry);
+        if (!agent || typeof agent.id !== "string") continue;
+        const id = agent.id.trim();
+        if (!id || liveSeen.has(id)) continue;
+        if (!isAntigravityProvider(agent.provider) || isTerminalAgent(agent)) continue;
+        processAgent(agent);
+      }
+    };
+
+    const run = async (): Promise<void> => {
+      try {
+        const agentsApi = (paseo as unknown as { agents?: { subscribe?: unknown; list?: unknown } } | null | undefined)?.agents;
+        if (!agentsApi || typeof agentsApi.subscribe !== "function" || typeof agentsApi.list !== "function") {
+          // Structural absence is not a transient rejection: log once and stay unattached so a later
+          // explicit attach can retry if the host API becomes available, without scheduling timers.
+          if (current === attempt) current = null;
+          cleanup();
+          if (!disposed && token === generation) {
+            attached = null;
+            log("[R200-A4] agent_update observation unavailable on this host: TypeError");
+          }
           return;
         }
-        const agent = agentFromAgentUpdate(update);
-        if (agent) processAgent(agent);
-      });
-      handleUnsubscribers.set(agentId, unsubscribe);
-    } catch (error) {
-      const name = error instanceof Error ? error.name : "Error";
-      log(`[R200-A4] unable to observe dispatched antigravity agent ${safeAgentId(agentId)}: ${name}`);
-    }
-    return agentId;
+        const sort = [{ key: "created_at" as const, direction: "asc" as const }];
+        // The ONLY local observation listener for this attachment. The owned list subscription
+        // below starts the daemon agent_update stream and feeds the same client registry.
+        discoveryUnsubscribe = paseo.agents.subscribe((update) => {
+          if (!isCurrent()) return;
+          const rec = asRecord(update);
+          if (rec?.kind === "remove") {
+            const removedId = typeof rec.agentId === "string" ? rec.agentId.trim() : "";
+            if (removedId) liveSeen.add(removedId);
+            cleanupAgent(rec.agentId);
+            return;
+          }
+          const agent = agentFromAgentUpdate(update);
+          if (!agent) return;
+          const id = typeof agent.id === "string" ? agent.id.trim() : "";
+          if (id) liveSeen.add(id);
+          processAgent(agent);
+        });
+        // Official way to start the daemon agent_update stream; its release closes the stream.
+        // Immutable created_at ascending sort avoids keyset drift under 0.23.1's default updated_at DESC.
+        const first = await paseo.agents.list({
+          includeBackground: true,
+          subscribe: {},
+          sort,
+          page: { limit: pageLimit },
+        });
+        // Capture the owned subscription even when this attempt became stale while awaiting the
+        // reply: a late resolve after dispose/supersede must still release the daemon stream.
+        const lateSubscription = first?.subscription as OwnedStreamSubscription | undefined;
+        if (lateSubscription && typeof lateSubscription.release === "function") ownedSubscription = lateSubscription;
+        if (!isCurrent()) {
+          cleanup();
+          return;
+        }
+        if (!ownedSubscription) throw new Error("agent_update subscription unavailable");
+        let pagesScanned = 1;
+        let incompleteReason: string | null = null;
+        processListed(first.entries);
+        const seenCursors = new Set<string>();
+        let pageInfo = asRecord(first.pageInfo);
+        for (;;) {
+          if (pageInfo?.hasMore !== true) break;
+          if (pagesScanned >= maxPages) {
+            incompleteReason = `page cap ${maxPages} reached`;
+            break;
+          }
+          const nextCursor = typeof pageInfo.nextCursor === "string" && pageInfo.nextCursor.length > 0 ? pageInfo.nextCursor : null;
+          if (!nextCursor) {
+            incompleteReason = "missing next cursor";
+            break;
+          }
+          if (seenCursors.has(nextCursor)) {
+            incompleteReason = "repeated cursor";
+            break;
+          }
+          seenCursors.add(nextCursor);
+          const pageResult = await paseo.agents.list({
+            includeBackground: true,
+            sort,
+            page: { limit: pageLimit, cursor: nextCursor },
+          });
+          if (!isCurrent()) {
+            cleanup();
+            return;
+          }
+          pagesScanned += 1;
+          processListed(pageResult?.entries);
+          pageInfo = asRecord(pageResult?.pageInfo);
+        }
+        if (!isCurrent()) {
+          cleanup();
+          return;
+        }
+        // Only a fully established subscription + bounded baseline marks this API as attached.
+        attempt.settled = true;
+        attached = paseo;
+        const recoveredAfter = retryAttempt;
+        retryAttempt = 0;
+        clearRetryTimer();
+        if (recoveredAfter > 0) {
+          log(`[R200-A4] agent_update observation established on this host after ${recoveredAfter} retr${recoveredAfter === 1 ? "y" : "ies"}`);
+        }
+        if (incompleteReason) {
+          log(`[R200-A4] baseline scan incomplete on this host after ${pagesScanned} pages: ${incompleteReason}; live agent_update events still apply`);
+        }
+      } catch (error) {
+        cleanup();
+        if (current === attempt) current = null;
+        if (disposed || token !== generation) return;
+        attached = null;
+        const name = error instanceof Error ? error.name : "Error";
+        retryAttempt += 1;
+        const delayMs = Math.min(retryMaxMs, retryBaseMs * 2 ** Math.min(retryAttempt - 1, 30));
+        // First failure immediately; afterwards only power-of-two anniversaries (2,4,8,...) so a
+        // longer host outage cannot flood the plugin log while retries remain active.
+        if (retryAttempt === 1 || (retryAttempt & (retryAttempt - 1)) === 0) {
+          log(`[R200-A4] agent_update observation unavailable on this host: ${name}; retry ${retryAttempt} in ${delayMs}ms`);
+        }
+        scheduleRetry(paseo, delayMs);
+      }
+    };
+    const promise = run();
+    attempt.promise = promise;
+    return promise;
   };
 
   const attachPaseo = async (paseo: PaseoApi): Promise<void> => {
     if (disposed) return;
-    if (attached === paseo) return;
+    if (attached === paseo && current?.settled === true) return;
+    // Single-flight: concurrent/lifecycle-repeated attach calls for the same API share one attempt.
+    if (current && !current.settled && current.target === paseo) return current.promise;
+    // Explicit attach re-entry (or a new API) supersedes any previous attempt and pending retry timer.
     detach();
-    const token = attachToken;
-    attached = paseo;
-    try {
-      // Global local listener is used ONLY to discover new agent ids; per-agent observation below
-      // is registered through the official PaseoAgentHandle.subscribe API.
-      const discovery = paseo.agents.subscribe((update) => {
-        if (disposed || token !== attachToken) return;
-        const rec = asRecord(update);
-        if (rec?.kind === "remove") {
-          cleanupAgent(rec.agentId);
-          return;
-        }
-        const agent = agentFromAgentUpdate(update);
-        if (!agent) return;
-        const id = typeof agent.id === "string" ? agent.id.trim() : "";
-        if (!id) return;
-        if (!handleUnsubscribers.has(id) && !isTerminalAgent(agent)) {
-          if (!isAntigravityProvider(agent.provider)) return;
-          // Register the handle BEFORE processing this first update; later updates flow through it.
-          ensureHandle(paseo, id);
-        }
-        processAgent(agent);
-      });
-      streamUnsubscribe = discovery;
-      // Official way to start the daemon agent_update stream; its release closes the stream.
-      const listed = await paseo.agents.list({ includeBackground: true, subscribe: {} });
-      if (disposed || token !== attachToken) {
-        try { await listed.subscription?.release(); } catch { /* already released */ }
-        return;
-      }
-      streamRelease = listed.subscription ?? null;
-      for (const entry of listed.entries) {
-        const rec = asRecord(entry);
-        const agent = asRecord(rec?.agent ?? entry);
-        if (!agent || typeof agent.id !== "string") continue;
-        if (!isAntigravityProvider(agent.provider) || isTerminalAgent(agent)) continue;
-        ensureHandle(paseo, agent.id);
-        processAgent(agent);
-      }
-    } catch (error) {
-      const name = error instanceof Error ? error.name : "Error";
-      log(`[R200-A4] agent_update observation unavailable on this host: ${name}`);
-    }
+    return startAttempt(paseo);
   };
 
   return {

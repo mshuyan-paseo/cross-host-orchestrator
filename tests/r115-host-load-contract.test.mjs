@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { ORCHESTRATOR_CORE_RULES, renderOrchestratorCoreRules, formatForceWaitLabel } from "../shared/prompt.ts";
 
 /**
- * R115 contract regression lock against the installed public @getpaseo/plugin 0.23.0 declarations.
+ * R115 contract regression lock against the installed public @getpaseo/plugin 0.23.1 declarations.
  * These are the facts the design relies on: `agent.turn.before` is an observe-only notification
  * hook (no request/result injection surface), while `agent.open.before` is the only hook that can
  * append system instructions and only at session open. Therefore R115 delivers reminders as a
@@ -29,8 +29,8 @@ const hostLoadSource = readFileSync(join(root, "server", "host-load.ts"), "utf8"
 const indexSource = readFileSync(join(root, "index.server.ts"), "utf8");
 const manifest = JSON.parse(readFileSync(join(root, "paseo-plugin.json"), "utf8"));
 
-test("R115 contract: installed public plugin SDK is exactly 0.23.0 and manifest requires >=0.23.0", () => {
-  assert.equal(pkg.version, "0.23.0");
+test("R115 contract: installed public plugin SDK is exactly 0.23.1 and manifest requires >=0.23.0", () => {
+  assert.equal(pkg.version, "0.23.1");
   assert.equal(manifest.requirements.paseo, ">=0.23.0");
 });
 

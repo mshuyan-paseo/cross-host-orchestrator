@@ -31,9 +31,10 @@ function ag(id, tier, labels = { "paseo.parent-agent-id": "root-1" }) {
   };
 }
 
-/** Discovery/handle double around the REAL @getpaseo/client@0.23.0 PaseoAgentHandle.applyConfig. */
+/** Discovery/handle double around the REAL @getpaseo/client@0.23.1 PaseoAgentHandle.applyConfig. */
 function fakePaseo(initialAgents = []) {
   let discovery = null;
+  let discoverySubscribes = 0;
   let discoveryUnsubscribes = 0;
   let releaseCalls = 0;
   const handleSubs = new Map();
@@ -61,13 +62,18 @@ function fakePaseo(initialAgents = []) {
     agents: {
       subscribe(handler) {
         discovery = handler;
+        discoverySubscribes += 1;
         return () => {
           discoveryUnsubscribes += 1;
           if (discovery === handler) discovery = null;
         };
       },
       async list(options) {
-        assert.deepEqual(options, { includeBackground: true, subscribe: {} });
+        assert.equal(options.includeBackground, true);
+        assert.deepEqual(options.subscribe, {});
+        assert.deepEqual(options.sort, [{ key: "created_at", direction: "asc" }], "R239 baseline pins immutable created_at asc");
+        assert.equal(options.page?.limit, 200);
+        assert.equal(options.page?.cursor, undefined, "single-page fixture starts at page 1");
         return {
           entries: initialAgents.map((agent) => ({ agent })),
           subscription: { release: async () => { releaseCalls += 1; } },
@@ -108,6 +114,7 @@ function fakePaseo(initialAgents = []) {
       return count;
     },
     get releaseCalls() { return releaseCalls; },
+    get discoverySubscribes() { return discoverySubscribes; },
     get discoveryUnsubscribes() { return discoveryUnsubscribes; },
   };
 }
@@ -189,7 +196,8 @@ test("R226 S-A3: official loopback client is retired; index.server wired correct
     fake.emit({ type: "agent_update", payload: { kind: "upsert", agent: { ...ag("other-provider", "max", { "paseo.parent-agent-id": "root-1" }), provider: "claude/opus" } } });
     await flush();
     assert.equal(fake.applyCalls.length, 2);
-    assert.equal(fake.handleListenerCount, 3, "per-session observation covers the three observed AG sessions (two dispatched + the manual one held only for observation) via official PaseoAgentHandle subscriptions");
+    assert.equal(fake.handleListenerCount, 0, "R239: no per-session PaseoAgentHandle.subscribe listeners are registered");
+    assert.equal(fake.discoverySubscribes, 1, "one single-flight global agents.subscribe listener covers all observed AG sessions");
   } finally {
     try { cleanup?.(); } catch {}
     restoreEnv();
@@ -197,10 +205,10 @@ test("R226 S-A3: official loopback client is retired; index.server wired correct
   }
   assert.equal(fake.releaseCalls >= 1, true, "cleanup released the owned list subscription");
   assert.equal(fake.discoveryUnsubscribes >= 1, true);
-  assert.equal(fake.handleListenerCount, 0, "cleanup released every handle subscription");
+  assert.equal(fake.handleListenerCount, 0, "no per-session handle subscriptions existed to leak after cleanup");
 });
 
-test("R226 S-A3 faithful client contract: real 0.23.0 applyConfig sends {thinkingOptionId}; snapshot readBack failure is swallowed and never negates the successful write", async () => {
+test("R226 S-A3 faithful client contract: real 0.23.1 applyConfig sends {thinkingOptionId}; snapshot readBack failure is swallowed and never negates the successful write", async () => {
   const calls = [];
   const api = createPaseoApi({
     getLastServerInfoMessage: () => ({ serverId: "home" }),
@@ -287,7 +295,7 @@ test("R226 permissions: every management RPC explicitly declares daemon.manage w
   }
 });
 
-test("R226 sdk-mock: DirectoryFieldValueSchema is behaviorally identical to @getpaseo/plugin@0.23.0", () => {
+test("R226 sdk-mock: DirectoryFieldValueSchema is behaviorally identical to @getpaseo/plugin@0.23.1", () => {
   const samples = [
     { mode: "managed" },
     { mode: "custom", path: "  D:\\workspace  " },
