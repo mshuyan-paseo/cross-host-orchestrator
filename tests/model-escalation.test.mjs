@@ -338,7 +338,7 @@ test("派单166: 共用推理分级文字常量与全部渲染的 SHA-256 保持
   }
 });
 
-test("派单166/R205 长度（重新计量）: 剔除已获批R50单行后，模型升级等既有规则保持原样，新增的一次性门铃及 R205 合并/发版文案后核心与默认渲染重新钉定在 R205 实测精确基线", () => {
+test("派单166/R205/R247 长度（重新计量）: 剔除已获批R50单行后，模型升级等既有规则保持原样，新增的一次性门铃及 R205 合并/发版文案后核心与默认渲染，经 R247 仅升级例外②重新钉定在 R247 实测精确基线", () => {
   const fullCore = ORCHESTRATOR_CORE_RULES;
   const fullPrompt = buildCrossHostPrompt(baseValues);
   const core = withoutApprovedR50Rule(fullCore);
@@ -360,11 +360,13 @@ test("派单166/R205 长度（重新计量）: 剔除已获批R50单行后，模
   // bytes over f5b3ceb); re-pinned to the new exact measured sizes without relaxing the lock.
   // R205 rework #2 prepends the single-repo writable-boundary / pre-append verification principle
   // (+177 chars / +449 UTF-8 bytes over 15b2e3d7); re-pinned to the new exact measured sizes.
-  const R205_PROMPT_BASELINE = Object.freeze({ coreChars: 17676, coreBytes: 38856, promptChars: 17957, promptBytes: 39473 });
-  assert.equal(coreChars, R205_PROMPT_BASELINE.coreChars, `core chars drifted from the R205 measured baseline: ${coreChars}`);
-  assert.ok(coreBytes <= R205_PROMPT_BASELINE.coreBytes, `core bytes drifted from the R205 measured baseline: ${coreBytes}`);
-  assert.equal(promptChars, R205_PROMPT_BASELINE.promptChars, `full prompt chars drifted from the R205 measured baseline: ${promptChars}`);
-  assert.ok(promptBytes <= R205_PROMPT_BASELINE.promptBytes, `full prompt bytes drifted from the R205 measured baseline: ${promptBytes}`);
+  // R247 upgrades exception ② only (+118 chars / +274 UTF-8 bytes over R205); re-pinned to the
+  // exact measured sizes of the R247 tree without relaxing the lock.
+  const R247_PROMPT_BASELINE = Object.freeze({ coreChars: 17794, coreBytes: 39130, promptChars: 18075, promptBytes: 39747 });
+  assert.equal(coreChars, R247_PROMPT_BASELINE.coreChars, `core chars drifted from the R247 measured baseline: ${coreChars}`);
+  assert.ok(coreBytes <= R247_PROMPT_BASELINE.coreBytes, `core bytes drifted from the R247 measured baseline: ${coreBytes}`);
+  assert.equal(promptChars, R247_PROMPT_BASELINE.promptChars, `full prompt chars drifted from the R247 measured baseline: ${promptChars}`);
+  assert.ok(promptBytes <= R247_PROMPT_BASELINE.promptBytes, `full prompt bytes drifted from the R247 measured baseline: ${promptBytes}`);
   // A quick canary against accidental truncation: the new chain must still be present in the measured text.
   assert.ok(core.includes("**先归档旧会话再建新会话**") && core.includes("最新的 qwen max"), "the measured core actually contains the new escalation text");
   assert.ok(fullCore.includes(R50_RULE_MARKER) && fullPrompt.includes(R50_RULE_MARKER), "the full core and prompt still carry the approved R50 rule");

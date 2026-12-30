@@ -92,12 +92,14 @@ test("R123/R178P3 prompt: list_host_load guidance stays concise within the re-pi
   // further 162 chars / 324 UTF-8 bytes over f5b3ceb.
   // R205 rework #2 prepends the single-repo writable-boundary / pre-append verification principle,
   // adding a further 177 chars / 449 UTF-8 bytes over 15b2e3d7.
-  assert.equal(mounted.length, 17983, `core rules chars must equal the R205 measured baseline, got ${mounted.length}`);
-  assert.ok(Buffer.byteLength(mounted, "utf8") <= 39616, `core rules bytes must stay <= 39616, got ${Buffer.byteLength(mounted, "utf8")}`);
+  // R247 upgrades exception ② only (+118 chars / +274 UTF-8 bytes over R205) and re-pins the exact
+  // measured baselines for both the mounted core and the default rendered prompt.
+  assert.equal(mounted.length, 18101, `core rules chars must equal the R247 measured baseline, got ${mounted.length}`);
+  assert.ok(Buffer.byteLength(mounted, "utf8") <= 39890, `core rules bytes must stay <= 39890, got ${Buffer.byteLength(mounted, "utf8")}`);
   const baseValues = crossHostOrchestratorSettingsSchema.parse({ enabled: true, controllerLabel: "主控" });
   const rendered = buildCrossHostPrompt(baseValues);
-  assert.equal(rendered.length, 18236, `rendered chars must equal the R205 measured baseline, got ${rendered.length}`);
-  assert.ok(Buffer.byteLength(rendered, "utf8") <= 40191, `rendered bytes must stay <= 40191, got ${Buffer.byteLength(rendered, "utf8")}`);
+  assert.equal(rendered.length, 18354, `rendered chars must equal the R247 measured baseline, got ${rendered.length}`);
+  assert.ok(Buffer.byteLength(rendered, "utf8") <= 40465, `rendered bytes must stay <= 40465, got ${Buffer.byteLength(rendered, "utf8")}`);
 
   const unmountedCore = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmountedCore.includes("list_host_load"), false);

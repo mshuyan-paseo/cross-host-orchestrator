@@ -31,7 +31,7 @@ const MERGE_RULE_TEXT =
 const MERGE_METADATA_TEXT =
   "新建合并子会话时在create_agent的labels.requirement写逗号分隔多项，若需求工具支持assignees，则在需求上以assignees登记该会话完整agentId并标同一batch关联，各自保留独立验收条目；向开发中已有负责会话直接追加新需求时（复用send_agent_prompt不改labels）保持原会话旧标签不变，若需求工具支持assignees，则在对应需求上登记该会话完整agentId并用同一batch关联，无需求工具则在派单记录登记";
 const MERGE_EXCEPTIONS_TEXT =
-  "仅三类例外不硬合并：①跨仓库或互不相干模块仍分派不同子会话跨机并行；②前一个需求已进入终审/发版临界点时不中途加塞，待当前趟收尾后承接；③大需求不与紧急小修复混批，避免大需求拖死小修复上线。";
+  "仅三类例外不硬合并：①跨仓库或互不相干模块仍分派不同子会话跨机并行；②前一个需求已进入终审/发版临界点时不中途加塞进原发布流，但有空闲主机时应立即基于已过审提交在独立克隆/worktree+新分支并行开工下一批（用新batch区分，合入前对齐最新main），严禁为单纯等前批终审/发版/上线挂blockedBy干等（blockedBy仅限已查代码的真实文件/接口强依赖）；③大需求不与紧急小修复混批，避免大需求拖死小修复上线。";
 const NEW_RELEASE_TEXT =
   "无关联的独立小需求或同批合并的同仓小需求过审后立即发版并逐条关闭，不等其他无关需求或大需求。";
 const RETIRED_ABSOLUTE = "每会话只做一项";
@@ -102,7 +102,7 @@ test("R205-01 默认每会话聚焦一项：同仓/同功能多个小需求或�
   }
 });
 
-test("R205-02 仅三类例外不硬合并：跨仓库/互不相干模块跨机并行、终审/发版临界点不中途加塞待收尾承接、大需求不与紧急小修复混批", () => {
+test("R205-02 仅三类例外不硬合并：跨仓库/互不相干模块跨机并行、终审/发版临界不中途加塞进原发布流但有空闲主机立即开独立克隆/worktree+新分支并行开工下一批且严禁为单纯等发版挂blockedBy干等（R247 升级例外②）、大需求不与紧急小修复混批", () => {
   for (const [label, text] of Object.entries(renderedPromptVariants())) {
     const start = text.indexOf("仅三类例外不硬合并：");
     assert.notEqual(start, -1, `${label} 缺少三类例外引导`);
@@ -115,7 +115,7 @@ test("R205-02 仅三类例外不硬合并：跨仓库/互不相干模块跨机�
     }
     assert.ok(!exceptions.includes("④"), `${label} 仅允许三类例外，不得擅自增加`);
     assert.ok(exceptions.includes("跨仓库或互不相干模块仍分派不同子会话跨机并行"), "例外一：跨仓库/无关模块仍跨机并行");
-    assert.ok(exceptions.includes("前一个需求已进入终审/发版临界点时不中途加塞，待当前趟收尾后承接"), "例外二：终审/发版临界不中途加塞，收尾后承接");
+    assert.ok(exceptions.includes("前一个需求已进入终审/发版临界点时不中途加塞进原发布流，但有空闲主机时应立即基于已过审提交在独立克隆/worktree+新分支并行开工下一批（用新batch区分，合入前对齐最新main），严禁为单纯等前批终审/发版/上线挂blockedBy干等（blockedBy仅限已查代码的真实文件/接口强依赖）；"), "例外二（R247）：终审/发版临界不中途加塞进原发布流，有空闲主机立即开独立克隆/worktree+新分支并行开工下一批，严禁为单纯等发版挂blockedBy干等");
     assert.ok(exceptions.includes("大需求不与紧急小修复混批，避免大需求拖死小修复上线"), "例外三：大需求与紧急小修复不混批");
   }
 });
