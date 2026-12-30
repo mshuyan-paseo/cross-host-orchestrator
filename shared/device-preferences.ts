@@ -21,7 +21,11 @@ export const HOST_RESOURCES_DEVICE_PREFERENCES_ID = "host-resources-device";
 export const RESOURCE_BAR_DEVICE_STYLES = ["bars", "rings"] as const;
 export type ResourceBarDeviceStyle = (typeof RESOURCE_BAR_DEVICE_STYLES)[number];
 
-export const RESOURCE_BAR_DEVICE_INTERVALS = [3, 5, 10, 30] as const;
+/**
+ * Single authoritative refresh-interval contract shared by the device settings schema, the
+ * host-resources runtime and the real resource bar controls (REQ-39 / P-ARCH-03).
+ */
+export const RESOURCE_BAR_DEVICE_INTERVALS = [5, 10, 15, 30] as const;
 export type ResourceBarDeviceIntervalSec = (typeof RESOURCE_BAR_DEVICE_INTERVALS)[number];
 
 export const DEFAULT_RESOURCE_BAR_DEVICE_STYLE: ResourceBarDeviceStyle = "bars";
@@ -35,9 +39,9 @@ export const HOST_RESOURCES_LEGACY_WEB_STORAGE_KEY = "paseo.cross-host-orchestra
 
 export const resourceBarDeviceStyleSchema = z.enum(["bars", "rings"]);
 export const resourceBarDeviceIntervalSecSchema = z.union([
-  z.literal(3),
   z.literal(5),
   z.literal(10),
+  z.literal(15),
   z.literal(30),
 ]);
 

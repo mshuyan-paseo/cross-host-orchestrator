@@ -13,6 +13,7 @@ import {
 } from "./host-resources-pool.ts";
 import type { HostResourcesSnapshot } from "../shared/host-resources.ts";
 import { orchestratorViewSchema, type OrchestratorView, type SetSchedulerControlInput } from "../shared/scheduler.ts";
+import { RESOURCE_BAR_DEVICE_INTERVALS } from "../shared/device-preferences.ts";
 export type { HostResourcesHostStatus } from "./host-resources-pool.ts";
 export {
   DEFAULT_HOST_RESOURCES_TIMEOUT_MS,
@@ -46,13 +47,9 @@ export {
  * contributed sidebar component observes the same collapse state, refresh interval, host list
  * and latest snapshots. Pure TypeScript: the React hook wires AppState/visibility and storage.
  */
-export const HOST_RESOURCES_INTERVALS = [5, 10, 15, 30] as const;
-/**
- * R253: the device preference schema additionally allows 3s. It is accepted by the runtime for
- * device hydration while the displayed legacy option list above stays unchanged for R164/R168/R188.
- */
-export const HOST_RESOURCES_RUNTIME_INTERVALS = [3, 5, 10, 15, 30] as const;
-export type HostResourcesIntervalSec = (typeof HOST_RESOURCES_RUNTIME_INTERVALS)[number];
+/** R253/P-ARCH-03: the runtime, UI options and device settings schema share one interval enum. */
+export const HOST_RESOURCES_INTERVALS = RESOURCE_BAR_DEVICE_INTERVALS;
+export type HostResourcesIntervalSec = (typeof HOST_RESOURCES_INTERVALS)[number];
 export const DEFAULT_HOST_RESOURCES_INTERVAL_SEC: HostResourcesIntervalSec = 10;
 export const DEFAULT_HOST_RESOURCES_DIRECTORY_DEBOUNCE_MS = 120;
 export const DEFAULT_HOST_RESOURCES_MAX_DIRECTORY_DEBOUNCE_MS = 500;
@@ -103,7 +100,7 @@ export function sanitizeHostResourcesPreferences(raw: unknown): HostResourcesPre
   // bar; an explicit boolean is always remembered as-is across reloads and host bundle instances.
   const collapsed = typeof source.collapsed === "boolean" ? source.collapsed : true;
   const candidate = Number(source.intervalSec);
-  const intervalSec = (HOST_RESOURCES_RUNTIME_INTERVALS as readonly number[]).includes(candidate)
+  const intervalSec = (HOST_RESOURCES_INTERVALS as readonly number[]).includes(candidate)
     ? (candidate as HostResourcesIntervalSec)
     : DEFAULT_HOST_RESOURCES_INTERVAL_SEC;
   return { collapsed, intervalSec };
@@ -639,7 +636,7 @@ export class HostResourcesController {
   setIntervalSec(intervalSec: number): void {
     if (this.disposed) return;
     const candidate = Number(intervalSec);
-    if (!(HOST_RESOURCES_RUNTIME_INTERVALS as readonly number[]).includes(candidate)) return;
+    if (!(HOST_RESOURCES_INTERVALS as readonly number[]).includes(candidate)) return;
     this.intervalAuthoritative = true;
     const next = candidate as HostResourcesIntervalSec;
     if (next === this.intervalSec) return;
@@ -1108,7 +1105,7 @@ export function getSharedHostResourcesRuntime(options: HostResourcesControllerOp
   const migrated: Partial<HostResourcesPreferences> = {};
   if (existing && typeof existing === "object") {
     const legacyInterval = Number(existing.intervalSec);
-    if ((HOST_RESOURCES_RUNTIME_INTERVALS as readonly number[]).includes(legacyInterval)) {
+    if ((HOST_RESOURCES_INTERVALS as readonly number[]).includes(legacyInterval)) {
       migrated.intervalSec = legacyInterval as HostResourcesIntervalSec;
     }
     if (typeof existing.collapsed === "boolean") migrated.collapsed = existing.collapsed;

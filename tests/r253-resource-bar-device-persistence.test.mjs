@@ -165,18 +165,23 @@ test("R253-01 shared device settings contract defines optional device-scoped sty
   assert.equal(Object.prototype.hasOwnProperty.call(empty, "intervalSec"), false);
   assert.deepEqual(schema.parse({ style: "rings" }), { style: "rings" });
   assert.deepEqual(schema.parse({ style: "bars" }), { style: "bars" });
-  for (const interval of [3, 5, 10, 30]) {
+  assert.deepEqual([...m.RESOURCE_BAR_DEVICE_INTERVALS], [5, 10, 15, 30]);
+  assert.deepEqual([...hostStore.HOST_RESOURCES_INTERVALS], [5, 10, 15, 30]);
+  assert.deepEqual(m.RESOURCE_BAR_DEVICE_INTERVALS, hostStore.HOST_RESOURCES_INTERVALS, "runtime/UI/device schema share the single authoritative interval enum");
+  for (const interval of [5, 10, 15, 30]) {
     assert.deepEqual(schema.parse({ intervalSec: interval }), { intervalSec: interval });
   }
   for (const bad of ["neon", "RINGS", "", null, 1, true]) {
     assert.equal(schema.safeParse({ style: bad }).success, false, `style ${JSON.stringify(bad)} must be rejected`);
   }
-  for (const bad of [15, 0, 7, "10", null, "3", 3.5, 999]) {
+  for (const bad of [3, 99, 0, 7, "10", null, "3", 3.5, 999]) {
     assert.equal(schema.safeParse({ intervalSec: bad }).success, false, `intervalSec ${JSON.stringify(bad)} must be rejected`);
   }
   assert.equal(m.DEFAULT_RESOURCE_BAR_DEVICE_STYLE, "bars");
   assert.equal(m.DEFAULT_RESOURCE_BAR_DEVICE_INTERVAL_SEC, 10);
   assert.deepEqual(m.DEFAULT_HOST_RESOURCES_DEVICE_PREFERENCES, {});
+  assert.equal(hostStore.sanitizeHostResourcesPreferences({ intervalSec: 3 }).intervalSec, 10, "runtime rejects removed 3s option");
+  assert.equal(hostStore.sanitizeHostResourcesPreferences({ intervalSec: 15 }).intervalSec, 15, "runtime keeps canonical 15s option");
 });
 
 test("R253-02 applyResourceBarDevicePreferencePatch merges only safe fields and never injects defaults", () => {
@@ -187,18 +192,22 @@ test("R253-02 applyResourceBarDevicePreferencePatch merges only safe fields and 
   assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings", intervalSec: 5 }, { style: "bars" }), { style: "bars", intervalSec: 5 });
   assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings" }, { style: undefined }), { style: "rings" }, "undefined patch field must not erase an explicit choice");
   assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings" }, { style: "neon" }), { style: "rings" });
-  assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings" }, { intervalSec: 15 }), { style: "rings" });
+  assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings" }, { intervalSec: 15 }), { style: "rings", intervalSec: 15 });
+  assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings", intervalSec: 15 }, { intervalSec: 3 }), { style: "rings", intervalSec: 15 }, "removed 3s value must not overwrite canonical 15s");
+  assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings", intervalSec: 15 }, { intervalSec: 99 }), { style: "rings", intervalSec: 15 });
   assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings" }, null), { style: "rings" });
   assert.deepEqual(m.applyResourceBarDevicePreferencePatch({ style: "rings" }, []), { style: "rings" });
   assert.deepEqual(m.applyResourceBarDevicePreferencePatch("corrupt", { intervalSec: 30, extra: "ignored" }), { intervalSec: 30 });
   assert.deepEqual(m.sanitizeResourceBarDevicePreferences({ style: "rings", intervalSec: 30, unknown: true }), { style: "rings", intervalSec: 30 });
-  assert.deepEqual(m.sanitizeResourceBarDevicePreferences({ style: "bogus", intervalSec: 15 }), {});
+  assert.deepEqual(m.sanitizeResourceBarDevicePreferences({ style: "bogus", intervalSec: 15 }), { intervalSec: 15 });
+  assert.deepEqual(m.sanitizeResourceBarDevicePreferences({ style: "rings", intervalSec: 3 }), { style: "rings" });
   assert.equal(m.sanitizeResourceBarDeviceStyle("rings"), "rings");
   assert.equal(m.sanitizeResourceBarDeviceStyle("bars"), "bars");
   assert.equal(m.sanitizeResourceBarDeviceStyle("other"), undefined);
-  assert.equal(m.sanitizeResourceBarDeviceIntervalSec(3), 3);
+  assert.equal(m.sanitizeResourceBarDeviceIntervalSec(15), 15);
   assert.equal(m.sanitizeResourceBarDeviceIntervalSec(30), 30);
-  assert.equal(m.sanitizeResourceBarDeviceIntervalSec(15), undefined);
+  assert.equal(m.sanitizeResourceBarDeviceIntervalSec(3), undefined);
+  assert.equal(m.sanitizeResourceBarDeviceIntervalSec(99), undefined);
   assert.equal(m.sanitizeResourceBarDeviceIntervalSec("10"), undefined);
 });
 
@@ -337,33 +346,34 @@ test("R253-06 intervalSec migrates once from old hostResourcesWebStorage and dev
   resetDeviceRuntimes();
   removeLocalStorage();
   resetDeviceRuntimes();
-  installLocalStorage(makeStorage({ [LEGACY_HOST_RESOURCES_KEY]: JSON.stringify({ collapsed: false, intervalSec: 30 }) }));
+  installLocalStorage(makeStorage({ [LEGACY_HOST_RESOURCES_KEY]: JSON.stringify({ collapsed: false, intervalSec: 15 }) }));
   let host = createFakeDeviceHost({ schema: contract.hostResourcesDevicePreferencesSchema });
   let sync = createSyncHarness(host);
   await sync.whenIdle();
-  assert.deepEqual(host.getValues(), { intervalSec: 30 });
+  assert.deepEqual(host.getValues(), { intervalSec: 15 }, "canonical 15s option migrates from old hostResourcesWebStorage");
   assert.equal(host.saveCalls.length, 1);
-  assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 30);
+  assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 15);
   sync.dispose();
 
-  // Explicit device interval 5 wins over a conflicting old localStorage 30; no migration write.
+  // Explicit device interval 15 wins over a conflicting old localStorage 30; no migration write.
   resetDeviceRuntimes();
-  host = createFakeDeviceHost({ initial: { intervalSec: 5 }, schema: contract.hostResourcesDevicePreferencesSchema });
+  installLocalStorage(makeStorage({ [LEGACY_HOST_RESOURCES_KEY]: JSON.stringify({ collapsed: false, intervalSec: 30 }) }));
+  host = createFakeDeviceHost({ initial: { intervalSec: 15 }, schema: contract.hostResourcesDevicePreferencesSchema });
   sync = createSyncHarness(host);
-  assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 5);
+  assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 15);
   assert.equal(host.saveCalls.length, 0);
   await sync.whenIdle();
   assert.equal(host.saveCalls.length, 0);
   sync.dispose();
 
-  // Simulated restart: runtime memory gone, old storage now has 30, device still explicit 5 -> 5.
+  // Simulated restart: runtime memory gone, old storage now has 30, device still explicit 15 -> 15.
   resetDeviceRuntimes();
   installLocalStorage(makeStorage({ [LEGACY_HOST_RESOURCES_KEY]: JSON.stringify({ collapsed: true, intervalSec: 30 }) }));
   const restartedSync = createSyncHarness(host);
-  assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 5);
-  // Device settings render-time reapplication/idempotency also keeps 5.
+  assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 15);
+  // Device settings render-time reapplication/idempotency also keeps 15.
   restartedSync.syncFromSettingsState(host.snapshot());
-  assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 5);
+  assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 15);
   restartedSync.dispose();
   removeLocalStorage();
   resetDeviceRuntimes();
@@ -419,22 +429,26 @@ test("R253-08 same-frame style and intervalSec changes are serialized and merged
   const sync = createSyncHarness(host);
   try {
     mobileStyle.setMobileResourceBarStyle("rings");
-    sync.notifyHostResourcesIntervalSecChange(5);
+    sync.notifyHostResourcesIntervalSecChange(15);
     await sync.whenIdle();
     assert.equal(host.saveCalls.length, 2);
     assert.deepEqual(host.saveCalls[0].values, { style: "rings" });
     assert.equal(host.saveCalls[0].expected, "1");
-    assert.deepEqual(host.saveCalls[1].values, { style: "rings", intervalSec: 5 });
+    assert.deepEqual(host.saveCalls[1].values, { style: "rings", intervalSec: 15 });
     assert.equal(host.saveCalls[1].expected, "2");
-    assert.deepEqual(host.getValues(), { style: "rings", intervalSec: 5 });
+    assert.deepEqual(host.getValues(), { style: "rings", intervalSec: 15 });
     assert.equal(mobileStyle.getMobileResourceBarStyle(), "rings");
-    assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 5);
-    // Unsupported legacy runtime interval 15 is not written into the device schema.
+    assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 15);
+    // Removed/invalid interval values are rejected by both the coordinator and the shared runtime.
     const callsBefore = host.saveCalls.length;
-    sync.notifyHostResourcesIntervalSecChange(15);
+    sync.notifyHostResourcesIntervalSecChange(3);
+    sync.notifyHostResourcesIntervalSecChange(99);
+    hostStore.getSharedHostResourcesRuntime().setIntervalSec(3);
+    hostStore.getSharedHostResourcesRuntime().setIntervalSec(99);
     await sync.whenIdle();
     assert.equal(host.saveCalls.length, callsBefore);
-    assert.deepEqual(host.getValues(), { style: "rings", intervalSec: 5 });
+    assert.equal(hostStore.getSharedHostResourcesRuntime().getState().intervalSec, 15);
+    assert.deepEqual(host.getValues(), { style: "rings", intervalSec: 15 });
   } finally {
     sync.dispose();
     resetDeviceRuntimes();
@@ -534,12 +548,12 @@ test("R253-11 realtime bidirectional sync keeps style and interval runtimes alig
       assert.deepEqual(styleSeen, ["rings"]);
       assert.deepEqual(host.getValues(), { style: "rings" });
       // External device document change flows back to every subscribed surface.
-      host.externalWrite({ style: "bars", intervalSec: 5 });
+      host.externalWrite({ style: "bars", intervalSec: 15 });
       await flush();
       assert.equal(mobileStyle.getMobileResourceBarStyle(), "bars");
-      assert.equal(runtime.getState().intervalSec, 5);
+      assert.equal(runtime.getState().intervalSec, 15);
       assert.ok(styleSeen.includes("bars"));
-      assert.ok(intervalSeen.includes(5));
+      assert.ok(intervalSeen.includes(15));
 
       // A pending local choice survives both stale same-revision snapshots and a new external revision.
       host.setHoldSaves(true);
@@ -547,20 +561,20 @@ test("R253-11 realtime bidirectional sync keeps style and interval runtimes alig
       await flush();
       host.saveCalls.at(-1); // in-flight against current revision
       const staleSnapshot = host.snapshot();
-      staleSnapshot.values = { style: "bars", intervalSec: 5 };
+      staleSnapshot.values = { style: "bars", intervalSec: 15 };
       sync.syncFromSettingsState(staleSnapshot);
       assert.equal(mobileStyle.getMobileResourceBarStyle(), "rings", "stale same-revision snapshot must not revert pending rings");
-      host.externalWrite({ style: "bars", intervalSec: 5 });
+      host.externalWrite({ style: "bars", intervalSec: 15 });
       await flush();
       assert.equal(mobileStyle.getMobileResourceBarStyle(), "rings", "newer external snapshot also merges pending local rings over host bars");
       host.releaseNextSave();
       await flush();
-      // Conflict replay on the advanced document persists rings + external interval 5.
+      // Conflict replay on the advanced document persists rings + external interval 15.
       host.releaseNextSave();
       await sync.whenIdle();
-      assert.deepEqual(host.getValues(), { style: "rings", intervalSec: 5 });
+      assert.deepEqual(host.getValues(), { style: "rings", intervalSec: 15 });
       assert.equal(mobileStyle.getMobileResourceBarStyle(), "rings");
-      assert.equal(runtime.getState().intervalSec, 5);
+      assert.equal(runtime.getState().intervalSec, 15);
     } finally {
       unsubscribeStyle();
       unsubscribeRuntime();
@@ -663,12 +677,28 @@ test("R253-15 R252 and R253 are both recorded under the single Unreleased sectio
   const requirements = readFileSync(join(root, "REQUIREMENTS.md"), "utf8").replace(/\r\n/g, "\n");
   assert.match(requirements, /^### REQ-39：/m);
   assert.ok(requirements.includes("R253-15 R252 and R253 are both recorded under the single Unreleased section"), "REQ-39 must bind the R253 suite");
+  const reqBlock = requirements.slice(requirements.indexOf("### REQ-39："), requirements.indexOf("## 非目标与显式取舍"));
+  assert.match(reqBlock, /设置页|抽屉|点击|弹层|界面|面板/, "REQ-39 must keep explicit user-visible UI acceptance wording instead of bypassing the UI heuristic");
+  assert.ok(reqBlock.includes("z.literal(15)") && reqBlock.includes("[5,10,15,30]"), "REQ-39 documents canonical [5,10,15,30]");
+  assert.equal(reqBlock.includes("z.literal(3)"), false, "REQ-39 must not document removed 3s schema");
+  const realBrowserTitle = "R253 real Edge mobile drawer: rings and 15s interval persist through device settings after clearing runtime memory and localStorage";
+  assert.ok(reqBlock.includes("`tests/ui-browser/verify-ui.mjs` :: `" + realBrowserTitle + "`"), "REQ-39 must bind the real browser click/remount persistence test");
+  const verifyUiSource = readFileSync(join(root, "tests", "ui-browser", "verify-ui.mjs"), "utf8");
+  assert.ok(verifyUiSource.includes(`test('${realBrowserTitle}'`), "bound real browser test must exist in verify-ui.mjs");
+  assert.ok(verifyUiSource.includes("window.localStorage.clear()"), "real browser test clears localStorage before remount");
+  const pureBindings = reqBlock.split("\n").filter((line) => line.startsWith("  - `tests/r253-resource-bar-device-persistence.test.mjs` :: "));
+  assert.equal(pureBindings.length, 15, "REQ-39 binds all 15 R253 pure logic/contract tests");
+  assert.equal(reqBlock.split("\n").filter((line) => line.startsWith("  - `tests/")).length, 16, "REQ-39 binds 1 real browser + 15 pure tests");
   const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8").replace(/\r\n/g, "\n");
   assert.match(changelog, /^# Changelog\n\n## Unreleased\n/);
   const unreleased = changelog.slice(changelog.indexOf("## Unreleased"), changelog.indexOf("## v0.14.3"));
   assert.ok(unreleased.includes("R252") && unreleased.includes("REQ-38"));
   assert.ok(unreleased.includes("R253") && unreleased.includes("REQ-39"));
+  assert.ok(unreleased.includes("z.literal(15)") && unreleased.includes("[5,10,15,30]"));
+  assert.equal(unreleased.includes("z.literal(3)"), false);
   assert.equal((changelog.match(/^## Unreleased$/gm) ?? []).length, 1, "single Unreleased heading");
   const overview = readFileSync(join(root, "OVERVIEW.md"), "utf8").replace(/\r\n/g, "\n");
   assert.ok(overview.includes("R253") && overview.includes("host-resources-device"));
+  assert.ok(overview.includes("[5,10,15,30]") && overview.includes("verify-ui.mjs"));
+  assert.equal(overview.includes("z.literal(3)"), false);
 });

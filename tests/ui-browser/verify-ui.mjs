@@ -1279,3 +1279,96 @@ if (R250_EDGE_CASES.length !== 2) throw new Error('R250 real Edge callback count
 test('R250 real Edge desktop+mobile: an empty unknown scheduler capacity never masks the live direct snapshot; real CPU/memory, bars and honest fallback note render', R250_EDGE_CASES[0][1]);
 test('R250 real Edge mobile drawer + desktop tooltip: pending/unavailable/timeout/error rows keep dashes but expand and expose their concrete reason', R250_EDGE_CASES[1][1]);
 after(closeR250Browser);
+
+// R253 / REQ-39 real-click persistence: switch the mobile top resource bar to concentric rings and
+// the refresh interval to 15s in the real drawer, confirm the host's device settings document holds
+// both values, then clear localStorage + in-memory sync/runtime state and remount from device
+// storage only. The rendered UI must stay rings + 15s instead of falling back to vertical bars/10s.
+test('R253 real Edge mobile drawer: rings and 15s interval persist through device settings after clearing runtime memory and localStorage', async () => {
+  const pageErrorStart = pageErrors.length;
+  const consoleErrorStart = consoleErrors.length;
+  try {
+    await r164MountMobile();
+    await page.getByTestId('host-resource-summary').click();
+    await page.getByTestId('host-capacity-panel').waitFor({ state: 'visible' });
+    await page.getByTestId('host-resource-settings-toggle').click();
+    await page.getByTestId('host-resource-settings-row').waitFor({ state: 'visible' });
+    assert.equal(await page.getByTestId('host-resource-interval-3').count(), 0, 'removed non-UI 3s option must not render');
+    for (const seconds of [5, 10, 15, 30]) {
+      assert.equal(await page.getByTestId(`host-resource-interval-${seconds}`).count(), 1, `canonical ${seconds}s option renders`);
+    }
+    await page.getByTestId('host-resource-style-rings').click();
+    await page.getByTestId('host-resource-interval-15').click();
+    await page.waitForFunction(() => {
+      const snapshot = window.fixture.stores.get('host-resources-device')?.current?.();
+      return Boolean(snapshot && snapshot.status === 'ready' && snapshot.saving === false
+        && snapshot.values?.style === 'rings' && snapshot.values?.intervalSec === 15);
+    }, null, { timeout: 6000 });
+    await page.waitForFunction(() => Boolean(
+      document.querySelector('[data-testid="host-resource-rings-srv-ben"]')
+      && !document.querySelector('[data-testid="host-resource-bars-srv-ben"]')
+    ));
+    assert.equal(await page.getByTestId('host-resource-style-rings').getAttribute('aria-selected'), 'true');
+    assert.equal(await page.getByTestId('host-resource-interval-15').getAttribute('aria-selected'), 'true');
+    const saved = await page.evaluate(() => {
+      const snapshot = window.fixture.stores.get('host-resources-device')?.current?.();
+      return snapshot ? { status: snapshot.status, values: snapshot.values, revision: snapshot.revision, saving: snapshot.saving } : null;
+    });
+    assert.deepEqual(saved.values, { style: 'rings', intervalSec: 15 }, 'host device document persists both rings and canonical 15s');
+    assert.equal(saved.saving, false);
+    const persistedRevision = saved.revision;
+    // Simulate killing the JS process / clearing all web storage while the native device document survives.
+    const cleared = await page.evaluate(() => {
+      window.localStorage.clear();
+      const syncSymbol = Symbol.for('paseo.plugin.cross-host-orchestrator.device-preferences-sync.v1');
+      const holder = globalThis[syncSymbol];
+      let disposed = false;
+      try {
+        if (holder?.api?.dispose) { holder.api.dispose(); disposed = true; }
+      } catch { /* best effort */ }
+      delete globalThis[syncSymbol];
+      const snapshot = window.fixture.stores.get('host-resources-device')?.current?.();
+      return {
+        localStorageLength: window.localStorage.length,
+        disposed,
+        deviceSnapshot: snapshot ? { status: snapshot.status, values: snapshot.values, revision: snapshot.revision, saving: snapshot.saving } : null,
+      };
+    });
+    assert.equal(cleared.localStorageLength, 0, 'localStorage is empty before remount');
+    assert.equal(cleared.disposed, true, 'shared in-memory sync bridge was disposed');
+    assert.deepEqual(cleared.deviceSnapshot.values, { style: 'rings', intervalSec: 15 });
+    assert.equal(cleared.deviceSnapshot.revision, persistedRevision);
+    // preserveStorage keeps only the host device document; mountHostResources still deletes the
+    // shared resource/style runtime singletons, so every UI value below is rehydrated from device data.
+    await r164MountMobile({ preserveStorage: true });
+    await page.getByTestId('host-resource-rings-srv-ben').waitFor({ state: 'visible' });
+    assert.equal(await page.getByTestId('host-resource-bars-srv-ben').count(), 0, 'no fallback back to vertical bars after remount');
+    const hydrated = await page.evaluate(() => {
+      const runtime = globalThis[Symbol.for('paseo.plugin.cross-host-orchestrator.host-resources-runtime.v1')];
+      const styleRuntime = globalThis[Symbol.for('paseo.plugin.cross-host-orchestrator.mobile-resource-bar-style.runtime.v1')];
+      const snapshot = window.fixture.stores.get('host-resources-device')?.current?.();
+      return {
+        intervalSec: runtime?.getState?.().intervalSec,
+        style: styleRuntime?.style,
+        deviceSnapshot: snapshot ? { status: snapshot.status, values: snapshot.values, revision: snapshot.revision, saving: snapshot.saving } : null,
+      };
+    });
+    assert.equal(hydrated.style, 'rings', 'shared style runtime rehydrated rings from device settings');
+    assert.equal(hydrated.intervalSec, 15, 'shared host-resources runtime rehydrated 15s from device settings');
+    assert.equal(hydrated.deviceSnapshot.revision, persistedRevision, 'device hydration is read-only and does not rewrite the document');
+    assert.deepEqual(hydrated.deviceSnapshot.values, { style: 'rings', intervalSec: 15 });
+    await page.getByTestId('host-resource-summary').click();
+    await page.getByTestId('host-capacity-panel').waitFor({ state: 'visible' });
+    await page.getByTestId('host-resource-settings-toggle').click();
+    await page.getByTestId('host-resource-settings-row').waitFor({ state: 'visible' });
+    assert.equal(await page.getByTestId('host-resource-style-rings').getAttribute('aria-selected'), 'true', 'drawer still selects rings after remount');
+    assert.equal(await page.getByTestId('host-resource-style-bars').getAttribute('aria-selected'), 'false');
+    assert.equal(await page.getByTestId('host-resource-interval-15').getAttribute('aria-selected'), 'true', 'drawer still selects 15s after remount');
+    assert.equal(await page.getByTestId('host-resource-interval-10').getAttribute('aria-selected'), 'false');
+    await fx(() => window.fixture.r144Unmount());
+    assert.equal(pageErrors.length, pageErrorStart, 'R253 real UI emitted no page errors');
+    assert.equal(consoleErrors.length, consoleErrorStart, 'R253 real UI emitted no console errors');
+  } finally {
+    await fx(() => window.fixture.r144Unmount());
+  }
+});
