@@ -70,12 +70,13 @@ async function timed(execute) {
 
 /** API double faithful to the public PaseoApi agents.list / workspaces surface. */
 function makeApi({ pages = [page([])], listImpl, refreshImpl, archiveImpl, workspace = workspaceDescriptor() } = {}) {
-  const state = { disposed: 0, listCursors: [], refreshCalls: 0, archiveCalls: [] };
+  const state = { disposed: 0, listCursors: [], listOptions: [], refreshCalls: 0, archiveCalls: [] };
   const api = {
     agents: {
       list: async (options) => {
         const cursor = options?.page?.cursor ?? null;
         state.listCursors.push(cursor);
+        state.listOptions.push(options === undefined ? undefined : JSON.parse(JSON.stringify(options)));
         if (listImpl) return listImpl(options);
         const idx = cursor === null ? 0 : Number(cursor.slice(1));
         return pages[idx];
@@ -218,6 +219,40 @@ test("paging follows the cursor across empty pages before archiving", async () =
   assert.equal(result.isError, undefined);
   assert.deepEqual(local.state.listCursors, [null, "c1", "c2"]);
   assert.equal(local.state.archiveCalls.length, 1);
+});
+
+test("R239 follow-up: every archive active-session guard page pins immutable created_at asc sort for local and remote workspaces", async () => {
+  const expectedSort = [{ key: "created_at", direction: "asc" }];
+  const expectedFilter = { workspaceId: "ws-target", includeArchived: false, includeBackground: true };
+  // Local host: two pages, both requests must carry the immutable sort.
+  const local = makeApi({ pages: [page([], "c1", true), page([])] });
+  const localContext = makeContext({ local });
+  const localResult = await makeTool().execute({ workspaceId: "ws-target" }, localContext.context);
+  assert.equal(localResult.isError, undefined);
+  assert.deepEqual(local.state.listCursors, [null, "c1"]);
+  assert.equal(local.state.listOptions.length, 2);
+  for (const [index, options] of local.state.listOptions.entries()) {
+    assert.deepEqual(options.sort, expectedSort, `local page ${index + 1} pins created_at asc`);
+    assert.deepEqual(options.filter, expectedFilter, `local page ${index + 1} keeps the active-agent filter`);
+    assert.equal(options.page.limit, 200);
+  }
+  // Remote host: three pages, every cursor request must carry the same immutable sort.
+  const localForRemote = makeApi();
+  const remote = makeApi({ pages: [page([], "c1", true), page([], "c2", true), page([])] });
+  const remoteContext = makeContext({ local: localForRemote, hosts: onlineHosts(), remotes: { "srv-remote": remote } });
+  const remoteResult = await makeTool().execute({ serverId: "srv-remote", workspaceId: "ws-target" }, remoteContext.context);
+  assert.equal(remoteResult.isError, undefined);
+  assert.equal(remoteResult.structuredContent.serverId, "srv-remote");
+  assert.deepEqual(remote.state.listCursors, [null, "c1", "c2"]);
+  assert.equal(remote.state.listOptions.length, 3);
+  for (const [index, options] of remote.state.listOptions.entries()) {
+    assert.deepEqual(options.sort, expectedSort, `remote page ${index + 1} pins created_at asc`);
+    assert.deepEqual(options.filter, expectedFilter, `remote page ${index + 1} keeps the active-agent filter`);
+    assert.equal(options.page.limit, 200);
+  }
+  assert.equal(localForRemote.state.listCursors.length, 0, "remote archive only pages the remote target API");
+  assert.equal(remote.state.disposed, 1);
+  assert.equal(remote.state.archiveCalls.length, 1);
 });
 
 // ---- fail-closed paging anomalies ----

@@ -140,6 +140,9 @@ async function listActiveAgentsFailClosed(
     try {
       result = await deadline.race(api.agents.list({
         filter: { workspaceId, includeArchived: false, includeBackground: true },
+        // R239 follow-up (P-1): immutable created_at ascending sort keeps the fail-closed active
+        // session guard from drifting under 0.23.1's default updated_at DESC keyset.
+        sort: [{ key: "created_at", direction: "asc" }],
         page: { limit: agentPageLimit, ...(cursor ? { cursor } : {}) },
       }));
     } catch (err) {

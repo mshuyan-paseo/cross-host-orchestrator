@@ -180,6 +180,9 @@ export function installAgScan(rt: DshPolicyRuntime): void {
             Promise.resolve().then(() =>
               client!.agents.list({
                 includeBackground: true,
+                // R239 follow-up (P-1): pin immutable created_at ascending sort so 0.23.1's default
+                // updated_at DESC keyset cannot drift while this host is being paged.
+                sort: [{ key: "created_at", direction: "asc" }],
                 page: { limit: AG_PAGE_LIMIT, ...(requestCursor ? { cursor: requestCursor } : {}) },
               } as never),
             ),

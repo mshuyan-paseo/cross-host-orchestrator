@@ -1202,3 +1202,68 @@ test("R200-I6 index.server.ts wires exactly three new RPC handlers and separate 
   // Cleanup released every hook registered by the contribution.
   assert.equal(hooks.filter((hook) => hook.name === "agent.create.before" || hook.name === "agent.open.before").length, 0);
 });
+
+test("R239 follow-up: AG inventory scan pins immutable created_at asc sort on every local and remote agents.list page (0.23.1 keyset-safe)", async () => {
+  const expectedSort = [{ key: "created_at", direction: "asc" }];
+  const listCalls = [];
+  const cloneOptions = (options) => (options === undefined ? undefined : JSON.parse(JSON.stringify(options)));
+  const kit = makePaseo({
+    hosts: [{ serverId: "worker-1", label: "公司-pc" }],
+    remoteAgents: { "worker-1": [] },
+  });
+  kit.api.agents.list = async (options) => {
+    listCalls.push({ serverId: "home", options: cloneOptions(options) });
+    const cursor = options?.page?.cursor;
+    if (!cursor) return { entries: [], pageInfo: { hasMore: true, nextCursor: "local-p2" }, requestId: "r239-l1" };
+    assert.equal(cursor, "local-p2");
+    return {
+      entries: [{ agent: ag("local-page2", { "paseo.parent-agent-id": "root-local", requirement: "R239" }) }],
+      pageInfo: { hasMore: false, nextCursor: null },
+      requestId: "r239-l2",
+    };
+  };
+  const originalClient = kit.api.hosts.client.bind(kit.api.hosts);
+  kit.api.hosts.client = async (serverId) => {
+    const real = await originalClient(serverId);
+    return {
+      ...real,
+      agents: {
+        ...(real.agents ?? {}),
+        list: async (options) => {
+          listCalls.push({ serverId, options: cloneOptions(options) });
+          const cursor = options?.page?.cursor;
+          if (!cursor) return { entries: [], pageInfo: { hasMore: true, nextCursor: "remote-p2" }, requestId: "r239-r1" };
+          assert.equal(cursor, "remote-p2");
+          return {
+            entries: [{ agent: ag("remote-page2", { "paseo.parent-agent-id": "root-remote", requirement: "R239" }) }],
+            pageInfo: { hasMore: false, nextCursor: null },
+            requestId: "r239-r2",
+          };
+        },
+      },
+    };
+  };
+  const h = await makeHarness({
+    paseoKit: kit,
+    targets: [{ label: "公司-pc", serverId: "worker-1", os: "windows", hostname: "", dshPermissionNote: "", fallbackProjectDir: "" }],
+  });
+  try {
+    const inventory = await h.service.refreshAgInventory();
+    assert.equal(inventory.ok, true, JSON.stringify(inventory));
+    assert.deepEqual(inventory.sessions.map((session) => session.agentId).sort(), ["local-page2", "remote-page2"]);
+    assert.equal(listCalls.length, 4, "two pages were requested for each of the local and remote hosts");
+    for (const call of listCalls) {
+      assert.equal(call.options.includeBackground, true);
+      assert.deepEqual(
+        call.options.sort,
+        expectedSort,
+        `${call.serverId} page cursor=${String(call.options.page?.cursor)} pins immutable created_at ascending sort`,
+      );
+      assert.equal(call.options.page.limit, 200);
+    }
+    assert.deepEqual(listCalls.filter((call) => call.serverId === "home").map((call) => call.options.page.cursor), [undefined, "local-p2"]);
+    assert.deepEqual(listCalls.filter((call) => call.serverId === "worker-1").map((call) => call.options.page.cursor), [undefined, "remote-p2"]);
+  } finally {
+    h.dispose();
+  }
+});
