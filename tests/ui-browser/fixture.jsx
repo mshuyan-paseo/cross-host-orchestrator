@@ -261,6 +261,15 @@ controls.mountHostResources = async (options = {}) => {
   if (!preserveStorage) {
     try { window.localStorage.removeItem(R144_STORAGE_KEY); } catch { /* best effort */ }
     try { window.localStorage.removeItem(R164_STYLE_STORAGE_KEY); } catch { /* best effort */ }
+    // R253: a fresh resource-bar fixture resets the official device settings document and its
+    // shared serial bridge too, so persisted style from one scenario never leaks into another.
+    try { controls.stores?.delete?.("host-resources-device"); } catch { /* best effort */ }
+    try {
+      const syncSymbol = Symbol.for("paseo.plugin.cross-host-orchestrator.device-preferences-sync.v1");
+      const holder = globalThis[syncSymbol];
+      holder?.api?.dispose?.();
+      delete globalThis[syncSymbol];
+    } catch { /* best effort */ }
   }
   Platform.OS = mobile ? 'ios' : 'web';
   hostDirectoryStore.set(hosts);

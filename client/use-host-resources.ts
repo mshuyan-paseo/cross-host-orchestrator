@@ -8,6 +8,7 @@ import {
   type HostResourcesView,
 } from "./host-resources-store.ts";
 import { hostResourcesWebStorage, isWebDocumentVisible, subscribeWebVisibility } from "./web.ts";
+import { notifyHostResourcesIntervalSecChange } from "./device-preferences-sync.ts";
 import type { OrchestratorView, SetSchedulerControlInput } from "../shared/scheduler.ts";
 
 export interface UseHostResourcesResult {
@@ -95,7 +96,12 @@ export function useHostResources(): UseHostResourcesResult {
     orchestratorLoading: state.orchestratorLoading,
     orchestratorControlPending: state.orchestratorControlPending,
     setCollapsed: (value: boolean) => { runtime.setCollapsed(value); },
-    setIntervalSec: (value: number) => { runtime.setIntervalSec(value); },
+    // R253: runtime updates immediately for all surfaces; valid device intervals are also queued
+    // for serial persistence to the official device-scoped settings document.
+    setIntervalSec: (value: number) => {
+      runtime.setIntervalSec(value);
+      notifyHostResourcesIntervalSecChange(value);
+    },
     refreshNow: () => runtime.refresh(),
     refreshOrchestratorView: (options?: boolean | { force?: boolean }) => runtime.refreshOrchestratorView(options),
     controlScheduler: (input: SetSchedulerControlInput) => runtime.controlScheduler(input),

@@ -1,12 +1,13 @@
 import { Platform } from "react-native";
 import type { HostResourcesPreferenceStorage, HostResourcesPreferences } from "./host-resources-store.ts";
+import { HOST_RESOURCES_LEGACY_WEB_STORAGE_KEY } from "../shared/device-preferences.ts";
 
 /**
  * R144 web-only adapters. Every export is strictly gated on `Platform.OS === "web"`;
  * native (iOS/Android) receives safe no-op/visible fallbacks. DOM globals are accessed only
  * through guarded `globalThis` lookups here — no other client module touches DOM/storage.
  */
-export const HOST_RESOURCES_WEB_STORAGE_KEY = "paseo.cross-host-orchestrator.host-resources.v1";
+export const HOST_RESOURCES_WEB_STORAGE_KEY = HOST_RESOURCES_LEGACY_WEB_STORAGE_KEY;
 
 function webLocalStorage(): {
   getItem(key: string): string | null;

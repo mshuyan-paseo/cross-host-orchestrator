@@ -47,7 +47,12 @@ export {
  * and latest snapshots. Pure TypeScript: the React hook wires AppState/visibility and storage.
  */
 export const HOST_RESOURCES_INTERVALS = [5, 10, 15, 30] as const;
-export type HostResourcesIntervalSec = (typeof HOST_RESOURCES_INTERVALS)[number];
+/**
+ * R253: the device preference schema additionally allows 3s. It is accepted by the runtime for
+ * device hydration while the displayed legacy option list above stays unchanged for R164/R168/R188.
+ */
+export const HOST_RESOURCES_RUNTIME_INTERVALS = [3, 5, 10, 15, 30] as const;
+export type HostResourcesIntervalSec = (typeof HOST_RESOURCES_RUNTIME_INTERVALS)[number];
 export const DEFAULT_HOST_RESOURCES_INTERVAL_SEC: HostResourcesIntervalSec = 10;
 export const DEFAULT_HOST_RESOURCES_DIRECTORY_DEBOUNCE_MS = 120;
 export const DEFAULT_HOST_RESOURCES_MAX_DIRECTORY_DEBOUNCE_MS = 500;
@@ -98,7 +103,7 @@ export function sanitizeHostResourcesPreferences(raw: unknown): HostResourcesPre
   // bar; an explicit boolean is always remembered as-is across reloads and host bundle instances.
   const collapsed = typeof source.collapsed === "boolean" ? source.collapsed : true;
   const candidate = Number(source.intervalSec);
-  const intervalSec = (HOST_RESOURCES_INTERVALS as readonly number[]).includes(candidate)
+  const intervalSec = (HOST_RESOURCES_RUNTIME_INTERVALS as readonly number[]).includes(candidate)
     ? (candidate as HostResourcesIntervalSec)
     : DEFAULT_HOST_RESOURCES_INTERVAL_SEC;
   return { collapsed, intervalSec };
@@ -173,6 +178,8 @@ export class HostResourcesController {
 
   collapsed: boolean;
   intervalSec: HostResourcesIntervalSec;
+  /** R253: once a user/device explicit interval is applied, legacy localStorage must not override it. */
+  intervalAuthoritative: boolean;
   hostsSummary: HostResourcesHostSummary[];
   hostOrder: string[];
   hostViews: Map<string, HostResourcesView>;
@@ -235,6 +242,7 @@ export class HostResourcesController {
     }
     this.collapsed = preferences.collapsed;
     this.intervalSec = preferences.intervalSec;
+    this.intervalAuthoritative = false;
     this.hostsSummary = [];
     this.hostOrder = [];
     this.hostViews = new Map();
@@ -606,9 +614,11 @@ export class HostResourcesController {
     // of resetting an already-interacted shared runtime back to defaults.
     if (stored === null || stored === undefined) return;
     const preferences = sanitizeHostResourcesPreferences(stored ?? {});
-    const changed = preferences.collapsed !== this.collapsed || preferences.intervalSec !== this.intervalSec;
+    // R253: an explicit device/user interval is authoritative over the old web mirror.
+    const nextInterval = this.intervalAuthoritative ? this.intervalSec : preferences.intervalSec;
+    const changed = preferences.collapsed !== this.collapsed || nextInterval !== this.intervalSec;
     this.collapsed = preferences.collapsed;
-    this.intervalSec = preferences.intervalSec;
+    this.intervalSec = nextInterval;
     if (changed) {
       this.emit();
       if (this.foreground) {
@@ -629,7 +639,8 @@ export class HostResourcesController {
   setIntervalSec(intervalSec: number): void {
     if (this.disposed) return;
     const candidate = Number(intervalSec);
-    if (!(HOST_RESOURCES_INTERVALS as readonly number[]).includes(candidate)) return;
+    if (!(HOST_RESOURCES_RUNTIME_INTERVALS as readonly number[]).includes(candidate)) return;
+    this.intervalAuthoritative = true;
     const next = candidate as HostResourcesIntervalSec;
     if (next === this.intervalSec) return;
     this.intervalSec = next;
@@ -1097,7 +1108,7 @@ export function getSharedHostResourcesRuntime(options: HostResourcesControllerOp
   const migrated: Partial<HostResourcesPreferences> = {};
   if (existing && typeof existing === "object") {
     const legacyInterval = Number(existing.intervalSec);
-    if ((HOST_RESOURCES_INTERVALS as readonly number[]).includes(legacyInterval)) {
+    if ((HOST_RESOURCES_RUNTIME_INTERVALS as readonly number[]).includes(legacyInterval)) {
       migrated.intervalSec = legacyInterval as HostResourcesIntervalSec;
     }
     if (typeof existing.collapsed === "boolean") migrated.collapsed = existing.collapsed;

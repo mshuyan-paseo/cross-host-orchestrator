@@ -25,6 +25,7 @@ import {
   setMobileResourceBarStyle,
   useMobileResourceBarStyle,
 } from "./mobile-resource-bar-style.ts";
+import { useResourceBarDevicePreferencesSync } from "./use-resource-bar-device-preferences.ts";
 import { DshPolicySection } from "./dsh-policy-section.tsx";
 
 type TargetHost = CrossHostOrchestratorSettingsValues["targetHosts"][number];
@@ -98,10 +99,12 @@ function hasAnyKeyedError(next: KeyedSettingsErrors): boolean {
 
 export function CrossHostOrchestratorSettings({ theme, host }: PluginSurfaceProps) {
   const settings = useSettings(crossHostOrchestratorSettings);
+  // R253: mount the official device-scoped settings bridge so the settings page, PC popover,
+  // bottom bar and mobile strip/drawer all converge on one persisted device document.
+  useResourceBarDevicePreferencesSync();
   const toast = useToast();
-  // R164: per-device visual style for the mobile top resource bar. This preference lives in
-  // CHO's own client store (not the host settings document) so settings and the drawer switch
-  // stay in realtime bidirectional sync without requiring a settings save.
+  // R164/R253: per-device visual style shared by every resource surface. Runtime updates stay
+  // synchronous/realtime while the device-scoped settings bridge persists and rehydrates it.
   const mobileResourceBarStyle = useMobileResourceBarStyle();
   const [enabled, setEnabled] = useState(false);
   const [controllerLabel, setControllerLabel] = useState("");

@@ -7,6 +7,7 @@ import type { SidebarTopSlotProps } from "../shared/sidebar-top-slot.ts";
 import type { OrchestratorHostView } from "../shared/scheduler.ts";
 import type { HostResourcesView } from "./host-resources-store.ts";
 import { useHostResources } from "./use-host-resources.ts";
+import { useResourceBarDevicePreferencesSync } from "./use-resource-bar-device-preferences.ts";
 import { formatMetricPercent, isDarkColor, shortHostNames } from "./host-resources-format.ts";
 import {
   MOBILE_RESOURCE_BAR_STYLE_OPTIONS,
@@ -349,6 +350,8 @@ function PcMeterItem({ meter, theme, styleVariant }: { meter: CollapsedMeterMode
 }
 
 export function HostResourcesSidebarItem({ theme, openPopover }: PluginSidebarItemProps) {
+  // R253: mount the Paseo device-settings bridge at the PC bottom bar entry (shared coordinator).
+  useResourceBarDevicePreferencesSync();
   const resources = useHostResources();
   const styleVariant = useResourceBarStyle();
   // R188: collapsed meters colour the item that actually limited evaluateHost, so the
@@ -711,6 +714,8 @@ function HostCapacityList({ resources, theme, variant }: { resources: HostResour
  */
 export function HostResourcesDetailPopover(props: PluginPopoverProps) {
   const { theme, layout } = props;
+  // R253: the PC detail popover can mount independently; keep device preferences live here too.
+  useResourceBarDevicePreferencesSync();
   const resources = useHostResources();
   const compact = Boolean(layout?.compact);
   const windowDimensions = useWindowDimensions();
@@ -836,6 +841,8 @@ function MobileHostResourceBarConnected({ theme }: { theme: any }) {
 }
 
 export function MobileHostResourceBarSlot({ theme, layout }: SidebarTopSlotProps) {
+  // R253: mount device-settings hydration at the mobile top strip entry before visibility gating.
+  useResourceBarDevicePreferencesSync();
   const dimensions = useWindowDimensions();
   const viewportWidth = typeof dimensions?.width === "number" ? dimensions.width : null;
   const visible = shouldRenderMobileHostResourceBar({ platformOS: Platform.OS, layoutPlatform: layout?.platform ?? null, compact: layout?.compact ?? false, viewportWidth });

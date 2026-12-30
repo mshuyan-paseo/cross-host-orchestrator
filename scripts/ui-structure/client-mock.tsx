@@ -18,7 +18,7 @@
  *  - getPaseoClient: throws for a serverId without an injected client (no silent
  *    fabrication of an online host).
  */
-import { useCallback, useState } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 import { harness } from "./harness-state";
 
 // ---------------------------------------------------------------------------
@@ -46,7 +46,77 @@ export function useSubscription(
   return harness.subscriptionState;
 }
 
-export function useSettings(def: { id?: string; schema?: { parse: (input: unknown) => any } }) {
+/**
+ * R253: the official device-scoped `host-resources-device` document gets a faithful optimistic-
+ * lock store (revision increments, whole-document save, validation, reactive subscribers). The
+ * legacy config document keeps `harness.settingsOverride` so every existing settings scenario is
+ * unchanged.
+ */
+const DEVICE_SETTINGS_ID = "host-resources-device";
+interface MockDeviceSettingsStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => any;
+}
+const deviceSettingsStores = new Map<string, MockDeviceSettingsStore>();
+let deviceSettingsStoresOwner: unknown = null;
+
+function deviceStoreFor(def: { id?: string; schema?: { parse: (input: unknown) => any; safeParse?: (input: unknown) => any } }): MockDeviceSettingsStore {
+  // resetHarness() replaces harness.rpcCalls with a fresh array; follow that reset signal so the
+  // stateful device document never leaks between UI scenarios without touching harness-state.ts.
+  if (deviceSettingsStoresOwner !== harness.rpcCalls) {
+    deviceSettingsStoresOwner = harness.rpcCalls;
+    deviceSettingsStores.clear();
+  }
+  const id = typeof def?.id === "string" ? def.id : DEVICE_SETTINGS_ID;
+  const existing = deviceSettingsStores.get(id);
+  if (existing) return existing;
+  let values: Record<string, unknown> = {};
+  let revision = 1;
+  const listeners = new Set<() => void>();
+  const emit = () => { for (const listener of [...listeners]) listener(); };
+  const buildSnapshot = () => ({
+    status: "ready" as const,
+    values: { ...values },
+    revision: String(revision),
+    saving: false,
+    saveError: null as string | null,
+    save: async (next: Record<string, unknown>, expectedRevision: string) => {
+      await Promise.resolve();
+      if (String(expectedRevision) !== String(revision)) return false;
+      const parsed = def?.schema?.safeParse ? def.schema.safeParse(next) : { success: true, data: next };
+      if (!parsed.success) return false;
+      values = { ...(parsed.data ?? next) };
+      revision += 1;
+      store.snapshot = buildSnapshot();
+      emit();
+      return true;
+    },
+    reset: async () => {
+      values = { ...(def?.schema?.parse ? def.schema.parse({}) : {}) };
+      revision += 1;
+      store.snapshot = buildSnapshot();
+      emit();
+      return true;
+    },
+    reload: async () => {},
+  });
+  const store = {
+    snapshot: buildSnapshot(),
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getSnapshot: () => store.snapshot,
+  };
+  deviceSettingsStores.set(id, store);
+  return store;
+}
+
+export function useSettings(def: { id?: string; scope?: string; schema?: { parse: (input: unknown) => any; safeParse?: (input: unknown) => any } }) {
+  if (def?.id === DEVICE_SETTINGS_ID) {
+    const store = deviceStoreFor(def);
+    return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  }
   if (harness.settingsOverride) return harness.settingsOverride;
   return {
     status: "ready",

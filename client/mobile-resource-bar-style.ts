@@ -66,6 +66,17 @@ interface MobileResourceBarStyleRuntime {
   listeners: Set<() => void>;
 }
 
+/** R253: optional device-settings persistence listener attached by the serial sync bridge. */
+type MobileResourceBarStylePersistenceHandler = (style: MobileResourceBarStyle) => void;
+let stylePersistenceHandler: MobileResourceBarStylePersistenceHandler | null = null;
+
+/** R253: attach/detach the device-settings writer without changing any R164 local behaviour. */
+export function setMobileResourceBarStylePersistenceHandler(
+  handler: MobileResourceBarStylePersistenceHandler | null,
+): void {
+  stylePersistenceHandler = typeof handler === "function" ? handler : null;
+}
+
 const LEGACY_RWS_KEY_PATTERN = /remote[-_]workspaces[-_]sidebar|host[-_]tree[-_]view|hostTreePreferences/i;
 const MAX_STORED_DOCUMENT_LENGTH = 65_536;
 
@@ -189,6 +200,31 @@ function readLegacyRwsStyle(storage: StyleStorageLike): MobileResourceBarStyle |
   return null;
 }
 
+export interface LegacyMobileResourceBarStyleMigrationSnapshot {
+  readonly style: MobileResourceBarStyle;
+  /** `own` = CHO's own legacy key explicitly exists; `legacy` = read-only RWS fallback. */
+  readonly source: "own" | "legacy";
+}
+
+/**
+ * R253 first-run migration reader. Returns null when no legacy value exists at all; a corrupt own
+ * document is still an explicit own choice (fails safe to bars), while corrupt legacy RWS documents
+ * are ignored. Never writes to any storage key.
+ */
+export function readLegacyMobileResourceBarStyleMigrationSnapshot(
+  root: RootObject = globalThis as unknown as RootObject,
+): LegacyMobileResourceBarStyleMigrationSnapshot | null {
+  const storage = storageFor(root);
+  if (!storage) return null;
+  const ownRaw = safeGetItem(storage, MOBILE_RESOURCE_BAR_STORAGE_KEY);
+  if (ownRaw !== null) {
+    // A present CHO document is authoritative even when corrupt: bad value → bars, never legacy.
+    return { style: parseOwnStoredStyle(ownRaw), source: "own" };
+  }
+  const legacy = readLegacyRwsStyle(storage);
+  return legacy ? { style: legacy, source: "legacy" } : null;
+}
+
 function loadInitialStyle(root: RootObject): MobileResourceBarStyle {
   const storage = storageFor(root);
   if (!storage) return DEFAULT_MOBILE_RESOURCE_BAR_STYLE;
@@ -237,10 +273,42 @@ export function setMobileResourceBarStyle(value: unknown, root: RootObject = glo
       // Storage can be denied/full on a device; the live in-memory preference still applies.
     }
   }
+  if (runtime.style !== next) {
+    runtime.style = next;
+    for (const listener of [...runtime.listeners]) {
+      try { listener(); } catch { /* a broken subscriber must not break the style switch */ }
+    }
+  }
+  // R253: user-initiated switches also persist to the host's device settings document.
+  if (stylePersistenceHandler) {
+    try { stylePersistenceHandler(next); } catch { /* device persistence is best-effort in memory */ }
+  }
+  return next;
+}
+
+/**
+ * R253: apply an authoritative device-settings value to the shared runtime without echoing it back
+ * into the device writer (prevents save/hydrate loops). Also mirrors the value to CHO's own legacy
+ * localStorage key when available so non-settings fallback surfaces stay consistent.
+ */
+export function applyMobileResourceBarStyleFromDevice(
+  value: unknown,
+  root: RootObject = globalThis as unknown as RootObject,
+): MobileResourceBarStyle {
+  const next = sanitizeMobileResourceBarStyle(value);
+  const runtime = runtimeFor(root);
   if (runtime.style === next) return next;
+  const storage = storageFor(root);
+  if (storage) {
+    try {
+      storage.setItem(MOBILE_RESOURCE_BAR_STORAGE_KEY, JSON.stringify({ mobileResourceBarStyle: next }));
+    } catch {
+      // Mirror is best-effort; device settings remain the authority.
+    }
+  }
   runtime.style = next;
   for (const listener of [...runtime.listeners]) {
-    try { listener(); } catch { /* a broken subscriber must not break the style switch */ }
+    try { listener(); } catch { /* a broken subscriber must not break device hydration */ }
   }
   return next;
 }
