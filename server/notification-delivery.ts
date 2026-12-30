@@ -438,8 +438,10 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     const item = event.event.item;
     if (item.type !== "tool_call") return;
     if (item.status !== "completed" && item.status !== "failed" && item.status !== "canceled") return;
-    // R252: forward every completed tool call to the optional managed-workspace tagger observer.
-    if (item.status === "completed" && typeof deps.onToolCallCompleted === "function") {
+    // R252 r2 M-02: forward completed tool calls only after refresh identity verification confirms
+    // a non-worker controller root. Before verifiedRoot the worker/sub-session identity window must
+    // never leak events to the tagger; teardown/reconnect resets verifiedRoot and re-closes the gate.
+    if (item.status === "completed" && state.verifiedRoot === true && typeof deps.onToolCallCompleted === "function") {
       try {
         deps.onToolCallCompleted(state.agentId, item);
       } catch {

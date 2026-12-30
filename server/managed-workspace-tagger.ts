@@ -23,10 +23,13 @@ import type { OrchestratorRole } from "../shared/scheduler.ts";
  * Two capture channels feed the same callId-deduped pipeline:
  *  1. realtime: `notification-delivery.ts` forwards every completed timeline `tool_call` via its
  *     optional `onToolCallCompleted(controllerAgentId, item)` callback;
- *  2. fallback: this module's own `agent.turn.after` hook refetches the tail of a registered
- *     controller root (`{ direction: "tail", limit: 1, wholeTurns: true }`) and scans this turn's
- *     entries (or the last entry when the turnId does not match), covering reconnect gaps and
- *     interrupted realtime delivery.
+ *  2. fallback: this module's own `agent.turn.after` hook reads ONLY entries strictly matching the
+ *     hook's non-blank `turnId` on a registered controller root. It walks bounded
+ *     `timeline.pages({ direction: "tail", wholeTurns: true })` pages (max 20 under one shared
+ *     deadline) to cover large turns spanning pages, or gracefully falls back to one
+ *     `refetch({ direction: "tail", limit: 1, wholeTurns: true })` page on older hosts without
+ *     `pages`. Missing/null/blank turnId, pages without a matching entry, and older turns are
+ *     never scanned (no tail-entry fallback, no cross-turn bleed).
  *
  * Enabled ONLY when `getRole() === "controller"` (independent of notification-delivery settings)
  * and only through the fixed long-lived `server.paseo` service identity. Local/self, explicit
@@ -38,6 +41,8 @@ import type { OrchestratorRole } from "../shared/scheduler.ts";
 export const DEFAULT_TAGGER_TIMEOUT_MS = 10_000;
 export const DEFAULT_TAGGER_RETRY_DELAY_MS = 2_000;
 export const DEFAULT_TAGGER_MAX_PROCESSED_CALL_IDS = 500;
+export const DEFAULT_TAGGER_MAX_TIMELINE_PAGES = 20;
+export const REMOTE_API_DISPOSE_TIMEOUT_MS = 2_000;
 const MAX_TRACKED_ROOTS = 2_000;
 
 export interface ManagedWorkspaceTaggerOptions {
@@ -55,6 +60,10 @@ export interface ManagedWorkspaceTaggerOptions {
   timeoutMs?: number;
   retryDelayMs?: number;
   maxProcessedCallIds?: number;
+  /** R252 r2: max `timeline.pages()` pages scanned by one fallback under its shared deadline. */
+  maxTimelinePages?: number;
+  /** R252 r2 S-02: bounded wait for a hung remote client release; defaults to 2000ms. */
+  disposeTimeoutMs?: number;
 }
 
 export interface ManagedWorkspaceTaggerService {
@@ -86,6 +95,61 @@ function finitePositive(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+/**
+ * R252 r2 S-02: release a remote client without ever letting a hung `dispose()` pin `finally` or
+ * the inFlight callId set. The timer is unref'd and cleared as soon as either side settles; late
+ * rejections/resolutions are swallowed and never cause a second dispose.
+ */
+export function releaseRemoteApiBounded(
+  remoteApi: Pick<PaseoServiceApi, "dispose">,
+  timeoutMs: number = REMOTE_API_DISPOSE_TIMEOUT_MS,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(finish, Math.max(1, finitePositive(timeoutMs, REMOTE_API_DISPOSE_TIMEOUT_MS)));
+    try { (timer as { unref?: () => void }).unref?.(); } catch { /* best-effort unref */ }
+    try {
+      Promise.resolve(remoteApi.dispose()).then(finish, finish);
+    } catch {
+      finish();
+    }
+  });
+}
+
+function firstNumericSeq(entry: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = entry[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Official FetchAgentTimelinePayload pages carry entries in chronological ascending order (oldest
+ * first, newest last). `pages({direction:"tail"})` yields the newest page first, so per page we
+ * walk newest→oldest to honor the "seen target then older turn" stop rule. Legacy/synthetic pages
+ * without numeric seq metadata are already expected newest→oldest (or homogeneous turns).
+ */
+function orderPageEntriesNewestFirst(entries: Record<string, unknown>[]): Record<string, unknown>[] {
+  let first: number | undefined;
+  let last: number | undefined;
+  for (const entry of entries) {
+    const seq = firstNumericSeq(entry, ["seqStart", "seq"]);
+    if (seq === undefined) continue;
+    if (first === undefined) first = seq;
+    last = seq;
+  }
+  if (first !== undefined && last !== undefined && last > first) return [...entries].reverse();
+  return entries;
+}
+
 export function createManagedWorkspaceTagger(options: ManagedWorkspaceTaggerOptions): ManagedWorkspaceTaggerService {
   const paseo = options.paseo;
   const now = options.now ?? (() => Date.now());
@@ -98,6 +162,8 @@ export function createManagedWorkspaceTagger(options: ManagedWorkspaceTaggerOpti
   const timeoutMs = finitePositive(options.timeoutMs, DEFAULT_TAGGER_TIMEOUT_MS);
   const retryDelayMs = finitePositive(options.retryDelayMs, DEFAULT_TAGGER_RETRY_DELAY_MS);
   const maxProcessedCallIds = Math.max(1, Math.floor(finitePositive(options.maxProcessedCallIds, DEFAULT_TAGGER_MAX_PROCESSED_CALL_IDS)));
+  const maxTimelinePages = Math.max(1, Math.floor(finitePositive(options.maxTimelinePages, DEFAULT_TAGGER_MAX_TIMELINE_PAGES)));
+  const disposeTimeoutMs = finitePositive(options.disposeTimeoutMs, REMOTE_API_DISPOSE_TIMEOUT_MS);
 
   let disposed = false;
   const hookRemovers: Array<() => void> = [];
@@ -210,7 +276,7 @@ export function createManagedWorkspaceTagger(options: ManagedWorkspaceTaggerOpti
         if (released) return;
         released = true;
         try {
-          await remoteApi.dispose();
+          await releaseRemoteApiBounded(remoteApi, disposeTimeoutMs);
         } catch {
           // Release failures must not mask the tagging result or force a second dispose.
         }
@@ -228,6 +294,9 @@ export function createManagedWorkspaceTagger(options: ManagedWorkspaceTaggerOpti
 
   async function handleCompletedToolCall(controllerAgentId: string, item: unknown): Promise<void> {
     if (disposed) return;
+    // R252 r2 M-02: realtime/direct deliveries share the exact same tracked-controller-root boundary
+    // as the agent.turn.after fallback. Untracked interactive roots are never tagged via realtime.
+    if (!isTrackedControllerRoot(controllerAgentId)) return;
     if (!isControllerRole()) return;
     const extracted = extractCreateWorkspaceCall(item);
     if (!extracted) return;
@@ -283,10 +352,92 @@ export function createManagedWorkspaceTagger(options: ManagedWorkspaceTaggerOpti
 
   async function scanTurnTimeline(agentId: string, turnId: unknown): Promise<void> {
     if (disposed) return;
+    // R252 r2 M-01: missing/null/blank turnId is an empty scan; never fetch or inspect tail entries.
+    const targetTurnId = nonBlankString(turnId);
+    if (targetTurnId === undefined) return;
     const deadline = new QueryDeadline(timeoutMs);
-    let raw: unknown;
+    const candidates: Record<string, unknown>[] = [];
     try {
-      raw = await deadline.race(paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }));
+      const timeline = paseo.agents.ref(agentId).timeline as {
+        pages?: (options: { direction: "tail"; wholeTurns: true }) => AsyncIterable<unknown>;
+        refetch: (options: { direction: "tail"; limit: 1; wholeTurns: true }) => Promise<unknown>;
+      };
+      if (typeof timeline.pages === "function") {
+        let iterator: AsyncIterator<unknown> | undefined;
+        try {
+          const iterable = timeline.pages({ direction: "tail", wholeTurns: true });
+          if (iterable && typeof (iterable as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function") {
+            iterator = (iterable as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+          }
+          if (!iterator) {
+            safeWrite(
+              logError,
+              `[managed-workspace-tagger] timeline scan returned malformed entries agent=${safeLogValue(agentId)}`,
+            );
+            return;
+          }
+          let seenTargetTurn = false;
+          for (let pageIndex = 0; pageIndex < maxTimelinePages; pageIndex += 1) {
+            if (disposed) return;
+            const next = await deadline.race(Promise.resolve(iterator.next()));
+            if (disposed) return;
+            if (next.done) break;
+            const rawPage: unknown = next.value;
+            if (!isPlainRecord(rawPage) || !Array.isArray(rawPage.entries)) {
+              safeWrite(
+                logError,
+                `[managed-workspace-tagger] timeline scan returned malformed entries agent=${safeLogValue(agentId)}`,
+              );
+              return;
+            }
+            const pageEntries = (rawPage.entries as unknown[]).filter((entry): entry is Record<string, unknown> => isPlainRecord(entry));
+            if (pageEntries.length === 0) break;
+            const ordered = orderPageEntriesNewestFirst(pageEntries);
+            let pageMatches = 0;
+            let stopPaging = false;
+            for (const entry of ordered) {
+              if (entry.turnId === targetTurnId) {
+                seenTargetTurn = true;
+                pageMatches += 1;
+                candidates.push(entry);
+              } else if (seenTargetTurn) {
+                // Once the target turn has been seen, a non-target entry is an older turn: stop
+                // paging immediately and never scan other turns.
+                stopPaging = true;
+                break;
+              }
+            }
+            if (stopPaging) break;
+            // No matching entry on the returned page (for example a newer turn already started):
+            // this is an empty result; never walk further back into other turns.
+            if (pageMatches === 0) break;
+            if (rawPage.hasOlder !== true) break;
+          }
+        } finally {
+          try {
+            const returned = iterator?.return?.();
+            if (returned && typeof (returned as Promise<unknown>).catch === "function") {
+              void (returned as Promise<unknown>).catch(() => undefined);
+            }
+          } catch {
+            // Closing a best-effort iterator must never disturb the turn lifecycle.
+          }
+        }
+      } else {
+        const raw = await deadline.race(timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }));
+        if (disposed) return;
+        if (!isPlainRecord(raw) || !Array.isArray(raw.entries)) {
+          safeWrite(
+            logError,
+            `[managed-workspace-tagger] timeline scan returned malformed entries agent=${safeLogValue(agentId)}`,
+          );
+          return;
+        }
+        const entries = (raw.entries as unknown[]).filter((entry): entry is Record<string, unknown> => isPlainRecord(entry));
+        for (const entry of entries) {
+          if (entry.turnId === targetTurnId) candidates.push(entry);
+        }
+      }
     } catch (err) {
       if (disposed) return;
       safeWrite(
@@ -298,22 +449,6 @@ export function createManagedWorkspaceTagger(options: ManagedWorkspaceTaggerOpti
       deadline.dispose();
     }
     if (disposed) return;
-    if (!isPlainRecord(raw) || !Array.isArray(raw.entries)) {
-      safeWrite(
-        logError,
-        `[managed-workspace-tagger] timeline scan returned malformed entries agent=${safeLogValue(agentId)}`,
-      );
-      return;
-    }
-    const entries = (raw.entries as unknown[]).filter((entry): entry is Record<string, unknown> => isPlainRecord(entry));
-    let candidates: Record<string, unknown>[];
-    const normalizedTurnId = nonBlankString(turnId);
-    if (normalizedTurnId !== undefined) {
-      const matched = entries.filter((entry) => entry.turnId === turnId);
-      candidates = matched.length > 0 ? matched : entries.length > 0 ? [entries[entries.length - 1]] : [];
-    } else {
-      candidates = entries.length > 0 ? [entries[entries.length - 1]] : [];
-    }
     for (const entry of candidates) {
       if (disposed) return;
       await handleCompletedToolCall(agentId, entry.item);

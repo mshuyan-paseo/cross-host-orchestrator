@@ -248,6 +248,7 @@ function createTaggerHarness(overrides = {}) {
     setMetadataCalls: [],
     disposeCalls: [],
     timelineRefetchCalls: [],
+    timelinePagesCalls: [],
     stdout: [],
     stderr: [],
     delayCalls: [],
@@ -281,6 +282,12 @@ function createTaggerHarness(overrides = {}) {
               if (overrides.timelineRefetchImpl) return await overrides.timelineRefetchImpl(agentId, options, state);
               return { entries: [] };
             },
+            ...(overrides.timelinePagesImpl ? {
+              pages(options) {
+                state.timelinePagesCalls.push({ agentId, options: clone(options) });
+                return overrides.timelinePagesImpl(agentId, options, state);
+              },
+            } : {}),
           },
         };
       },
@@ -297,6 +304,7 @@ function createTaggerHarness(overrides = {}) {
     ...(overrides.timeoutMs !== undefined ? { timeoutMs: overrides.timeoutMs } : {}),
     ...(overrides.retryDelayMs !== undefined ? { retryDelayMs: overrides.retryDelayMs } : {}),
     ...(overrides.maxProcessedCallIds !== undefined ? { maxProcessedCallIds: overrides.maxProcessedCallIds } : {}),
+    ...(overrides.disposeTimeoutMs !== undefined ? { disposeTimeoutMs: overrides.disposeTimeoutMs } : {}),
     ...(overrides.options ?? {}),
   });
   return {
@@ -1011,6 +1019,7 @@ test("R252-30 tagger realtime callback tags cross-host workspace missing metadat
     },
   });
   try {
+    h.service.trackControllerRoot("ctrl-1");
     const item = createWorkspaceItem({ callId: "call-remote-1", serverId: "srv-remote", workspaceId: "wks_aaaaaaaaaaaaaaaa" });
     await h.service.handleCompletedToolCall("ctrl-1", item);
     assert.deepEqual(h.state.hostsClientCalls, ["srv-remote"]);
@@ -1170,6 +1179,7 @@ test("R252-32 tagger works only in controller role and ignores worker role witho
     assert.equal(h.state.setMetadataCalls.length, 0);
     assert.equal(h.state.timelineRefetchCalls.length, 0);
     h.setRole("controller");
+    h.service.trackControllerRoot("ctrl-1");
     await h.service.handleCompletedToolCall("ctrl-1", item);
     assert.equal(h.state.hostsClientCalls.length, 1);
     assert.equal(h.state.setMetadataCalls.length, 1);
@@ -1188,6 +1198,7 @@ test("R252-33 tagger skips local, self, explicit-managed, opt-out and unregister
     },
   });
   try {
+    h.service.trackControllerRoot("ctrl-1");
     // No serverId: local creation, handled by target-host hook or not at all. No hosts.list call.
     await h.service.handleCompletedToolCall("ctrl-1", createWorkspaceItem({ callId: "local-1" }));
     assert.equal(h.state.hostsListCalls, 0);
@@ -1229,7 +1240,7 @@ test("R252-33 tagger skips local, self, explicit-managed, opt-out and unregister
   }
 });
 
-test("R252-34 tagger fallback agent.turn.after scans only this turn or last entry for tracked root and dedupes callIds", async () => {
+test("R252-34 tagger fallback agent.turn.after scans strictly matching turn entries for tracked root and dedupes callIds", async () => {
   let timelinePayload = { entries: [] };
   let instance;
   const h = createTaggerHarness({
@@ -1264,7 +1275,7 @@ test("R252-34 tagger fallback agent.turn.after scans only this turn or last entr
     });
     assert.deepEqual(h.state.setMetadataCalls.map((call) => call.workspaceId), ["wks_aaaaaaaaaaaaaaaa", "wks_bbbbbbbbbbbbbbbb"]);
     assert.equal(h.state.setMetadataCalls.filter((call) => call.workspaceId === "wks_aaaaaaaaaaaaaaaa").length, 1, "realtime + fallback callId dedupe");
-    // turnId does not match any entry: only the last entry is inspected.
+    // turnId does not match any entry: empty result, never fall back to the last entry or another turn.
     timelinePayload = {
       entries: [
         { turnId: "other", item: item2 },
@@ -1272,12 +1283,14 @@ test("R252-34 tagger fallback agent.turn.after scans only this turn or last entr
       ],
     };
     await h.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: "missing-turn", outcome: { kind: "completed" } });
-    assert.deepEqual(h.state.setMetadataCalls.map((call) => call.workspaceId), ["wks_aaaaaaaaaaaaaaaa", "wks_bbbbbbbbbbbbbbbb", "wks_cccccccccccccccc"]);
-    // turnId null: only the last entry.
+    assert.deepEqual(h.state.setMetadataCalls.map((call) => call.workspaceId), ["wks_aaaaaaaaaaaaaaaa", "wks_bbbbbbbbbbbbbbbb"], "unmatched turn must not scan trailing entries of another turn");
+    // turnId null: no timeline read and no scan at all.
     const tailItem = createWorkspaceItem({ callId: "call-tail", serverId: "srv-remote", workspaceId: "wks_dddddddddddddddd" });
     timelinePayload = { entries: [{ turnId: "x", item: oldItem }, { turnId: "y", item: tailItem }] };
+    const refetchesBeforeNull = h.state.timelineRefetchCalls.length;
     await h.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: null, outcome: { kind: "completed" } });
-    assert.equal(h.state.setMetadataCalls.length, 4);
+    assert.equal(h.state.timelineRefetchCalls.length, refetchesBeforeNull, "null turnId must not read or scan the timeline");
+    assert.equal(h.state.setMetadataCalls.length, 2);
     assert.equal(h.state.stderr.length, 0);
   } finally {
     h.service.dispose();
@@ -1344,6 +1357,7 @@ test("R252-36 tagger retries one transient setMetadata failure then succeeds and
     },
   });
   try {
+    h.service.trackControllerRoot("ctrl-1");
     await h.service.handleCompletedToolCall("ctrl-1", createWorkspaceItem({ callId: "call-retry", serverId: "srv-remote" }));
     assert.equal(h.state.setMetadataCalls.length, 2);
     assert.equal(h.state.instances.length, 2);
@@ -1372,6 +1386,7 @@ test("R252-37 tagger bounds failure to one retry, logs sanitized stderr once and
     },
   });
   try {
+    h.service.trackControllerRoot("ctrl-1");
     const item = createWorkspaceItem({ callId: "call-fail", serverId: "srv-remote", workspaceId: "wks_ffffffffffffffff" });
     await h.service.handleCompletedToolCall("ctrl-1", item);
     assert.equal(h.state.setMetadataCalls.length, 2, "exactly one bounded retry");
@@ -1418,6 +1433,7 @@ test("R252-38 tagger enforces timeout budget and disposes a late client exactly 
     },
   });
   try {
+    h.service.trackControllerRoot("ctrl-1");
     const started = Date.now();
     await h.service.handleCompletedToolCall("ctrl-1", createWorkspaceItem({ callId: "call-timeout-client", serverId: "srv-remote" }));
     assert.ok(Date.now() - started < 1000, "tagger attempt must be bounded by timeoutMs");
@@ -1445,6 +1461,7 @@ test("R252-38 tagger enforces timeout budget and disposes a late client exactly 
     },
   });
   try {
+    h2.service.trackControllerRoot("ctrl-1");
     const started = Date.now();
     await h2.service.handleCompletedToolCall("ctrl-1", createWorkspaceItem({ callId: "call-timeout-metadata", serverId: "srv-remote" }));
     assert.ok(Date.now() - started < 1000, "two bounded attempts must finish promptly");
@@ -1468,6 +1485,7 @@ test("R252-39 tagger dispose removes hooks, cancels pending retry delay and sile
       return instance.api;
     },
   });
+  h.service.trackControllerRoot("ctrl-1");
   const processing = h.service.handleCompletedToolCall("ctrl-1", createWorkspaceItem({ callId: "call-dispose", serverId: "srv-remote" }));
   await flushAsync();
   assert.equal(h.state.delayCalls.length, 1, "first attempt failed and retry delay is pending");
@@ -1487,6 +1505,7 @@ test("R252-39 tagger dispose removes hooks, cancels pending retry delay and sile
 test("R252-40 tagger processed callId FIFO is bounded to 500 entries", async () => {
   const h = createTaggerHarness();
   try {
+    h.service.trackControllerRoot("ctrl-1");
     for (let index = 1; index <= 505; index += 1) {
       await h.service.handleCompletedToolCall("ctrl-1", createWorkspaceItem({ callId: `call-${index}`, serverId: "srv-unregistered" }));
     }
@@ -1500,6 +1519,397 @@ test("R252-40 tagger processed callId FIFO is bounded to 500 entries", async () 
     await h.service.handleCompletedToolCall("ctrl-1", createWorkspaceItem({ callId: "call-6", serverId: "srv-unregistered" }));
     assert.equal(h.state.hostsListCalls, 507, "adding call-1 evicted call-6 from the 500-entry FIFO");
   } finally {
+    h.service.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// R252 r2 independent-review hardening (M-01 / M-02 / S-02)
+// ---------------------------------------------------------------------------------------------
+
+test("R252-41 tagger fallback rejects missing null or blank turnId and never scans unmatched trailing entries", async () => {
+  let timelinePayload = {
+    entries: [{ turnId: "other-turn", item: createWorkspaceItem({ callId: "call-other", serverId: "srv-remote", workspaceId: "wks_1111111111111111" }) }],
+  };
+  const h = createTaggerHarness({
+    timelineRefetchImpl: async () => timelinePayload,
+    clientImpl: async (serverId, state) => {
+      const instance = makeTaggerRemoteApi(state, { serverId });
+      state.instances.push(instance);
+      return instance.api;
+    },
+  });
+  try {
+    h.service.trackControllerRoot("ctrl-root");
+    for (const payload of [
+      { agent: { id: "ctrl-root" }, outcome: { kind: "completed" } },
+      { agent: { id: "ctrl-root" }, turnId: undefined, outcome: { kind: "completed" } },
+      { agent: { id: "ctrl-root" }, turnId: null, outcome: { kind: "completed" } },
+      { agent: { id: "ctrl-root" }, turnId: "   \t\n ", outcome: { kind: "completed" } },
+    ]) {
+      await h.bus.fire("agent.turn.after", payload);
+    }
+    assert.equal(h.state.timelineRefetchCalls.length, 0, "missing/null/blank turnId must not even read the timeline");
+    assert.equal(h.state.hostsListCalls, 0);
+    assert.equal(h.state.setMetadataCalls.length, 0);
+
+    // A valid turnId whose returned page has no matching entry is an empty result: never scan the
+    // trailing entry of another turn.
+    await h.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: "missing-turn", outcome: { kind: "completed" } });
+    assert.equal(h.state.timelineRefetchCalls.length, 1);
+    assert.deepEqual(h.state.timelineRefetchCalls[0], {
+      agentId: "ctrl-root",
+      options: { direction: "tail", limit: 1, wholeTurns: true },
+    });
+    assert.equal(h.state.hostsListCalls, 0);
+    assert.equal(h.state.setMetadataCalls.length, 0);
+
+    // Only entries strictly equal to targetTurnId are forwarded.
+    const targetItem = createWorkspaceItem({ callId: "call-target", serverId: "srv-remote", workspaceId: "wks_2222222222222222" });
+    timelinePayload = {
+      entries: [
+        { turnId: "other-turn", item: createWorkspaceItem({ callId: "call-neighbor", serverId: "srv-remote", workspaceId: "wks_3333333333333333" }) },
+        { turnId: "target-turn", item: targetItem },
+        { turnId: "target-turn ", item: createWorkspaceItem({ callId: "call-padded", serverId: "srv-remote", workspaceId: "wks_4444444444444444" }) },
+      ],
+    };
+    await h.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: "target-turn", outcome: { kind: "completed" } });
+    assert.deepEqual(h.state.setMetadataCalls.map((call) => call.workspaceId), ["wks_2222222222222222"]);
+    assert.equal(h.state.stderr.length, 0);
+  } finally {
+    h.service.dispose();
+  }
+});
+
+test("R252-42 tagger fallback pages collects a multi-page turn, stops at older turns or missing hasOlder, and caps the walk", async () => {
+  const clientImpl = async (serverId, state) => {
+    const instance = makeTaggerRemoteApi(state, { serverId });
+    state.instances.push(instance);
+    return instance.api;
+  };
+
+  // (a) The target turn spans two tail pages while a newer turn shares the newest page.
+  let largePulls = 0;
+  const large = createTaggerHarness({
+    clientImpl,
+    timelinePagesImpl: () => (async function* () {
+      largePulls += 1;
+      yield {
+        entries: [
+          { seqStart: 150, turnId: "t-target", item: createWorkspaceItem({ callId: "call-late", serverId: "srv-remote", workspaceId: "wks_bbbbbbbbbbbbbbbb" }) },
+          { seqStart: 200, turnId: "t-newer", item: createWorkspaceItem({ callId: "call-newer", serverId: "srv-remote", workspaceId: "wks_9999999999999999" }) },
+        ],
+        hasOlder: true,
+      };
+      largePulls += 1;
+      yield {
+        entries: [
+          { seqStart: 100, turnId: "t-target", item: createWorkspaceItem({ callId: "call-early", serverId: "srv-remote", workspaceId: "wks_aaaaaaaaaaaaaaaa" }) },
+        ],
+        hasOlder: false,
+      };
+    })(),
+  });
+  try {
+    large.service.trackControllerRoot("ctrl-root");
+    await large.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: "t-target", outcome: { kind: "completed" } });
+    assert.equal(large.state.timelineRefetchCalls.length, 0, "pages-capable handle must not fall back to single-page refetch");
+    assert.equal(large.state.timelinePagesCalls.length, 1);
+    assert.deepEqual(large.state.timelinePagesCalls[0], {
+      agentId: "ctrl-root",
+      options: { direction: "tail", wholeTurns: true },
+    });
+    assert.equal(largePulls, 2);
+    assert.deepEqual(large.state.setMetadataCalls.map((call) => call.workspaceId).sort(), ["wks_aaaaaaaaaaaaaaaa", "wks_bbbbbbbbbbbbbbbb"]);
+    assert.equal(large.state.setMetadataCalls.some((call) => call.workspaceId === "wks_9999999999999999"), false, "newer turn entries are ignored");
+    assert.equal(large.state.stderr.length, 0);
+  } finally {
+    large.service.dispose();
+  }
+
+  // (b) Once an older-turn entry appears after the target turn, stop even when hasOlder is true.
+  let olderPulls = 0;
+  const older = createTaggerHarness({
+    clientImpl,
+    timelinePagesImpl: () => (async function* () {
+      olderPulls += 1;
+      yield {
+        entries: [
+          { seqStart: 10, turnId: "t-older", item: createWorkspaceItem({ callId: "call-older", serverId: "srv-remote", workspaceId: "wks_5555555555555555" }) },
+          { seqStart: 20, turnId: "t-current", item: createWorkspaceItem({ callId: "call-current", serverId: "srv-remote", workspaceId: "wks_6666666666666666" }) },
+        ],
+        hasOlder: true,
+      };
+      olderPulls += 1;
+      yield {
+        entries: [
+          { turnId: "t-current", item: createWorkspaceItem({ callId: "call-after-stop", serverId: "srv-remote", workspaceId: "wks_7777777777777777" }) },
+        ],
+        hasOlder: false,
+      };
+    })(),
+  });
+  try {
+    older.service.trackControllerRoot("ctrl-root");
+    await older.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: "t-current", outcome: { kind: "completed" } });
+    assert.equal(olderPulls, 1, "must stop pulling pages at the older turn boundary");
+    assert.deepEqual(older.state.setMetadataCalls.map((call) => call.workspaceId), ["wks_6666666666666666"]);
+    assert.equal(older.state.stderr.length, 0);
+  } finally {
+    older.service.dispose();
+  }
+
+  // (c) Missing/non-true hasOlder stops after the current page; the page cap bounds an endless walk.
+  let missingHasOlderPulls = 0;
+  const missingHasOlder = createTaggerHarness({
+    clientImpl,
+    timelinePagesImpl: () => (async function* () {
+      missingHasOlderPulls += 1;
+      yield {
+        entries: [{ turnId: "t-one", item: createWorkspaceItem({ callId: "call-one", serverId: "srv-remote", workspaceId: "wks_8888888888888888" }) }],
+      };
+      missingHasOlderPulls += 1;
+      yield { entries: [], hasOlder: true };
+    })(),
+  });
+  try {
+    missingHasOlder.service.trackControllerRoot("ctrl-root");
+    await missingHasOlder.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: "t-one", outcome: { kind: "completed" } });
+    assert.equal(missingHasOlderPulls, 1);
+    assert.equal(missingHasOlder.state.setMetadataCalls.length, 1);
+  } finally {
+    missingHasOlder.service.dispose();
+  }
+
+  let cappedPulls = 0;
+  const capped = createTaggerHarness({
+    clientImpl,
+    timelinePagesImpl: () => (async function* () {
+      for (let index = 1; index <= 25; index += 1) {
+        cappedPulls += 1;
+        const suffix = String(index).padStart(16, "0");
+        yield {
+          entries: [{ turnId: "t-large", item: createWorkspaceItem({ callId: `call-cap-${index}`, serverId: "srv-remote", workspaceId: `wks_${suffix}` }) }],
+          hasOlder: index < 25,
+        };
+      }
+    })(),
+  });
+  try {
+    capped.service.trackControllerRoot("ctrl-root");
+    await capped.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: "t-large", outcome: { kind: "completed" } });
+    assert.equal(cappedPulls, 20, "page walk is bounded to 20 pages");
+    assert.equal(capped.state.setMetadataCalls.length, 20);
+    assert.equal(capped.state.stderr.length, 0);
+  } finally {
+    capped.service.dispose();
+  }
+
+  // (d) The fallback shares one timeout budget across the page walk and fails closed with sanitized log.
+  const slow = createTaggerHarness({
+    timeoutMs: 30,
+    clientImpl,
+    timelinePagesImpl: () => (async function* () {
+      yield {
+        entries: [{ turnId: "t-slow", item: createWorkspaceItem({ callId: "call-slow", serverId: "srv-remote", workspaceId: "wks_cccccccccccccccc" }) }],
+        hasOlder: true,
+      };
+      await new Promise(() => {});
+    })(),
+  });
+  try {
+    slow.service.trackControllerRoot("ctrl-root");
+    const started = Date.now();
+    await slow.bus.fire("agent.turn.after", { agent: { id: "ctrl-root" }, turnId: "t-slow", outcome: { kind: "completed" } });
+    assert.ok(Date.now() - started < 500, "page walk must honor the shared timeout budget");
+    assert.equal(slow.state.setMetadataCalls.length, 0);
+    assert.equal(slow.state.stderr.length, 1);
+    assert.match(slow.state.stderr[0], /managed-workspace-tagger/);
+  } finally {
+    slow.service.dispose();
+  }
+});
+
+test("R252-43 tagger realtime and direct handlers ignore untracked controller roots and honor isControllerRoot", async () => {
+  const h = createTaggerHarness({
+    options: { isControllerRoot: (agentId) => agentId === "external-root" },
+    clientImpl: async (serverId, state) => {
+      const instance = makeTaggerRemoteApi(state, { serverId });
+      state.instances.push(instance);
+      return instance.api;
+    },
+  });
+  try {
+    const normalItem = createWorkspaceItem({ callId: "call-untracked-root", serverId: "srv-remote", workspaceId: "wks_1212121212121212" });
+    await h.service.handleCompletedToolCall("normal-root", normalItem);
+    h.service.onToolCallCompleted("normal-root", normalItem);
+    await flushAsync();
+    assert.equal(h.state.hostsListCalls, 0);
+    assert.equal(h.state.hostsClientCalls.length, 0);
+    assert.equal(h.state.setMetadataCalls.length, 0);
+
+    // Registering the root later lets the same call be tagged: the ignored delivery did not poison dedupe state.
+    h.service.trackControllerRoot("normal-root");
+    await h.service.handleCompletedToolCall("normal-root", normalItem);
+    assert.equal(h.state.setMetadataCalls.length, 1);
+    assert.equal(h.state.setMetadataCalls[0].workspaceId, "wks_1212121212121212");
+
+    const predicateItem = createWorkspaceItem({ callId: "call-predicate-root", serverId: "srv-remote", workspaceId: "wks_1313131313131313" });
+    h.service.onToolCallCompleted("external-root", predicateItem);
+    await flushAsync();
+    assert.equal(h.state.setMetadataCalls.length, 2, "isControllerRoot predicate is the same boundary as agent.turn.after");
+    assert.equal(h.state.setMetadataCalls[1].workspaceId, "wks_1313131313131313");
+
+    h.setRole("worker");
+    await h.service.handleCompletedToolCall("normal-root", createWorkspaceItem({ callId: "call-worker-role", serverId: "srv-remote", workspaceId: "wks_1414141414141414" }));
+    assert.equal(h.state.setMetadataCalls.length, 2);
+  } finally {
+    h.service.dispose();
+  }
+});
+
+test("R252-44 notification-delivery gates onToolCallCompleted on verifiedRoot and drops pending-refresh or worker timelines", async () => {
+  const makeDeliveryHarness = (refreshImpl) => {
+    const hooks = [];
+    const timelineListeners = new Set();
+    const snapshot = { id: "ctrl-1", provider: "antigravity", status: "idle", labels: {} };
+    const handle = {
+      id: "ctrl-1",
+      status: "idle",
+      current: () => snapshot,
+      refresh: refreshImpl,
+      queue: {
+        subscribe: () => () => {},
+        promote: async () => ({ promoted: true }),
+        list: async () => ({ held: false, items: [] }),
+      },
+      timeline: {
+        subscribe: (handler) => {
+          timelineListeners.add(handler);
+          const unsubscribe = () => timelineListeners.delete(handler);
+          unsubscribe.ready = Promise.resolve();
+          return unsubscribe;
+        },
+      },
+      subscribe: () => () => {},
+    };
+    const paseo = { agents: { ref: () => handle } };
+    const delivery = deliveryMod.createNotificationDelivery({
+      addHook: (name, handler) => {
+        const entry = { name, handler };
+        hooks.push(entry);
+        return () => {
+          const index = hooks.indexOf(entry);
+          if (index !== -1) hooks.splice(index, 1);
+        };
+      },
+      getSettings: () => ({ notificationDeliveryEnabled: false, notificationForceWaitSeconds: 120 }),
+      now: () => 0,
+      setTimer: () => 0,
+      clearTimer: () => {},
+      log: () => {},
+      logError: () => {},
+      paseo,
+      onToolCallCompleted: (agentId, item) => { calls.push({ agentId, item }); },
+    });
+    const calls = [];
+    return {
+      delivery,
+      hooks,
+      paseo,
+      calls,
+      timelineCount: () => timelineListeners.size,
+      emit: (item) => {
+        for (const listener of [...timelineListeners]) listener({ agentId: "ctrl-1", event: { type: "timeline", item } });
+      },
+      fire: async (name, payload) => {
+        for (const entry of hooks.filter((hook) => hook.name === name)) {
+          await entry.handler(payload, { paseo, signal: new AbortController().signal });
+        }
+      },
+    };
+  };
+
+  // Before refresh completes, verifiedRoot is false: timeline tool_call events must not leak to the tagger.
+  let resolveRefresh;
+  const pending = makeDeliveryHarness(() => new Promise((resolve) => { resolveRefresh = resolve; }));
+  try {
+    pending.delivery.trackController("ctrl-1", pending.paseo);
+    await pending.fire("agent.turn.before", { agent: { id: "ctrl-1" }, turnId: "t1" });
+    await flushAsync();
+    assert.equal(pending.timelineCount(), 1);
+    pending.emit(createWorkspaceItem({ callId: "pending-refresh-1", serverId: "srv-remote" }));
+    assert.equal(pending.calls.length, 0, "worker refresh window must not forward completed tool calls");
+    resolveRefresh({ agent: { id: "ctrl-1", labels: {} } });
+    await flushAsync(10);
+    const verifiedItem = createWorkspaceItem({ callId: "verified-root-1", serverId: "srv-remote" });
+    pending.emit(verifiedItem);
+    assert.equal(pending.calls.length, 1);
+    assert.equal(pending.calls[0].item, verifiedItem);
+  } finally {
+    pending.delivery.dispose();
+  }
+
+  // A refresh revealing worker/child labels untracks and never verifies the root.
+  const worker = makeDeliveryHarness(async () => ({ agent: { id: "ctrl-1", labels: { "orchestrator.role": "worker" } } }));
+  try {
+    worker.delivery.trackController("ctrl-1", worker.paseo);
+    await worker.fire("agent.turn.before", { agent: { id: "ctrl-1" }, turnId: "t1" });
+    await flushAsync(10);
+    worker.emit(createWorkspaceItem({ callId: "worker-refresh-1", serverId: "srv-remote" }));
+    assert.equal(worker.calls.length, 0, "worker/child identity must never forward completed tool calls");
+  } finally {
+    worker.delivery.dispose();
+  }
+});
+
+test("R252-45 tagger finally bounds a hung remoteApi.dispose and releases inFlightCallIds", async () => {
+  const hungDisposers = [];
+  const h = createTaggerHarness({
+    disposeTimeoutMs: 25,
+    delay: async () => {},
+    clientImpl: async (serverId, state) => {
+      const instance = makeTaggerRemoteApi(state, {
+        serverId,
+        setMetadataImpl: async () => { throw new Error("temporary metadata failure"); },
+        disposeImpl: async () => await new Promise((resolve) => { hungDisposers.push(resolve); }),
+      });
+      state.instances.push(instance);
+      return instance.api;
+    },
+  });
+  try {
+    h.service.trackControllerRoot("ctrl-1");
+    const item = createWorkspaceItem({ callId: "call-hung-dispose", serverId: "srv-remote", workspaceId: "wks_1515151515151515" });
+    const started = Date.now();
+    const first = await Promise.race([
+      h.service.handleCompletedToolCall("ctrl-1", item).then(() => "done"),
+      wait(600).then(() => "hung"),
+    ]);
+    assert.equal(first, "done", "hung remoteApi.dispose must not pin the finally or inFlightCallIds");
+    assert.equal(need(taggerMod, "server/managed-workspace-tagger.ts").REMOTE_API_DISPOSE_TIMEOUT_MS, 2_000);
+    assert.ok(Date.now() - started < 500, "bounded release must finish promptly with configured short timeout");
+    assert.equal(h.state.setMetadataCalls.length, 2, "both bounded retry attempts ran and released their clients");
+    assert.equal(h.state.instances.length, 2);
+    assert.equal(h.state.instances[0].getDisposeCount(), 1);
+    assert.equal(h.state.instances[1].getDisposeCount(), 1);
+    assert.equal(h.state.stderr.length, 1);
+    // Late settlement of the hung dispose promises is absorbed and never double-disposes.
+    for (const resolve of hungDisposers.splice(0)) resolve();
+    await flushAsync();
+    assert.equal(h.state.instances[0].getDisposeCount(), 1);
+    assert.equal(h.state.instances[1].getDisposeCount(), 1);
+    // The failed callId was neither remembered nor stuck inFlight: a later delivery can retry again.
+    const second = await Promise.race([
+      h.service.handleCompletedToolCall("ctrl-1", item).then(() => "done"),
+      wait(600).then(() => "hung"),
+    ]);
+    assert.equal(second, "done");
+    assert.equal(h.state.setMetadataCalls.length, 4, "inFlightCallIds released after bounded finally");
+    for (const resolve of hungDisposers.splice(0)) resolve();
+    await flushAsync();
+  } finally {
+    for (const resolve of hungDisposers.splice(0)) resolve();
     h.service.dispose();
   }
 });
@@ -2003,6 +2413,87 @@ test("R252-59 reclaim is single-flight per workspace and reruns when triggered d
     assert.equal(h.state.stdout.length, 1);
   } finally {
     h.service.dispose();
+  }
+});
+
+test("R252-66 reclaim aborts an in-flight attempt when creation or archive epochs advance during refresh or active-agent listing", async () => {
+  const start = Date.parse("2026-12-31T00:00:00.000Z");
+  const workspace = workspaceSnapshot(WS, metadataWith(managedMarker({ createdAt: new Date(start).toISOString() })));
+  const emptyListing = { requestId: "r", entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+
+  // (a) Replacement creation starts while the authoritative workspace refresh is in flight.
+  let refreshCount = 0;
+  let releaseRefresh;
+  const duringRefresh = createReclaimHarness({
+    start,
+    workspace,
+    refreshWorkspaceImpl: async () => {
+      refreshCount += 1;
+      if (refreshCount === 1) {
+        return await new Promise((resolve) => { releaseRefresh = () => resolve(workspace); });
+      }
+      return workspace;
+    },
+  });
+  try {
+    const pending = duringRefresh.service.reclaimWorkspaceIfManagedAndEmpty(WS);
+    await flushAsync();
+    assert.equal(duringRefresh.state.workspaceRefreshCalls.length, 1);
+    await duringRefresh.bus.fire("agent.create.before", { request: { workspaceId: WS, callerAgentId: "worker" } });
+    releaseRefresh();
+    const outcome = await pending;
+    assert.equal(outcome.status, "skipped");
+    assert.equal(outcome.reason, "workspace-changed");
+    assert.equal(duringRefresh.state.listCalls.length, 0, "epoch advanced during refresh: no active-agent listing or archive");
+    assert.equal(duringRefresh.state.archiveCalls.length, 0);
+    // A fresh invocation captures the new epoch and proceeds normally.
+    const next = await duringRefresh.service.reclaimWorkspaceIfManagedAndEmpty(WS);
+    assert.equal(next.status, "archived");
+    assert.equal(duringRefresh.state.archiveCalls.length, 1);
+  } finally {
+    duringRefresh.service.dispose();
+  }
+
+  // (b) New session confirmed while the fail-closed active-agent listing is in flight.
+  let releaseAfterList;
+  const duringAfterCreate = createReclaimHarness({
+    start,
+    workspace,
+    listImpl: async () => await new Promise((resolve) => { releaseAfterList = () => resolve(emptyListing); }),
+  });
+  try {
+    const pending = duringAfterCreate.service.reclaimWorkspaceIfManagedAndEmpty(WS);
+    await flushAsync();
+    assert.equal(duringAfterCreate.state.listCalls.length, 1);
+    await duringAfterCreate.bus.fire("agent.create.after", { agent: { id: "replacement-agent", workspaceId: WS } });
+    releaseAfterList();
+    const outcome = await pending;
+    assert.equal(outcome.status, "skipped");
+    assert.equal(outcome.reason, "workspace-changed");
+    assert.equal(duringAfterCreate.state.archiveCalls.length, 0, "epoch advanced during listing: archive must not be called");
+  } finally {
+    duringAfterCreate.service.dispose();
+  }
+
+  // (c) Manual/other archive completion while active-agent listing is in flight.
+  let releaseArchiveList;
+  const duringArchiveHook = createReclaimHarness({
+    start,
+    workspace,
+    listImpl: async () => await new Promise((resolve) => { releaseArchiveList = () => resolve(emptyListing); }),
+  });
+  try {
+    const pending = duringArchiveHook.service.reclaimWorkspaceIfManagedAndEmpty(WS);
+    await flushAsync();
+    assert.equal(duringArchiveHook.state.listCalls.length, 1);
+    await duringArchiveHook.bus.fire("workspace.archive.after", { workspace: { id: WS } });
+    releaseArchiveList();
+    const outcome = await pending;
+    assert.equal(outcome.status, "skipped");
+    assert.equal(outcome.reason, "workspace-changed");
+    assert.equal(duringArchiveHook.state.archiveCalls.length, 0, "workspace.archive.after must invalidate the in-flight attempt");
+  } finally {
+    duringArchiveHook.service.dispose();
   }
 });
 

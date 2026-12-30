@@ -671,6 +671,42 @@ test("R253-14 wiring mounts device preference sync on settings page, PC and mobi
   assert.match(browserHost, /settingsStores\.get\(def\.id\)/);
 });
 
+test("R253-16 persistence handler lives on the shared symbol runtime across hot-reloaded module instances", async () => {
+  resetDeviceRuntimes();
+  removeLocalStorage();
+  try {
+    const modA = await import("../client/mobile-resource-bar-style.ts?hot-bundle=a");
+    const modB = await import("../client/mobile-resource-bar-style.ts?hot-bundle=b");
+    assert.notEqual(modA, modB, "two separately evaluated bundles must be simulated");
+    modA.resetMobileResourceBarStyleRuntime();
+    const calls = [];
+    const handlerA = (style) => calls.push(["A", style]);
+    const handlerB = (style) => calls.push(["B", style]);
+    modA.setMobileResourceBarStylePersistenceHandler(handlerA);
+    // Bundle B never registered a handler in its own module scope; it must find A's handler on the
+    // global symbol runtime that Paseo hot reload preserves across client bundles.
+    modB.setMobileResourceBarStyle("rings");
+    assert.deepEqual(calls, [["A", "rings"]], "new bundle must invoke the persistence handler stored on the shared runtime");
+    modB.setMobileResourceBarStylePersistenceHandler(handlerB);
+    modA.setMobileResourceBarStyle("bars");
+    assert.deepEqual(calls, [["A", "rings"], ["B", "bars"]], "latest handler on the shared runtime is visible to both bundles");
+    const runtime = globalThis[modA.MOBILE_RESOURCE_BAR_STYLE_RUNTIME_KEY];
+    assert.equal(runtime.persistenceHandler, handlerB);
+    modA.setMobileResourceBarStylePersistenceHandler(null);
+    modB.setMobileResourceBarStyle("rings");
+    assert.deepEqual(calls, [["A", "rings"], ["B", "bars"]], "detaching clears the handler for every bundle");
+    modB.setMobileResourceBarStylePersistenceHandler(handlerB);
+    modA.resetMobileResourceBarStyleRuntime();
+    assert.equal(runtime.persistenceHandler, null, "reset clears the handler field on the old shared runtime object");
+    assert.equal(globalThis[modA.MOBILE_RESOURCE_BAR_STYLE_RUNTIME_KEY], undefined);
+    modB.setMobileResourceBarStyle("bars");
+    assert.equal(calls.length, 2, "a fresh runtime after reset has no stale persistence handler");
+  } finally {
+    removeLocalStorage();
+    resetDeviceRuntimes();
+  }
+});
+
 test("R253-15 R252 and R253 are both recorded under the single Unreleased section while version stays 0.14.3", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   assert.equal(pkg.version, "0.14.3");
@@ -687,8 +723,9 @@ test("R253-15 R252 and R253 are both recorded under the single Unreleased sectio
   assert.ok(verifyUiSource.includes(`test('${realBrowserTitle}'`), "bound real browser test must exist in verify-ui.mjs");
   assert.ok(verifyUiSource.includes("window.localStorage.clear()"), "real browser test clears localStorage before remount");
   const pureBindings = reqBlock.split("\n").filter((line) => line.startsWith("  - `tests/r253-resource-bar-device-persistence.test.mjs` :: "));
-  assert.equal(pureBindings.length, 15, "REQ-39 binds all 15 R253 pure logic/contract tests");
-  assert.equal(reqBlock.split("\n").filter((line) => line.startsWith("  - `tests/")).length, 16, "REQ-39 binds 1 real browser + 15 pure tests");
+  assert.equal(pureBindings.length, 16, "REQ-39 binds all 16 R253 pure logic/contract tests");
+  assert.equal(reqBlock.split("\n").filter((line) => line.startsWith("  - `tests/")).length, 17, "REQ-39 binds 1 real browser + 16 pure tests");
+  assert.ok(reqBlock.includes("R253-16 persistence handler lives on the shared symbol runtime across hot-reloaded module instances"), "REQ-39 binds the S-04 hot-reload regression");
   const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8").replace(/\r\n/g, "\n");
   assert.match(changelog, /^# Changelog\n\n## Unreleased\n/);
   const unreleased = changelog.slice(changelog.indexOf("## Unreleased"), changelog.indexOf("## v0.14.3"));

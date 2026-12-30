@@ -72,7 +72,7 @@ export type ManagedWorkspaceReclaimOutcome =
   | {
       status: "skipped";
       workspaceId: string;
-      reason: "disposed" | "invalid-workspace-id" | "workspace-missing" | "not-managed" | "active-agents";
+      reason: "disposed" | "invalid-workspace-id" | "workspace-missing" | "not-managed" | "active-agents" | "workspace-changed";
       activeCount?: number;
     };
 
@@ -195,6 +195,8 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
   const failureStreaks = new Map<string, number>();
   const inFlight = new Map<string, Promise<ManagedWorkspaceReclaimOutcome>>();
   const rerunRequested = new Set<string>();
+  /** R252 r2 S-01: per-workspace monotonic epoch invalidates an in-flight reclaim on new activity. */
+  const workspaceEpoch = new Map<string, number>();
   let startupTimer: TimerHandle | null = null;
   let sweptTimer: TimerHandle | null = null;
   let orphanWakeTimer: TimerHandle | null = null;
@@ -246,6 +248,14 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
     blockedByWarnings.delete(workspaceId);
     failureStreaks.delete(workspaceId);
     rerunRequested.delete(workspaceId);
+  }
+
+  function bumpWorkspaceEpoch(workspaceId: string): void {
+    workspaceEpoch.set(workspaceId, (workspaceEpoch.get(workspaceId) ?? 0) + 1);
+  }
+
+  function currentWorkspaceEpoch(workspaceId: string): number {
+    return workspaceEpoch.get(workspaceId) ?? 0;
   }
 
   function schedulePendingReclaim(workspaceId: string): void {
@@ -374,7 +384,10 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
     try {
       const record = isPlainRecord(request) ? request : null;
       const workspaceId = nonBlankString(record?.workspaceId);
-      if (workspaceId) clearPendingReclaim(workspaceId);
+      if (workspaceId) {
+        bumpWorkspaceEpoch(workspaceId);
+        clearPendingReclaim(workspaceId);
+      }
     } catch {
       // Best-effort protection.
     }
@@ -386,7 +399,10 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
     try {
       const record = isPlainRecord(agent) ? agent : null;
       const workspaceId = nonBlankString(record?.workspaceId);
-      if (workspaceId) clearWorkspaceState(workspaceId, true);
+      if (workspaceId) {
+        bumpWorkspaceEpoch(workspaceId);
+        clearWorkspaceState(workspaceId, true);
+      }
     } catch {
       // Best-effort protection.
     }
@@ -398,7 +414,10 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
     try {
       const record = isPlainRecord(workspace) ? workspace : null;
       const workspaceId = nonBlankString(record?.id);
-      if (workspaceId) clearWorkspaceState(workspaceId, true);
+      if (workspaceId) {
+        bumpWorkspaceEpoch(workspaceId);
+        clearWorkspaceState(workspaceId, true);
+      }
     } catch {
       // Best-effort cleanup.
     }
@@ -485,8 +504,9 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
     return recordFailure(workspaceId, "archive-error", sanitizeErrorText(errorText));
   }
 
-  async function attemptReclaim(workspaceId: string): Promise<ManagedWorkspaceReclaimOutcome> {
+  async function attemptReclaim(workspaceId: string, expectedEpoch: number): Promise<ManagedWorkspaceReclaimOutcome> {
     if (disposed) return { status: "skipped", workspaceId, reason: "disposed" };
+    const changedDuringAttempt = (): boolean => currentWorkspaceEpoch(workspaceId) !== expectedEpoch;
     const deadline = new QueryDeadline(reclaimTimeoutMs);
     try {
       let snapshot: unknown;
@@ -498,6 +518,8 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
         return recordFailure(workspaceId, reason, sanitizeErrorText(err));
       }
       if (disposed) return { status: "skipped", workspaceId, reason: "disposed" };
+      // R252 r2 S-01: a replacement session/archive event during refresh invalidates this attempt.
+      if (changedDuringAttempt()) return { status: "skipped", workspaceId, reason: "workspace-changed" };
       if (snapshot === null) {
         clearWorkspaceState(workspaceId, true);
         return { status: "skipped", workspaceId, reason: "workspace-missing" };
@@ -518,6 +540,9 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
         return recordFailure(workspaceId, "guard-failed", sanitizeErrorText(err));
       }
       if (disposed) return { status: "skipped", workspaceId, reason: "disposed" };
+      // R252 r2 S-01: re-check after the fail-closed active-agent listing, immediately before any
+      // archive request; a new session/archive event during the listing aborts without archiving.
+      if (changedDuringAttempt()) return { status: "skipped", workspaceId, reason: "workspace-changed" };
       if (!listing.ok) {
         return recordFailure(workspaceId, "guard-failed", listing.message);
       }
@@ -559,12 +584,15 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
     let loop!: Promise<ManagedWorkspaceReclaimOutcome>;
     loop = (async (): Promise<ManagedWorkspaceReclaimOutcome> => {
       let last: ManagedWorkspaceReclaimOutcome = { status: "skipped", workspaceId, reason: "disposed" };
+      // R252 r2 S-01: capture the epoch when this reclaim invocation enters; any create/archive
+      // activity while refresh/listing is pending bumps it and aborts before workspaces.archive.
+      const entryEpoch = currentWorkspaceEpoch(workspaceId);
       for (;;) {
-        const outcome = await attemptReclaim(workspaceId);
+        const outcome = await attemptReclaim(workspaceId, entryEpoch);
         last = outcome;
         if (disposed) break;
         if (outcome.status === "archived") break;
-        if (outcome.status === "skipped" && (outcome.reason === "workspace-missing" || outcome.reason === "not-managed")) break;
+        if (outcome.status === "skipped" && (outcome.reason === "workspace-missing" || outcome.reason === "not-managed" || outcome.reason === "workspace-changed")) break;
         if (!rerunRequested.has(workspaceId)) break;
         rerunRequested.delete(workspaceId);
       }
@@ -728,6 +756,7 @@ export function createManagedWorkspaceReclaim(options: ManagedWorkspaceReclaimOp
     blockedByWarnings.clear();
     failureStreaks.clear();
     rerunRequested.clear();
+    workspaceEpoch.clear();
     inFlight.clear();
     sweepInFlight = null;
   }

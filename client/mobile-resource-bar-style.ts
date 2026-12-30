@@ -64,17 +64,19 @@ interface StyleStorageLike {
 interface MobileResourceBarStyleRuntime {
   style: MobileResourceBarStyle;
   listeners: Set<() => void>;
+  /** R252 r2 S-04: stored on the global-symbol runtime so it survives client hot reload. */
+  persistenceHandler: MobileResourceBarStylePersistenceHandler | null;
 }
 
 /** R253: optional device-settings persistence listener attached by the serial sync bridge. */
 type MobileResourceBarStylePersistenceHandler = (style: MobileResourceBarStyle) => void;
-let stylePersistenceHandler: MobileResourceBarStylePersistenceHandler | null = null;
 
 /** R253: attach/detach the device-settings writer without changing any R164 local behaviour. */
 export function setMobileResourceBarStylePersistenceHandler(
   handler: MobileResourceBarStylePersistenceHandler | null,
+  root: RootObject = globalThis as unknown as RootObject,
 ): void {
-  stylePersistenceHandler = typeof handler === "function" ? handler : null;
+  runtimeFor(root).persistenceHandler = typeof handler === "function" ? handler : null;
 }
 
 const LEGACY_RWS_KEY_PATTERN = /remote[-_]workspaces[-_]sidebar|host[-_]tree[-_]view|hostTreePreferences/i;
@@ -239,11 +241,16 @@ function loadInitialStyle(root: RootObject): MobileResourceBarStyle {
 function runtimeFor(root: RootObject): MobileResourceBarStyleRuntime {
   const existing = root[MOBILE_RESOURCE_BAR_STYLE_RUNTIME_KEY] as Partial<MobileResourceBarStyleRuntime> | undefined;
   if (existing && isMobileResourceBarStyle(existing.style) && existing.listeners instanceof Set) {
-    return existing as MobileResourceBarStyleRuntime;
+    const runtime = existing as MobileResourceBarStyleRuntime;
+    // Older bundles created the runtime before this field existed; normalize in place on the same
+    // global object so both bundles converge on one handler slot after hot reload.
+    if (typeof runtime.persistenceHandler !== "function") runtime.persistenceHandler = null;
+    return runtime;
   }
   const runtime: MobileResourceBarStyleRuntime = {
     style: loadInitialStyle(root),
     listeners: new Set<() => void>(),
+    persistenceHandler: null,
   };
   try {
     root[MOBILE_RESOURCE_BAR_STYLE_RUNTIME_KEY] = runtime;
@@ -280,8 +287,10 @@ export function setMobileResourceBarStyle(value: unknown, root: RootObject = glo
     }
   }
   // R253: user-initiated switches also persist to the host's device settings document.
-  if (stylePersistenceHandler) {
-    try { stylePersistenceHandler(next); } catch { /* device persistence is best-effort in memory */ }
+  // R252 r2 S-04: read the handler from the shared runtime rather than a module-local variable so
+  // a hot-reloaded bundle still invokes the bridge registered before reload.
+  if (runtime.persistenceHandler) {
+    try { runtime.persistenceHandler(next); } catch { /* device persistence is best-effort in memory */ }
   }
   return next;
 }
@@ -330,6 +339,12 @@ export function subscribeMobileResourceBarStyle(
 
 /** Drop the runtime (used by tests); the next read re-hydrates from storage or defaults to bars. */
 export function resetMobileResourceBarStyleRuntime(root: RootObject = globalThis as unknown as RootObject): void {
+  try {
+    const existing = root[MOBILE_RESOURCE_BAR_STYLE_RUNTIME_KEY] as Partial<MobileResourceBarStyleRuntime> | undefined;
+    if (existing && typeof existing === "object") existing.persistenceHandler = null;
+  } catch {
+    // Best-effort cleanup on exotic/frozen roots.
+  }
   try { delete root[MOBILE_RESOURCE_BAR_STYLE_RUNTIME_KEY]; } catch { /* ignore */ }
 }
 
