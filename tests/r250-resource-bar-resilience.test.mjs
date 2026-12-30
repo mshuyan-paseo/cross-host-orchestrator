@@ -866,38 +866,49 @@ test("R250-12 docs sync: REQUIREMENTS records REQ-37 and full test bindings, CHA
   }
 
   const changelog = read("CHANGELOG.md");
-  // Development keeps `## Unreleased`; official release.mjs promotes that same top section to
-  // `## v0.14.3（…）` (and package.json to 0.14.3) inside its materialized target tree. Accept
-  // only those two exact forms and bind each one to its matching version.
-  const topHeadingMatch = /^## (Unreleased|v0\.14\.3(?:（[^）]+）)?)[ \t]*$/m.exec(changelog);
-  assert.ok(topHeadingMatch, "CHANGELOG top heading is either Unreleased or the promoted v0.14.3 release heading");
-  const topHeadingLine = topHeadingMatch[0].trim();
+  // Development keeps `## Unreleased`; official release.mjs promotes it to a dated release
+  // heading (v0.14.3, v0.14.4, ...). R250 was released in v0.14.3, so later promotions move a
+  // newer release heading above it while `## v0.14.3` must remain a valid R250 section.
   const firstHeadingMatch = /^## .+$/m.exec(changelog);
-  assert.ok(firstHeadingMatch && firstHeadingMatch.index === topHeadingMatch.index && firstHeadingMatch[0].trim() === topHeadingLine, "CHANGELOG top heading must be the first level-2 section");
-  const promotedRelease = /^## v0\.14\.3(?:（[^）]+）)?$/.test(topHeadingLine);
+  assert.ok(firstHeadingMatch, "CHANGELOG has a level-2 release section");
+  const topHeadingLine = firstHeadingMatch[0].trim();
+  assert.match(topHeadingLine, /^## (?:Unreleased|v\d+\.\d+\.\d+(?:（[^）]+）)?)$/, "CHANGELOG top heading is either Unreleased or a dated released version");
   const headings = [...changelog.matchAll(/^## (.+)$/gm)].map((match) => match[1].trim());
-  if (!promotedRelease) {
+  if (topHeadingLine === "## Unreleased") {
     assert.equal(headings.filter((heading) => heading === "Unreleased").length, 1, "only one Unreleased section in development");
+  } else {
+    const promotedTop = /^## v(\d+\.\d+\.\d+)(?:（[^）]+）)?$/.exec(topHeadingLine);
+    assert.ok(promotedTop, "promoted CHANGELOG top heading must carry a stable version");
+  }
+  const v0143HeadingMatch = /^## v0\.14\.3(?:（[^）]+）)?[ \t]*$/m.exec(changelog);
+  assert.ok(v0143HeadingMatch, "CHANGELOG contains a legal v0.14.3 release section");
+  assert.ok(v0143HeadingMatch.index >= firstHeadingMatch.index, "v0.14.3 section sits at or below the top CHANGELOG heading");
+  const afterV0143 = changelog.slice(v0143HeadingMatch.index + v0143HeadingMatch[0].length);
+  const nextAfterV0143 = /^## /m.exec(afterV0143);
+  const v0143Block = afterV0143.slice(0, nextAfterV0143 ? nextAfterV0143.index : afterV0143.length);
+  for (const marker of ["R250", "REQ-37", "R250-R2", "R250-R3", "M-1", "S-1", "R2-M1", "R2-M2"]) {
+    assert.ok(v0143Block.includes(marker), `v0.14.3 CHANGELOG section records ${marker}`);
   }
   const v0142HeadingIndex = changelog.search(/^## v0\.14\.2(?:[ \t（]|$)/m);
-  assert.ok(v0142HeadingIndex > topHeadingMatch.index, "top CHANGELOG section sits strictly before ## v0.14.2");
-  const unreleasedBlock = changelog.slice(topHeadingMatch.index, v0142HeadingIndex);
-  for (const marker of ["R250", "REQ-37", "R250-R2", "R250-R3", "M-1", "S-1", "R2-M1", "R2-M2"]) {
-    assert.ok(unreleasedBlock.includes(marker), `top CHANGELOG section records ${marker}`);
-  }
+  assert.ok(v0142HeadingIndex > v0143HeadingMatch.index, "## v0.14.3 sits strictly before ## v0.14.2");
 
   const overview = read("OVERVIEW.md");
   assert.ok(overview.includes("R250"), "OVERVIEW current summary records R250");
   assert.equal(/^#{1,6}\s+Unreleased\b/m.test(overview), false, "OVERVIEW keeps no Unreleased heading");
 
   const pkg = JSON.parse(read("package.json"));
-  if (promotedRelease) {
-    assert.equal(pkg.version, "0.14.3", "promoted v0.14.3 heading requires package.json version 0.14.3");
-  } else {
+  if (topHeadingLine === "## Unreleased") {
     // R252 (REQ-38) targets v0.14.4 on a feature branch while the baseline release stays 0.14.3:
     // the single top Unreleased section records R252 without bumping package.json.version.
+    const nextHeading = /^## /m.exec(changelog.slice(firstHeadingMatch.index + firstHeadingMatch[0].length));
+    const unreleasedBlock = nextHeading
+      ? changelog.slice(firstHeadingMatch.index, firstHeadingMatch.index + firstHeadingMatch[0].length + nextHeading.index)
+      : changelog.slice(firstHeadingMatch.index);
     assert.ok(unreleasedBlock.includes("R252") && unreleasedBlock.includes("REQ-38"), "development Unreleased section records R252/REQ-38");
     assert.ok(["0.14.2", "0.14.3"].includes(pkg.version), "development Unreleased heading keeps the last released version (0.14.2 R250 or 0.14.3 R252)");
+  } else {
+    const topVersion = /^## v(\d+\.\d+\.\d+)(?:（[^）]+）)?$/.exec(topHeadingLine)?.[1];
+    assert.equal(pkg.version, topVersion, "promoted CHANGELOG top heading matches package.json version");
   }
 });
 

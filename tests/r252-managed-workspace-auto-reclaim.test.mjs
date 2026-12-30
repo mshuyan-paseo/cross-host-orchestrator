@@ -2862,15 +2862,35 @@ test("R252-71 index.server wires reclaim and tagger hooks and dispose cleanup", 
 
 test("R252-72 REQUIREMENTS CHANGELOG OVERVIEW record R252 while version stays 0.14.3", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  assert.equal(pkg.version, "0.14.3");
+  const devVersion = pkg.version === "0.14.3";
+  const versionParts = /^(\d+)\.(\d+)\.(\d+)$/.exec(pkg.version)?.slice(1).map(Number);
+  const promotedVersion = Boolean(versionParts && (versionParts[0] > 0 || versionParts[1] > 14 || (versionParts[1] === 14 && versionParts[2] >= 4)));
+  assert.ok(devVersion || promotedVersion, `package.json.version must be development 0.14.3 or promoted >= 0.14.4, got ${pkg.version}`);
   const requirements = readFileSync(join(root, "REQUIREMENTS.md"), "utf8").replace(/\r\n/g, "\n");
   assert.match(requirements, /^### REQ-38：/m);
   assert.ok(requirements.includes("R252-72 REQUIREMENTS CHANGELOG OVERVIEW record R252"), "REQ-38 must bind the R252 suite");
   const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8").replace(/\r\n/g, "\n");
-  assert.match(changelog, /^# Changelog\n\n## Unreleased\n/);
-  const unreleased = changelog.slice(changelog.indexOf("## Unreleased"), changelog.indexOf("## v0.14.3"));
-  assert.ok(unreleased.includes("R252"), "Unreleased must describe R252");
-  assert.ok(unreleased.includes("REQ-38"), "Unreleased must reference REQ-38");
+  const sectionAfterHeading = (headingPattern) => {
+    const heading = headingPattern.exec(changelog);
+    if (!heading) return null;
+    const rest = changelog.slice(heading.index + heading[0].length);
+    const next = /^## /m.exec(rest);
+    return rest.slice(0, next ? next.index : rest.length);
+  };
+  if (devVersion) {
+    assert.match(changelog, /^# Changelog\n\n## Unreleased\n/);
+    const unreleased = changelog.slice(changelog.indexOf("## Unreleased"), changelog.indexOf("## v0.14.3"));
+    assert.ok(unreleased.includes("R252"), "Unreleased must describe R252");
+    assert.ok(unreleased.includes("REQ-38"), "Unreleased must reference REQ-38");
+  } else {
+    const top = /^# Changelog\n\n## v(\d+\.\d+\.\d+)(?:（[^）]+）)?[ \t]*\n/.exec(changelog);
+    assert.ok(top, "promoted CHANGELOG must start with a dated released-version heading");
+    assert.equal(top[1], pkg.version, "promoted CHANGELOG top heading version must match package.json");
+    const v0144Section = sectionAfterHeading(/^## v0\.14\.4(?:（[^）]+）)?[ \t]*$/m);
+    assert.ok(v0144Section !== null, "promoted CHANGELOG must contain a ## v0.14.4 section");
+    assert.ok(v0144Section.includes("R252"), "v0.14.4 section must describe R252");
+    assert.ok(v0144Section.includes("REQ-38"), "v0.14.4 section must reference REQ-38");
+  }
   const overview = readFileSync(join(root, "OVERVIEW.md"), "utf8").replace(/\r\n/g, "\n");
   assert.ok(overview.includes("R252"), "OVERVIEW must mention R252");
   assert.ok(overview.includes("托管工作区") && overview.includes("自动软归档"), "OVERVIEW must summarize managed workspace auto soft archive");

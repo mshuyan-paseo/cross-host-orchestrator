@@ -709,7 +709,10 @@ test("R253-16 persistence handler lives on the shared symbol runtime across hot-
 
 test("R253-15 R252 and R253 are both recorded under the single Unreleased section while version stays 0.14.3", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  assert.equal(pkg.version, "0.14.3");
+  const devVersion = pkg.version === "0.14.3";
+  const versionParts = /^(\d+)\.(\d+)\.(\d+)$/.exec(pkg.version)?.slice(1).map(Number);
+  const promotedVersion = Boolean(versionParts && (versionParts[0] > 0 || versionParts[1] > 14 || (versionParts[1] === 14 && versionParts[2] >= 4)));
+  assert.ok(devVersion || promotedVersion, `package.json.version must be development 0.14.3 or promoted >= 0.14.4, got ${pkg.version}`);
   const requirements = readFileSync(join(root, "REQUIREMENTS.md"), "utf8").replace(/\r\n/g, "\n");
   assert.match(requirements, /^### REQ-39：/m);
   assert.ok(requirements.includes("R253-15 R252 and R253 are both recorded under the single Unreleased section"), "REQ-39 must bind the R253 suite");
@@ -727,13 +730,33 @@ test("R253-15 R252 and R253 are both recorded under the single Unreleased sectio
   assert.equal(reqBlock.split("\n").filter((line) => line.startsWith("  - `tests/")).length, 17, "REQ-39 binds 1 real browser + 16 pure tests");
   assert.ok(reqBlock.includes("R253-16 persistence handler lives on the shared symbol runtime across hot-reloaded module instances"), "REQ-39 binds the S-04 hot-reload regression");
   const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8").replace(/\r\n/g, "\n");
-  assert.match(changelog, /^# Changelog\n\n## Unreleased\n/);
-  const unreleased = changelog.slice(changelog.indexOf("## Unreleased"), changelog.indexOf("## v0.14.3"));
-  assert.ok(unreleased.includes("R252") && unreleased.includes("REQ-38"));
-  assert.ok(unreleased.includes("R253") && unreleased.includes("REQ-39"));
-  assert.ok(unreleased.includes("z.literal(15)") && unreleased.includes("[5,10,15,30]"));
-  assert.equal(unreleased.includes("z.literal(3)"), false);
-  assert.equal((changelog.match(/^## Unreleased$/gm) ?? []).length, 1, "single Unreleased heading");
+  const sectionAfterHeading = (headingPattern) => {
+    const heading = headingPattern.exec(changelog);
+    if (!heading) return null;
+    const rest = changelog.slice(heading.index + heading[0].length);
+    const next = /^## /m.exec(rest);
+    return rest.slice(0, next ? next.index : rest.length);
+  };
+  if (devVersion) {
+    assert.match(changelog, /^# Changelog\n\n## Unreleased\n/);
+    const unreleased = changelog.slice(changelog.indexOf("## Unreleased"), changelog.indexOf("## v0.14.3"));
+    assert.ok(unreleased.includes("R252") && unreleased.includes("REQ-38"));
+    assert.ok(unreleased.includes("R253") && unreleased.includes("REQ-39"));
+    assert.ok(unreleased.includes("z.literal(15)") && unreleased.includes("[5,10,15,30]"));
+    assert.equal(unreleased.includes("z.literal(3)"), false);
+    assert.equal((changelog.match(/^## Unreleased$/gm) ?? []).length, 1, "single Unreleased heading");
+  } else {
+    const top = /^# Changelog\n\n## v(\d+\.\d+\.\d+)(?:（[^）]+）)?[ \t]*\n/.exec(changelog);
+    assert.ok(top, "promoted CHANGELOG must start with a dated released-version heading");
+    assert.equal(top[1], pkg.version, "promoted CHANGELOG top heading version must match package.json");
+    assert.equal((changelog.match(/^## v0\.14\.4(?:（[^）]+）)?[ \t]*$/gm) ?? []).length, 1, "single v0.14.4 heading");
+    const promoted = sectionAfterHeading(/^## v0\.14\.4(?:（[^）]+）)?[ \t]*$/m);
+    assert.ok(promoted !== null, "promoted CHANGELOG must contain a ## v0.14.4 section");
+    assert.ok(promoted.includes("R252") && promoted.includes("REQ-38"), "v0.14.4 section must describe R252/REQ-38");
+    assert.ok(promoted.includes("R253") && promoted.includes("REQ-39"), "v0.14.4 section must describe R253/REQ-39");
+    assert.ok(promoted.includes("z.literal(15)") && promoted.includes("[5,10,15,30]"), "v0.14.4 section keeps canonical interval contract");
+    assert.equal(promoted.includes("z.literal(3)"), false, "v0.14.4 section must not reintroduce removed 3s schema");
+  }
   const overview = readFileSync(join(root, "OVERVIEW.md"), "utf8").replace(/\r\n/g, "\n");
   assert.ok(overview.includes("R253") && overview.includes("host-resources-device"));
   assert.ok(overview.includes("[5,10,15,30]") && overview.includes("verify-ui.mjs"));
