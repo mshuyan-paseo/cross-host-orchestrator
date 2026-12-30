@@ -207,16 +207,19 @@ test("R247-03 文档同步：OVERVIEW 现行摘要同步 R247 新例外②且不
   }
 
   const changelog = readFileSync(resolve(repoRoot, "CHANGELOG.md"), "utf8").replace(/\r\n/g, "\n");
-  const unreleased = /^## Unreleased[ \t]*$/m.exec(changelog);
-  assert.ok(unreleased, "CHANGELOG.md 须包含独立二级标题 ## Unreleased");
-  const firstReleasedIndex = changelog.search(/^## v\d+\.\d+\.\d+/m);
-  assert.ok(firstReleasedIndex > unreleased.index, "CHANGELOG.md 的 ## Unreleased 须位于最高已发布版本标题之前");
-  const afterUnreleased = changelog.slice(unreleased.index + unreleased[0].length);
-  const nextHeading = afterUnreleased.search(/^## /m);
-  const unreleasedSection = nextHeading === -1 ? afterUnreleased : afterUnreleased.slice(0, nextHeading);
-  assert.ok(unreleasedSection.includes("R247"), "CHANGELOG.md ## Unreleased 段须记录 R247");
-  assert.ok(unreleasedSection.includes("不中途加塞进原发布流"), "CHANGELOG.md R247 记录须写明“不中途加塞进原发布流”");
+  // release.mjs promotes "## Unreleased" to "## v0.14.2（…）" in its temporary target tree before
+  // running tests; accept either heading while still requiring the R247 records inside this section
+  // and before the previous released section ## v0.14.1.
+  const releaseNotesHeading = /^## (?:Unreleased|v0\.14\.2(?:（[^）\r\n]+）)?)[ \t]*$/m.exec(changelog);
+  assert.ok(releaseNotesHeading, "CHANGELOG.md 须包含独立二级标题 ## Unreleased 或 ## v0.14.2（可带发布日期）");
+  const priorReleaseIndex = changelog.search(/^## v0\.14\.1(?:[ \t（]|$)/m);
+  assert.ok(priorReleaseIndex > releaseNotesHeading.index, "CHANGELOG.md 的 R247 发布记录标题须位于上一已发布版本 ## v0.14.1 之前");
+  const afterReleaseNotesHeading = changelog.slice(releaseNotesHeading.index + releaseNotesHeading[0].length);
+  const nextHeading = afterReleaseNotesHeading.search(/^## /m);
+  const releaseNotesSection = nextHeading === -1 ? afterReleaseNotesHeading : afterReleaseNotesHeading.slice(0, nextHeading);
+  assert.ok(releaseNotesSection.includes("R247"), "CHANGELOG.md ## Unreleased 或 ## v0.14.2 段须记录 R247");
+  assert.ok(releaseNotesSection.includes("不中途加塞进原发布流"), "CHANGELOG.md R247 记录须写明“不中途加塞进原发布流”");
   for (const clause of REQUIRED_NEW_CLAUSES) {
-    assert.ok(unreleasedSection.includes(clause), `CHANGELOG.md Unreleased/R247 记录缺少要点：${clause}`);
+    assert.ok(releaseNotesSection.includes(clause), `CHANGELOG.md Unreleased|v0.14.2 R247 记录缺少要点：${clause}`);
   }
 });
