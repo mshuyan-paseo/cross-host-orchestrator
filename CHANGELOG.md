@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.14.4（2026-12-31）
 
 - **R252 r2 跨机独立只读终审整改收口（家-pc `4f1b15a2`；R253 零必修；M-01/M-02 必修 + 采纳 S-01/S-02/S-04 三项高价值防护；在 `86f2aff4` 后普通追加 1 笔提交并快进推送同一分支 `feat/r252-managed-workspace-auto-reclaim`，版本保持 `0.14.3`）**
   - **M-01 `server/managed-workspace-tagger.ts` 的 `agent.turn.after` 兜底严格对齐 Paseo 0.23.1 timeline 契约**：`turnId` 缺失、`null` 或空白字符串直接返回，零 RPC 零扫描；严格只处理 `entry.turnId === targetTurnId`；返回页中没有任何匹配条目（例如更新回合已开始）直接视为空结果返回，绝不回退扫描末尾条目或其他回合。优先 `handle.timeline.pages?.({ direction: "tail", wholeTurns: true })`：单次共享 `QueryDeadline` 超时预算、有界最多 20 页，按真实 payload 时间升序逐页逆序（newest→oldest）遍历，逐页收集目标回合条目，一旦见过目标后出现非目标更早回合条目或 `hasOlder !== true` 立即停止翻页；无 `pages` 方法时优雅回退单次 `refetch({ direction: "tail", limit: 1, wholeTurns: true })` 且只过滤精确匹配。大回合跨页不漏打，也不跨回合误扫。
