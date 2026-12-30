@@ -77,14 +77,23 @@ test("R151 retirement: production sources contain no old metadata telemetry keys
     /recordIdleSpin/,
     /idle-spin/,
     /readRequirementWakeProjection/,
-    /setMetadata\s*\(/,
   ];
   for (const rel of production) {
     const text = read(rel);
     for (const pattern of forbidden) {
       assert.doesNotMatch(text, pattern, `${rel} still contains retired path ${pattern}`);
     }
+    // R252 (REQ-38): the retired telemetry path wrote workspace metadata; that write stays banned
+    // in every production file except the authorized controller-side managed-workspace tagger,
+    // whose single setMetadata call writes ONLY the plugin-owned managed marker.
+    if (rel !== "server/managed-workspace-tagger.ts") {
+      assert.doesNotMatch(text, /setMetadata\s*\(/, `${rel} still contains retired telemetry metadata write`);
+    }
   }
+  const managedTaggerSource = read("server/managed-workspace-tagger.ts");
+  assert.equal((managedTaggerSource.match(/setMetadata\s*\(/g) ?? []).length, 1, "R252 tagger owns the only authorized setMetadata write");
+  assert.ok(managedTaggerSource.includes("MANAGED_WORKSPACE_METADATA_KEY"), "R252 tagger writes the managed marker key");
+  assert.ok(managedTaggerSource.includes('source: "controller-timeline"'), "R252 tagger writes the controller-timeline managed marker");
   // The metadata telemetry path wrote the old key; no production file may ever name it again.
   const allTs = production.map((rel) => `${rel}\n${read(rel)}`).join("\n");
   assert.equal(allTs.includes("cross-host-orchestrator.host-telemetry"), false);

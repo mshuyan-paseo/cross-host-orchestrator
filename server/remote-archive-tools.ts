@@ -4,13 +4,13 @@ import {
   QueryDeadline,
   QueryCancelled,
   QueryDeadlineExceeded,
-  firstNonBlank,
   resolveTargetHost,
   cancelledResult,
   retryHintFor,
   type PaseoApiLike,
 } from "./target-host-client.ts";
 import { sanitizeArchiveWarning, sanitizeErrorText } from "./sanitize.ts";
+import { listActiveAgentsFailClosed } from "./workspace-active-agents.ts";
 
 /**
  * Native cross-host soft-archive tools (dispatch 106-B).
@@ -50,7 +50,6 @@ export interface RemoteArchiveToolOptions {
 
 type AgentHandleLike = ReturnType<PaseoApiLike["agents"]["ref"]>;
 type AgentRefetchLike = Awaited<ReturnType<AgentHandleLike["refresh"]>>;
-type AgentListEntryLike = Awaited<ReturnType<PaseoApiLike["agents"]["list"]>>["entries"][number];
 type WorkspaceHandleLike = ReturnType<PaseoApiLike["workspaces"]["ref"]>;
 /**
  * CHO-02: real Paseo 0.22.4 `workspaces.ref(id).refresh()` looks the id up in
@@ -61,17 +60,6 @@ type WorkspaceHandleLike = ReturnType<PaseoApiLike["workspaces"]["ref"]>;
  * "not in the active list" (missing OR already archived — indistinguishable).
  */
 type WorkspaceSnapshotLike = NonNullable<Awaited<ReturnType<WorkspaceHandleLike["refresh"]>>>;
-
-interface ActiveAgentSummary {
-  id: string;
-  title: string;
-  status: AgentListEntryLike["agent"]["status"];
-}
-
-/** Agents per page; mirrors the server-side default page.limit of 200. */
-const agentPageLimit = 200;
-/** Defensive bound for a misbehaving cursor; reaching it means the listing is incomplete. */
-const agentPageCap = 1000;
 
 interface ArchiveTarget {
   targetApi: PaseoApiLike;
@@ -118,80 +106,6 @@ async function runArchiveCall(
   } finally {
     deadline.dispose();
   }
-}
-
-/**
- * Full-cursor active-agent listing for the zero-active guard. FAIL-CLOSED: any repeated
- * cursor, page-cap exhaustion, timeout or request error refuses the archive — an incomplete
- * listing is never treated as "no active sessions".
- */
-async function listActiveAgentsFailClosed(
-  api: PaseoApiLike,
-  workspaceId: string,
-  deadline: QueryDeadline,
-  timeoutMs: number,
-  toolName: string,
-): Promise<{ ok: true; agents: ActiveAgentSummary[] } | { ok: false; result: AgentToolResult }> {
-  const agents: ActiveAgentSummary[] = [];
-  const requested = new Set<string>();
-  let cursor: string | undefined;
-  for (let page = 0; page < agentPageCap; page++) {
-    let result;
-    try {
-      result = await deadline.race(api.agents.list({
-        filter: { workspaceId, includeArchived: false, includeBackground: true },
-        // R239 follow-up (P-1): immutable created_at ascending sort keeps the fail-closed active
-        // session guard from drifting under 0.23.1's default updated_at DESC keyset.
-        sort: [{ key: "created_at", direction: "asc" }],
-        page: { limit: agentPageLimit, ...(cursor ? { cursor } : {}) },
-      }));
-    } catch (err) {
-      if (err instanceof QueryCancelled) throw err;
-      if (err instanceof QueryDeadlineExceeded) {
-        return {
-          ok: false,
-          result: {
-            isError: true,
-            text: `核查工作区 "${workspaceId}" 活跃会话的分页列表在 ${timeoutMs} 毫秒内未完整返回，已放弃归档（fail-closed：列表不完整时绝不归档）。${retryHintFor(toolName, timeoutMs)}`,
-          },
-        };
-      }
-      return {
-        ok: false,
-        result: {
-          isError: true,
-          text: `核查工作区 "${workspaceId}" 活跃会话失败：${sanitizeErrorText(err)}。未完成完整核查前不归档（fail-closed）。`,
-        },
-      };
-    }
-    for (const entry of result.entries) {
-      agents.push({
-        id: entry.agent.id,
-        title: firstNonBlank(entry.agent.title, entry.agent.id),
-        status: entry.agent.status,
-      });
-    }
-    const next = result.pageInfo?.nextCursor;
-    if (!result.pageInfo?.hasMore || !next) return { ok: true, agents };
-    if (requested.has(next)) {
-      return {
-        ok: false,
-        result: {
-          isError: true,
-          text: `核查工作区 "${workspaceId}" 活跃会话时，第 ${page + 1} 页后返回了重复的分页游标，列表可能不完整，已放弃归档（fail-closed）。`,
-        },
-      };
-    }
-    requested.add(next);
-    cursor = next;
-  }
-  return {
-    ok: false,
-    result: {
-      isError: true,
-      text: `核查工作区 "${workspaceId}" 活跃会话的分页超过 ${agentPageCap} 页仍未结束，列表可能不完整，已放弃归档（fail-closed）。`,
-    },
-  };
 }
 
 const SELF_ARCHIVE_REFUSAL =

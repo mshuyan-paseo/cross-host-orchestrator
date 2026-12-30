@@ -894,7 +894,10 @@ test("R250-12 docs sync: REQUIREMENTS records REQ-37 and full test bindings, CHA
   if (promotedRelease) {
     assert.equal(pkg.version, "0.14.3", "promoted v0.14.3 heading requires package.json version 0.14.3");
   } else {
-    assert.equal(pkg.version, "0.14.2", "development Unreleased heading requires package.json version 0.14.2");
+    // R252 (REQ-38) targets v0.14.4 on a feature branch while the baseline release stays 0.14.3:
+    // the single top Unreleased section records R252 without bumping package.json.version.
+    assert.ok(unreleasedBlock.includes("R252") && unreleasedBlock.includes("REQ-38"), "development Unreleased section records R252/REQ-38");
+    assert.ok(["0.14.2", "0.14.3"].includes(pkg.version), "development Unreleased heading keeps the last released version (0.14.2 R250 or 0.14.3 R252)");
   }
 });
 

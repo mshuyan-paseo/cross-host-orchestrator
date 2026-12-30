@@ -82,10 +82,13 @@ const DISPATCH_207B_MAX_CORE_CHARS = 15096;
 // (+177 chars / +449 UTF-8 bytes over 15b2e3d7; existing content is preserved verbatim).
 // R247 re-pins once more after upgrading exception ② only (+118 chars / +274 UTF-8 bytes over R205;
 // every other character of the approved prompt is unchanged).
-const R247_CORE_CHARS = 18101;
-const R247_RENDERED_CHARS = 18382;
-const R247_CORE_BYTES = 39890;
-const R247_RENDERED_BYTES = 40507;
+// R252 (REQ-38) re-pins the exact measured sizes after appending the managed-workspace metadata
+// quick channel and program-level reclaim guidance (+395 chars / +829 UTF-8 bytes); the parallel
+// dispatch rule, R50 line and every other approved rule remain verbatim.
+const R247_CORE_CHARS = 18496;
+const R247_RENDERED_CHARS = 18777;
+const R247_CORE_BYTES = 40719;
+const R247_RENDERED_BYTES = 41336;
 /** 并行派单条唯一标记；派单 231-丙起由 requirement 标签约束定位该条。 */
 const PARALLEL_RULE_MARKER = "labels写requirement=R编号";
 /** R105 多机分担扩展经 R205 追加同仓小需求合并规则、R247 升级例外②后的并行派单条完整渲染文本（含列表符号 "- "，不含行首 3 空格缩进）。 */
@@ -359,18 +362,19 @@ test("R66/R50/207B/R151/R205/R247 长度：剔除已获批的R50规则单行后�
   // same-repo small-requirement merge rule and revised release wording; R247 upgrades exception ②
   // only (+118 chars / +274 UTF-8 bytes). These are the exact measured sizes of the R247 tree
   // without the single approved R50 line (not upper bounds).
-  const R247_CORE_WITHOUT_R50 = 17794;
-  const R247_RENDERED_WITHOUT_R50 = 18075;
+  // R252 (REQ-38) re-pins the R50-excluded exact measured sizes after its approved prompt additions.
+  const R252_CORE_WITHOUT_R50 = 18189;
+  const R252_RENDERED_WITHOUT_R50 = 18470;
   const ruleLine = r50RuleLineOf(ORCHESTRATOR_CORE_RULES);
   assert.equal(r50RuleLineOf(BASE_RENDERED), ruleLine, "基准渲染携带同一条 R50 规则行");
   const coreWithoutR50 = withoutR50Rule(ORCHESTRATOR_CORE_RULES);
   const renderedWithoutR50 = withoutR50Rule(BASE_RENDERED);
-  assert.equal(coreWithoutR50.length, R247_CORE_WITHOUT_R50, "核心规则等于 R247 实测基线（剔 R50 单行）");
-  assert.equal(renderedWithoutR50.length, R247_RENDERED_WITHOUT_R50, "基准渲染等于 R247 实测基线（剔 R50 单行）");
+  assert.equal(coreWithoutR50.length, R252_CORE_WITHOUT_R50, "核心规则等于 R252 实测基线（剔 R50 单行）");
+  assert.equal(renderedWithoutR50.length, R252_RENDERED_WITHOUT_R50, "基准渲染等于 R252 实测基线（剔 R50 单行）");
   const addedChars = ruleLine.length + 1;
   assert.equal(ORCHESTRATOR_CORE_RULES.length, coreWithoutR50.length + addedChars, "总长度只允许增加 R50 规则单行及换行");
   assert.equal(BASE_RENDERED.length, renderedWithoutR50.length + addedChars, "渲染总长度只允许增加同一条 R50 规则单行及换行");
   // Historical delta now includes the approved R151 doorbell contract and R200/R205/R247 prompt changes in addition to 207B.
-  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, R247_CORE_WITHOUT_R50 - V073_CORE_CHARS);
-  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, R247_RENDERED_WITHOUT_R50 - V073_RENDERED_CHARS);
+  assert.equal(coreWithoutR50.length - V073_CORE_CHARS, R252_CORE_WITHOUT_R50 - V073_CORE_CHARS);
+  assert.equal(renderedWithoutR50.length - V073_RENDERED_CHARS, R252_RENDERED_WITHOUT_R50 - V073_RENDERED_CHARS);
 });

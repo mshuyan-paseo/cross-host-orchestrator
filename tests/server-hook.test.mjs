@@ -77,10 +77,12 @@ test("server hook is registered", () => {
 test("134-D: no recovery-only agent.create.after hook and no host observation/polling", async () => {
   const mock = createMockServer();
   const cleanup = contribute(mock.server);
-  assert.ok(
-    !mock.hooks.some((h) => h.name === "agent.create.after"),
-    "the recovery-only agent.create.after hook must not be registered",
-  );
+  // R252 (REQ-38): the ONLY agent.create.after hook is the managed-workspace reclaim cancel/state
+  // cleanup observer. The retired recovery-only hook must not return, and the R252 hook performs
+  // no host observation/polling.
+  const createAfterHooks = mock.hooks.filter((h) => h.name === "agent.create.after");
+  assert.equal(createAfterHooks.length, 1, "only the R252 managed-workspace reclaim cancel hook is registered");
+  assert.equal(createAfterHooks[0].handler.toString().includes("child-notify-recovery"), false);
   const { paseo, calls } = hostsCapablePaseo();
   const open = mock.hooks.find((h) => h.name === "agent.open.before");
   await open.handler(

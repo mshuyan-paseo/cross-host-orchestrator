@@ -104,8 +104,10 @@ test("R115 M-01/P1 contract: mounted prompt names list_host_load, unmounted neve
   // (17380→17806 chars, 38101→39167 UTF-8 bytes); rework #2 prepends the single-repo boundary and
   // pre-append verification principle (+177 chars / +449 bytes over 15b2e3d7). R247 upgrades
   // exception ② only (+118 chars / +274 UTF-8 bytes over R205) and re-pins the exact measured sizes.
-  assert.equal(ORCHESTRATOR_CORE_RULES.length, 18101);
-  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 39890);
+  // R252 (REQ-38) appends the managed-workspace metadata quick channel and program-level reclaim
+  // guidance (+395 chars / +829 UTF-8 bytes) and re-pins the exact measured sizes.
+  assert.equal(ORCHESTRATOR_CORE_RULES.length, 18496);
+  assert.ok(Buffer.byteLength(ORCHESTRATOR_CORE_RULES, "utf8") <= 40719);
   assert.match(ORCHESTRATOR_CORE_RULES, /派单前先调用 `list_host_load` 查看各在线主机实时负载，优先派给推荐\/低负载可承接主机，勿自行轮询 `list_agents`/);
   const unmounted = renderOrchestratorCoreRules(formatForceWaitLabel(120), { includeListHostLoadTool: false });
   assert.equal(unmounted.includes("list_host_load"), false);

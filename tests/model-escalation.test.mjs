@@ -362,11 +362,14 @@ test("派单166/R205/R247 长度（重新计量）: 剔除已获批R50单行后�
   // (+177 chars / +449 UTF-8 bytes over 15b2e3d7); re-pinned to the new exact measured sizes.
   // R247 upgrades exception ② only (+118 chars / +274 UTF-8 bytes over R205); re-pinned to the
   // exact measured sizes of the R247 tree without relaxing the lock.
-  const R247_PROMPT_BASELINE = Object.freeze({ coreChars: 17794, coreBytes: 39130, promptChars: 18075, promptBytes: 39747 });
-  assert.equal(coreChars, R247_PROMPT_BASELINE.coreChars, `core chars drifted from the R247 measured baseline: ${coreChars}`);
-  assert.ok(coreBytes <= R247_PROMPT_BASELINE.coreBytes, `core bytes drifted from the R247 measured baseline: ${coreBytes}`);
-  assert.equal(promptChars, R247_PROMPT_BASELINE.promptChars, `full prompt chars drifted from the R247 measured baseline: ${promptChars}`);
-  assert.ok(promptBytes <= R247_PROMPT_BASELINE.promptBytes, `full prompt bytes drifted from the R247 measured baseline: ${promptBytes}`);
+  // R252 (REQ-38) appends the managed-workspace metadata quick channel and program-level reclaim
+  // guidance (+395 chars / +829 UTF-8 bytes); re-pinned to the exact measured sizes of the R252
+  // tree without relaxing the lock.
+  const R252_PROMPT_BASELINE = Object.freeze({ coreChars: 18189, coreBytes: 39959, promptChars: 18470, promptBytes: 40576 });
+  assert.equal(coreChars, R252_PROMPT_BASELINE.coreChars, `core chars drifted from the R252 measured baseline: ${coreChars}`);
+  assert.ok(coreBytes <= R252_PROMPT_BASELINE.coreBytes, `core bytes drifted from the R252 measured baseline: ${coreBytes}`);
+  assert.equal(promptChars, R252_PROMPT_BASELINE.promptChars, `full prompt chars drifted from the R252 measured baseline: ${promptChars}`);
+  assert.ok(promptBytes <= R252_PROMPT_BASELINE.promptBytes, `full prompt bytes drifted from the R252 measured baseline: ${promptBytes}`);
   // A quick canary against accidental truncation: the new chain must still be present in the measured text.
   assert.ok(core.includes("**先归档旧会话再建新会话**") && core.includes("最新的 qwen max"), "the measured core actually contains the new escalation text");
   assert.ok(fullCore.includes(R50_RULE_MARKER) && fullPrompt.includes(R50_RULE_MARKER), "the full core and prompt still carry the approved R50 rule");

@@ -1180,7 +1180,8 @@ test("R200-I6 index.server.ts wires exactly three new RPC handlers and separate 
     }
     assert.equal(handlers.get(policy.dshPolicyActionRpc.name).contract.input, policy.dshPolicyActionRpc.input);
     // I2 guard is its own create.before registration, separate from the DSH policy gate handler.
-    assert.equal(hooks.filter((hook) => hook.name === "agent.create.before").length, 2, "policy gate + independent AG tier guard");
+    // R252 (REQ-38) adds the independent managed-workspace reclaim cancel hook.
+    assert.equal(hooks.filter((hook) => hook.name === "agent.create.before").length, 3, "policy gate + independent AG tier guard + R252 managed-workspace reclaim cancel hook");
     assert.equal(hooks.filter((hook) => hook.name === "agent.open.before").length, 2, "existing main hook + independent AG tier guard open layer");
     // Worker role with no local authority: view is a valid read-only mirror; sync accepted; action fails closed.
     const view = await handlers.get(policy.getDshPolicyViewRpc.name).handler({}, {});

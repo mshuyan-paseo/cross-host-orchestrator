@@ -21,6 +21,8 @@ import { createDshPolicyService } from "./server/dsh-policy-service.ts";
 import { registerAgTierGuard } from "./server/ag-tier-guard.ts";
 import { createAgTierCorrector } from "./server/ag-tier-correction.ts";
 import { requireServerPaseo } from "./server/service-paseo.ts";
+import { createManagedWorkspaceReclaim } from "./server/managed-workspace-reclaim.ts";
+import { createManagedWorkspaceTagger } from "./server/managed-workspace-tagger.ts";
 
 export default function contribute(server: PluginServerContext) {
   // R226 (D-A2/D-A3/S-A1): Paseo 0.23.0-only. `server.paseo` is the plugin-scope service account
@@ -76,11 +78,27 @@ export default function contribute(server: PluginServerContext) {
     return values.enabled === true && (hasTargets || hasControllerConfig) ? "controller" : "worker";
   };
   const hostFactsReader = createHostFactsReader();
+  let managedWorkspaceTagger: ReturnType<typeof createManagedWorkspaceTagger> | null = null;
   const notificationDelivery = createNotificationDelivery({
     addHook: (name, handler) => server.addHook(name, handler),
     // Dispatch 240-L: delivery is enabled ONLY once the saved settings are authoritative.
     getSettings: () => (state.status === "ready" ? state.values : null),
     paseo: servicePaseo,
+    // R252: realtime capture of completed create_workspace calls on subscribed controller timelines.
+    onToolCallCompleted: (controllerAgentId, item) => {
+      managedWorkspaceTagger?.onToolCallCompleted(controllerAgentId, item);
+    },
+  });
+  // R252 (REQ-38): target-host tagging + automatic non-forced soft reclaim runs on every host;
+  // the controller-side tagger runs only when resolveRole() === "controller" at event time.
+  const managedWorkspaceReclaim = createManagedWorkspaceReclaim({
+    paseo: servicePaseo,
+    addHook: (name, handler) => server.addHook(name, handler),
+  });
+  managedWorkspaceTagger = createManagedWorkspaceTagger({
+    paseo: servicePaseo,
+    addHook: (name, handler) => server.addHook(name, handler),
+    getRole: resolveRole,
   });
   // R200 stage 2: single-writer DSH supplier policy (controller) / read-only mirror (workers).
   const dshPolicyService = createDshPolicyService({
@@ -195,6 +213,8 @@ export default function contribute(server: PluginServerContext) {
       if (dshBlocked) throw new Error(`[R200-DSH] ${dshBlocked}`);
     }
     if (!shouldInjectCrossHostOrchestrator(request, state.values)) return;
+    // R252: remember controller-root sessions for the cross-host workspace tagger's fallback scan.
+    managedWorkspaceTagger?.trackControllerRoot(request.agentId);
     // CH-D1: only a refresh replay of an already-registered session attaches immediately (covers
     // the running turn after a plugin reload). A first open stays register-only until turn.before.
     notificationDelivery.trackController(request.agentId, servicePaseo, { immediateAttach: request.reason === "refresh" });
@@ -245,6 +265,8 @@ export default function contribute(server: PluginServerContext) {
     schedulerLifecycle.remove();
     doorbellScheduler.dispose();
     hostResourcesService.dispose();
+    managedWorkspaceReclaim.dispose();
+    if (managedWorkspaceTagger) managedWorkspaceTagger.dispose();
     notificationDelivery.dispose();
     hostLoadService.dispose();
     void hostFactsReader.dispose().catch(() => undefined);

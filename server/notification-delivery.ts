@@ -103,6 +103,13 @@ export interface NotificationDeliveryDeps {
    * caller-scoped API. Standalone tests may omit it and pass explicit APIs.
    */
   paseo?: PaseoApi;
+  /**
+   * R252 (REQ-38): optional observer for completed timeline `tool_call` items on a subscribed
+   * controller timeline. It is independent of the notification-delivery on/off switch (the
+   * timeline is subscribed whenever a controller is attached) and wrapped in try/catch so an
+   * observer failure can never disturb queue promotion or notification delivery.
+   */
+  onToolCallCompleted?: (controllerAgentId: string, item: unknown) => void;
 }
 
 export interface NotificationDelivery {
@@ -431,6 +438,14 @@ export function createNotificationDelivery(deps: NotificationDeliveryDeps): Noti
     const item = event.event.item;
     if (item.type !== "tool_call") return;
     if (item.status !== "completed" && item.status !== "failed" && item.status !== "canceled") return;
+    // R252: forward every completed tool call to the optional managed-workspace tagger observer.
+    if (item.status === "completed" && typeof deps.onToolCallCompleted === "function") {
+      try {
+        deps.onToolCallCompleted(state.agentId, item);
+      } catch {
+        // Observer failures must never affect notification delivery.
+      }
+    }
     // A terminal tool call while the turn is still running is the gap before the next call.
     tryInterrupt(state);
   }
