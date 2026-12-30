@@ -970,8 +970,11 @@ test("R200-I6 I6 frozen files keep their audited SHA-256 locks (R202 re-pins hos
     // any existing non-fresh in-flight scan.
     // R250: measureRemote/measureSelf now run the agents list and physical facts RPC concurrently
     // inside one per-host budget; default budgets raised to 4500ms per host / 9000ms overall.
-    // Frozen R200/R202/R188 semantics (single authority, caching, backoff, release) unchanged.
-    "server/host-load.ts": "76a69cd57c4b1adec51df0805440b36c81c7fe26e1059a4f186b2d14c79da3ab",
+    // R250-R2 M-4: factsBackoff.recordSuccess is triggered as soon as the facts branch yields a
+    // valid snapshot even if agents fails, pure agents failures never record facts failures, and
+    // pre-facts connect/timeout failures arm the facts backoff. Frozen R200/R202/R188 semantics
+    // (single authority, caching, backoff ladder, exactly-once release) unchanged.
+    "server/host-load.ts": "401f4b5f7d21c4a8da809e1f103cc5e19048c596c6dcbb33ab201e5ec10b937e",
     // R226 (Wave 2B): both management RPC contracts explicitly declare permissions:["daemon.manage"]
     // (same default Owner-only boundary as before, no widening).
     "shared/scheduler.ts": "91d1cb276412c9add6237d64981911e65113f5eec365cc308cc3063fe6ea48c4",
@@ -988,7 +991,7 @@ test("R200-I6 I6 frozen files keep their audited SHA-256 locks (R202 re-pins hos
   // R226 re-pins only shared/host-resources.ts and shared/scheduler.ts for explicit daemon.manage
   // and server/doorbell-scheduler.ts for strict 0.23.0 service identity cleanup. R250 re-pins
   // server/host-load.ts for parallel agents+facts measurement and the 4.5s/9s budgets; the other
-  // four files keep their previous locks.
+  // four files keep their previous locks. R250-R2 re-pins only server/host-load.ts again for M-4.
   for (const [file, hash] of Object.entries(expected)) {
     const actual = createHash("sha256").update(readFileSync(new URL(`../${file}`, import.meta.url))).digest("hex");
     if (hash.startsWith("__HASH_")) {

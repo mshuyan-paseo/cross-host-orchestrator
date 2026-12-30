@@ -150,6 +150,13 @@ export interface HostResourcesControllerOptions {
   initialPreferences?: Partial<HostResourcesPreferences>;
 }
 
+/** R250-R2 M-2: a view's own controller identity, never borrowed from a previous controller. */
+function controllerServerIdFromView(entryServerId: string | null, view: OrchestratorView): string | null {
+  if (typeof entryServerId === "string" && entryServerId.trim().length > 0) return entryServerId;
+  const host = view.hosts.find((candidate) => candidate.isController || candidate.isLocal);
+  return host?.serverId ?? null;
+}
+
 export class HostResourcesController {
   /** Immutable capability contract version checked by getSharedHostResourcesRuntime. */
   readonly apiVersion = HOST_RESOURCES_RUNTIME_API_VERSION;
@@ -192,7 +199,11 @@ export class HostResourcesController {
   orchestratorLoading: boolean;
   orchestratorControlPending: boolean;
   orchestratorControllerServerId: string | null;
+  /** R250-R2: pool entry id that produced the current controller view (used while its serverId is still unbound). */
+  orchestratorControllerEntryId: symbol | null;
   orchestratorRequestSeq: number;
+  /** R250-R2: directory epoch bumped on controller online <-> non-online transitions; guards stale control/view writes. */
+  orchestratorControllerEpoch: number;
   /** R202: single-flight record for read-only orchestrator view fan-out (generation-scoped). */
   orchestratorInFlight: { generation: number; promise: Promise<void> } | null;
   /** R250: per-host receipt time of the last real ready snapshot. */
@@ -247,7 +258,9 @@ export class HostResourcesController {
     this.orchestratorLoading = false;
     this.orchestratorControlPending = false;
     this.orchestratorControllerServerId = null;
+    this.orchestratorControllerEntryId = null;
     this.orchestratorRequestSeq = 0;
+    this.orchestratorControllerEpoch = 0;
     this.orchestratorInFlight = null;
     this.snapshotReceivedAt = new Map();
     this.consecutiveHostFailures = new Map();
@@ -307,31 +320,119 @@ export class HostResourcesController {
   }
 
   /**
+   * R250-R2 M-1/M-2: the single online criterion for the controller view.
+   * A controller is online iff its host exists in the current directory with status === "online".
+   * While its serverId is still unresolved, the source pool entry (by entry id) is checked live:
+   * a vanished entry, a bound serverId that is not online, or a directory with no online hosts all
+   * mean the controller is not online.
+   */
+  controllerDirectoryStatus(
+    summary: readonly HostResourcesHostSummary[] = this.hostsSummary,
+  ): { online: boolean; serverId: string | null; entryExists: boolean } {
+    const summaryHasOnline = summary.some((host) => host.status === "online");
+    if (this.orchestratorControllerServerId !== null) {
+      const serverId = this.orchestratorControllerServerId;
+      return {
+        online: summary.some((host) => host.serverId === serverId && host.status === "online"),
+        serverId,
+        entryExists: true,
+      };
+    }
+    const entryId = this.orchestratorControllerEntryId;
+    if (entryId === null) return { online: false, serverId: null, entryExists: false };
+    const entry = getHostResourcesPoolEntries(this.root).find((candidate) => candidate.id === entryId);
+    if (!entry) return { online: false, serverId: null, entryExists: false };
+    if (entry.serverId !== null) {
+      return {
+        online: summary.some((host) => host.serverId === entry.serverId && host.status === "online"),
+        serverId: entry.serverId,
+        entryExists: true,
+      };
+    }
+    // Unresolved controller identity: only the presence of at least one online host keeps it provisional.
+    return { online: summaryHasOnline, serverId: null, entryExists: true };
+  }
+
+  hasOrchestratorIdentity(): boolean {
+    return this.orchestratorView !== null
+      || this.orchestratorControllerServerId !== null
+      || this.orchestratorControllerEntryId !== null
+      || this.orchestratorViewUpdatedAt !== null;
+  }
+
+  /** Clear every remembered controller-view field. Returns whether anything changed. */
+  clearOrchestratorViewState(): boolean {
+    const changed = this.hasOrchestratorIdentity();
+    this.orchestratorView = null;
+    this.orchestratorViewUpdatedAt = null;
+    this.orchestratorControllerServerId = null;
+    this.orchestratorControllerEntryId = null;
+    return changed;
+  }
+
+  /** R250-R2 M-3: invalidate in-flight view/control work after an offline transition. */
+  invalidateOrchestratorRequests(): void {
+    this.orchestratorRequestSeq += 1;
+    this.orchestratorControllerEpoch += 1;
+    this.orchestratorInFlight = null;
+    this.orchestratorLoading = false;
+    this.orchestratorControlPending = false;
+  }
+
+  /** Reconcile an existing controller identity with the live directory/pool; returns true when it was cleared. */
+  reconcileOrchestratorControllerState(): boolean {
+    if (!this.hasOrchestratorIdentity()) return false;
+    if (this.controllerDirectoryStatus().online) return false;
+    this.clearOrchestratorViewState();
+    this.invalidateOrchestratorRequests();
+    return true;
+  }
+
+  /**
+   * R250-R2 M-3: at response write-back time verify the responding controller still exists in the
+   * live directory with status === "online" (and its source entry is still registered when the
+   * response itself carries no serverId). Empty hostsSummary means no directory signal is known yet,
+   * preserving legacy callers/tests that never call setHosts.
+   */
+  canAcceptControllerResponse(serverId: string | null, entryId: symbol | null): boolean {
+    const summary = this.hostsSummary;
+    if (summary.length === 0) {
+      if (serverId !== null) return true;
+      return entryId !== null && getHostResourcesPoolEntries(this.root).some((entry) => entry.id === entryId);
+    }
+    if (!summary.some((host) => host.status === "online")) return false;
+    if (serverId !== null) {
+      return summary.some((host) => host.serverId === serverId && host.status === "online");
+    }
+    if (entryId === null) return false;
+    const entry = getHostResourcesPoolEntries(this.root).find((candidate) => candidate.id === entryId);
+    if (!entry) return false;
+    if (entry.serverId !== null) {
+      return summary.some((host) => host.serverId === entry.serverId && host.status === "online");
+    }
+    return true;
+  }
+
+  /**
    * R250: on a failed/timed-out view refresh keep the last valid controller view while it is still
-   * inside the freshness window and the controller host is not explicitly offline. Beyond the
-   * window, or when the directory explicitly marks the controller offline, clear everything.
+   * inside the freshness window and the controller is online under the single M-1 criterion.
+   * Beyond the window, or when the controller is not online (offline/error/connecting/idle/removed),
+   * clear every controller-view field.
    * Returns whether state was cleared.
    */
   retainOrClearOrchestratorView(): boolean {
     const nowMs = this.now();
-    if (this.orchestratorView !== null && this.orchestratorViewUpdatedAt !== null) {
+    if (
+      this.orchestratorView !== null
+      && this.orchestratorViewUpdatedAt !== null
+      && this.controllerDirectoryStatus().online
+    ) {
       const ageMs = nowMs - this.orchestratorViewUpdatedAt;
-      const controllerSummary = this.orchestratorControllerServerId === null
-        ? undefined
-        : this.hostsSummary.find((host) => host.serverId === this.orchestratorControllerServerId);
-      const controllerExplicitlyOffline = controllerSummary?.status === "offline";
-      if (!controllerExplicitlyOffline && ageMs >= 0 && ageMs <= HOST_RESOURCES_STALE_GRACE_MS) {
+      if (ageMs >= 0 && ageMs <= HOST_RESOURCES_STALE_GRACE_MS) {
         return false;
       }
     }
-    const changed =
-      this.orchestratorView !== null
-      || this.orchestratorControllerServerId !== null
-      || this.orchestratorViewUpdatedAt !== null;
-    this.orchestratorView = null;
-    this.orchestratorControllerServerId = null;
-    this.orchestratorViewUpdatedAt = null;
-    return changed;
+    return this.clearOrchestratorViewState();
   }
 
   /**
@@ -386,9 +487,16 @@ export class HostResourcesController {
       const controller = results.find((item) => item.view?.role === "controller" && item.entry.serverId) ?? results.find((item) => item.view?.role === "controller");
       this.orchestratorLoading = false;
       if (controller?.view) {
-        this.orchestratorView = controller.view;
-        this.orchestratorControllerServerId = controller.entry.serverId ?? this.orchestratorControllerServerId;
-        this.orchestratorViewUpdatedAt = this.now();
+        const controllerServerId = controllerServerIdFromView(controller.entry.serverId, controller.view);
+        if (this.canAcceptControllerResponse(controllerServerId, controller.entry.id)) {
+          this.orchestratorView = controller.view;
+          this.orchestratorControllerServerId = controllerServerId;
+          this.orchestratorControllerEntryId = controller.entry.id;
+          this.orchestratorViewUpdatedAt = this.now();
+        } else {
+          // R250-R2 M-3: never write back a response whose controller is not online now.
+          this.retainOrClearOrchestratorView();
+        }
       } else {
         this.retainOrClearOrchestratorView();
       }
@@ -405,9 +513,12 @@ export class HostResourcesController {
   async controlScheduler(input: SetSchedulerControlInput): Promise<boolean> {
     if (this.disposed || this.orchestratorControlPending) return false;
     const entries = getHostResourcesPoolEntries(this.root).filter((entry) => typeof entry.invokeControl === "function");
-    const entry = entries.find((candidate) => candidate.serverId !== null && candidate.serverId === this.orchestratorControllerServerId) ?? (entries.length === 1 ? entries[0] : undefined);
+    const entry = entries.find((candidate) => candidate.serverId !== null && candidate.serverId === this.orchestratorControllerServerId)
+      ?? (this.orchestratorControllerEntryId !== null ? entries.find((candidate) => candidate.id === this.orchestratorControllerEntryId) : undefined)
+      ?? (entries.length === 1 ? entries[0] : undefined);
     if (!entry) return false;
     const timeoutMs = this.timeoutMs ?? DEFAULT_ORCHESTRATOR_VIEW_TIMEOUT_MS;
+    const controlEpoch = this.orchestratorControllerEpoch;
     this.orchestratorControlPending = true;
     // R202: a control mutation supersedes older read-only view generations, so a slow pre-control
     // response can never overwrite the authoritative post-control state.
@@ -419,12 +530,16 @@ export class HostResourcesController {
       const raw = await withHostResourcesTimeout(Promise.resolve().then(() => entry.invokeControl!(input)), timeoutMs);
       const parsed = orchestratorViewSchema.safeParse(raw);
       if (this.disposed) return false;
+      if (controlEpoch !== this.orchestratorControllerEpoch) return false;
       if (parsed.success) {
+        const controllerServerId = controllerServerIdFromView(entry.serverId, parsed.data);
+        if (!this.canAcceptControllerResponse(controllerServerId, entry.id)) return false;
         this.orchestratorRequestSeq += 1;
         this.orchestratorInFlight = null;
         this.orchestratorLoading = false;
         this.orchestratorView = parsed.data;
-        this.orchestratorControllerServerId = entry.serverId ?? this.orchestratorControllerServerId;
+        this.orchestratorControllerServerId = controllerServerId;
+        this.orchestratorControllerEntryId = entry.id;
         this.orchestratorViewUpdatedAt = this.now();
         return true;
       }
@@ -432,7 +547,7 @@ export class HostResourcesController {
     } catch {
       return false;
     } finally {
-      if (!this.disposed) {
+      if (!this.disposed && controlEpoch === this.orchestratorControllerEpoch && this.orchestratorControlPending) {
         this.orchestratorControlPending = false;
         this.emit();
       }
@@ -523,12 +638,33 @@ export class HostResourcesController {
     this.updateForeground();
   }
 
+  /**
+   * R250-R2 S-1: before a foreground refresh starts, drop stale orchestrator views and ready host
+   * snapshots older than the freshness grace window. Online stale hosts go back to pending so old
+   * numbers are never flashed on return from background while the fresh sample is in flight.
+   */
+  pruneStaleForegroundState(nowMs: number = this.now()): void {
+    this.retainOrClearOrchestratorView();
+    for (const [id, view] of [...this.hostViews.entries()]) {
+      if (view.status !== "ready" || !view.snapshot) continue;
+      const receivedAt = this.snapshotReceivedAt.get(id) ?? view.snapshotReceivedAt;
+      const ageMs = typeof receivedAt === "number" && Number.isFinite(receivedAt) ? nowMs - receivedAt : Number.NaN;
+      if (Number.isFinite(ageMs) && ageMs <= HOST_RESOURCES_STALE_GRACE_MS) continue;
+      const label = this.hostsSummary.find((host) => host.serverId === id)?.label ?? view.label;
+      this.hostViews.set(id, { serverId: id, label, status: "pending" });
+      this.snapshotReceivedAt.delete(id);
+      this.consecutiveHostFailures.delete(id);
+    }
+  }
+
   updateForeground(): void {
     if (this.disposed) return;
     const next = this.consumers.size > 0 && [...this.consumers.values()].some(Boolean);
     if (next === this.foreground) return;
     this.foreground = next;
     if (next) {
+      // R250-R2 S-1: prune before emitting/refreshing so foreground never shows stale readings.
+      this.pruneStaleForegroundState(this.now());
       this.emit();
       this.startTimer();
       void this.refresh();
@@ -607,7 +743,11 @@ export class HostResourcesController {
    * next bounded incremental sample immediately — no waiting for the 5–30s polling interval.
    */
   handleExecutorBound(serverId: string): void {
-    if (this.disposed || !this.foreground) return;
+    if (this.disposed) return;
+    // R250-R2 M-2: an unresolved controller entry may have just bound a serverId; re-check its
+    // online status immediately even while backgrounded.
+    if (this.reconcileOrchestratorControllerState()) this.emit();
+    if (!this.foreground) return;
     const summary = this.hostsSummary.find((host) => host.serverId === serverId && host.status === "online");
     if (!summary) return;
     const existing = this.hostViews.get(serverId);
@@ -630,7 +770,14 @@ export class HostResourcesController {
       .filter((host) => host && typeof host.serverId === "string" && host.serverId.length > 0)
       .map((host) => ({ serverId: host.serverId, label: host.label || host.serverId, status: host.status || "offline" }));
     const signature = (list: readonly HostResourcesHostSummary[]) => list.map((host) => `${host.serverId}\u0000${host.label}\u0000${host.status}`).join("\u0001");
-    if (signature(normalized) === signature(this.hostsSummary)) return;
+    if (signature(normalized) === signature(this.hostsSummary)) {
+      // R250-R2 M-2: even with an unchanged directory signature, a vanished source entry or a
+      // newly bound non-online serverId must clear an unresolved controller view immediately.
+      if (this.reconcileOrchestratorControllerState()) this.emit();
+      return;
+    }
+    const hadControllerIdentity = this.hasOrchestratorIdentity();
+    const previousControllerOnline = this.controllerDirectoryStatus(this.hostsSummary).online;
     const previousById = new Map(this.hostsSummary.map((host) => [host.serverId, host]));
     const nextEpochs = new Map(this.hostEpochs);
     const newlyOnline: string[] = [];
@@ -681,16 +828,18 @@ export class HostResourcesController {
       }
     }
     this.hostEpochs = nextEpochs;
-    const controllerHost = this.orchestratorControllerServerId === null
-      ? undefined
-      : normalized.find((host) => host.serverId === this.orchestratorControllerServerId);
-    if (
-      controllerHost?.status === "offline"
-      && (this.orchestratorView !== null || this.orchestratorControllerServerId !== null || this.orchestratorViewUpdatedAt !== null)
-    ) {
-      this.orchestratorView = null;
-      this.orchestratorControllerServerId = null;
-      this.orchestratorViewUpdatedAt = null;
+    // R250-R2 M-1/M-3: one online criterion (exists in current directory with status === "online").
+    // Any non-online status (offline/error/connecting/idle) or removal clears immediately and
+    // invalidates in-flight view/control work; an online <-> non-online transition always bumps the
+    // request seq/epoch so pre-transition responses can never write back or revive the old view.
+    const nextControllerStatus = this.controllerDirectoryStatus(normalized);
+    if (!nextControllerStatus.online) {
+      if (hadControllerIdentity) {
+        this.clearOrchestratorViewState();
+        this.invalidateOrchestratorRequests();
+      }
+    } else if (hadControllerIdentity && !previousControllerOnline) {
+      this.invalidateOrchestratorRequests();
     }
     this.emit();
     // R250: directory-driven self-heal. When an online host has no bound executor yet, wake every
@@ -882,7 +1031,14 @@ export class HostResourcesController {
     this.disposed = true;
     this.generation += 1;
     this.orchestratorRequestSeq += 1;
+    this.orchestratorControllerEpoch += 1;
     this.orchestratorInFlight = null;
+    this.orchestratorLoading = false;
+    this.orchestratorControlPending = false;
+    this.orchestratorView = null;
+    this.orchestratorViewUpdatedAt = null;
+    this.orchestratorControllerServerId = null;
+    this.orchestratorControllerEntryId = null;
     this.clearTimer();
     this.resetIncrementalTracking();
     try { this.unsubscribeExecutorBinding(); } catch { /* best effort */ }
@@ -890,9 +1046,16 @@ export class HostResourcesController {
     this.refreshing = false;
     this.consumers.clear();
     this.foreground = false;
+    this.hostViews.clear();
+    this.hostEpochs.clear();
+    this.hostOrder = [];
+    this.hostsSummary = [];
+    this.lastUpdatedAt = null;
     this.snapshotReceivedAt.clear();
     this.consecutiveHostFailures.clear();
     this.listeners.clear();
+    // R250-R2 S-1: publish the cleared state immediately so getState() never returns stale values.
+    this.state = this.computeState();
   }
 }
 

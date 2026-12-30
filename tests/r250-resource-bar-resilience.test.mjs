@@ -880,3 +880,616 @@ test("R250-12 docs sync: REQUIREMENTS records REQ-37 and full test bindings, CHA
   const pkg = JSON.parse(read("package.json"));
   assert.equal(pkg.version, "0.14.2", "package.json version stays 0.14.2");
 });
+
+/* ---------------------------------------------------------------------------------------------- */
+/* R250 Round 2 (independent review 68876e59): M-1 .. M-4 + S-1                                    */
+/* ---------------------------------------------------------------------------------------------- */
+
+function controllerViewWithHost(serverId, label, summaryLine, overrides = {}) {
+  const host = {
+    serverId,
+    label,
+    isLocal: true,
+    isController: true,
+    online: true,
+    cpuReady: true,
+    cpuPercent: 10,
+    cpuAvg60s: 0.1,
+    cpuCores: 8,
+    cpuUsedCores: 0.8,
+    memPercent: 39,
+    memUsedGB: 12.8,
+    memTotalGB: 32,
+    availMemMB: 40000,
+    runningCount: 0,
+    dshRunningCount: 0,
+    stale: false,
+    error: null,
+    statusText: "可承接",
+    statusTone: "ok",
+    ...overrides,
+  };
+  return {
+    ...clientView(false, summaryLine),
+    hosts: [host],
+  };
+}
+
+test("R250-R2-M1 controller non-online statuses and directory removal clear the view immediately", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+  const root = {};
+  const clock = { now: T0 };
+  let viewHandler = async () => clientView(false, "fresh");
+  const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-home"), root, {
+    invokeView: async () => await viewHandler(),
+  });
+  registration.setServerId("srv-home");
+  const controller = new HostResourcesController({ root, now: () => clock.now, timeoutMs: 25 });
+  try {
+    controller.setHosts([{ serverId: "srv-home", label: "家-pc 主控", status: "online" }]);
+    for (const status of ["offline", "error", "connecting", "idle"]) {
+      clock.now += 1_000;
+      viewHandler = async () => clientView(false, `fresh-${status}`);
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.getState().orchestratorView?.summaryLine, `fresh-${status}`, `${status}: seed view accepted while online`);
+      assert.equal(controller.orchestratorViewUpdatedAt, clock.now);
+      controller.setHosts([{ serverId: "srv-home", label: "家-pc 主控", status }]);
+      assert.equal(controller.orchestratorView, null, `${status}: non-online controller clears orchestratorView immediately`);
+      assert.equal(controller.orchestratorViewUpdatedAt, null, `${status}: clears receipt time`);
+      assert.equal(controller.orchestratorControllerServerId, null, `${status}: clears controller server id`);
+      assert.equal(controller.orchestratorControllerEntryId, null, `${status}: clears controller entry id`);
+      assert.equal(controller.getState().orchestratorView, null, `${status}: state snapshot is immediately null`);
+      assert.equal(controller.getState().orchestratorViewUpdatedAt, null, `${status}: state receipt time is immediately null`);
+      // Restore online for the next status case.
+      controller.setHosts([{ serverId: "srv-home", label: "家-pc 主控", status: "online" }]);
+    }
+
+    // Removed from the directory (other online hosts remain): never treat it as online.
+    clock.now += 1_000;
+    viewHandler = async () => clientView(false, "before-removal");
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "before-removal");
+    controller.setHosts([{ serverId: "srv-other", label: "其他主机", status: "online" }]);
+    assert.equal(controller.orchestratorView, null, "removed controller host clears immediately even while other hosts are online");
+    assert.equal(controller.orchestratorViewUpdatedAt, null);
+    assert.equal(controller.orchestratorControllerServerId, null);
+    assert.equal(controller.orchestratorControllerEntryId, null);
+    assert.equal(controller.getState().orchestratorView, null);
+  } finally {
+    controller.dispose();
+    registration.unregister();
+  }
+});
+
+test("R250-R2-M2 switching to an unbound controller B derives B's own identity and never inherits old controller A; offline clears precisely", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+  const root = {};
+  const clock = { now: T0 };
+  let viewA = async () => controllerViewWithHost("srv-a", "主控 A", "view-A");
+  const viewB = async () => controllerViewWithHost("srv-b", "主控 B", "view-B", { isLocal: false, isController: true });
+  const registrationA = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-a"), root, {
+    invokeView: async () => await viewA(),
+  });
+  registrationA.setServerId("srv-a");
+  // B is deliberately still unbound: its pool entry has serverId === null.
+  const registrationB = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-b"), root, {
+    invokeView: async () => await viewB(),
+  });
+  const entryIdOf = (predicate) => pool.getHostResourcesPoolEntries(root).find(predicate)?.id ?? null;
+  const entryAId = entryIdOf((entry) => entry.serverId === "srv-a");
+  const entryBId = entryIdOf((entry) => entry.serverId === null);
+  assert.ok(entryAId && entryBId, "both executor entry ids exist");
+  const controller = new HostResourcesController({ root, now: () => clock.now, timeoutMs: 25 });
+  try {
+    controller.setHosts([
+      { serverId: "srv-a", label: "主控 A", status: "online" },
+      { serverId: "srv-b", label: "主控 B", status: "online" },
+    ]);
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "view-A");
+    assert.equal(controller.orchestratorControllerServerId, "srv-a");
+    assert.equal(controller.orchestratorControllerEntryId, entryAId);
+
+    // A stops being the controller endpoint; unbound B is now the controller response.
+    viewA = async () => ({ ...controllerViewWithHost("srv-a", "主控 A", "worker-A"), role: "worker" });
+    clock.now += 1_000;
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "view-B");
+    assert.equal(controller.orchestratorControllerServerId, "srv-b", "falls back to the response's isController/isLocal host, never old A");
+    assert.equal(controller.orchestratorControllerEntryId, entryBId, "records B's source executor entry id");
+    assert.equal(controller.orchestratorViewUpdatedAt, clock.now);
+    const updatedAfterB = controller.orchestratorViewUpdatedAt;
+
+    // A offline must NOT clear B's view.
+    controller.setHosts([
+      { serverId: "srv-a", label: "主控 A", status: "offline" },
+      { serverId: "srv-b", label: "主控 B", status: "online" },
+    ]);
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "view-B", "old controller A offline never clears B");
+    assert.equal(controller.orchestratorControllerServerId, "srv-b");
+    assert.equal(controller.orchestratorViewUpdatedAt, updatedAfterB);
+
+    // B offline must clear B's view precisely even while A is online again.
+    controller.setHosts([
+      { serverId: "srv-a", label: "主控 A", status: "online" },
+      { serverId: "srv-b", label: "主控 B", status: "offline" },
+    ]);
+    assert.equal(controller.orchestratorView, null, "B offline clears B's view immediately");
+    assert.equal(controller.orchestratorViewUpdatedAt, null);
+    assert.equal(controller.orchestratorControllerServerId, null);
+    assert.equal(controller.orchestratorControllerEntryId, null);
+    assert.equal(controller.getState().orchestratorView, null);
+  } finally {
+    controller.dispose();
+    registrationA.unregister();
+    registrationB.unregister();
+  }
+});
+
+test("R250-R2-M2 unresolved controller id tracks the source entry id: unregister, non-online binding, or no online hosts clear the view", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+  const makeView = () => clientView(false, "unresolved-controller");
+
+  // (a) Source executor unregistered -> clear even when directory signature is unchanged.
+  {
+    const root = {};
+    const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-b"), root, {
+      invokeView: async () => makeView(),
+    });
+    const entryId = pool.getHostResourcesPoolEntries(root).find((entry) => entry.serverId === null)?.id ?? null;
+    assert.ok(entryId);
+    const controller = new HostResourcesController({ root, now: () => T0, timeoutMs: 25 });
+    try {
+      const hosts = [{ serverId: "srv-b", label: "主控 B", status: "online" }];
+      controller.setHosts(hosts);
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.getState().orchestratorView?.summaryLine, "unresolved-controller");
+      assert.equal(controller.orchestratorControllerServerId, null, "no serverId inherited from anywhere");
+      assert.equal(controller.orchestratorControllerEntryId, entryId);
+      registration.unregister();
+      controller.setHosts(hosts);
+      assert.equal(controller.orchestratorView, null, "unregistered source executor clears the unresolved view");
+      assert.equal(controller.orchestratorViewUpdatedAt, null);
+      assert.equal(controller.orchestratorControllerEntryId, null);
+    } finally {
+      controller.dispose();
+      registration.unregister();
+    }
+  }
+
+  // (b) Entry later binds a serverId whose directory status is not online -> clear immediately.
+  {
+    const root = {};
+    const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-b"), root, {
+      invokeView: async () => makeView(),
+    });
+    const entryId = pool.getHostResourcesPoolEntries(root).find((entry) => entry.serverId === null)?.id ?? null;
+    assert.ok(entryId);
+    const controller = new HostResourcesController({ root, now: () => T0, timeoutMs: 25 });
+    try {
+      controller.setHosts([
+        { serverId: "srv-b", label: "主控 B", status: "connecting" },
+        { serverId: "srv-other", label: "其他在线机", status: "online" },
+      ]);
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.getState().orchestratorView?.summaryLine, "unresolved-controller");
+      assert.equal(controller.orchestratorControllerEntryId, entryId);
+      // Binding notifies the controller's executor-binding listener synchronously.
+      registration.setServerId("srv-b");
+      assert.equal(controller.orchestratorView, null, "bound serverId that is non-online clears unresolved view immediately");
+      assert.equal(controller.orchestratorViewUpdatedAt, null);
+      assert.equal(controller.orchestratorControllerServerId, null);
+      assert.equal(controller.orchestratorControllerEntryId, null);
+    } finally {
+      controller.dispose();
+      registration.unregister();
+    }
+  }
+
+  // (c) Directory moves to no online hosts -> unresolved view is cleared.
+  {
+    const root = {};
+    const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-b"), root, {
+      invokeView: async () => makeView(),
+    });
+    const controller = new HostResourcesController({ root, now: () => T0, timeoutMs: 25 });
+    try {
+      controller.setHosts([{ serverId: "srv-b", label: "主控 B", status: "online" }]);
+      await controller.refreshOrchestratorView();
+      assert.equal(controller.getState().orchestratorView?.summaryLine, "unresolved-controller");
+      controller.setHosts([{ serverId: "srv-b", label: "主控 B", status: "error" }]);
+      assert.equal(controller.orchestratorView, null, "no online hosts clears unresolved view immediately");
+      assert.equal(controller.orchestratorViewUpdatedAt, null);
+      assert.equal(controller.orchestratorControllerEntryId, null);
+    } finally {
+      controller.dispose();
+      registration.unregister();
+    }
+  }
+});
+
+test("R250-R2-M3 deferred pre-offline refresh and control responses cannot revive the offline controller view", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+  const root = {};
+  const clock = { now: T0 };
+  let viewHandler = async () => clientView(false, "seed");
+  let controlHandler = async (input) => clientView(input?.paused === true, "control-ok");
+  const registration = pool.registerHostResourcesExecutor(async () => clientSnapshot("srv-home"), root, {
+    invokeView: async () => await viewHandler(),
+    invokeControl: async (input) => await controlHandler(input),
+  });
+  registration.setServerId("srv-home");
+  const controller = new HostResourcesController({ root, now: () => clock.now, timeoutMs: 25 });
+  try {
+    controller.setHosts([{ serverId: "srv-home", label: "家-pc 主控", status: "online" }]);
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "seed");
+
+    // Deferred read-only refresh in flight when the controller goes offline.
+    const readGate = deferred();
+    viewHandler = async () => await readGate.promise;
+    const pendingRead = controller.refreshOrchestratorView();
+    await flush(6);
+    assert.equal(controller.getState().orchestratorLoading, true);
+    const seqBeforeOffline = controller.orchestratorRequestSeq;
+    controller.setHosts([{ serverId: "srv-home", label: "家-pc 主控", status: "offline" }]);
+    assert.ok(controller.orchestratorRequestSeq > seqBeforeOffline, "offline cleanup advances request seq");
+    assert.equal(controller.orchestratorInFlight, null, "offline cleanup drops the in-flight slot");
+    assert.equal(controller.orchestratorLoading, false, "offline cleanup clears loading immediately");
+    assert.equal(controller.orchestratorView, null);
+    readGate.resolve(clientView(false, "revived-refresh"));
+    await pendingRead;
+    assert.equal(controller.getState().orchestratorView, null, "late pre-offline refresh response is rejected");
+    assert.equal(controller.orchestratorViewUpdatedAt, null, "late refresh never advances receipt time");
+    assert.equal(controller.orchestratorControllerServerId, null);
+    assert.equal(controller.orchestratorControllerEntryId, null);
+    assert.equal(controller.getState().orchestratorLoading, false);
+
+    // A fresh read-only response arriving while the directory says the controller is offline is also rejected.
+    clock.now += 1_000;
+    viewHandler = async () => clientView(false, "while-offline");
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.getState().orchestratorView, null, "write-time directory validation rejects offline controller response");
+    assert.equal(controller.orchestratorViewUpdatedAt, null);
+    assert.equal(controller.orchestratorControllerServerId, null);
+
+    // Re-seed while online, then hold a control mutation in flight and take the controller offline.
+    controller.setHosts([{ serverId: "srv-home", label: "家-pc 主控", status: "online" }]);
+    clock.now += 1_000;
+    viewHandler = async () => clientView(false, "seed-control");
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.orchestratorView?.summaryLine, "seed-control");
+    assert.equal(controller.orchestratorViewUpdatedAt, clock.now);
+    const seedUpdatedAt = controller.orchestratorViewUpdatedAt;
+    const controlGate = deferred();
+    controlHandler = async () => await controlGate.promise;
+    const pendingControl = controller.controlScheduler({ action: "set_paused", paused: true });
+    await flush(6);
+    assert.equal(controller.getState().orchestratorControlPending, true);
+    controller.setHosts([{ serverId: "srv-home", label: "家-pc 主控", status: "offline" }]);
+    assert.equal(controller.orchestratorView, null);
+    assert.equal(controller.orchestratorViewUpdatedAt, null);
+    assert.equal(controller.orchestratorLoading, false);
+    assert.equal(controller.orchestratorInFlight, null);
+    controlGate.resolve(clientView(true, "revived-control"));
+    assert.equal(await pendingControl, false, "late pre-offline control response returns false");
+    assert.equal(controller.getState().orchestratorView, null, "late control response never revives the offline view");
+    assert.equal(controller.orchestratorViewUpdatedAt, null, "late control never advances receipt time");
+    assert.notEqual(controller.orchestratorViewUpdatedAt, seedUpdatedAt);
+    assert.equal(controller.orchestratorControllerServerId, null);
+    assert.equal(controller.orchestratorControllerEntryId, null);
+    assert.equal(controller.getState().orchestratorControlPending, false);
+  } finally {
+    controller.dispose();
+    registration.unregister();
+  }
+});
+
+test("R250-R2-M4 facts success clears the backoff ladder even when agents fails; pure agents failure never records a facts failure; pre-facts connect failure does", async () => {
+  const { createHostLoadService } = await loadHostLoad();
+  const { crossHostOrchestratorSettingsSchema } = await loadSettings();
+  const company = "pc-company";
+  const settings = crossHostOrchestratorSettingsSchema.parse({
+    enabled: true,
+    controllerLabel: "主控",
+    targetHosts: [{ label: "公司-pc", serverId: company, os: "windows" }],
+  });
+  const makeHarness = () => {
+    const h = {
+      clock: { now: T0 },
+      agentsMode: "ok",
+      factsMode: "ok",
+      clientMode: "ok",
+      factsCalls: 0,
+      service: null,
+    };
+    const paseo = {
+      hosts: {
+        list: async () => ({
+          self: { serverId: "pc-local", label: "主控" },
+          hosts: [{ serverId: company, label: "公司-pc", enabled: true, status: "online" }],
+        }),
+        client: async () => {
+          if (h.clientMode === "fail") throw new Error("connect refused");
+          return {
+            agents: {
+              list: async () => {
+                if (h.agentsMode === "fail") throw new Error("agents rpc failed");
+                return remoteAgentsPage();
+              },
+            },
+            dispose: async () => {},
+          };
+        },
+      },
+      agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
+    };
+    h.service = createHostLoadService({
+      getSettings: () => settings,
+      now: () => h.clock.now,
+      readHostFacts: async ({ serverId }) => {
+        h.factsCalls += 1;
+        if (h.factsMode === "fail") throw new Error("facts rpc failed");
+        return serverFacts(serverId, "公司-pc", { runningCount: 1, dshRunningCount: 0, sampledAt: h.clock.now });
+      },
+      factsBackoffScheduleMs: [1_000, 5_000],
+      perHostTimeoutMs: 200,
+      overallTimeoutMs: 1_000,
+    });
+    h.scan = async () => {
+      const snap = await h.service.getSnapshot(paseo, { fresh: true, taskWeight: "heavy" });
+      return snap.hosts.find((entry) => entry.serverId === company);
+    };
+    return h;
+  };
+
+  // (1) failure -> facts success + agents failure -> facts failure again -> must be allowed after the first tier (1s), not jump to 5s.
+  {
+    const h = makeHarness();
+    try {
+      h.clock.now = T0;
+      h.agentsMode = "ok";
+      h.factsMode = "fail";
+      let host = await h.scan();
+      assert.equal(host?.status, "error");
+      assert.equal(host.backoff, true, "first facts failure enters backoff tier 1");
+      assert.equal(h.factsCalls, 1);
+
+      h.clock.now = T0 + 1_000;
+      h.agentsMode = "fail";
+      h.factsMode = "ok";
+      host = await h.scan();
+      assert.equal(host?.status, "error", "agents failure alone still marks the host error");
+      assert.notEqual(host.backoff, true, "facts success + agents failure is not a facts failure/backoff");
+      assert.equal(h.factsCalls, 2);
+
+      h.clock.now = T0 + 1_000;
+      h.agentsMode = "ok";
+      h.factsMode = "fail";
+      host = await h.scan();
+      assert.equal(host?.status, "error");
+      assert.equal(host.backoff, true);
+      assert.equal(h.factsCalls, 3);
+
+      h.clock.now = T0 + 2_100;
+      h.agentsMode = "ok";
+      h.factsMode = "ok";
+      host = await h.scan();
+      assert.equal(host?.status, "ok", "facts success cleared the prior failure ladder; next facts failure is tier 1 (1s), not tier 2 (5s)");
+      assert.equal(h.factsCalls, 4, "host is not still blocked by a jumped backoff deadline");
+    } finally {
+      h.service.dispose();
+    }
+  }
+
+  // (2) repeated pure agents failures never record a facts failure, so the next real facts failure still starts at tier 1.
+  {
+    const h = makeHarness();
+    try {
+      h.clock.now = T0;
+      h.agentsMode = "fail";
+      h.factsMode = "ok";
+      let host = await h.scan();
+      assert.equal(host?.status, "error");
+      assert.notEqual(host.backoff, true);
+      host = await h.scan();
+      assert.equal(host?.status, "error");
+      assert.equal(h.factsCalls, 2);
+
+      h.clock.now = T0 + 100;
+      h.agentsMode = "ok";
+      h.factsMode = "fail";
+      host = await h.scan();
+      assert.equal(host?.status, "error");
+      assert.equal(host.backoff, true);
+      assert.equal(h.factsCalls, 3);
+
+      h.clock.now = T0 + 1_200;
+      h.agentsMode = "ok";
+      h.factsMode = "ok";
+      host = await h.scan();
+      assert.equal(host?.status, "ok", "pure agents failures did not advance the facts backoff ladder");
+      assert.equal(h.factsCalls, 4);
+    } finally {
+      h.service.dispose();
+    }
+  }
+
+  // (3) overall connect failure before any facts read counts as a facts failure for backoff.
+  {
+    const h = makeHarness();
+    try {
+      h.clock.now = T0;
+      h.clientMode = "fail";
+      h.agentsMode = "ok";
+      h.factsMode = "ok";
+      let host = await h.scan();
+      assert.equal(host?.status, "error");
+      assert.equal(h.factsCalls, 0, "facts RPC never started before connect failure");
+
+      h.clock.now = T0 + 500;
+      h.clientMode = "ok";
+      host = await h.scan();
+      assert.equal(host?.status, "error");
+      assert.equal(host.backoff, true, "connect failure before facts armed the facts backoff window");
+      assert.match(host.error ?? "", /退避中/);
+      assert.equal(h.factsCalls, 0, "host in backoff is not queried before the first-tier deadline");
+    } finally {
+      h.service.dispose();
+    }
+  }
+});
+
+test("R250-R2-S1 returning to foreground prunes overage orchestrator view and ready snapshots to pending before refreshing", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+  const root = {};
+  const clock = { now: T0 };
+  const registration = pool.registerHostResourcesExecutor(
+    async () => clientSnapshot("srv-home", { sampledAt: clock.now }),
+    root,
+    { invokeView: async () => clientView(false, "fresh-view") },
+  );
+  registration.setServerId("srv-home");
+  const controller = new HostResourcesController({
+    root,
+    now: () => clock.now,
+    timeoutMs: 100,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  const token = Symbol("consumer");
+  try {
+    controller.setHosts([{ serverId: "srv-home", label: "家-pc", status: "online" }]);
+    await controller.refresh();
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.getState().hosts[0]?.status, "ready");
+    assert.equal(controller.getState().hosts[0]?.snapshotReceivedAt, T0);
+    assert.equal(controller.orchestratorViewUpdatedAt, T0);
+    assert.equal(controller.getState().orchestratorView?.summaryLine, "fresh-view");
+
+    // Establish active foreground, then move to background while time passes beyond the 60s grace.
+    controller.attachConsumer(token);
+    controller.setConsumerForeground(token, true);
+    await controller.refresh();
+    controller.setConsumerForeground(token, false);
+    assert.equal(controller.getState().foreground, false);
+    clock.now = T0 + 61_000;
+    controller.setConsumerForeground(token, true);
+    // The cleanup happens synchronously before the newly triggered refresh can resolve.
+    let state = controller.getState();
+    assert.equal(state.orchestratorView, null, "overage orchestrator view is pruned before foreground refresh");
+    assert.equal(state.orchestratorViewUpdatedAt, null);
+    assert.equal(state.orchestratorView?.summaryLine, undefined);
+    assert.equal(controller.orchestratorControllerServerId, null);
+    assert.equal(controller.orchestratorControllerEntryId, null);
+    assert.equal(state.hosts[0]?.status, "pending", "overage ready host view is reset to pending");
+    assert.equal(state.hosts[0]?.snapshot, undefined, "overage snapshot values are not shown on return to foreground");
+    assert.equal(state.hosts[0]?.snapshotReceivedAt, undefined);
+    assert.equal(state.onlineCount, 0);
+    assert.equal(state.peakCpuPercent, null);
+    assert.equal(state.peakMemPercent, null);
+    assert.equal(controller.snapshotReceivedAt.size, 0);
+    assert.equal(controller.consecutiveHostFailures.size, 0);
+
+    // The foreground refresh fills fresh data at the new receipt time.
+    await controller.refresh();
+    state = controller.getState();
+    assert.equal(state.hosts[0]?.status, "ready");
+    assert.equal(state.hosts[0]?.snapshotReceivedAt, T0 + 61_000);
+    assert.equal(state.onlineCount, 1);
+    await controller.refreshOrchestratorView();
+    assert.equal(controller.orchestratorViewUpdatedAt, T0 + 61_000);
+
+    // Exactly 60_000ms old is not overage (> grace): kept until the refresh replaces it.
+    controller.setConsumerForeground(token, false);
+    clock.now = T0 + 61_000 + 60_000;
+    controller.setConsumerForeground(token, true);
+    state = controller.getState();
+    assert.equal(state.orchestratorView?.summaryLine, "fresh-view", "exact 60s boundary view is still fresh");
+    assert.equal(state.orchestratorViewUpdatedAt, T0 + 61_000);
+    assert.equal(state.hosts[0]?.status, "ready", "exact 60s boundary snapshot is still fresh");
+    assert.equal(state.hosts[0]?.snapshotReceivedAt, T0 + 61_000);
+    await controller.refresh();
+    assert.equal(controller.getState().hosts[0]?.snapshotReceivedAt, T0 + 61_000 + 60_000);
+  } finally {
+    controller.detachConsumer(token);
+    controller.dispose();
+    registration.unregister();
+  }
+});
+
+test("R250-R2-S1 dispose clears orchestrator view/identity, hostViews and failure tracking and refreshes getState()", async () => {
+  const pool = await loadPool();
+  const { HostResourcesController } = await loadStore();
+  const root = {};
+  const clock = { now: T0 };
+  let mode = "ready";
+  const registration = pool.registerHostResourcesExecutor(
+    async () => {
+      if (mode === "throw") throw new Error("transient failure for tracking");
+      return clientSnapshot("srv-home", { sampledAt: clock.now });
+    },
+    root,
+    { invokeView: async () => clientView(false, "fresh-view") },
+  );
+  registration.setServerId("srv-home");
+  const controller = new HostResourcesController({
+    root,
+    now: () => clock.now,
+    timeoutMs: 50,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  try {
+    controller.setHosts([{ serverId: "srv-home", label: "家-pc", status: "online" }]);
+    await controller.refresh();
+    await controller.refreshOrchestratorView();
+    mode = "throw";
+    clock.now = T0 + 1_000;
+    await controller.refresh();
+    assert.equal(controller.getState().hosts[0]?.status, "ready", "precondition: retained ready snapshot");
+    assert.equal(controller.consecutiveHostFailures.get("srv-home"), 1, "precondition: failure tracking populated");
+    assert.ok(controller.snapshotReceivedAt.has("srv-home"));
+    assert.ok(controller.orchestratorView);
+    assert.ok(controller.orchestratorControllerServerId);
+    assert.ok(controller.orchestratorControllerEntryId);
+    assert.equal(controller.hostViews.size, 1);
+
+    controller.dispose();
+    assert.equal(controller.orchestratorView, null, "dispose clears orchestratorView");
+    assert.equal(controller.orchestratorViewUpdatedAt, null, "dispose clears orchestratorViewUpdatedAt");
+    assert.equal(controller.orchestratorControllerServerId, null, "dispose clears controller server id");
+    assert.equal(controller.orchestratorControllerEntryId, null, "dispose clears controller entry id");
+    assert.equal(controller.orchestratorLoading, false);
+    assert.equal(controller.orchestratorControlPending, false);
+    assert.equal(controller.orchestratorInFlight, null);
+    assert.equal(controller.hostViews.size, 0, "dispose clears hostViews");
+    assert.equal(controller.snapshotReceivedAt.size, 0, "dispose clears snapshot receipt tracking");
+    assert.equal(controller.consecutiveHostFailures.size, 0, "dispose clears failure tracking");
+
+    const state = controller.getState();
+    assert.strictEqual(state, controller.state, "getState returns the refreshed post-dispose state");
+    assert.equal(state.orchestratorView, null);
+    assert.equal(state.orchestratorViewUpdatedAt, null);
+    assert.deepEqual(state.hosts, []);
+    assert.equal(state.onlineCount, 0);
+    assert.equal(state.peakCpuPercent, null);
+    assert.equal(state.peakMemPercent, null);
+    assert.equal(state.lastUpdatedAt, null, "dispose clears the stale last-updated timestamp");
+    assert.equal(state.refreshing, false);
+    assert.equal(state.foreground, false);
+    assert.equal(state.orchestratorLoading, false);
+    assert.equal(state.orchestratorControlPending, false);
+    controller.dispose(); // idempotent second dispose keeps the cleared state
+    assert.equal(controller.getState().orchestratorView, null);
+    assert.equal(controller.getState().orchestratorViewUpdatedAt, null);
+  } finally {
+    controller.dispose();
+    registration.unregister();
+  }
+});

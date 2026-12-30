@@ -369,6 +369,12 @@ function throwConcurrentMeasurementFailure(
 
 type FactsReader = (input: { serverId: string; api: PaseoApiLike; isSelf: boolean; label: string; timeoutMs: number; signal: AbortSignal }) => Promise<HostResourcesSnapshot | unknown>;
 
+/** R250-R2 M-4: facts-owned backoff accounting, independent from the agents listing outcome. */
+interface FactsBackoffSink {
+  recordFailure(serverId: string): void;
+  recordSuccess(serverId: string): void;
+}
+
 /** Bound how long a timed-out/cancelled call may take to finish cooperative transport cleanup. */
 const READER_CANCEL_SETTLE_GRACE_MS = 250;
 
@@ -547,6 +553,7 @@ async function measureSelf(
   maxPages: number,
   readFacts: FactsReader,
   signal?: AbortSignal,
+  factsBackoff?: FactsBackoffSink,
 ): Promise<MeasuredAgents> {
   const deadline = new QueryDeadline(Math.max(1, budgetMs), signal);
   try {
@@ -555,6 +562,9 @@ async function measureSelf(
     const agentsTask = measureAgents(paseo, deadline, pageLimit, maxPages);
     const factsTask = readValidatedFacts(readFacts, deadline, { serverId, api: paseo, isSelf: true, label });
     const [agentsResult, factsResult] = await Promise.allSettled([agentsTask, factsTask]);
+    // R250-R2 M-4: a valid facts snapshot is a facts-layer success even if the independent agents
+    // listing fails; clear the backoff ladder immediately and never record a facts failure for it.
+    if (factsResult.status === "fulfilled") factsBackoff?.recordSuccess(serverId);
     if (signal?.aborted) throw new QueryCancelled();
     if (agentsResult.status === "rejected" || factsResult.status === "rejected") {
       throwConcurrentMeasurementFailure(agentsResult, factsResult);
@@ -577,6 +587,7 @@ async function measureRemote(
   selfServerId: string,
   label: string,
   signal?: AbortSignal,
+  factsBackoff?: FactsBackoffSink,
 ): Promise<MeasuredAgents> {
   const timeoutMs = Math.max(1, budgetMs);
   if (signal?.aborted) throw new QueryCancelled();
@@ -601,8 +612,13 @@ async function measureRemote(
         // The client may still arrive later: release it on arrival, never leave it dangling.
         void pendingClient.then((late) => release(late), () => {});
         if (error instanceof QueryCancelled) throw error;
+        // R250-R2 M-4: overall timeout before any facts could be read is a facts-layer failure.
+        factsBackoff?.recordFailure(serverId);
         throw createTimeoutError(timeoutMs);
       }
+      if (error instanceof QueryCancelled) throw error;
+      // Connection failure before the facts RPC could start arms the facts backoff ladder.
+      factsBackoff?.recordFailure(serverId);
       throw error;
     }
     // R250: run both independent RPC families concurrently inside the one per-host deadline.
@@ -611,6 +627,9 @@ async function measureRemote(
     const agentsTask = measureAgents(client, deadline, pageLimit, maxPages);
     const factsTask = readValidatedFacts(readFacts, deadline, { serverId, api: client, isSelf: serverId === selfServerId, label });
     const [agentsResult, factsResult] = await Promise.allSettled([agentsTask, factsTask]);
+    // R250-R2 M-4: clear any stale facts failure streak as soon as the facts branch succeeds,
+    // even when the concurrent agents listing fails and the host result stays an error.
+    if (factsResult.status === "fulfilled") factsBackoff?.recordSuccess(serverId);
     if (signal?.aborted) throw new QueryCancelled();
     if (agentsResult.status === "rejected" || factsResult.status === "rejected") {
       throwConcurrentMeasurementFailure(agentsResult, factsResult);
@@ -719,8 +738,8 @@ async function scanRegisteredTargets(
       const budget = Math.max(1, Math.min(config.perHostTimeoutMs, remaining));
       try {
         const measured = isSelf
-          ? await measureSelf(paseo, serverId, label, budget, config.pageLimit, config.maxPages, config.readFacts, signal)
-          : await measureRemote(paseo, serverId, budget, config.pageLimit, config.maxPages, config.readFacts, selfServerId, label, signal);
+          ? await measureSelf(paseo, serverId, label, budget, config.pageLimit, config.maxPages, config.readFacts, signal, config.factsBackoff)
+          : await measureRemote(paseo, serverId, budget, config.pageLimit, config.maxPages, config.readFacts, selfServerId, label, signal, config.factsBackoff);
         if (measured.truncated) {
           const reason =
             measured.truncationReason === "missing_cursor"
