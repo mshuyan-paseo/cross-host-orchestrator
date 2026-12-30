@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.14.1（2026-12-30）
 
 - **R239（D-C1/D-C2/S-C1）`cross-host-orchestrator` AG 档位纠偏单一全局订阅、瞬时失败有界重试、不可变排序全量分页 + SDK `0.23.1` 对齐（目标版本 `v0.14.0`，基线 `origin/main`=`v0.14.0`=`3b3a08c281c5fb99c346c1abdf1674b3c0446dad`，仓外隔离克隆 `artifacts/work-r239-cho/repo`，分支 `feat/r239-cho-tier-sub-0231`，本轮仅开发/测试/推送特性分支，不发版、不打 tag、不推 `main`/`dev`、不安装/重载本机插件、不读取 `secrets/`、不改 `scripts/**` 与共享脱敏母版/向量）**
   - **单一全局订阅，消除 N+1 重复处理（`server/ag-tier-correction.ts`）**：删除 `ensureHandle`、`handleUnsubscribers` 与全部每会话 `PaseoAgentHandle.subscribe` 回调。每份 attached Paseo 服务身份只保留一个全局 `paseo.agents.subscribe(handler)` 本地监听，配合 `paseo.agents.list({includeBackground:true, subscribe:{}, sort, page})` 返回的自有订阅流保活；每个 `agent_update` upsert/remove 只调用一次 `processAgent`/`cleanupAgent`。0.23.1 真实 `@getpaseo/client` 中 `agents.ref(id).subscribe` 只是向同一 `agentListeners` 再注册回调；旧实现观察 N 个 AG 会话后每次 upsert 触发 N+1 次 `processAgent`。
